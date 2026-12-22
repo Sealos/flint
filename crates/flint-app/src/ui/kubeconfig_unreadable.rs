@@ -37,8 +37,8 @@ pub(super) fn unreadable_text(errors: &[(PathBuf, String)], home: Option<&Path>)
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::TestAppContext;
-    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
+    use gpui_kit::{AppContext as _, TestAppContext};
 
     use super::super::support_tests::{WAIT, open_window_over};
     use super::unreadable_text;

@@ -46,27 +46,27 @@ use super::super::palette::{
 use super::super::registry::{
     About, ActionError, ActionSpec, ActivateTab, AddNamespace, ApplyYamlEdit, Arg, ArgKind,
     BackToYamlEdit, Bind, CancelConnection, CancelYamlEdit, ChooseLogLevels, ChooseLogRange,
-    ClearSelection, Close, CloseActiveTab, CloseDetail, CloseTab, CopyConnectionError, CopyLines,
-    CopyTabError, CopyText, CycleLogLevels, DefaultWatchAllKinds, DefaultWatchOpenViewsOnly,
-    DragSelection, EditYaml, ExtendSelectionDown, ExtendSelectionUp, FocusClusterFilter,
-    FocusFilter, FocusNextPane, FocusPreviousPane, FocusSearch, Forward, ForwardCurrent, GoBack,
-    GoForward, GoToYamlProblem, Guards, Hide, HideOthers, JumpToEnd, JumpToStart, LeaveSearch,
-    MaximizeDock, NextMatch, NextTab, NextYamlProblem, OnView, OpenContainerLogs,
-    OpenContainerShell, OpenCrossClusterProblem, OpenHome, OpenHomeProblemList, OpenLogs,
-    OpenObject, OpenPodLogs, OpenPreviousLogs, OpenSelectedRow, OpenSelectorLogs, OpenShell,
-    OpenShellWithCommand, OpenView, PaneName, PasteText, PrevMatch, PrevTab, PreviousYamlProblem,
-    ReconnectLogs, Refresh, RefreshExternalSecret, RefreshExternalSecretsBehindStore,
-    ReloadYamlEdit, RestartShell, RetryConnection, RetryPodStream, ReviewYamlEdit, RunShellCommand,
-    SaveLines, SaveLogs, SaveMatchingLines, SaveScope, SaveSelectedLines, ScrollPageDown,
-    ScrollPageUp, ScrollTabsLeft, ScrollTabsRight, ScrollToBottom, ScrollToTop, SelectAllLines,
-    SelectCluster, SelectFirst, SelectLast, SelectLine, SelectNext, SelectNextLine, SelectPrev,
-    SelectPrevLine, SelectRow, SelectText, SetDockHeight, SetLogContext, SetLogRange, SetLogSince,
-    SetNamespaces, SetPaneWidth, ShowAll, ShowAllNamespaces, ShowOverview, ShowRowMenu,
-    ShowTabList, ShowYaml, SortBy, SortByAscending, SortByDescending, ToggleAnnotations,
-    ToggleClusterSidebar, ToggleClusterSwitcher, ToggleCommandPalette, ToggleGrouped,
-    ToggleHomeHealthy, ToggleHomeLayout, ToggleHomeOrder, ToggleHomeProblems, ToggleLabels,
-    ToggleLogRegex, ToggleManagedFields, ToggleMatchingOnly, ToggleNamespace, ToggleNavSection,
-    ToggleNavigation, ToggleOldRevisions, TogglePause, ToggleProblemGroup, ToggleProblemsOnly,
+    ClearSelection, Close, CloseActiveTab, CloseDetail, CloseTab, CopyLines, CopyTabError,
+    CopyText, CycleLogLevels, DefaultWatchAllKinds, DefaultWatchOpenViewsOnly, DragSelection,
+    EditYaml, ExtendSelectionDown, ExtendSelectionUp, FocusClusterFilter, FocusFilter,
+    FocusNextPane, FocusPreviousPane, FocusSearch, Forward, ForwardCurrent, GoBack, GoForward,
+    GoToYamlProblem, Guards, Hide, HideOthers, JumpToEnd, JumpToStart, LeaveSearch, MaximizeDock,
+    NextMatch, NextTab, NextYamlProblem, OnView, OpenContainerLogs, OpenContainerShell,
+    OpenCrossClusterProblem, OpenHome, OpenHomeProblemList, OpenLogs, OpenObject, OpenPodLogs,
+    OpenPreviousLogs, OpenSelectedRow, OpenSelectorLogs, OpenShell, OpenShellWithCommand, OpenView,
+    PaneName, PasteText, PrevMatch, PrevTab, PreviousYamlProblem, ReconnectLogs, Refresh,
+    RefreshExternalSecret, RefreshExternalSecretsBehindStore, ReloadYamlEdit, RestartShell,
+    RetryConnection, RetryPodStream, ReviewYamlEdit, RunShellCommand, SaveLines, SaveLogs,
+    SaveMatchingLines, SaveScope, SaveSelectedLines, ScrollPageDown, ScrollPageUp, ScrollTabsLeft,
+    ScrollTabsRight, ScrollToBottom, ScrollToTop, SelectAllLines, SelectCluster, SelectFirst,
+    SelectLast, SelectLine, SelectNext, SelectNextLine, SelectPrev, SelectPrevLine, SelectRow,
+    SelectText, SetDockHeight, SetLogContext, SetLogRange, SetLogSince, SetNamespaces,
+    SetPaneWidth, ShowAll, ShowAllNamespaces, ShowOverview, ShowRowMenu, ShowTabList, ShowYaml,
+    SortBy, SortByAscending, SortByDescending, ToggleAnnotations, ToggleClusterSidebar,
+    ToggleClusterSwitcher, ToggleCommandPalette, ToggleGrouped, ToggleHomeHealthy,
+    ToggleHomeLayout, ToggleHomeOrder, ToggleHomeProblems, ToggleLabels, ToggleLogRegex,
+    ToggleManagedFields, ToggleMatchingOnly, ToggleNamespace, ToggleNavSection, ToggleNavigation,
+    ToggleOldRevisions, TogglePause, ToggleProblemGroup, ToggleProblemsOnly,
     ToggleResourceSwitcher, ToggleSecretValue, ToggleSinceLastLookedCluster, ToggleSources,
     ToggleTabErrorDetails, ToggleTimestamps, ToggleWide, ToggleWrap, UseDefaultWatchMode,
     WatchAllKinds, WatchOpenViewsOnly,
@@ -384,7 +384,7 @@ impl Workspace {
                 this.model.update(cx, |model, _| model.cancel_connection());
             }
         })
-        .bind::<CopyConnectionError>(|this, _, _, cx| {
+        .bind::<super::super::registry::CopyConnectionError>(|this, _, _, cx| {
             if let Some(text) = this.model.read(cx).connection_error_to_copy() {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                 this.show_copied("the error".to_owned(), cx);
@@ -552,7 +552,7 @@ impl Workspace {
             .add::<UntrustCluster>(Self::settings_ok, |ws, a, cx| ws.check_untrust(a, cx))
             .when::<RetryConnection>(|ws, cx| ws.retry_enabled(cx))
             .when::<CancelConnection>(|ws, cx| ws.model.read(cx).can_cancel_connection())
-            .when::<CopyConnectionError>(|ws, cx| {
+            .when::<super::super::registry::CopyConnectionError>(|ws, cx| {
                 ws.model.read(cx).connection_error_to_copy().is_some()
             })
             .when::<WatchAllKinds>(|ws, cx| ws.cluster.is_some() && ws.settings_ok(cx))

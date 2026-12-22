@@ -6,7 +6,7 @@ use flint_core::kubeconfig::ContextInfo;
 use flint_core::{
     ClusterSummary, ConnectionProgress, FailureKind, ProxySource, SafeErrorText, display,
 };
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::{Sizable as _, Theme, h_flex, v_flex};
 use gpui_kit::*;
 
