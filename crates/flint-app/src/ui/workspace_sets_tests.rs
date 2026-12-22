@@ -4848,7 +4848,7 @@ async fn home_only_watched(
                     .await;
             }
             let url = home_url(cx, t, cluster);
-            let now = std::time::Instant::now();
+            let now = flint_core::sign_in_click::SignInClick::now();
             core.sign_in_watched(cluster, &url, view.definition, view.shown_sign_in, now)
                 .await
                 .unwrap();

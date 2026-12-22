@@ -1,6 +1,6 @@
 //! One sign-in of a cluster kept watching, from its fleet home card (`member_sign_in.rs`).
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::super::{ClusterManager, Internal};
 use super::tests::{allow, land_kept, open_set, set_manager, sync, token_plugin};
@@ -8,6 +8,7 @@ use crate::auth_plugin::tests::FakePlugin;
 use crate::connection::member::MemberState;
 use crate::credential::CredentialSource;
 use crate::keep_watching::{BackgroundSignIn, KeepWatching};
+use crate::sign_in_click::SignInClick;
 
 const SERVER: &str = "http://127.0.0.1:1";
 
@@ -35,7 +36,7 @@ fn click(manager: &mut ClusterManager) -> Result<(), String> {
         view.definition,
         view.shown_sign_in,
         revoked,
-        Instant::now(),
+        SignInClick::now(),
     )
 }
 
@@ -209,7 +210,7 @@ async fn a_stale_card_click_is_refused() {
             Some(definition),
             Some(shown ^ 1),
             r,
-            Instant::now(),
+            SignInClick::now(),
         ),
         manager.sign_in_watched(
             "dev",
@@ -217,16 +218,16 @@ async fn a_stale_card_click_is_refused() {
             Some(definition ^ 1),
             Some(shown),
             r,
-            Instant::now(),
+            SignInClick::now(),
         ),
-        manager.sign_in_watched("dev", SERVER, Some(definition), None, r, Instant::now()),
+        manager.sign_in_watched("dev", SERVER, Some(definition), None, r, SignInClick::now()),
         manager.sign_in_watched(
             "dev",
             "http://127.0.0.1:2",
             Some(definition),
             Some(shown),
             r,
-            Instant::now(),
+            SignInClick::now(),
         ),
     ];
 
@@ -246,7 +247,7 @@ async fn a_click_older_than_the_window_is_refused() {
     let mut manager = waiting_dev(&plugin, config.path().to_owned()).await;
     let view = manager.keep_watching_views()["dev"].clone();
     let r = revoked(&manager);
-    let clicked = Instant::now().checked_sub(Duration::from_secs(61)).unwrap();
+    let clicked = SignInClick::aged(Duration::from_secs(61));
 
     let refused = manager.sign_in_watched(
         "dev",
@@ -285,7 +286,7 @@ async fn a_click_on_another_route_than_kept_is_refused() {
         view.definition,
         view.shown_sign_in,
         r,
-        Instant::now(),
+        SignInClick::now(),
     );
 
     assert!(refused.unwrap_err().contains("changed"));
@@ -328,6 +329,31 @@ async fn an_edit_on_disk_refuses_the_start() {
     nothing_starts(&plugin).await;
 }
 
+// The computer slept between the click and its arrival here, or how old it is can't be told.
+#[tokio::test]
+async fn a_click_from_before_a_sleep_or_of_unknown_age_is_refused() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = waiting_dev(&plugin, config.path().to_owned()).await;
+    let view = manager.keep_watching_views()["dev"].clone();
+    let revoked = revoked(&manager);
+    let mut arrives = |clicked| {
+        let (definition, shown) = (view.definition, view.shown_sign_in);
+        manager.sign_in_watched("dev", SERVER, definition, shown, revoked, clicked)
+    };
+
+    let unreadable = crate::sleep_clock::fake::Unreadable::new();
+    let refused = arrives(SignInClick::now()).unwrap_err();
+    assert!(refused.contains("too long ago"), "{refused}");
+    drop(unreadable);
+    let clicked = SignInClick::now();
+    crate::sleep_clock::fake::sleep(Duration::from_secs(3600));
+    let refused = arrives(clicked).unwrap_err();
+    assert!(refused.contains("too long ago"), "{refused}");
+
+    nothing_starts(&plugin).await;
+}
+
 // A click whose plugin would start after the sign-in window runs nothing.
 #[tokio::test]
 async fn a_click_too_old_at_the_start_runs_nothing() {
@@ -336,7 +362,7 @@ async fn a_click_too_old_at_the_start_runs_nothing() {
     let mut manager = waiting_dev(&plugin, config.path().to_owned()).await;
     let shown = manager.keep_watching_views()["dev"].shown_sign_in.unwrap();
     let consent = manager.seal_shown_plugin("dev", shown).unwrap();
-    let asked = Instant::now().checked_sub(Duration::from_secs(61)).unwrap();
+    let asked = SignInClick::aged(Duration::from_secs(61));
 
     let r = revoked(&manager);
 
@@ -429,7 +455,7 @@ async fn a_stop_after_the_click_wins() {
         view.definition,
         view.shown_sign_in,
         at_click,
-        Instant::now(),
+        SignInClick::now(),
     );
     assert!(
         refused.unwrap_err().contains("stopped"),
@@ -442,7 +468,7 @@ async fn a_stop_after_the_click_wins() {
     assert!(manager.start_kept_once(
         "dev",
         std::sync::Arc::new(consent),
-        Instant::now(),
+        SignInClick::now(),
         before,
         None
     ));
