@@ -1133,7 +1133,7 @@ Deferred until cluster sets are scheduled (#199).
   or its target Secret is missing. A periodically refreshed `ExternalSecret` is also failing when it is stale: two
   refresh intervals missed and at least 5 minutes late. Create-once and on-change resources are never stale.
 - Needs attention lists stores first, then `ClusterExternalSecret`s, then `ExternalSecret`s, with what fails behind
-  a root cause under it (closed when more than five). The stores table lists not ready stores first. Past 100 rows
+  a root cause under it (closed when more than five; one that was open stays open). The stores table lists not ready stores first. Past 100 rows
   the screen says how many more there are, on which clusters in a set, and draws them on request. A set never leaves
   a cluster's failures out entirely for another's.
 - "Nothing needs attention" is said only when every served kind was listed, every target checked and the rows are
