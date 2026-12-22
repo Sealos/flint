@@ -75,6 +75,46 @@ impl ObjectSchemas {
         self.kind_schema(api_version, kind).is_some()
     }
 
+    /// Whether the schema for this `apiVersion` and `kind` says what any field beyond the
+    /// ones every object has (and its status, which the server writes) may hold. A custom
+    /// resource without a structural schema has an entry that says nothing about its fields.
+    pub fn types_fields(&self, api_version: &str, kind: &str) -> bool {
+        let Some(root) = self.kind_schema(api_version, kind) else {
+            return false;
+        };
+        let mut parts = Vec::new();
+        self.parts(root, &mut parts, 0);
+        parts
+            .iter()
+            .filter_map(|p| p.get("properties").and_then(Value::as_object))
+            .flatten()
+            .filter(|(name, _)| {
+                !["apiVersion", "kind", "metadata", "status"].contains(&name.as_str())
+            })
+            .any(|(_, field)| self.types(field))
+    }
+
+    /// Whether `schema` says more about a value than that it may be any mapping.
+    fn types(&self, schema: &Value) -> bool {
+        let mut parts = Vec::new();
+        self.parts(schema, &mut parts, 0);
+        parts.iter().any(|p| {
+            [
+                "properties",
+                "items",
+                "enum",
+                "oneOf",
+                "x-kubernetes-int-or-string",
+            ]
+            .iter()
+            .any(|key| p.get(key).is_some())
+                || p.get("additionalProperties").is_some_and(Value::is_object)
+                || p.get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|ty| ty != "object")
+        })
+    }
+
     /// The problems the schema of `object`'s `apiVersion` and `kind` finds. None when the
     /// document has no schema for them.
     pub fn check(&self, object: &Value) -> Vec<Issue> {
@@ -373,14 +413,37 @@ const MAX_CACHED_DOCUMENTS: usize = 16;
 
 /// The schema documents read, each for the one connection that read it (#31).
 ///
-/// A connection is named by a token its cluster's slot holds and replaces when the connection
-/// ends, which covers a changed definition and a reconnect to an upgraded server. A document is
+/// A connection is named by a [`SchemaScope`] its cluster's slot holds and drops when the
+/// connection ends, which drops its documents then. That covers a changed definition and a
+/// reconnect to an upgraded server. A document is
 /// kept under the URL the index gives it, whose `hash` names its content, and every read asks
 /// for the index again: a server upgraded or a CRD changed while connected names another URL.
 #[derive(Debug, Default)]
 pub(crate) struct SchemaCache {
     /// The one used last is at the end.
     kept: Mutex<Vec<Cached>>,
+}
+
+/// One connection's place in the [`SchemaCache`]: dropping it drops what was kept for it.
+#[derive(Debug)]
+pub(crate) struct SchemaScope {
+    cache: Arc<SchemaCache>,
+    token: Option<Arc<()>>,
+}
+
+impl SchemaScope {
+    /// Names the connection to [`SchemaCache::fetch`].
+    pub(crate) fn connection(&self) -> Weak<()> {
+        self.token.as_ref().map(Arc::downgrade).unwrap_or_default()
+    }
+}
+
+impl Drop for SchemaScope {
+    fn drop(&mut self) {
+        // The token first: a document still being read is then not kept for it.
+        self.token = None;
+        drop(self.cache.kept());
+    }
 }
 
 #[derive(Debug)]
@@ -392,6 +455,14 @@ struct Cached {
 }
 
 impl SchemaCache {
+    /// A place for one new connection.
+    pub(crate) fn scope(self: &Arc<Self>) -> SchemaScope {
+        SchemaScope {
+            cache: self.clone(),
+            token: Some(Arc::default()),
+        }
+    }
+
     /// The documents of connections still up; those of ended ones are dropped.
     fn kept(&self) -> MutexGuard<'_, Vec<Cached>> {
         let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);

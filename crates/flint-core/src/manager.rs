@@ -66,7 +66,7 @@ pub(crate) use recordings::{CLOSE_WAIT as RECORDINGS_CLOSE_WAIT, RecordingsShare
 use crate::connection::member::{AttemptOutcome, MemberEvent};
 use crate::connection::policy::{CredentialAccess, CredentialLease, ForegroundOnly, Role};
 use crate::connection::schedule::{AttemptId, Schedule};
-use crate::yaml_schema::SchemaCache;
+use crate::yaml_schema::{SchemaCache, SchemaScope};
 use file_watch::{FileWatcher, WatchScope};
 #[cfg(test)]
 use file_watch::{Watched, classify, missing_dirs, watch_names, watch_plan};
@@ -90,9 +90,9 @@ pub(crate) struct Cluster {
     client: Option<ClusterClients>,
     /// The credential `client`'s write client presents: set and cleared with it.
     write_credential: Option<WriteCredential>,
-    /// Names the connection `client` is, for what is kept for it alone ([`SchemaCache`]):
-    /// replaced when it ends and when the next one is up.
-    connection_token: Arc<()>,
+    /// The connection `client` is, for the schema documents kept for it alone: set when it is
+    /// up and dropped, with them, when it ends.
+    schema_scope: Option<SchemaScope>,
     /// Id of the latest connection attempt, from the manager-wide counter, so a late result of an
     /// older attempt (even one made before the context was removed and re-added) is ignored.
     attempt: u64,
@@ -191,7 +191,7 @@ impl Cluster {
             state: ConnectionState::Disconnected,
             client: None,
             write_credential: None,
-            connection_token: Arc::default(),
+            schema_scope: None,
             attempt: 0,
             connect_task: None,
             access: CredentialAccess::new(Arc::new(ForegroundOnly), Role::Foreground),
@@ -234,7 +234,7 @@ impl Cluster {
         }
         self.client = None;
         self.write_credential = None;
-        self.connection_token = Arc::default();
+        self.schema_scope = None;
         self.access.revoke();
     }
 
@@ -1431,7 +1431,11 @@ impl ClusterManager {
                     let _ = reply.send(Err(format!("\"{cluster}\" is not connected")));
                     return;
                 };
-                let connection = Arc::downgrade(&slot.connection_token);
+                let connection = slot
+                    .schema_scope
+                    .as_ref()
+                    .map(SchemaScope::connection)
+                    .unwrap_or_default();
                 let schemas = self.schemas.clone();
                 let target = cluster::Target::of(&self.kubeconfig.merged, &cluster);
                 tokio::spawn(async move {
@@ -2079,6 +2083,7 @@ impl ClusterManager {
                 let target = cluster::Target::of(&self.kubeconfig.merged, &cluster);
                 let paused = self.paused(&cluster);
                 let active = self.active.as_deref() == Some(cluster.as_str());
+                let schema_scope = self.schemas.scope();
                 let Some(slot) = self.cluster_mut(&cluster) else {
                     return;
                 };
@@ -2164,7 +2169,7 @@ impl ClusterManager {
                         }
                         slot.client = Some(connection.clients);
                         slot.write_credential = Some(connection.credential);
-                        slot.connection_token = Arc::default();
+                        slot.schema_scope = Some(schema_scope);
                         slot.state = ConnectionState::Connected(version);
                     }
                     Err(message) => {
@@ -3338,6 +3343,7 @@ impl ClusterManager {
         slot.telemetry = None;
         slot.client = None;
         slot.write_credential = None;
+        slot.schema_scope = None;
         slot.access.revoke();
         slot.access = access;
         // One denied from the start reports that denial, which is a real answer.

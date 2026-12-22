@@ -6,8 +6,8 @@ use kube::client::Body;
 use serde_json::{Value, json};
 
 use super::{
-    Anchor, MAX_CACHED_BYTES, MAX_CACHED_DOCUMENTS, ObjectSchemas, SchemaCache, Seg, document_url,
-    path_text, read_capped,
+    Anchor, MAX_CACHED_BYTES, MAX_CACHED_DOCUMENTS, ObjectSchemas, SchemaCache, SchemaScope, Seg,
+    document_url, path_text, read_capped,
 };
 
 /// The apps/v1 document recorded from the kind dev cluster.
@@ -285,8 +285,8 @@ impl Server {
     }
 
     /// Reads apps/v1 on `connection`, and says whether the document itself was asked for.
-    async fn read(&self, cache: &SchemaCache, connection: &Arc<()>) -> bool {
-        let token = Arc::downgrade(connection);
+    async fn read(&self, cache: &SchemaCache, connection: &SchemaScope) -> bool {
+        let token = connection.connection();
         let deadline = Duration::from_secs(5);
         cache
             .fetch(token, &self.client, "apps/v1", deadline)
@@ -300,13 +300,13 @@ impl Server {
 
 #[tokio::test]
 async fn a_document_is_read_once_per_connection_while_its_hash_holds() {
-    let (server, cache) = (Server::new(), SchemaCache::default());
-    let connection = Arc::new(());
+    let (server, cache) = (Server::new(), Arc::new(SchemaCache::default()));
+    let connection = cache.scope();
     assert!(server.read(&cache, &connection).await);
     assert!(!server.read(&cache, &connection).await, "kept");
 
     // Another connection, of this or of another cluster, reads its own.
-    let other = Arc::new(());
+    let other = cache.scope();
     assert!(server.read(&cache, &other).await);
     assert!(!server.read(&cache, &connection).await);
 
@@ -315,17 +315,19 @@ async fn a_document_is_read_once_per_connection_while_its_hash_holds() {
     assert!(server.read(&cache, &connection).await);
     assert_eq!(cache.kept().len(), 2, "in place of the one it had");
 
-    // A connection that ended leaves nothing behind.
+    // A connection that ended leaves nothing behind, at once: looked at without the pruning
+    // an access does.
     drop(connection);
+    assert_eq!(cache.kept.lock().unwrap().len(), 1);
     drop(other);
-    assert!(cache.kept().is_empty());
+    assert!(cache.kept.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
 async fn a_document_without_a_hash_is_read_every_time() {
-    let (server, cache) = (Server::new(), SchemaCache::default());
+    let (server, cache) = (Server::new(), Arc::new(SchemaCache::default()));
     *server.hash.lock().unwrap() = None;
-    let connection = Arc::new(());
+    let connection = cache.scope();
     assert!(server.read(&cache, &connection).await);
     assert!(server.read(&cache, &connection).await);
     assert!(cache.kept().is_empty());
@@ -333,9 +335,9 @@ async fn a_document_without_a_hash_is_read_every_time() {
 
 #[test]
 fn the_cache_is_bounded_in_documents_and_bytes() {
-    let cache = SchemaCache::default();
-    let connection = Arc::new(());
-    let token = Arc::downgrade(&connection);
+    let cache = Arc::new(SchemaCache::default());
+    let connection = cache.scope();
+    let token = connection.connection();
     let schemas = Arc::new(ObjectSchemas::new(json!({})));
     let url = |at: usize| format!("/openapi/v3/apis/g{at}/v1?hash=A");
     for at in 0..=MAX_CACHED_DOCUMENTS {
@@ -357,4 +359,25 @@ fn a_kind_is_covered_only_if_the_document_has_it() {
     assert!(apps_v1().covers("apps/v1", "Deployment"));
     assert!(!apps_v1().covers("v1", "ConfigMap"));
     assert!(!apps_v1().covers("apps/v2", "Deployment"));
+}
+
+#[test]
+fn an_entry_that_names_no_fields_types_none() {
+    assert!(apps_v1().types_fields("apps/v1", "Deployment"));
+    let widget = |spec: Value| custom(spec).types_fields("example.dev/v1", "Widget");
+    assert!(widget(
+        json!({"type": "object", "properties": {"size": {"type": "integer"}}})
+    ));
+    assert!(widget(json!({"type": "string"})));
+    assert!(!widget(
+        json!({"type": "object", "x-kubernetes-preserve-unknown-fields": true})
+    ));
+    assert!(!widget(json!({})));
+    let bare = ObjectSchemas::new(json!({"components": {"schemas": {"w": {
+        "type": "object",
+        "x-kubernetes-preserve-unknown-fields": true,
+        "x-kubernetes-group-version-kind": [{"group": "example.dev", "version": "v1", "kind": "Widget"}],
+    }}}}));
+    assert!(bare.covers("example.dev/v1", "Widget"));
+    assert!(!bare.types_fields("example.dev/v1", "Widget"));
 }

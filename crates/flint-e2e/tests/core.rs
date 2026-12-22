@@ -3065,6 +3065,59 @@ async fn a_pause_ending_on_the_same_definition_tells_a_quiet_watch() {
     );
 }
 
+/// The OpenAPI paths `server` was sent for one read of apps/v1, once the read succeeds.
+async fn schema_paths(core: &Core, server: &FakeApiServer) -> Vec<String> {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let before = server.requests().len();
+            if core.handle.fetch_schemas(CONTEXT, "apps/v1").await.is_ok() {
+                return server
+                    .requests()
+                    .split_off(before)
+                    .into_iter()
+                    .map(|r| r.path)
+                    .filter(|path| path.starts_with("/openapi/"))
+                    .collect();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the schema is read")
+}
+
+// covers UP-50: a kept schema document ends with its connection. A reconnect reads it again, and
+// a re-pointed context never gets the old server's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_schema_ends_with_its_connection() {
+    let old = FakeApiServer::start().await.unwrap();
+    let new = FakeApiServer::start().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("kubeconfig");
+    let token = serde_json::json!({ "token": "a" });
+    std::fs::write(&file, kubeconfig_with_user(&old, CONTEXT, token.clone())).unwrap();
+    let core = Core::start_on(dir, vec![file.clone()], Settings::default()).await;
+    let both = ["/openapi/v3", "/openapi/v3/apis/apps/v1"];
+    assert_eq!(schema_paths(&core, &old).await, both);
+    assert_eq!(schema_paths(&core, &old).await, both[..1], "kept");
+
+    core.handle.send(Command::DisconnectCluster(CONTEXT.into()));
+    tokio::time::timeout(WAIT, async {
+        while core.handle.fetch_schemas(CONTEXT, "apps/v1").await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the cluster disconnects");
+    core.handle.send(Command::Activate(CONTEXT.into()));
+    assert_eq!(schema_paths(&core, &old).await, both, "a new connection");
+
+    // Both servers name the same hash: only the connection tells their documents apart.
+    restore_kubeconfig(&core, &file, &kubeconfig_with_user(&new, CONTEXT, token)).await;
+    core.handle.send(Command::Activate(CONTEXT.into()));
+    assert_eq!(schema_paths(&core, &new).await, both, "another server");
+}
+
 // covers UP-06: a pause ending on another definition reuses nothing: what the subscribers see
 // next is a new list, never the old rows published again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

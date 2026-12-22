@@ -1,7 +1,7 @@
 //! Inline validation in the YAML editor (UP-50): as the text changes, its syntax errors and what
 //! the cluster's OpenAPI v3 schema finds are underlined, with the message on hover and one of
-//! them under the bar, which leads to its line. Without a schema for the object's kind, the edit
-//! bar says that only the syntax is checked.
+//! them under the bar, which leads to its line. Whenever fields are not checked, the edit bar
+//! says that only the syntax is, and why.
 //!
 //! It is advisory and only reads (the schema, once per edit, through the view's own handle). It
 //! never blocks Review: the server's dry run decides, behind the write gate as before.
@@ -9,7 +9,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use flint_core::yaml_check::{self, Problem, Severity};
+use flint_core::yaml_check::{self, Checked, Problem, ReadFor, Severity, Unchecked};
 use flint_core::yaml_schema::ObjectSchemas;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::base::input::{Diagnostic, DiagnosticSeverity};
@@ -27,16 +27,35 @@ use super::edit::Phase;
 /// How long typing pauses before the text is checked: a burst of keys is checked once.
 pub(super) const DEBOUNCE: Duration = Duration::from_millis(250);
 
+/// The edit bar's note while the schema is being read.
+const SCHEMA_READING: &str = "Syntax only: reading this cluster's schema";
 /// The edit bar's note when the schema read failed.
 const SCHEMA_UNREAD: &str = "Syntax only: this cluster's schema could not be read";
+/// The edit bar's note when the text does not parse.
+const NOT_PARSED: &str = "Syntax only: the text does not parse";
+/// The edit bar's note when the checker refuses text that parses.
+const TEXT_REFUSED: &str = "Syntax only: fix the warning to check fields";
+/// The edit bar's note when the text names another kind than the schema was read for.
+const OTHER_KIND: &str = "Syntax only: the apiVersion or kind was changed";
 /// The edit bar's note when the document read has no schema for the object's kind.
 const KIND_UNKNOWN: &str = "Syntax only: this cluster has no schema for this kind";
+/// The edit bar's note when the kind's schema says nothing about its fields.
+const KIND_UNTYPED: &str = "Syntax only: this kind's schema names no fields";
+
+/// Where the read of the schema stands.
+enum SchemaRead {
+    Reading,
+    Read(Arc<ObjectSchemas>),
+    Failed(String),
+}
 
 /// The edit's checks: the schema of its kind, once read, and what the last check found.
 pub(super) struct EditCheck {
-    schemas: Option<Arc<ObjectSchemas>>,
-    /// Why fields are not checked, once that is known: the bar's note and its tooltip.
-    syntax_only: Option<(&'static str, String)>,
+    /// The object's `apiVersion` and `kind` as opened, which the schema is read for.
+    of: Option<(String, String)>,
+    schema: SchemaRead,
+    /// Why the last check looked at no fields.
+    unchecked: Option<Unchecked>,
     pub problems: Vec<Problem>,
     /// Which of the problems the bar names, counted errors first.
     at: usize,
@@ -61,32 +80,32 @@ impl DetailView {
         let changes = cx.subscribe_in(editor, window, |view, _, event: &InputEditsEvent, _, cx| {
             view.edit_changed(event.edits(), cx);
         });
-        let mut syntax_only = None;
-        let fetch = match of {
-            Some((api_version, kind)) => {
+        let (schema, fetch) = match &of {
+            Some((api_version, _)) => {
                 let read = self
                     .write_core()
-                    .fetch_schemas(&self.object.cluster, &api_version);
-                cx.spawn(async move |view, cx| {
+                    .fetch_schemas(&self.object.cluster, api_version);
+                let fetch = cx.spawn(async move |view, cx| {
                     let read = read.await;
                     let _ = view.update(cx, |view, cx| {
                         if let Some(edit) = &mut view.edit {
-                            edit.check.schema_read(read, &api_version, &kind);
+                            edit.check.schema_read(read);
                             view.recheck_edit(cx);
                             cx.notify();
                         }
                     });
-                })
+                });
+                (SchemaRead::Reading, fetch)
             }
             None => {
                 let why = "The object names no apiVersion and kind".to_owned();
-                syntax_only = Some((SCHEMA_UNREAD, why));
-                Task::ready(())
+                (SchemaRead::Failed(why), Task::ready(()))
             }
         };
         EditCheck {
-            schemas: None,
-            syntax_only,
+            of,
+            schema,
+            unchecked: Some(Unchecked::NoSchema),
             problems: Vec::new(),
             at: 0,
             _fetch: fetch,
@@ -130,25 +149,21 @@ impl DetailView {
                 cx.background_executor().timer(delay).await;
             }
             // The rope is shared, not copied: the string is made off the UI thread.
-            let Ok(Some((text, schemas))) = view.update(cx, |view, cx| {
-                view.edit.as_ref().map(|edit| {
-                    (
-                        edit.editor.read(cx).text().clone(),
-                        edit.check.schemas.clone(),
-                    )
-                })
+            let Ok(Some((text, read))) = view.update(cx, |view, cx| {
+                view.edit
+                    .as_ref()
+                    .map(|edit| (edit.editor.read(cx).text().clone(), edit.check.read_for()))
             }) else {
                 return;
             };
             // On a thread and stack of its own: deep nesting recurses past a pool thread's stack.
             let checked = text.clone();
-            let problems =
-                yaml_check::check_on_own_thread(move || checked.to_string(), schemas).await;
-            let _ = view.update(cx, |view, cx| view.edit_checked(&text, problems, cx));
+            let found = yaml_check::check_on_own_thread(move || checked.to_string(), read).await;
+            let _ = view.update(cx, |view, cx| view.edit_checked(&text, found, cx));
         });
     }
 
-    fn edit_checked(&mut self, text: &Rope, problems: Vec<Problem>, cx: &mut Context<Self>) {
+    fn edit_checked(&mut self, text: &Rope, found: Checked, cx: &mut Context<Self>) {
         let Some(edit) = &mut self.edit else {
             return;
         };
@@ -157,7 +172,8 @@ impl DetailView {
             return;
         }
         edit.check.pending = false;
-        self.show_edit_problems(problems, cx);
+        edit.check.unchecked = found.unchecked;
+        self.show_edit_problems(found.problems, cx);
     }
 
     /// Underlines `problems` in the editor and keeps them for the bar.
@@ -172,6 +188,10 @@ impl DetailView {
             }
             cx.notify();
         });
+        // Fewer than the place the bar was at: it goes back to the first.
+        if edit.check.at >= problems.len() {
+            edit.check.at = 0;
+        }
         edit.check.problems = problems;
         cx.notify();
     }
@@ -212,6 +232,8 @@ impl DetailView {
         let editor = edit.editor.clone();
         self.show_tab(super::DetailTab::Yaml, cx);
         editor.update(cx, |state, cx| {
+            // The cursor stops at a fold: the ones hiding the line open first.
+            state.unfold_at(position, cx);
             state.set_cursor_position(position, window, cx)
         });
     }
@@ -237,8 +259,8 @@ impl DetailView {
 
     /// The edit bar's note that fields are not checked, with why in its tooltip.
     pub(super) fn render_syntax_only(&self) -> Option<AnyElement> {
-        let &(note, ref why) = self.checked_edit()?.syntax_only.as_ref()?;
-        let why = SharedString::from(why.clone());
+        let (note, why) = self.checked_edit()?.syntax_only()?;
+        let why = SharedString::from(why);
         Some(
             div()
                 .id("yaml-edit-syntax-only")
@@ -315,26 +337,42 @@ impl DetailView {
 }
 
 impl EditCheck {
-    /// Takes what the schema read for `kind` of `api_version` said.
-    fn schema_read(
-        &mut self,
-        read: Result<Arc<ObjectSchemas>, String>,
-        api_version: &str,
-        kind: &str,
-    ) {
-        match read {
-            Ok(schemas) => {
-                self.syntax_only = (!schemas.covers(api_version, kind)).then(|| {
-                    (
-                        KIND_UNKNOWN,
-                        format!("No schema for {kind} in {api_version}"),
-                    )
-                });
-                self.schemas = Some(schemas);
-            }
+    /// Takes what the schema read said.
+    fn schema_read(&mut self, read: Result<Arc<ObjectSchemas>, String>) {
+        self.schema = match read {
+            Ok(schemas) => SchemaRead::Read(schemas),
             // Only the syntax is checked; Review still asks the server.
-            Err(why) => self.syntax_only = Some((SCHEMA_UNREAD, why)),
-        }
+            Err(why) => SchemaRead::Failed(why),
+        };
+    }
+
+    fn read_for(&self) -> Option<ReadFor> {
+        let (SchemaRead::Read(schemas), Some((api_version, kind))) = (&self.schema, &self.of)
+        else {
+            return None;
+        };
+        Some(ReadFor {
+            schemas: schemas.clone(),
+            api_version: api_version.clone(),
+            kind: kind.clone(),
+        })
+    }
+
+    /// The bar's note that fields are not checked, and why, when they are not.
+    fn syntax_only(&self) -> Option<(&'static str, String)> {
+        let decides = "Review still asks the cluster, which decides";
+        let note = match (&self.schema, self.unchecked) {
+            (SchemaRead::Failed(why), _) => return Some((SCHEMA_UNREAD, why.clone())),
+            // Read, but not checked with yet: nothing has looked at the fields.
+            (SchemaRead::Reading, _) | (_, Some(Unchecked::NoSchema)) => SCHEMA_READING,
+            (_, None) => return None,
+            (_, Some(Unchecked::Unparsed)) => NOT_PARSED,
+            (_, Some(Unchecked::Refused)) => TEXT_REFUSED,
+            (_, Some(Unchecked::OtherKind)) => OTHER_KIND,
+            (_, Some(Unchecked::UnknownKind)) => KIND_UNKNOWN,
+            (_, Some(Unchecked::Untyped)) => KIND_UNTYPED,
+        };
+        Some((note, decides.to_owned()))
     }
 }
 

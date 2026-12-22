@@ -2,13 +2,21 @@ use std::sync::Arc;
 
 use serde_json::json;
 
-use super::{Problem, Severity, check, check_on_own_thread};
+use super::{Problem, ReadFor, Severity, Unchecked, check, check_on_own_thread, check_read};
 use crate::yaml_schema::ObjectSchemas;
 
 const APPS_V1: &str = include_str!("../../flint-e2e/fixtures/openapi/v3/apis/apps/v1.json");
 
 fn apps_v1() -> ObjectSchemas {
     ObjectSchemas::new(serde_json::from_str(APPS_V1).unwrap())
+}
+
+fn deployment_schema() -> ReadFor {
+    ReadFor {
+        schemas: Arc::new(apps_v1()),
+        api_version: "apps/v1".to_owned(),
+        kind: "Deployment".to_owned(),
+    }
 }
 
 const DEPLOYMENT: &str = "\
@@ -188,8 +196,8 @@ fn checking_a_long_object_is_quick() {
 /// than it allows aborts the test run), and times it.
 async fn bounded(yaml: String) -> (Vec<Problem>, std::time::Duration) {
     let started = std::time::Instant::now();
-    let problems = check_on_own_thread(move || yaml, Some(Arc::new(apps_v1()))).await;
-    (problems, started.elapsed())
+    let checked = check_on_own_thread(move || yaml, Some(deployment_schema())).await;
+    (checked.problems, started.elapsed())
 }
 
 /// Generous for a debug build on a loaded machine; ten times that under AddressSanitizer (the
@@ -240,4 +248,45 @@ async fn deep_nesting_stays_bounded() {
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert_eq!(problems[0].severity, Severity::Error);
     assert!(took < quick(), "{took:?}");
+}
+
+// Every check that looked at no fields says why.
+#[test]
+fn a_check_says_when_fields_were_not_checked() {
+    let read = deployment_schema();
+    let why = |yaml: &str| check_read(yaml, Some(&read)).unchecked;
+    assert_eq!(why(DEPLOYMENT), None);
+    assert_eq!(
+        check_read(DEPLOYMENT, None).unchecked,
+        Some(Unchecked::NoSchema)
+    );
+    assert_eq!(why("kind: [Deployment"), Some(Unchecked::Unparsed));
+    for refused in [
+        format!("{DEPLOYMENT}\nkind: Deployment\n"),
+        format!("{DEPLOYMENT}\n---\nkind: Deployment\n"),
+        "a: &a [x, x, x, x, x, x, x, x, x, x]\nb: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a, *a]\n\
+         c: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b, *b]\n\
+         d: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c, *c]\n\
+         e: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d, *d]\n\
+         f: [*e, *e, *e, *e, *e, *e, *e, *e, *e, *e]\n"
+            .to_owned(),
+    ] {
+        assert_eq!(why(&refused), Some(Unchecked::Refused), "{refused}");
+    }
+    for other in [
+        DEPLOYMENT.replace("kind: Deployment", "kind: StatefulSet"),
+        DEPLOYMENT.replace("apiVersion: apps/v1", "apiVersion: apps/v2"),
+        DEPLOYMENT.replace("kind: Deployment\n", ""),
+    ] {
+        assert_eq!(why(&other), Some(Unchecked::OtherKind), "{other}");
+    }
+    let unknown = ReadFor {
+        kind: "Gadget".to_owned(),
+        ..deployment_schema()
+    };
+    let yaml = "apiVersion: apps/v1\nkind: Gadget\n";
+    assert_eq!(
+        check_read(yaml, Some(&unknown)).unchecked,
+        Some(Unchecked::UnknownKind)
+    );
 }

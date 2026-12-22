@@ -7,12 +7,13 @@ use flint_core::{KindId, ObjectDetail, SyncState};
 use gpui_kit::base::input::FoldRange;
 use gpui_kit::component::input::{InputEdit, Point};
 use gpui_kit::test::TestAppContextExt as _;
-use gpui_kit::{
-    AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, point, px,
-};
+use gpui_kit::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, point, px};
 use serde_json::{Value, json};
 
-use super::{DEBOUNCE, KIND_UNKNOWN, SCHEMA_UNREAD, shift, summary};
+use super::{
+    DEBOUNCE, KIND_UNKNOWN, KIND_UNTYPED, NOT_PARSED, OTHER_KIND, SCHEMA_READING, SCHEMA_UNREAD,
+    SchemaRead, TEXT_REFUSED, shift, summary,
+};
 use crate::ui::detail::{DetailView, Fetch};
 use crate::ui::support_tests::{TestWorkspace, WAIT, objects, open_workspace, standard_sections};
 
@@ -130,6 +131,32 @@ async fn replace(
     checked_now(cx, t, view).await;
 }
 
+/// Waits for the read of the edit's cluster, which is not there, to fail.
+async fn read_settled(cx: &mut TestAppContext, t: &TestWorkspace, view: &Entity<DetailView>) {
+    let waiting = view.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        let edit = waiting.read(cx).edit.as_ref();
+        edit.is_some_and(|edit| !matches!(edit.check.schema, SchemaRead::Reading))
+    })
+    .await;
+    checked_now(cx, t, view).await;
+}
+
+/// Hands the edit `schema` as its read would, and waits for the check with it.
+async fn give_schema(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    view: &Entity<DetailView>,
+    schema: Arc<ObjectSchemas>,
+) {
+    read_settled(cx, t, view).await;
+    view.update(cx, |v, cx| {
+        v.edit.as_mut().unwrap().check.schema_read(Ok(schema));
+        v.recheck_edit(cx);
+    });
+    checked_now(cx, t, view).await;
+}
+
 /// Waits for the edit's check to land: it runs on a thread of its own.
 async fn checked_now(cx: &mut TestAppContext, t: &TestWorkspace, view: &Entity<DetailView>) {
     let waiting = view.clone();
@@ -186,11 +213,7 @@ async fn a_wrong_type_is_underlined_with_the_schema(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
     let view = edit_secret(cx, &t).await;
-    view.update(cx, |v, cx| {
-        v.edit.as_mut().unwrap().check.schemas = Some(secret_schemas());
-        v.recheck_edit(cx);
-    });
-    checked_now(cx, &t, &view).await;
+    give_schema(cx, &t, &view, secret_schemas()).await;
     assert_eq!(checked(cx, &view), (Vec::new(), 0));
 
     replace(
@@ -316,11 +339,7 @@ async fn the_bar_leads_to_each_problem(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
     let view = edit_secret(cx, &t).await;
-    view.update(cx, |v, cx| {
-        v.edit.as_mut().unwrap().check.schemas = Some(secret_schemas());
-        v.recheck_edit(cx);
-    });
-    checked_now(cx, &t, &view).await;
+    give_schema(cx, &t, &view, secret_schemas()).await;
     // Nothing to go to yet.
     assert!(
         t.dispatch(cx, "detail::GoToYamlProblem", Value::Null)
@@ -374,86 +393,64 @@ async fn the_bar_leads_to_each_problem(cx: &mut TestAppContext) {
     assert_eq!(bar_and_line(cx, &view).1, lines[1]);
 }
 
-// covers UP-50: the edit bar says when only the syntax is checked: the schema read failed, or
-// the document read has no schema for the kind.
+/// The edit bar's note that only the syntax is checked, as it is drawn.
+fn note(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    view: &Entity<DetailView>,
+) -> Option<&'static str> {
+    let note = view.read_with(cx, |v, _| {
+        let check = &v.edit.as_ref().unwrap().check;
+        check.syntax_only().map(|(note, why)| {
+            assert!(!why.is_empty());
+            note
+        })
+    });
+    let drawn = t.find(cx, "yaml-edit-syntax-only").is_some();
+    assert_eq!(drawn, note.is_some());
+    note
+}
+
+/// A Secret schema whose entry says nothing about the kind's fields.
+fn untyped_schemas() -> Arc<ObjectSchemas> {
+    Arc::new(ObjectSchemas::new(json!({"components": {"schemas": {"w": {
+        "type": "object",
+        "x-kubernetes-preserve-unknown-fields": true,
+        "x-kubernetes-group-version-kind": [{"group": "", "version": "v1", "kind": "Secret"}],
+    }}}})))
+}
+
+// covers UP-50: the edit bar says whenever fields are not checked, and why.
 #[gpui_kit::test]
 async fn the_edit_bar_says_when_only_the_syntax_is_checked(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
     let view = edit_secret(cx, &t).await;
-    // The read of this cluster, which is not there, fails.
-    let waiting = view.clone();
-    cx.wait_for(t.window, WAIT, move |_, cx| {
-        let edit = waiting.read(cx).edit.as_ref();
-        edit.is_some_and(|edit| edit.check.syntax_only.is_some())
-    })
-    .await;
-    let note = |cx: &mut TestAppContext| {
-        view.read_with(cx, |v, _| {
-            let check = &v.edit.as_ref().unwrap().check;
-            check.syntax_only.as_ref().map(|(note, why)| {
-                assert!(!why.is_empty());
-                *note
-            })
-        })
-    };
-    assert_eq!(note(cx), Some(SCHEMA_UNREAD));
-    assert!(t.find(cx, "yaml-edit-syntax-only").is_some());
-
-    let read = |cx: &mut TestAppContext, kind: &str| {
-        view.update(cx, |v, cx| {
-            let check = &mut v.edit.as_mut().unwrap().check;
-            check.schema_read(Ok(secret_schemas()), "v1", kind);
-            cx.notify();
-        });
-    };
-    read(cx, "ConfigMap");
-    assert_eq!(note(cx), Some(KIND_UNKNOWN));
-    read(cx, "Secret");
-    assert_eq!(note(cx), None);
-    assert!(t.find(cx, "yaml-edit-syntax-only").is_none());
-}
-
-async fn give_schema(
-    cx: &mut TestAppContext,
-    t: &TestWorkspace,
-    view: &Entity<DetailView>,
-    schema: Arc<ObjectSchemas>,
-) {
-    let waiting = view.clone();
-    // The read of the cluster, which is not there, fails first.
-    cx.wait_for(t.window, WAIT, move |_, cx| {
-        let edit = waiting.read(cx).edit.as_ref();
-        edit.is_some_and(|edit| edit.check.syntax_only.is_some())
-    })
-    .await;
+    read_settled(cx, &t, &view).await;
+    assert_eq!(note(cx, &t, &view), Some(SCHEMA_UNREAD));
     view.update(cx, |v, cx| {
-        let check = &mut v.edit.as_mut().unwrap().check;
-        check.schemas = Some(schema);
-        check.syntax_only = None;
-        v.recheck_edit(cx);
+        v.edit.as_mut().unwrap().check.schema = SchemaRead::Reading;
+        cx.notify();
     });
-    checked_now(cx, t, view).await;
-}
+    assert_eq!(note(cx, &t, &view), Some(SCHEMA_READING));
 
-// The note is drawn whenever fields were not checked.
-#[gpui_kit::test]
-async fn proof_the_note_shows_when_fields_were_not_checked(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    let t = open_workspace(cx, dir.path()).await;
-    let view = edit_secret(cx, &t).await;
     give_schema(cx, &t, &view, secret_schemas()).await;
-    let mut missing = Vec::new();
-    for (from, to) in [
-        ("kind: Secret", "kind: Secret\nkind: Secret"),
-        ("kind: Secret\nkind: Secret", "kind: ConfigMap"),
+    assert_eq!(note(cx, &t, &view), None);
+    for (from, to, expected) in [
+        ("kind: Secret", "kind: [Secret", NOT_PARSED),
+        ("kind: [Secret", "kind: Secret\nkind: Secret", TEXT_REFUSED),
+        ("kind: Secret\nkind: Secret", "kind: ConfigMap", OTHER_KIND),
     ] {
         replace(cx, &t, &view, from, to).await;
-        if t.find(cx, "yaml-edit-syntax-only").is_none() {
-            missing.push(to);
-        }
+        assert_eq!(note(cx, &t, &view), Some(expected), "{to}");
     }
-    assert!(missing.is_empty(), "no note for {missing:?}");
+    replace(cx, &t, &view, "kind: ConfigMap", "kind: Secret").await;
+    assert_eq!(note(cx, &t, &view), None);
+
+    give_schema(cx, &t, &view, untyped_schemas()).await;
+    assert_eq!(note(cx, &t, &view), Some(KIND_UNTYPED));
+    give_schema(cx, &t, &view, Arc::new(ObjectSchemas::new(json!({})))).await;
+    assert_eq!(note(cx, &t, &view), Some(KIND_UNKNOWN));
 }
 
 /// Two fields the Secret schema refuses, and the bar stepped to the second.
@@ -541,3 +538,33 @@ async fn a_problem_in_a_folded_block_is_reached(cx: &mut TestAppContext) {
     assert_eq!(bar_and_line(cx, &view).1, problems[0].line + 1);
 }
 
+// covers UP-50: Enter on the focused bar takes the cursor to the line.
+#[gpui_kit::test]
+async fn enter_on_the_focused_bar_goes_to_the_line(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let view = edit_secret(cx, &t).await;
+    at_the_second_problem(cx, &t, &view).await;
+    let target = checked(cx, &view).0[1].line + 1;
+    let editor = view.read_with(cx, |v, _| v.edit.as_ref().unwrap().editor.clone());
+    cx.update_window(t.window, |_, window, cx| {
+        editor.update(cx, |state, cx| {
+            state.set_cursor_position(gpui_kit::component::input::Position::new(0, 0), window, cx)
+        })
+    })
+    .unwrap();
+    let mut focused = false;
+    for _ in 0..200 {
+        cx.update_window(t.window, |_, window, cx| window.focus_next(cx))
+            .unwrap();
+        focused = t
+            .find(cx, "yaml-edit-problem")
+            .is_some_and(|bar| bar.focused() == Some(true));
+        if focused {
+            break;
+        }
+    }
+    assert!(focused, "the bar takes focus");
+    t.press(cx, "enter");
+    assert_eq!(bar_and_line(cx, &view).1, target);
+}
