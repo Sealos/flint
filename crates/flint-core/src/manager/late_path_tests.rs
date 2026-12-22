@@ -507,6 +507,20 @@ async fn settings_while_pending_child() {
         "not before the PATH is known"
     );
     assert_eq!(tools.runs(), [""; 0]);
+    // Until the core has nothing left to do: the file watcher can follow a change with more.
+    loop {
+        match tokio::time::timeout(Duration::from_millis(1500), events.recv()).await {
+            Ok(Ok(Event::KeepWatchingChanged(views))) => {
+                let view = views.get("dev");
+                assert!(view.is_none_or(|view| !view.feed_up), "{view:?}");
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) => panic!("the core stopped"),
+            Err(_) => break,
+        }
+    }
+    let ran = tools.runs();
+    assert!(ran.is_empty(), "ran before the PATH is known: {ran:?}");
 
     tools.answer();
     event_on(&events, "the feed up under the saved consent", |event| {
