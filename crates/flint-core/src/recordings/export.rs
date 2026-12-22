@@ -10,6 +10,7 @@
 //! to its destination and gets its own name only once it is whole.
 // module-tests: export_tests.rs
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions, Permissions};
 use std::io::{self, BufWriter, Read as _, Write};
@@ -20,6 +21,7 @@ use std::path::Path;
 use jiff::Timestamp;
 
 use super::export_read::{Losses, MAX_NAMED, Page, Rows, StreamLoss, is_full_marker};
+use super::markers::{EARLIER_LOGS_MISSING, Missing};
 use super::read::{Answer, Gap, Query, Reader, RecordingSummary};
 use super::scrub::{CUT_MARKER, scrub};
 use super::store::{
@@ -430,6 +432,12 @@ impl Files {
             EventKind::Normal => "Normal",
             EventKind::Warning => "Warning",
         };
+        // Of an event Flint wrote itself, the reason and not the technical detail behind it.
+        let message = if event.reason == EARLIER_LOGS_MISSING {
+            Cow::Borrowed(event.message.as_str())
+        } else {
+            Cow::Borrowed(event.message.as_str())
+        };
         write!(
             self.events_csv,
             "{},{kind},{},{},{},{},{}\r\n",
@@ -438,7 +446,7 @@ impl Files {
             csv(&label(&event.object_kind)),
             csv(&label(&event.object_name)),
             event.count,
-            csv(&scrub(&plain(&event.message))),
+            csv(&scrub(&plain(&message))),
         )?;
         self.events += 1;
         Ok(())
@@ -637,12 +645,15 @@ impl Coverage {
                 "Pod" => label(&lost.object_name),
                 kind => format!("{} {}", label(kind), label(&lost.object_name)),
             };
-            let what = match lost.left_out {
-                Some(count) => format!(
+            let what = match &lost.what {
+                Missing::LeftOut(count) => format!(
                     "The logs of {} of {of} were left out",
-                    counted(count, "more failed container", "more failed containers")
+                    counted(*count, "more failed container", "more failed containers")
                 ),
-                None => format!("The log of a failed container of {of} could not be read"),
+                Missing::Unread { why, .. } => format!(
+                    "The log of a failed container of {of} could not be read{}",
+                    why.map_or(String::new(), |why| format!(" ({why})"))
+                ),
             };
             missing.push(format!(
                 "{what}, noticed at {}. That may include lines of this range.",

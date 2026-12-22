@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use rusqlite::{CachedStatement, Row, params};
 
 use super::export::ExportRange;
+use super::markers::Missing;
 use super::read::{Gap, Reader, StoredEvent, StoredLine};
 use super::store::{EventKind, GapReason, RecordingError, RecordingId, SampleRow};
 
@@ -159,16 +160,7 @@ pub(super) struct MissingLog {
     pub object_kind: String,
     pub object_name: String,
     pub at_ms: i64,
-    /// How many logs were left out unread. `None` for one that could not be read.
-    pub left_out: Option<u64>,
-}
-
-/// How many logs the message of a marker says were left out, as `capture` words it.
-fn left_out(message: &str) -> Option<u64> {
-    let (count, _) = message
-        .strip_prefix("The logs of ")?
-        .split_once(" more containers' instances")?;
-    count.parse().ok()
+    pub what: Missing,
 }
 
 /// Log losses that can have cost lines of a range though no marker in it says so. A loss is
@@ -241,7 +233,7 @@ impl Reader {
                     object_kind: row.get(0)?,
                     object_name: row.get(1)?,
                     at_ms: row.get(2)?,
-                    left_out: left_out(&row.get::<_, String>(3)?),
+                    what: Missing::read(&row.get::<_, String>(3)?),
                 })
             })?
             .collect::<Result<_, _>>()?;

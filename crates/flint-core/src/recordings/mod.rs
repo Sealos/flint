@@ -15,6 +15,7 @@ pub(crate) mod capture;
 mod export;
 mod export_read;
 mod identity;
+mod markers;
 mod read;
 mod schema;
 mod scrub;

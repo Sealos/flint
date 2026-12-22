@@ -1,9 +1,9 @@
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 
-use super::super::capture::EARLIER_LOGS_MISSING;
 use super::super::export_read::{PAGE_BYTES, WORK};
 use super::super::identity::ConnectionIdentity;
+use super::super::markers::{left_out_message, unread_message};
 use super::super::scrub::LogSource;
 use super::super::scrub::gap_text;
 use super::super::store::{Batch, EventRow, Retention, SampleRow, Store};
@@ -1052,11 +1052,7 @@ fn earlier_logs_that_were_left_out_are_said() {
             object_kind: "Deployment".into(),
             object_name: "web".into(),
             reason: EARLIER_LOGS_MISSING.into(),
-            ..event(
-                1_000,
-                "The logs of 7 more containers' instances that failed are not in this recording: \
-                 they are more than one recording reads",
-            )
+            ..event(1_000, &left_out_message(7))
         }],
         ..Batch::default()
     });
@@ -1070,4 +1066,50 @@ fn earlier_logs_that_were_left_out_are_said() {
         "{:?}",
         exported.missing
     );
+}
+
+#[test]
+fn an_exported_message_gives_the_reason_and_not_the_technical_detail() {
+    let mut f = fixture();
+    let why = "client error (Connect): invalid peer certificate: not valid for name \
+               \"api.prod.example.com\": tcp connect to 10.20.30.40:6443: connection refused by \
+               https://api.prod.example.com:6443";
+    f.append(Batch {
+        events: vec![EventRow {
+            reason: EARLIER_LOGS_MISSING.into(),
+            ..event(1_000, &unread_message("app", why))
+        }],
+        ..Batch::default()
+    });
+
+    f.export(range(0, 2_000));
+
+    for file in ["README.txt", "logs.txt", "events.csv", "metrics.csv"] {
+        let text = f.read(file);
+        for part in ["example.com", "10.20.30.40", "6443", "certificate"] {
+            assert!(!text.contains(part), "{part} in {file}: {text}");
+        }
+    }
+    let events = f.read("events.csv");
+    let message =
+        "The logs of container app's instance that failed could not be read: no connection";
+    assert!(events.contains(message), "{events}");
+    let readme = f.read("README.txt");
+    assert!(
+        readme.contains("web-1 could not be read (no connection)"),
+        "{readme}"
+    );
+}
+
+// What Kubernetes wrote stays as it is.
+#[test]
+fn a_kubernetes_event_keeps_its_message() {
+    let mut f = fixture();
+    let message = "Back-off pulling image: could not be read: i/o timeout";
+    f.append(Batch {
+        events: vec![event(1_000, message)],
+        ..Batch::default()
+    });
+    f.export(range(0, 2_000));
+    assert!(f.read("events.csv").contains(message));
 }
