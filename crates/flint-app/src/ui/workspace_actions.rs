@@ -96,10 +96,11 @@ use super::super::registry::{
     StopHomeSignIns, ToggleHomeHeldFilter,
 };
 use super::super::registry::{
-    CollapseCompareRow, CompareObject, CopyComparePath, CopyCompareValue, OpenCompare,
-    PageDownCompareField, PageUpCompareField, RefreshCompare, ScrollToCompareFieldEnd,
-    ScrollToCompareFieldStart, SelectCompareRow, SelectNextCompareRow, SelectPreviousCompareRow,
-    ToggleCompareRow, ToggleCompareSame, ToggleCompareVolatile,
+    CollapseCompareRow, CompareObject, CopyComparePath, CopyCompareValue, CopyComparison,
+    OpenCompare, PageDownCompareField, PageUpCompareField, RefreshCompare, ReopenCompareColumn,
+    ScrollToCompareFieldEnd, ScrollToCompareFieldStart, SelectCompareRow, SelectNextCompareRow,
+    SelectPreviousCompareRow, ToggleCompareRow, ToggleCompareSame, ToggleCompareStatus,
+    ToggleCompareVolatile,
 };
 use super::super::registry::{
     CordonNode, DeleteObject, DismissWriteNotice, DismissWriteNotices, DrainNode, HoldReplicas,
@@ -950,6 +951,11 @@ impl Workspace {
             .when::<RefreshCompare>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
             .when::<ToggleCompareSame>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
             .when::<ToggleCompareVolatile>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
+            .when::<ToggleCompareStatus>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
+            .when::<CopyComparison>(|ws, cx| {
+                let shown = ws.dock.read(cx).active_compare();
+                shown.is_some_and(|view| view.read(cx).can_copy())
+            })
             .when::<SelectNextCompareRow>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
             .when::<SelectPreviousCompareRow>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
             .when::<ToggleCompareRow>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
@@ -959,6 +965,16 @@ impl Workspace {
             .when::<ScrollToCompareFieldStart>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
             .when::<ScrollToCompareFieldEnd>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
             .when::<CopyComparePath>(|ws, cx| ws.compare_row_selected(cx))
+            .add::<ReopenCompareColumn>(
+                |ws, cx| ws.dock.read(cx).active_compare().is_some(),
+                |ws, a, cx| {
+                    let shown = ws.dock.read(cx).active_compare();
+                    shown
+                        .ok_or_else(|| "no comparison is shown".to_owned())
+                        .and_then(|view| view.read(cx).check_reopen(a, cx))
+                        .map_err(ActionError::rejected::<ReopenCompareColumn>)
+                },
+            )
             .add::<SelectCompareRow>(
                 |ws, cx| ws.dock.read(cx).active_compare().is_some(),
                 |ws, a, cx| {

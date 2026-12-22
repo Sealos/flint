@@ -1185,9 +1185,12 @@ pub struct CompareTabState {
     pub verdict: String,
     pub show_same: bool,
     pub include_volatile: bool,
+    pub include_status: bool,
     pub sides: Vec<CompareSideState>,
     /// Each row shown, as `path: value, value`.
     pub rows: Vec<String>,
+    /// What the tab says in place of the rows when it lists none.
+    pub empty: Option<String>,
     /// How old the read is, as the tab says it.
     pub read: Option<String>,
     /// The row opened in full, as its path and each cluster's lines.
@@ -1199,6 +1202,10 @@ pub struct CompareTabState {
 pub struct CompareSideState {
     pub name: String,
     pub status: String,
+    /// Where its context points, once that is not where the comparison opened.
+    pub server: Option<String>,
+    /// Its connection changed, and Reopen can read it now.
+    pub can_reopen: bool,
 }
 
 /// The rows of a port-forward or Helm release tab.

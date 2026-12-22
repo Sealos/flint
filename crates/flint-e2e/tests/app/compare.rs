@@ -65,7 +65,7 @@ fn compare_an_object_from_its_row_menu() -> Result<()> {
     app.press_key("down")?;
     app.press_key("enter")?;
 
-    let state = wait_compare(&app, json!({"verdict": "1 field differs."}))?;
+    let state = wait_compare(&app, json!({"verdict": "1 configuration field differs."}))?;
     let compare = state["dock"]["tabs"]
         .as_array()
         .and_then(|tabs| tabs.iter().find(|t| t["kind"] == "compare"))
@@ -76,6 +76,7 @@ fn compare_an_object_from_its_row_menu() -> Result<()> {
     assert_eq!(compare["rows"], json!(["data.mode: blue, green"]));
 
     assert_eq!(compare["read"], "Read just now");
+    app.screenshot("compare_table")?;
 
     app.press_key("down")?;
     app.press_key("enter")?;
@@ -97,6 +98,8 @@ fn compare_an_object_from_its_row_menu() -> Result<()> {
     wait_compare(&app, json!({"show_same": true}))?;
     app.dispatch("compare::ToggleCompareVolatile", Value::Null)?;
     wait_compare(&app, json!({"include_volatile": true}))?;
+    app.dispatch("compare::ToggleCompareStatus", Value::Null)?;
+    wait_compare(&app, json!({"include_status": true}))?;
 
     let before = reads(&two.b);
     seed(&two.b, "red");
@@ -106,6 +109,17 @@ fn compare_an_object_from_its_row_menu() -> Result<()> {
         Contains(json!("data.mode: blue, red")),
     )?;
     assert!(reads(&two.b) > before, "Refresh read the cluster again");
+
+    for toggle in ["ToggleCompareSame", "ToggleCompareVolatile"] {
+        app.dispatch(&format!("compare::{toggle}"), Value::Null)?;
+    }
+    seed(&two.b, "blue");
+    app.dispatch("compare::RefreshCompare", Value::Null)?;
+    wait_compare(
+        &app,
+        json!({"verdict": "No configuration or status differences.", "rows": []}),
+    )?;
+    app.screenshot("compare_match")?;
 
     assert!(two.a.writes().is_empty(), "{:?}", two.a.writes());
     assert!(two.b.writes().is_empty(), "{:?}", two.b.writes());
@@ -185,7 +199,7 @@ fn compare_from_a_cluster_set_shows_only_its_members() -> Result<()> {
     app.press_key("down")?;
     app.press_key("enter")?;
 
-    let state = wait_compare(&app, json!({"verdict": "1 field differs."}))?;
+    let state = wait_compare(&app, json!({"verdict": "1 configuration field differs."}))?;
     let compare = state["dock"]["tabs"]
         .as_array()
         .and_then(|tabs| tabs.iter().find(|t| t["kind"] == "compare"))
@@ -206,5 +220,81 @@ fn compare_from_a_cluster_set_shows_only_its_members() -> Result<()> {
     assert!(two.a.writes().is_empty(), "{:?}", two.a.writes());
     assert!(two.b.writes().is_empty(), "{:?}", two.b.writes());
     assert!(c.writes().is_empty(), "{:?}", c.writes());
+    Ok(())
+}
+
+// covers #1460: the odd one of three clusters, then one whose context moved to another server.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn compare_marks_the_odd_cluster_and_reopens_a_moved_one() -> Result<()> {
+    const C: &str = "kind-fake-c";
+    let two = TwoClusters::start()?;
+    let c = FakeApiServer::start_blocking(Options::default())?;
+    let moved = FakeApiServer::start_blocking(Options::default())?;
+    seed(&two.a, "blue");
+    seed(&two.b, "blue");
+    seed(&c, "green");
+    seed(&moved, "red");
+    let kubeconfig = two.kubeconfig();
+    let write = |third: &FakeApiServer| {
+        write_kubeconfigs(
+            &kubeconfig,
+            &[
+                (&two.a, TwoClusters::A, None),
+                (&two.b, TwoClusters::B, None),
+                (third, C, None),
+            ],
+        )
+    };
+    write(&c)?;
+    let app = App::launch(AppOptions::new(&kubeconfig))?;
+    for cluster in [C, TwoClusters::B, TwoClusters::A] {
+        connect(&app, cluster)?;
+    }
+    app.dispatch(
+        "compare::CompareObject",
+        json!({"cluster": TwoClusters::A, "kind": "configmaps", "namespace": "demo", "name": NAME}),
+    )?;
+    app.wait_for(
+        "/dock/tabs/0/compare/rows",
+        Equals(json!(["data.mode: blue, blue, green"])),
+    )?;
+    app.screenshot_themes("compare_odd")?;
+
+    let before = reads(&moved);
+    app.edit_kubeconfig([&kubeconfig], || write(&moved))?;
+    app.wait_for("/dock/tabs/0/compare/sides/2/server", Exists(true))?;
+    app.dispatch("compare::RefreshCompare", Value::Null)?;
+    app.wait_for("/dock/tabs/0/status_text", Equals("read in part".into()))?;
+    assert_eq!(
+        reads(&moved),
+        before,
+        "Refresh does not read the new server"
+    );
+
+    connect(&app, C)?;
+    app.wait_for(
+        "/dock/tabs/0/compare/sides/2/can_reopen",
+        Equals(true.into()),
+    )?;
+    app.screenshot_themes("compare_moved")?;
+    app.click("compare-reopen-2")?;
+    let state = app.wait_for(
+        "/dock/tabs/0/compare/rows",
+        Equals(json!(["data.mode: blue, blue, red"])),
+    )?;
+    let sides = state["dock"]["tabs"][0]["compare"]["sides"].clone();
+    assert_eq!(sides.as_array().map(Vec::len), Some(3));
+    assert!(
+        sides[2]["server"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("On ")),
+        "{sides}"
+    );
+    app.screenshot_themes("compare_reopened")?;
+    app.quit()?;
+    for fake in [&two.a, &two.b, &c, &moved] {
+        assert!(fake.writes().is_empty(), "{:?}", fake.writes());
+    }
     Ok(())
 }
