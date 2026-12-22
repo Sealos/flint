@@ -983,8 +983,8 @@ mod tests {
                 regex: true,
                 ..SearchQuery::new(r"status=5\d\d")
             }),
-            levels: LevelChoice::All,
             context: 1,
+            ..FilterSpec::default()
         };
         let mut filter = LogFilter::new(spec.clone());
         filter.update(&lines.view());
