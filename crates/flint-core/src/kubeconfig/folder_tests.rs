@@ -74,16 +74,16 @@ fn the_first_file_by_name_wins_a_context() {
         ("2", &config("numbers", "two")),
         ("a.yaml", &config("dev", "a")),
         ("10", &config("numbers", "ten")),
-        ("B.yaml", &config("dev", "upper-b")),
+        ("C.yaml", &config("dev", "upper-c")),
     ]);
     let loaded = folder.load();
-    assert_eq!(server(&loaded, "dev"), Some("https://upper-b"));
+    assert_eq!(server(&loaded, "dev"), Some("https://upper-c"));
     assert_eq!(server(&loaded, "numbers"), Some("https://ten"));
     let names: Vec<_> = loaded.paths[1..]
         .iter()
         .map(|p| p.file_name().unwrap().to_str().unwrap())
         .collect();
-    assert_eq!(names, ["10", "2", "B.yaml", "a.yaml", "b.yaml"]);
+    assert_eq!(names, ["10", "2", "C.yaml", "a.yaml", "b.yaml"]);
     assert!(loaded.shadowed.iter().any(|s| s.name == "dev"));
 }
 
