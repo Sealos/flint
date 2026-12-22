@@ -1100,7 +1100,7 @@ impl Render for CompareView {
                 .test_support()
         };
         let muted = theme.muted_foreground;
-        v_flex()
+        let element = v_flex()
             .id("compare")
             .key_context(COMPARE_VIEW)
             .track_focus(&self.focus)
@@ -1209,7 +1209,8 @@ impl Render for CompareView {
                             ),
                     ),
             )
-            .children(detail)
+            .children(detail);
+        Self::bind_actions(registry::OnView::new(element, cx)).into_element()
     }
 }
 
