@@ -63,7 +63,7 @@ impl Run {
         }
     }
 
-    /// A person ends every suppression: the inbox clears the mark of an alert that was told.
+    /// A person ends every suppression, and Flint sees what they hid: the inbox clears the mark of an alert that was told.
     fn end(&mut self) {
         self.marked = self.marked.filter(|told| !told);
     }
@@ -176,7 +176,7 @@ fn a_problem_still_there_when_its_suppression_expires_is_raised() {
 }
 
 #[test]
-fn ending_one_of_two_suppressions_of_a_group_is_silent_and_another_pod_raises_it() {
+fn ending_one_of_two_suppressions_of_a_group_is_silent_and_a_new_pod_raises_it() {
     let mut run = Run::calm();
     run.pass(1, &["a", "b"], &[]);
     run.pass(2, &[], &["a", "b"]);
@@ -186,8 +186,42 @@ fn ending_one_of_two_suppressions_of_a_group_is_silent_and_another_pod_raises_it
     let mut run = Run::calm();
     run.pass(1, &["a"], &[]);
     run.pass(2, &[], &["a"]);
-    run.end();
     assert_eq!(run.pass(3, &["b"], &["a"]), ["raised"]);
+}
+
+/// A check that cannot read its kind says nothing of a hidden group.
+#[test]
+fn ending_one_of_two_suppressions_is_silent_also_after_a_check_of_other_kinds() {
+    let node = Problem {
+        id: ProblemId {
+            cluster: "prod".into(),
+            kind: ProblemKind::NodeNotReady,
+            subject: ProblemSubject::Node {
+                name: "n1".into(),
+                uid: None,
+            },
+        },
+        owner: None,
+        ..crash("any")
+    };
+    let mut run = Run::calm();
+    run.pass(1, &["a", "b"], &[]);
+    run.pass(2, &[], &["a", "b"]);
+    let marked = run.marked;
+    run.observe(
+        3,
+        ClusterSnapshot::Available {
+            problems: &[],
+            unchecked: &[ProblemKind::CrashLoop],
+            unverified: &[],
+            partial: &[],
+            hidden: std::slice::from_ref(&node),
+        },
+    );
+    // The mark follows one alert only, and the node has its own.
+    run.marked = marked;
+    run.end();
+    assert_eq!(run.pass(4, &["a"], &["b"]), NOTHING);
 }
 
 #[test]
@@ -235,10 +269,10 @@ fn how_it_ended_counts_and_not_when_it_is_checked() {
             let mut run = Run::calm();
             run.pass(1, &["a"], &[]);
             run.pass(2, &[], &["a"]);
-            run.observe(3, ClusterSnapshot::Unavailable);
             if by_person {
                 run.end();
             }
+            run.observe(3, ClusterSnapshot::Unavailable);
             if restart {
                 run.restart();
             }

@@ -920,7 +920,8 @@ impl AlertTracker {
     ) -> bool {
         let keep = |at| now.duration_since(at) <= incident_history::DEFAULT_MAX_AGE;
         let before = (self.recent.len(), self.waiting.len());
-        self.recent.retain(|r| keep(r.at));
+        // One still hidden is kept, or it could not be told once it shows.
+        self.recent.retain(|r| keep(r.at) || r.suppressed);
         self.waiting.retain(|i| keep(i.at));
         let mut resumed = before != (self.recent.len(), self.waiting.len());
         for incident in std::mem::take(&mut self.waiting) {
@@ -1202,6 +1203,9 @@ pub struct AlertCenter {
     /// Suppressions being ended. No pass starts until their marks are cleared, or it would take
     /// one that is gone for one that expired.
     ending: usize,
+    /// What the clusters' feeds hold, in place of the core's.
+    #[cfg(test)]
+    read_for_test: Option<Box<dyn Fn() -> TelemetrySnapshot>>,
     /// What the passes dropped in a row read, for the next one to judge first. Empty while one is
     /// under way, which holds it.
     earlier: Vec<Seen>,
@@ -1487,6 +1491,8 @@ impl AlertCenter {
             pass_again: false,
             resting: false,
             ending: 0,
+            #[cfg(test)]
+            read_for_test: None,
             earlier: Vec::new(),
             failing_since: None,
             enabled: false,
@@ -1779,6 +1785,14 @@ impl AlertCenter {
                     feed.as_ref().map(|feed| &feed.snapshot),
                     found.and_then(|found| found.discovery.as_ref()),
                 );
+                #[cfg(test)]
+                let held = match &self.read_for_test {
+                    Some(read) => Held::Feed {
+                        snapshot: Arc::new(read()),
+                        discovery: Some(Arc::new(ClusterDiscovery::new(Vec::new()))),
+                    },
+                    None => held,
+                };
                 let standing = Standing {
                     cluster: Arc::from(id),
                     origin: AlertOrigin::of(summary),
@@ -1821,6 +1835,22 @@ impl AlertCenter {
         self.start_pass(cx);
     }
 
+    /// The entries whose alert `rule` alone hides, as the checks would read its cluster now.
+    fn hidden_by_alone(&self, rule: &Suppression, cx: &App) -> Vec<String> {
+        let (view, held) = self.view(cx);
+        let clusters = view.clusters.iter().zip(&held);
+        let seen = (clusters.into_iter())
+            .find(|(standing, _)| {
+                *standing.cluster == *rule.cluster
+                    && standing.origin.pin.server.as_ref() == Some(&rule.server)
+            })
+            .and_then(|(_, held)| held.problems_of(rule.kind));
+        let mut others = self.model.read(cx).core().problem_suppressions();
+        let id = rule.id();
+        others.retain(|other| other.id() != id);
+        (self.tracker).hidden_by_alone(rule, &others, seen.as_deref(), Timestamp::now())
+    }
+
     /// Ends `rule` on disk and then clears its marks in the inbox, with no check in between.
     /// Returns whether it could be saved.
     pub(super) fn end_suppression(
@@ -1831,18 +1861,15 @@ impl AlertCenter {
         self.ending += 1;
         let (done, saved) = async_channel::bounded(1);
         let core = self.model.read(cx).core().clone();
-        let (end, id) = (core.clone(), rule.id());
-        let ended = cx.background_spawn(async move { end.end_suppression(&id) });
+        // Decided on what is hidden now: once the rule is gone, its feed shows it at any moment.
+        let tags = self.hidden_by_alone(&rule, cx);
+        let ended = cx.background_spawn(async move { core.end_suppression(&rule.id()) });
         cx.spawn(async move |this, cx| {
             let ended = ended.await;
             let _ = this.update(cx, |this, cx| {
                 this.ending -= 1;
                 if matches!(ended, Ok(true)) {
-                    let hidden = core.telemetry(&rule.cluster);
-                    let hidden = hidden.map(|feed| Arc::clone(&feed.snapshot.hidden));
-                    let others = core.problem_suppressions();
-                    let hidden = hidden.unwrap_or_default();
-                    (this.tracker).open_again(&rule, &others, &hidden, Timestamp::now());
+                    this.tracker.open_again(&tags);
                 }
                 cx.notify();
                 this.pass(cx);

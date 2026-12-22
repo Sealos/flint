@@ -4,26 +4,29 @@
 //! recovery rules. It is only marked hidden, and what happens to it is a [`HiddenChange`] for the
 //! inbox and never an [`AlertEvent`](super::AlertEvent).
 //!
-//! The inbox marks the entry of a hidden group as suppressed, and saves that. A person who ends
-//! the suppression clears the mark at once; one that expires clears nothing. So the first check
-//! that shows the group again finds in the mark how it ended, however late it comes and also after
-//! a restart: [`AlertEngine::recall`] hands it over.
+//! The inbox marks the entry of a hidden group as suppressed, and saves that. An alert goes on in
+//! silence only if, at the moment a person ended the suppression, Flint saw that it hid the group
+//! and nothing else did: then the mark is cleared. In every other case the mark stays, and the
+//! first check that shows the group tells it again, once. That holds however late the check comes
+//! and after a restart, as [`AlertEngine::recall`] hands the marks over.
 //!
-//! | The group | While hidden | Shows again: ended by a person | Shows again: expired |
+//! | The group | While hidden | Shows again: a person ended the suppression and Flint saw what it hid | Shows again: it expired, or was ended unseen |
 //! |---|---|---|---|
 //! | had its own alert, and goes on | its entry is marked | the entry is open again as it was left, nothing is sent | raised as a new alert |
 //! | the same, snoozed | the snooze runs on | snoozed until its time | raised as a new alert, not snoozed |
 //! | the same, acknowledged before or while hidden | stays acknowledged | stays acknowledged | raised as a new alert, not acknowledged |
-//! | had its own alert, and a problem not hidden before joins while others stay hidden | | raised | raised |
+//! | had its own alert, and a problem nothing hides joins it | | raised when it joins | raised when it joins |
 //! | had no alert of its own: it started while hidden, waited for permission to notify, was there at the first check, or only a summary told it | its entry says it was not sent | raised | raised |
 //! | recovered for the whole cooldown | its entry is over, nothing is sent | a later one is raised | a later one is raised |
 //! | cannot be checked | unknown, no cooldown runs | as above, from the first check that can | as above |
 //! | is within its hold-down | not listed | the hold-down goes on, then raised | the same |
+//!
+//! Ended unseen: while the cluster or that kind of problem cannot be read, before the first check
+//! after a restart, or for a context that points at another server now.
 
 // module-tests: hidden_tests.rs
 
 use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::sync::Arc;
 
 use k8s_openapi::jiff::Timestamp;
@@ -32,7 +35,7 @@ use super::{
     Alert, AlertEngine, AlertKey, ClusterState, MAX_TRACKED_PER_CLUSTER, Seen, Status, Tracked,
     alert,
 };
-use crate::problems::{ProblemId, summary_of};
+use crate::problems::summary_of;
 
 /// What happened to a group a suppression hides, or hid until this pass.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -147,9 +150,7 @@ pub(super) fn meet(
     changes: &mut Vec<HiddenChange>,
 ) -> Met {
     if group.visible && entry.hidden {
-        // Part of it is still hidden, and what shows was not: another problem joined.
-        let joined = group.partly_hidden && group.stranger;
-        if !entry.raised || !entry.ended || joined {
+        if !entry.raised || !entry.ended {
             return Met::Raise;
         }
         entry.hidden = false;
@@ -162,13 +163,6 @@ pub(super) fn meet(
         });
     }
     Met::Known
-}
-
-/// Stands for a problem's identity without copying its names.
-pub(super) fn mark(id: &ProblemId) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    id.hash(&mut hasher);
-    hasher.finish()
 }
 
 #[cfg(test)]

@@ -6,9 +6,8 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use tokio::sync::watch;
 
-use crate::alerts::{AlertKey, AlertSubject, alert_kind};
 use crate::problem_list::known_owner;
-use crate::problems::{Problem, ProblemKind, ProblemOwner, ProblemSubject, Scaler};
+use crate::problems::{Problem, ProblemKind, ProblemOwner, ProblemSubject};
 use crate::settings::{SettingsError, lock_file, write_private_atomic};
 
 const FILE: &str = "suppressions.toml";
@@ -75,52 +74,6 @@ impl Suppression {
                 Scope::Owner { owner, .. } => !owner.name.trim().is_empty(),
                 Scope::Namespace(ns) => !ns.trim().is_empty(),
             }
-    }
-
-    /// Whether this rule hides the problems of the alert `key`, for when they cannot be looked at.
-    /// `None` when only they can say: an alert names the controller, and a rule can name one pod.
-    pub fn covers(&self, key: &AlertKey) -> Option<bool> {
-        let alike = alert_kind(self.kind);
-        let subject = &key.subject;
-        let covered = match &self.scope {
-            _ if alike != key.kind => Some(false),
-            Scope::Namespace(ns) => Some(subject.namespace() == Some(ns.as_str())),
-            Scope::Owner {
-                namespace: ns,
-                owner,
-            } => Some(match subject {
-                AlertSubject::Workload {
-                    namespace,
-                    owner: of,
-                } => namespace == ns && of == owner,
-                // NodeClaims raise the alert of their NodePool.
-                AlertSubject::Scaler { name, .. } => *name == owner.name,
-                _ => false,
-            }),
-            Scope::Object(object) => {
-                let own = AlertKey::of(self.kind, object, None);
-                let through_owner = match object {
-                    ProblemSubject::Scaler {
-                        scaler: Scaler::NodeClaim,
-                        ..
-                    } => matches!(subject, AlertSubject::Scaler { .. }),
-                    _ => {
-                        matches!(subject, AlertSubject::Workload { .. })
-                            && subject.namespace() == namespace(object)
-                    }
-                };
-                if own.subject == *subject {
-                    Some(true)
-                } else if through_owner {
-                    None
-                } else {
-                    Some(false)
-                }
-            }
-        };
-        // Several kinds of problem share this alert, and the rule hides one of them.
-        let shared = alike != self.kind || matches!(self.kind, ProblemKind::HelmRelease(_));
-        covered.filter(|covered| !(*covered && shared))
     }
 
     pub fn matches(&self, server: &str, problem: &Problem, now: Timestamp) -> bool {
@@ -215,9 +168,9 @@ impl Store {
         Ok(())
     }
 
-    /// Ends the rule [`Suppression::id`] names, and tells the running feeds. Everything else in
-    /// the file stays, also what this version cannot read. `false` when the file no longer holds
-    /// it: what it does hold is then taken over, so a list shows that.
+    /// Ends every rule [`Suppression::id`] names, and takes over what the file then holds, for the
+    /// running feeds too. Everything else in the file stays, also what this version cannot read.
+    /// `false` when the file did not hold it.
     pub(crate) fn remove(&self, dir: &Path, id: &str) -> Result<bool, SettingsError> {
         let path = dir.join(FILE);
         let _lock = lock_file(&path).map_err(|source| SettingsError::Write {
@@ -225,20 +178,26 @@ impl Store {
             source,
         })?;
         let mut file: toml::Table = read(&path)?;
-        let is_it = |rule: &toml::Value| {
-            (rule.clone().try_into::<Suppression>()).is_ok_and(|rule| rule.id() == id)
-        };
-        let rules = file.get_mut("rules").and_then(toml::Value::as_array_mut);
-        let at = (rules.as_ref()).and_then(|rules| rules.iter().position(is_it));
-        if let (Some(rules), Some(at)) = (rules, at) {
-            rules.remove(at);
-            write_private_atomic(&path, &toml::to_string(&file)?)?;
-            self.0
-                .send_modify(|held| held.retain(|rule| rule.id() != id));
-        } else {
-            self.0.send_replace(read::<Rules>(&path)?.rules);
+        let mut held = Vec::new();
+        let mut found = false;
+        if let Some(rules) = file.get_mut("rules").and_then(toml::Value::as_array_mut) {
+            rules.retain(|entry| {
+                let Ok(rule) = entry.clone().try_into::<Suppression>() else {
+                    return true;
+                };
+                let ended = rule.id() == id;
+                found |= ended;
+                if !ended {
+                    held.push(rule);
+                }
+                !ended
+            });
         }
-        Ok(at.is_some())
+        if found {
+            write_private_atomic(&path, &toml::to_string(&file)?)?;
+        }
+        self.0.send_replace(held);
+        Ok(found)
     }
 
     pub(crate) fn feed(&self, server: Option<&str>) -> Feed {
@@ -401,55 +360,6 @@ mod tests {
     }
 
     #[test]
-    fn a_rule_says_which_alerts_it_hides_as_far_as_it_can_know() {
-        let web = ProblemOwner::workload(WorkloadKind::Deployment, "web");
-        let pod = ProblemSubject::Pod {
-            namespace: "apps".into(),
-            name: "web-1".into(),
-            uid: None,
-        };
-        let covers = |kind, scope, key: &AlertKey| {
-            let rule = Suppression {
-                cluster: "dev".into(),
-                server: "https://one".into(),
-                kind,
-                scope,
-                who: "operator".into(),
-                reason: "maintenance".into(),
-                expires_at: Timestamp::UNIX_EPOCH,
-            };
-            rule.covers(key)
-        };
-        let kind = ProblemKind::PodPending;
-        let alert = AlertKey::of(kind, &pod, Some(&web));
-        let owner = |name: &str| Scope::Owner {
-            namespace: "apps".into(),
-            owner: ProblemOwner::workload(WorkloadKind::Deployment, name),
-        };
-        let ns = |ns: &str| Scope::Namespace(ns.into());
-        assert_eq!(covers(kind, ns("apps"), &alert), Some(true));
-        assert_eq!(covers(kind, ns("other"), &alert), Some(false));
-        assert_eq!(
-            covers(ProblemKind::CrashLoop, ns("apps"), &alert),
-            Some(false)
-        );
-        assert_eq!(covers(kind, owner("web"), &alert), Some(true));
-        assert_eq!(covers(kind, owner("api"), &alert), Some(false));
-        // The rule names the pod, the alert its controller.
-        assert_eq!(covers(kind, Scope::Object(pod.clone()), &alert), None);
-        let own = AlertKey::of(kind, &pod, None);
-        assert_eq!(covers(kind, Scope::Object(pod), &own), Some(true));
-        // One of the two issues that share a release's alert.
-        let release = ProblemSubject::HelmRelease {
-            namespace: "apps".into(),
-            name: "web".into(),
-        };
-        let stuck = ProblemKind::HelmRelease(HelmIssue::StuckPending);
-        let alert = AlertKey::of(stuck, &release, None);
-        assert_eq!(covers(stuck, Scope::Object(release), &alert), None);
-    }
-
-    #[test]
     fn ending_a_rule_leaves_every_other_entry_of_the_file_as_it_is() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(FILE);
@@ -481,6 +391,34 @@ mod tests {
         assert_eq!(left.len(), 2);
         assert_eq!(left[0].clone().try_into::<Suppression>().unwrap(), expired);
         assert_eq!(left[1]["note"].as_str(), Some("by hand"));
+    }
+
+    #[test]
+    fn after_an_end_the_rules_in_force_are_those_of_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let now = Timestamp::UNIX_EPOCH;
+        let rule = |name: &str| Suppression {
+            cluster: "dev".into(),
+            server: "https://one".into(),
+            kind: ProblemKind::NodeNotReady,
+            scope: Scope::Object(ProblemSubject::Node {
+                name: name.into(),
+                uid: None,
+            }),
+            who: "operator".into(),
+            reason: "maintenance".into(),
+            expires_at: Timestamp::from_second(60).unwrap(),
+        };
+        let (ended, removed, added) = (rule("n1"), rule("n2"), rule("n3"));
+        let store = Store::default();
+        store.0.send_replace(vec![ended.clone(), removed]);
+        // Another process took one rule out and put another in, and the chosen one is there twice.
+        let rules = vec![ended.clone(), added.clone(), ended.clone()];
+        std::fs::write(&path, toml::to_string(&Rules { rules }).unwrap()).unwrap();
+        assert!(store.remove(dir.path(), &ended.id()).unwrap());
+        assert_eq!(store.active(now), [added.clone()]);
+        assert_eq!(Store::load(dir.path()).active(now), [added]);
     }
 
     #[test]

@@ -19,7 +19,8 @@ use super::super::tests::{
     kept, large_snapshot, raised, short_outage, snapshot, tracker,
 };
 use super::super::{
-    AlertCenter, AlertJudge, Delivery, MAX_DISCARDED, PASS_EVERY, PASS_GAP, Reading, kept_watching,
+    AlertCenter, AlertJudge, AlertOrigin, Delivery, MAX_DISCARDED, PASS_EVERY, PASS_GAP, Reading,
+    kept_watching,
 };
 use super::{AlertConfig, Change, Found, Held, Judged, PassInput, Running, Seen};
 use crate::notifications::{FreedesktopSender, Notification};
@@ -358,7 +359,8 @@ fn a_group_hidden_in_two_ways_at_once_is_not_told_again() {
             .filter(|other| *other != pod)
             .map(rule)
             .collect();
-        tracker.open_again(&rule(pod), &others, &hidden, at(650));
+        let tags = tracker.hidden_by_alone(&rule(pod), &others, Some(&hidden), at(650));
+        tracker.open_again(&tags);
     }
     assert!(feed(&mut tracker, &prod, hidden, at(700)).is_empty());
     assert_eq!((raises(&tracker), tracker.unacknowledged_count()), (1, 1));
@@ -1325,6 +1327,76 @@ async fn no_check_starts_while_a_suppression_is_being_ended(cx: &mut TestAppCont
         assert!(checked && !center.pass_again, "the one asked for follows");
         let left = center.model.read(cx).core().problem_suppressions();
         assert!(!left.contains(&rule));
+    });
+}
+
+/// The feed follows a rule that goes before its marks are cleared. What it shows by then no longer
+/// says what the rule hid.
+#[gpui_kit::test]
+async fn ending_one_of_two_rules_keeps_an_acknowledged_alert_acknowledged(cx: &mut TestAppContext) {
+    let (_dir, center) = center(cx, None).await;
+    let saved = center.update(cx, |center, cx| {
+        let summary = center.model.read(cx).clusters[0].clone();
+        let context = summary.info.name.clone();
+        let core = center.model.read(cx).core().clone();
+        let pods = ["web-1", "web-2"].map(|pod| {
+            let mut problem = bad_node(&context, pod);
+            problem.id.kind = ProblemKind::CrashLoop;
+            problem.id.subject = ProblemSubject::Container {
+                namespace: "shop".into(),
+                pod: pod.into(),
+                pod_uid: None,
+                container: "app".into(),
+            };
+            problem.owner = Some(ProblemOwner::workload(WorkloadKind::Deployment, "web"));
+            problem
+        });
+        let rules = pods.clone().map(|pod| Suppression {
+            cluster: context.clone(),
+            server: summary.info.server.clone().unwrap(),
+            kind: pod.kind(),
+            scope: Scope::Object(pod.id.subject.clone()),
+            reason: "planned".into(),
+            who: "operator".into(),
+            expires_at: Timestamp::now() + SignedDuration::from_hours(1),
+        });
+        for rule in &rules {
+            core.suppress_problem(rule.clone()).unwrap();
+        }
+        let event = AlertEvent::Raised(flint_core::alerts::Alert {
+            cluster: Arc::from(context.as_str()),
+            key: AlertKey::of(pods[0].kind(), &pods[0].id.subject, pods[0].owner.as_ref()),
+            affected: 2,
+            summary: pods[0].summary(),
+        });
+        let now = Timestamp::now();
+        let origin = AlertOrigin::of(&summary);
+        let tag = center
+            .tracker
+            .enter(event, &origin, &context, false, now)
+            .tag;
+        assert!(center.tracker.acknowledge(&tag));
+        center.tracker.recent.back_mut().unwrap().suppressed = true;
+        // The feed, as fast as it can be: it always follows the rules in force.
+        let feed = core.clone();
+        center.read_for_test = Some(Box::new(move || {
+            let rules = feed.problem_suppressions();
+            let hides = |p: &Problem| {
+                rules
+                    .iter()
+                    .any(|r| r.scope == Scope::Object(p.id.subject.clone()))
+            };
+            let (hidden, shown): (Vec<_>, Vec<_>) = pods.iter().cloned().partition(hides);
+            let mut read = snapshot(&context, shown, Timestamp::now());
+            read.hidden = hidden.into();
+            read
+        }));
+        center.end_suppression(rules[0].clone(), cx)
+    });
+    assert!(saved.recv().await.unwrap());
+    center.read_with(cx, |center, _| {
+        let entry = center.tracker.recent().next().unwrap();
+        assert!(entry.acknowledged && !entry.suppressed);
     });
 }
 

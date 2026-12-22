@@ -128,6 +128,19 @@ impl Held {
         }
     }
 
+    /// The current problems of its cluster, shown and hidden. `None` where those of `kind` cannot
+    /// all be read.
+    pub(super) fn problems_of(&self, kind: ProblemKind) -> Option<Vec<Problem>> {
+        let (Self::Feed { snapshot, .. } | Self::Kept { snapshot, .. }) = self else {
+            return None;
+        };
+        let vouched = snapshot_is_read(snapshot)
+            && !snapshot.unchecked.contains(&kind)
+            && !out_of_scope(self.reading()).contains(&kind);
+        let all = snapshot.problems.iter().chain(&*snapshot.hidden);
+        vouched.then(|| all.cloned().collect())
+    }
+
     fn reading(&self) -> Reading<'_> {
         match self {
             Self::Feed {
@@ -481,11 +494,7 @@ impl AlertJudge {
         checked: &mut BTreeSet<Arc<str>>,
         now: Timestamp,
     ) -> Result<Vec<AlertEvent>, ClusterLimitReached> {
-        let out_of_scope = match reading {
-            Reading::Kept { coverage, .. } => coverage.unchecked(),
-            Reading::Feed { discovery, .. } => out_of_scope_kinds(discovery),
-            _ => ALL_KINDS.to_vec(),
-        };
+        let out_of_scope = out_of_scope(reading);
         let mut unchecked = snapshot.unchecked.clone();
         // A kind out of scope is not vouched for at all, even in part.
         let partial: Vec<ProblemKind> = snapshot
@@ -584,6 +593,15 @@ impl AlertJudge {
         if now.duration_since(since) >= UNWATCHED_GRACE {
             self.forget(cluster);
         }
+    }
+}
+
+/// The kinds a check with `reading` does not vouch for.
+fn out_of_scope(reading: Reading<'_>) -> Vec<ProblemKind> {
+    match reading {
+        Reading::Kept { coverage, .. } => coverage.unchecked(),
+        Reading::Feed { discovery, .. } => out_of_scope_kinds(discovery),
+        _ => ALL_KINDS.to_vec(),
     }
 }
 

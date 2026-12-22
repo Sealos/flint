@@ -2,7 +2,7 @@
 //! through a restart.
 
 use flint_core::handle::ClusterSummary;
-use flint_core::problems::Problem;
+use flint_core::problems::{Problem, ProblemKind, ProblemOwner, ProblemSubject, WorkloadKind};
 use flint_core::suppressions::{Scope, Suppression};
 use flint_core::telemetry::TelemetrySnapshot;
 
@@ -106,12 +106,17 @@ impl Run {
         self.tracker.observe(&now, at(second))
     }
 
-    /// A person ends the suppression: its rule is gone at the next check. `seen`: its cluster's
-    /// last reading still shows what it hid.
+    /// A person ends the suppression: its rule is gone at the next check. `seen`: its cluster can
+    /// be read at that moment.
     fn end(&mut self, seen: bool) {
+        let problems = [self.n1.clone()];
         let rule = self.rule();
-        let hidden: Vec<Problem> = seen.then(|| self.n1.clone()).into_iter().collect();
-        self.tracker.open_again(&rule, &[], &hidden, at(630));
+        self.end_with(&rule, &[], seen.then_some(&problems));
+    }
+
+    fn end_with(&mut self, rule: &Suppression, others: &[Suppression], seen: Option<&[Problem]>) {
+        let tags = self.tracker.hidden_by_alone(rule, others, seen, at(630));
+        self.tracker.open_again(&tags);
     }
 
     /// The app is closed and started again: only what is saved is left.
@@ -159,36 +164,38 @@ fn ending_a_suppression_opens_the_alert_at_once_and_sends_nothing() {
 }
 
 #[test]
-fn ended_while_unreachable_and_checked_after_the_expiry_is_silent() {
+fn ended_while_its_cluster_cannot_be_read_is_told_once() {
     for repeated in WAYS {
         let mut run = Run::told(repeated);
         run.check(N1::Hidden, 620);
         run.check(N1::Unreachable, 625);
         run.end(false);
-        // Far past the time the rule was set to expire.
-        assert_eq!(run.check(N1::Shown, 2_000_000), 0);
-        assert_eq!((run.open(), run.listed()), (1, 1));
+        assert_eq!(run.open(), 0, "it stays marked");
+        // Also far past the time the rule was set to expire.
+        assert_eq!((run.check(N1::Shown, 2_000_000), run.open()), (1, 1));
+        assert_eq!((run.check(N1::Shown, 2_000_020), run.listed()), (0, 2));
     }
 }
 
 #[test]
-fn ended_and_restarted_before_the_first_check_is_silent() {
+fn ended_before_the_first_check_after_a_restart_is_told_once() {
     for repeated in WAYS {
-        for again in WAYS {
-            // Ended before the restart, or after it and before a check could read the cluster.
+        for seen in WAYS {
+            // Seen before the restart, or after it and before a check could read the cluster.
             let mut run = Run::told(repeated);
             run.check(N1::Hidden, 620);
-            if again {
+            if seen {
+                run.end(true);
+                run.restart();
+            } else {
                 run.restart();
                 run.check(N1::Unreachable, 625);
                 run.end(false);
-            } else {
-                run.end(true);
-                run.restart();
             }
             assert_eq!(run.check(N1::Unreachable, 640), 0);
-            assert_eq!((run.check(N1::Shown, 700), run.open()), (0, 1));
-            assert_eq!(run.listed(), 1);
+            let told = usize::from(!seen);
+            assert_eq!((run.check(N1::Shown, 700), run.open()), (told, 1));
+            assert_eq!((run.check(N1::Shown, 720), run.listed()), (0, 1 + told));
         }
     }
 }
@@ -222,39 +229,84 @@ fn a_problem_that_outlasts_its_suppression_is_told_again_once() {
 }
 
 #[test]
-fn ending_a_suppression_opens_only_what_it_alone_hid() {
-    let hidden = || {
-        let mut run = Run::told(false);
-        run.check(N1::Hidden, 620);
-        run
+fn ending_a_suppression_opens_only_what_it_is_seen_to_hide_alone() {
+    let mut run = Run::told(false);
+    run.check(N1::Hidden, 620);
+    let (rule, n1) = (run.rule(), [run.n1.clone()]);
+    // A second rule hides it too.
+    let other = Suppression {
+        reason: "another".into(),
+        ..rule.clone()
     };
-    for seen in WAYS {
-        let mut run = hidden();
-        let problems: Vec<Problem> = seen.then(|| run.n1.clone()).into_iter().collect();
-        let rule = run.rule();
-        // A second rule hides it too.
-        let other = Suppression {
-            reason: "another".into(),
-            ..rule.clone()
+    run.end_with(&rule, &[other], Some(&n1));
+    // The rule is about another object, or a server the context no longer points at.
+    let n2 = Suppression {
+        scope: Scope::Object(bad_node(PROD, "n2").id.subject),
+        ..rule.clone()
+    };
+    run.end_with(&n2, &[], Some(&n1));
+    let elsewhere = Suppression {
+        server: "https://elsewhere".into(),
+        ..rule.clone()
+    };
+    run.end_with(&elsewhere, &[], Some(&n1));
+    // Its problem is not among those seen, or the cluster could not be read.
+    run.end_with(&rule, &[], Some(&[]));
+    run.end_with(&rule, &[], None);
+    assert_eq!(run.open(), 0);
+    run.end(true);
+    assert_eq!(run.open(), 1);
+}
+
+/// Rule A about a pod of one Deployment never touches the alert of another, which rule B hides.
+#[test]
+fn ending_one_rule_leaves_the_alert_another_one_hides() {
+    let pod = |name: &str, owner: &str| {
+        let mut problem = bad_node(PROD, name);
+        problem.id.kind = ProblemKind::CrashLoop;
+        problem.id.subject = ProblemSubject::Container {
+            namespace: "shop".into(),
+            pod: name.into(),
+            pod_uid: None,
+            container: "app".into(),
         };
-        run.tracker.open_again(&rule, &[other], &problems, at(630));
-        assert_eq!(run.open(), 0);
-        // The rule is about another object, or another server.
-        for unrelated in [
-            Suppression {
-                scope: Scope::Object(bad_node(PROD, "n2").id.subject),
-                ..rule.clone()
-            },
-            Suppression {
-                server: "https://elsewhere".into(),
-                ..rule.clone()
-            },
-        ] {
-            run.tracker.open_again(&unrelated, &[], &problems, at(630));
-            assert_eq!(run.open(), 0);
-        }
-        run.end(seen);
-        assert_eq!(run.open(), 1);
+        problem.owner = Some(ProblemOwner::workload(WorkloadKind::Deployment, owner));
+        problem
+    };
+    let (a, b) = (pod("web-1", "web"), pod("api-1", "api"));
+    for seen in WAYS {
+        let mut run = Run::calm(false);
+        let rule = |pod: &Problem| Suppression {
+            kind: pod.kind(),
+            scope: Scope::Object(pod.id.subject.clone()),
+            ..run.rule()
+        };
+        let (rule_a, rule_b) = (rule(&a), rule(&b));
+        let discovery = complete();
+        let check = |run: &mut Run, rules: Vec<Suppression>, second| {
+            let mut read = snapshot(PROD, vec![a.clone(), b.clone()], at(second));
+            if !rules.is_empty() {
+                read = snapshot(PROD, Vec::new(), at(second));
+                read.hidden = [a.clone(), b.clone()].into();
+            }
+            let now = [TrackerInput {
+                rules,
+                ..input(&run.prod, feed_of(&read, &discovery))
+            }];
+            run.tracker.observe(&now, at(second)).len()
+        };
+        assert_eq!(check(&mut run, vec![], 600), 2);
+        check(&mut run, vec![rule_a.clone(), rule_b.clone()], 620);
+        let problems = [a.clone(), b.clone()];
+        let seen = seen.then_some(&problems[..]);
+        run.end_with(&rule_a, std::slice::from_ref(&rule_b), seen);
+        let marked = run.tracker.recent().filter(|r| r.suppressed).count();
+        assert_eq!(marked, if seen.is_some() { 1 } else { 2 });
+        // Rule B expires before the next check: its alert is told, and not lost.
+        let told = check(&mut run, vec![], 700);
+        assert_eq!(told, marked);
+        assert_eq!(check(&mut run, vec![], 720), 0);
+        assert_eq!(run.open(), 2);
     }
 }
 

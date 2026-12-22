@@ -1,14 +1,15 @@
 //! How the inbox follows the problems suppressions hide.
 //!
 //! An entry stays as it is, with its snooze and acknowledgement, and is only marked suppressed:
-//! it is no new alert meanwhile. The mark is saved. Ending the suppression clears it
-//! ([`AlertTracker::open_again`]), and expiring does not: that is how the next check knows whether
-//! to tell the problem again. A problem that starts while hidden gets an entry too, never sent and
+//! it is no new alert meanwhile. The mark is saved. A person who ends the suppression clears it where
+//! Flint sees that nothing else hid the problem ([`AlertTracker::hidden_by_alone`]). Where it stays,
+//! the next check tells the problem again. A problem that starts while hidden gets an entry too, never sent and
 //! not listed, so that it is told once it shows. The rules are in the documentation of
 //! `flint_core::alerts::hidden`.
 
 // module-tests: alert_hidden_tests.rs
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use flint_core::alerts::{AlertEvent, AlertKey, HiddenChange};
@@ -114,46 +115,50 @@ impl AlertTracker {
         }
     }
 
-    /// A person ended `rule`: clears the mark of the entries it alone hid, so their problems go on
-    /// without being told again. One that was never told keeps its mark, and is told. `others` are
-    /// the suppressions still in force, and `hidden` the problems last seen hidden on the cluster.
-    /// One that `others` hide after all is marked again by the next check.
-    pub(super) fn open_again(
-        &mut self,
+    /// The entries whose alert `rule` alone hides, by tag, as `seen` shows it: the current problems
+    /// of its cluster, shown or hidden, or `None` where they cannot be read. `others` are the other
+    /// suppressions in force. In doubt an entry is left out, so its problem is told again.
+    pub(super) fn hidden_by_alone(
+        &self,
         rule: &Suppression,
         others: &[Suppression],
-        hidden: &[Problem],
+        seen: Option<&[Problem]>,
         now: Timestamp,
-    ) {
+    ) -> Vec<String> {
         let server = rule.server.as_str();
+        // Whether the rule alone hides a problem of it, and whether nothing hides one.
+        let mut alerts: HashMap<AlertKey, (bool, bool)> = HashMap::new();
+        for problem in seen.into_iter().flatten() {
+            let by_rule = rule.matches(server, problem, now);
+            let by_others = hides(others, server, problem, now);
+            let key = AlertKey::of(
+                problem.kind(),
+                &problem.id.subject,
+                problem.owner.as_ref().filter(|_| problem.owner_known),
+            );
+            let (alone, shows) = alerts.entry(key).or_default();
+            *alone |= by_rule && !by_others;
+            *shows |= !by_rule && !by_others;
+        }
+        let alone = |key: &AlertKey| alerts.get(key) == Some(&(true, false));
+        self.recent
+            .iter()
+            .filter(|entry| {
+                entry.belongs(&rule.cluster, Some(server))
+                    && matches!(&entry.event, AlertEvent::Raised(alert) if alone(&alert.key))
+            })
+            .map(|entry| entry.notification.tag.clone())
+            .collect()
+    }
+
+    /// A person ended the suppression that alone hid the entries `tags`: their problems go on
+    /// without being told again. One that was never told keeps its mark, and is told.
+    pub(super) fn open_again(&mut self, tags: &[String]) {
         for entry in &mut self.recent {
-            let AlertEvent::Raised(alert) = &entry.event else {
-                continue;
-            };
-            if !entry.suppressed
-                || entry.delivery == Delivery::Suppressed
-                || !entry.belongs(&rule.cluster, Some(server))
+            if entry.suppressed
+                && entry.delivery != Delivery::Suppressed
+                && tags.contains(&entry.notification.tag)
             {
-                continue;
-            }
-            let key = &alert.key;
-            let mut seen = hidden
-                .iter()
-                .filter(|p| AlertKey::of(p.kind(), &p.id.subject, p.owner.as_ref()) == *key)
-                .peekable();
-            let alone = if seen.peek().is_some() {
-                // One of its problems shows from now on.
-                seen.any(|p| rule.matches(server, p, now) && !hides(others, server, p, now))
-            } else {
-                // Not checked yet, or not since it was hidden: the rules have to say.
-                let other = |other: &Suppression| {
-                    other.cluster == rule.cluster
-                        && other.server == rule.server
-                        && other.covers(key) == Some(true)
-                };
-                rule.covers(key) != Some(false) && !others.iter().any(other)
-            };
-            if alone {
                 entry.suppressed = false;
                 entry.changed();
             }

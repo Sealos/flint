@@ -189,21 +189,6 @@ pub enum AlertSubject {
 }
 
 impl AlertSubject {
-    /// The namespace of what it names, unless that is cluster-scoped.
-    pub fn namespace(&self) -> Option<&str> {
-        match self {
-            Self::Workload { namespace, .. }
-            | Self::Pod { namespace, .. }
-            | Self::Job { namespace, .. }
-            | Self::Scaler { namespace, .. }
-            | Self::GitOps { namespace, .. }
-            | Self::HelmRelease { namespace, .. } => Some(namespace.as_str()),
-            Self::ExternalSecrets { namespace, .. } => namespace.as_deref(),
-            Self::Node { .. } => None,
-        }
-        .filter(|namespace| !namespace.is_empty())
-    }
-
     pub(crate) fn is_bounded(&self) -> bool {
         self.borrowed().is_bounded()
     }
@@ -906,8 +891,6 @@ struct ClusterState {
     tracked: HashMap<Arc<AlertKey>, Tracked>,
     /// What happened to hidden groups and was not taken yet.
     changes: Vec<HiddenChange>,
-    /// The problems hidden in the last pass, by [`hidden::mark`].
-    hidden_marks: HashSet<u64>,
     /// The kinds of problem that have had their first check.
     baselined: HashSet<ProblemKind>,
     /// Targets that could not be verified when their kind had its first check: a problem found
@@ -1125,7 +1108,6 @@ impl ClusterState {
         Self {
             tracked: HashMap::new(),
             changes: Vec::new(),
-            hidden_marks: HashSet::new(),
             baselined: HashSet::new(),
             baseline_pending: HashSet::new(),
             baseline_partial: HashSet::new(),
@@ -1180,10 +1162,6 @@ struct Seen {
     known: Cell<bool>,
     /// Some of it shows.
     visible: bool,
-    /// Some of it shows and some is hidden.
-    partly_hidden: bool,
-    /// Something of it shows that the last pass did not hide, while that hid anything.
-    stranger: bool,
     affected: u32,
     summary: &'static str,
 }
@@ -1482,7 +1460,7 @@ impl AlertEngine {
         }
 
         let waiting = update_hold_downs(state, cluster, pass, &coverage, now, &config);
-        let (seen, mut untracked) = group(cluster, pass, unchecked, &waiting, &state.hidden_marks);
+        let (seen, mut untracked) = group(cluster, pass, unchecked, &waiting);
         let Updated { resolved, shown } = update_tracked(
             state,
             cluster,
@@ -1576,9 +1554,6 @@ impl AlertEngine {
             state.tracked.insert(Arc::new(key), entry);
         }
 
-        state.hidden_marks.clear();
-        let hidden = pass.hidden.iter().map(|problem| hidden::mark(&problem.id));
-        state.hidden_marks.extend(hidden);
         state.baseline_pending.extend(
             pass.unverified
                 .iter()
@@ -1794,7 +1769,6 @@ fn group<'a>(
     pass: &ReadPass<'a>,
     unchecked: &[ProblemKind],
     waiting: &HashSet<&ProblemId>,
-    hidden_before: &HashSet<u64>,
 ) -> (HashMap<KeyRef<'a>, Seen>, HashMap<ProblemKind, u32>) {
     let mut seen: HashMap<KeyRef<'a>, Seen> = HashMap::new();
     let mut oversized: HashMap<ProblemKind, u32> = HashMap::new();
@@ -1819,25 +1793,18 @@ fn group<'a>(
         } else {
             1
         };
-        let stranger = visible
-            && !hidden_before.is_empty()
-            && !hidden_before.contains(&hidden::mark(&problem.id));
         seen.entry(key)
             .and_modify(|group| {
                 // Those that show come first: the group is what shows of it.
                 if group.visible && !visible {
-                    group.partly_hidden = true;
                     return;
                 }
-                group.stranger |= stranger;
                 group.affected = group.affected.saturating_add(affected);
                 group.summary = group.summary.min(summary);
             })
             .or_insert(Seen {
                 known: Cell::new(false),
                 visible,
-                partly_hidden: false,
-                stranger,
                 affected,
                 summary,
             });
