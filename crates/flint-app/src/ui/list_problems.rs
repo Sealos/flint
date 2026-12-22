@@ -370,6 +370,12 @@ pub struct ProblemBadge {
     pub detail: String,
     /// Worst among the counted objects, unknown for `?`.
     pub severity: Option<ProblemSeverity>,
+    /// Problem objects counted.
+    found: usize,
+    /// Some cluster could not be checked, so there may be more.
+    partial: bool,
+    /// Only the selected namespaces are counted.
+    scoped: bool,
 }
 
 impl ProblemBadge {
@@ -400,6 +406,9 @@ impl ProblemBadge {
                 text: "?".to_owned(),
                 detail,
                 severity: None,
+                found,
+                partial: true,
+                scoped,
             });
         }
         let mut text = found.to_string();
@@ -415,6 +424,72 @@ impl ProblemBadge {
             text,
             detail,
             severity,
+            found,
+            partial: unchecked > 0,
+            scoped,
+        })
+    }
+
+    /// One badge over several kinds' badges, each with the name it is listed by: the sum of
+    /// their problem objects in the worst severity, naming which kinds. `None` for no badge.
+    pub fn combined<'a>(badges: impl IntoIterator<Item = (&'a str, &'a Self)>) -> Option<Self> {
+        let mut found = 0;
+        let mut severity = None;
+        let mut partial = false;
+        let mut scoped = false;
+        let mut counted = Vec::new();
+        let mut unchecked = Vec::new();
+        for (label, badge) in badges {
+            found += badge.found;
+            severity = severity.max(badge.severity);
+            partial |= badge.partial;
+            scoped |= badge.scoped;
+            if badge.found > 0 {
+                counted.push(format!("{} {label}", badge.found));
+            }
+            if badge.partial {
+                unchecked.push(label);
+            }
+        }
+        if found == 0 && !partial {
+            return None;
+        }
+        let where_ = if scoped {
+            " in the selected namespaces"
+        } else {
+            ""
+        };
+        let (text, detail) = if found == 0 {
+            (
+                "?".to_owned(),
+                format!(
+                    "Problems cannot be checked{where_}: {}",
+                    unchecked.join(", ")
+                ),
+            )
+        } else {
+            let mut text = found.to_string();
+            let mut detail = format!(
+                "{}{where_}: {}",
+                crate::ui::clusters::problem_count_label(found),
+                counted.join(", ")
+            );
+            if partial {
+                text.push('+');
+                detail.push_str(&format!(
+                    ", some checks couldn't run ({})",
+                    unchecked.join(", ")
+                ));
+            }
+            (text, detail)
+        };
+        Some(Self {
+            text,
+            detail,
+            severity,
+            found,
+            partial,
+            scoped,
         })
     }
 }
