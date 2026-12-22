@@ -87,6 +87,8 @@ use super::validated_field::ValidatedField;
 use super::workspace::OpenSet;
 use super::workspace::Workspace;
 use super::write_binding::{ConnectionGuard, connection_changed_text};
+use super::write_follow;
+use super::write_notices::{self, Written};
 
 /// Whether `choice` can run on the selected row now, and why not: what the row menu shows, the
 /// guards check, and the handler checks again.
@@ -1254,6 +1256,20 @@ fn start_run(
         (true, Some(connection)) => preview.on(connection.hold()),
         (true, None) => preview.on(core.connected_apart()),
     };
+    // What each member's write is to, by its cluster and the server it was reviewed on.
+    let written: Vec<Written> = preview
+        .entries()
+        .iter()
+        .filter_map(|entry| {
+            let key = claimed
+                .iter()
+                .find(|key| key.cluster() == entry.cluster())?;
+            Some(Written {
+                key: key.clone(),
+                server: Some(entry.server().to_owned()),
+            })
+        })
+        .collect();
     let (sender, receiver) = async_channel::unbounded::<FleetResult>();
     let run = core.run_fleet(preview, cancel, move |result| {
         let _ = sender.try_send(result.clone());
@@ -1263,6 +1279,15 @@ fn start_run(
     cx.spawn(async move |_, cx| {
         let run = cx.background_spawn(run);
         while let Ok(result) = receiver.recv().await {
+            let on = written.iter().find(|w| w.key.cluster() == result.cluster);
+            if let Some(on) = on.filter(|_| wrote(&result.status)) {
+                // An older follow of it would only see this change, and may have by now: its
+                // notice goes too. One whose turn never came keeps both.
+                cx.update(|cx| {
+                    write_follow::stop_object(on, cx);
+                    write_notices::written_again(on, cx);
+                });
+            }
             let _ = view.update(cx, |view, cx| view.heard(&result, cx));
             let _ = this.update(cx, |_, cx| cx.notify());
         }
@@ -1279,6 +1304,19 @@ fn start_run(
         });
     })
     .detach();
+}
+
+/// Whether a member that stands so was written: a refused or skipped one was not.
+fn wrote(status: &FleetStatus) -> bool {
+    matches!(
+        status,
+        FleetStatus::Done
+            | FleetStatus::WaitingForRollout
+            | FleetStatus::RolledOut
+            | FleetStatus::Altered(_)
+            | FleetStatus::RolloutFailed(_)
+            | FleetStatus::RolloutNotAwaited
+    )
 }
 
 /// Tells fleet runs apart, so a Continue planned from one never runs once another has replaced

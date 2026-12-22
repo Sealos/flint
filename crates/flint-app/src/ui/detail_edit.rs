@@ -90,6 +90,21 @@ impl YamlEdit {
             None
         }
     }
+
+    /// What the review step says of a Secret's changed `data` values, naming keys and never a
+    /// value, and whether one of them is a warning.
+    pub(super) fn secret_data(&self) -> Option<(String, bool)> {
+        let Phase::Reviewed(review) = &self.phase else {
+            return None;
+        };
+        let WriteAction::ApplyYaml(edit) = review.action() else {
+            return None;
+        };
+        let taken = edit.secret_data();
+        let warns = taken.iter().any(|taken| !taken.is_text);
+        let lines = write_confirm::secret_data_lines(taken);
+        (!lines.is_empty()).then(|| (lines.join("\n"), warns))
+    }
 }
 
 /// The object the editor opens: a Secret's values (and annotation values that may copy them)

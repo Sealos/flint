@@ -4,7 +4,8 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use flint_core::blast_radius::{BlastRadius, Count, Gap};
+use flint_core::autoscaler_hold::{HoldState, ReplicaRange};
+use flint_core::blast_radius::{AutoscalerKind, BlastRadius, Count, Gap};
 use flint_core::fleet::{
     FleetAction, FleetCancel, FleetManifest, FleetObject, FleetPlan, FleetPreview, FleetReport,
     FleetResult, FleetSkip, FleetStatus, RolloutFailure,
@@ -13,6 +14,7 @@ use flint_core::handle::{AdmittedMember, Command, MemberStatus};
 use flint_core::settings::ClusterPin;
 use flint_core::write::{ResourceChange, WriteError, WriteWarning};
 use flint_core::{KindId, Settings, WriteRefusal};
+use flint_e2e::fake_api::fixtures::{FIXTURES_DIR, copy_with_keda, scaled_objects};
 use flint_e2e::fake_api::{
     FakeApiServer, Fault, Gvr, Options, RequestHold, Rollouts, Verb, write_kubeconfigs,
 };
@@ -1220,6 +1222,98 @@ async fn a_fleet_delete_counts_what_each_member_takes_with_it() {
     for entry in restart.entries() {
         assert_eq!(entry.blast(), &BlastRadius::None, "{}", entry.cluster());
     }
+}
+
+// covers #1405: a fleet scale says, under each member alone, the HPA or KEDA ScaledObject that will
+// set another count there, and that a member's autoscalers could not be read, as a scale of one
+// object does. The reads fail no member, and the preview writes nothing beyond its dry runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fleet_scale_names_each_members_autoscalers() {
+    let fixtures = tempfile::tempdir().unwrap();
+    copy_with_keda(Path::new(FIXTURES_DIR), fixtures.path()).unwrap();
+    let options = Options {
+        fixtures: fixtures.path().to_owned(),
+        ..finished()
+    };
+    let fleet = Fleet::start_with(&[], options).await;
+    let hpas = Gvr::new("autoscaling", "v2", "horizontalpodautoscalers");
+    fleet.server("a").set_object(
+        &hpas,
+        json!({
+            "apiVersion": "autoscaling/v2",
+            "kind": "HorizontalPodAutoscaler",
+            "metadata": {"name": "web-hpa", "namespace": "demo", "uid": "uid-hpa",
+                         "resourceVersion": "100"},
+            "spec": {
+                "scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": NAME},
+                "minReplicas": 2,
+                "maxReplicas": 6,
+            },
+        }),
+    );
+    fleet.server("b").set_object(
+        &scaled_objects(),
+        json!({
+            "apiVersion": "keda.sh/v1alpha1",
+            "kind": "ScaledObject",
+            "metadata": {"name": "web-scaler", "namespace": "demo", "uid": "uid-scaler",
+                         "resourceVersion": "100"},
+            "spec": {"scaleTargetRef": {"name": NAME}, "maxReplicaCount": 10},
+        }),
+    );
+    fleet
+        .server("c")
+        .inject(Fault::forbidden().on(&hpas).verb(Verb::List));
+
+    let preview = fleet.preview(FleetAction::Scale { to: 5 }).await;
+    type Found = Result<Vec<(AutoscalerKind, String, HoldState)>, Gap>;
+    let found = |cluster: &str| -> (Found, Found) {
+        let entry = preview
+            .entries()
+            .iter()
+            .find(|e| e.cluster() == cluster)
+            .unwrap();
+        assert_eq!(entry.refusal(), None, "{cluster}");
+        let BlastRadius::Scale {
+            to: 5,
+            autoscalers,
+            scaled_objects: Some(scaled),
+        } = entry.blast()
+        else {
+            panic!("{cluster}: {:?}", entry.blast());
+        };
+        let named = |read: &Result<Vec<flint_core::blast_radius::Autoscaler>, Gap>| {
+            read.clone().map(|found| {
+                found
+                    .into_iter()
+                    .map(|a| (a.kind, a.name, a.state))
+                    .collect()
+            })
+        };
+        (named(autoscalers), named(scaled))
+    };
+    let range = HoldState::Range {
+        now: ReplicaRange { min: 2, max: 6 },
+        saved: None,
+    };
+    let hpa = (
+        AutoscalerKind::HorizontalPodAutoscaler,
+        "web-hpa".to_owned(),
+        range,
+    );
+    let scaler = (
+        AutoscalerKind::ScaledObject,
+        "web-scaler".to_owned(),
+        HoldState::Scaling,
+    );
+    assert_eq!(found("a"), (Ok(vec![hpa]), Ok(vec![])));
+    assert_eq!(found("b"), (Ok(vec![]), Ok(vec![scaler])));
+    assert_eq!(found("c"), (Err(Gap::Forbidden), Ok(vec![])));
+    for server in &fleet.servers {
+        assert!(server.writes().iter().all(|w| w.is_dry_run()));
+    }
+    let report = fleet.run(preview).await;
+    assert!(statuses(&report).iter().all(|s| *s == FleetStatus::Done));
 }
 
 /// A change made to a member's object between its review and the run.
