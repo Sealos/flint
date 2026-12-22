@@ -817,15 +817,17 @@ async fn the_active_tab_stays_in_view(cx: &mut TestAppContext) {
     draw(cx, window);
     let entries = cx
         .update_window(window, |_, window, _| {
-            let menu = window.within("popup-menu");
-            (0usize..)
-                .take_while(|ix| menu.try_find(*ix).is_some())
-                .map(|ix| {
-                    // Its text names the entry: an entry with a tag's swatch has no label.
-                    let text = menu.within(ix).find(super::menu_fit::MENU_NOTE);
-                    text.value().unwrap_or_default().to_owned()
-                })
-                .collect::<Vec<_>>()
+            let mut menu = window.within("popup-menu");
+            let mut entries = Vec::new();
+            for ix in 0usize.. {
+                if menu.try_find(ix).is_none() {
+                    break;
+                }
+                // Its text names the entry: an entry with a tag's swatch has no label.
+                let text = menu.within(ix).find(super::menu_fit::MENU_NOTE);
+                entries.push(text.value().unwrap_or_default().to_owned());
+            }
+            entries
         })
         .unwrap();
     assert_eq!(entries.len(), 8, "{entries:?}");
