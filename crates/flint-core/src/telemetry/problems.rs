@@ -545,13 +545,13 @@ mod tests {
     #[test]
     fn a_cordon_alone_changes_what_a_pass_says() {
         let node = |cordoned: bool| {
-            let node: k8s_openapi::api::core::v1::Node = serde_json::from_value(json!({
+            let node: Node = serde_json::from_value(serde_json::json!({
                 "metadata": {"name": "a"},
                 "spec": {"unschedulable": cordoned},
                 "status": {"conditions": [{"type": "Ready", "status": "True"}]},
             }))
             .unwrap();
-            let mut stores = checked();
+            let mut stores = all_current();
             stores.nodes.replace([(node, ())]);
             stores.nodes.check = KindCheck::Current;
             pass(&stores)

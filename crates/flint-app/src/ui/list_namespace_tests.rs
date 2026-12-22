@@ -410,7 +410,7 @@ fn a_column_is_as_wide_as_the_characters_of_its_widest_cell() {
     let requests = NamespaceRequests::for_tests(true, [("demo", usage("500m", "128Mi"))])
         .with_running("demo", &[("pod", 0), ("silent", 0)]);
     let pods = Arc::new(KindSnapshot {
-        rows: vec![row("pod", Some("demo"), Vec::new())].into(),
+        rows: vec![row("pod", Some("demo"), Vec::new())],
         state: SyncState::Synced,
         ..Default::default()
     });
