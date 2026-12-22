@@ -12,7 +12,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use flint_core::closed_port::ClosedPort;
 use flint_core::{
     Cell, ClusterDiscovery, Column, ColumnRole, ColumnType, ConnectionState, CoreConfig,
     CoreHandle, Event, KindId, KindInfo, KindSnapshot, NavEntry, NavSection, Navigation, Row,
@@ -52,7 +51,6 @@ pub struct TestWorkspace {
     pub server: String,
     /// `kind-beta`'s server: a local port nothing listens on.
     pub refused_server: String,
-    _refused_port: Option<ClosedPort>,
     /// The silent server. It never answers; tests can check that nothing connected to it.
     listener: Option<TcpListener>,
     /// The config dir, holding `settings.toml` and `state.toml`.
@@ -119,8 +117,6 @@ pub struct Servers {
     pub silent: String,
     /// A port nothing listens on: connections are refused.
     pub refused: String,
-    /// What holds that port.
-    pub refused_port: Option<ClosedPort>,
 }
 
 /// One kubeconfig file with `kind-alpha` on the silent server, and `kind-beta` on the refused one.
@@ -168,11 +164,10 @@ pub async fn open_workspace_with(
         "https://127.0.0.1:{}",
         listener.local_addr().unwrap().port()
     );
-    let refused_port = ClosedPort::hold();
     let servers = Servers {
         silent: server.clone(),
-        refused: format!("https://127.0.0.1:{}", refused_port.port()),
-        refused_port: Some(refused_port),
+        // The system never hands out a port this low, so no other test's server gets it.
+        refused: "https://127.0.0.1:2".into(),
     };
     let kubeconfig_base = kubeconfigs(dir, &servers);
     test_workspace(cx, dir, kubeconfig_base, servers, Some(listener)).await
@@ -187,7 +182,6 @@ pub async fn open_replicaset_workspace(
     let servers = Servers {
         silent: "https://127.0.0.1:9".into(),
         refused: "https://127.0.0.1:10".into(),
-        refused_port: None,
     };
     let kubeconfig_base = alpha_and_beta(dir, &servers);
     let t = test_workspace(cx, dir, kubeconfig_base, servers, None).await;
@@ -242,7 +236,6 @@ async fn test_workspace(
         model,
         server: servers.silent,
         refused_server: servers.refused,
-        _refused_port: servers.refused_port,
         listener,
         dir: dir.to_owned(),
     }

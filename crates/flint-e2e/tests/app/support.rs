@@ -196,8 +196,12 @@ pub fn until<T: Debug>(
     }
 }
 
-/// A local port the OS just handed out, given back for the app to take. For one that must refuse
-/// connections, hold a `ClosedPort`.
+/// A local port nothing listens on: the system never hands out one this low, so no other test's
+/// server gets it.
+pub const CLOSED_PORT: u16 = 1;
+
+/// A local port the OS just handed out, given back for the app to take. Another program may get
+/// it first: for one that must refuse connections, use [`CLOSED_PORT`].
 pub fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|l| l.local_addr())
