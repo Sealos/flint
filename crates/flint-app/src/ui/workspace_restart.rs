@@ -29,13 +29,14 @@ use super::super::terminal_view::TerminalView;
 use super::Workspace;
 use super::forwards::ANOTHER_QUESTION_OPEN;
 
-/// Answers the pod read of Restart Shell in place of the core, in tests: `(namespace, pod)`.
+/// What a pod read answers in tests, given `(namespace, pod)`.
 #[cfg(test)]
-pub(in crate::ui) struct TestPodReader(
-    #[allow(clippy::type_complexity, reason = "one test seam")]
-    pub 
-        std::rc::Rc<dyn Fn(&str, &str) -> Result<std::sync::Arc<flint_core::ObjectDetail>, String>>,
-);
+type PodReader =
+    std::rc::Rc<dyn Fn(&str, &str) -> Result<std::sync::Arc<flint_core::ObjectDetail>, String>>;
+
+/// Answers the pod read of Restart Shell in place of the core, in tests.
+#[cfg(test)]
+pub(in crate::ui) struct TestPodReader(PodReader);
 
 #[cfg(test)]
 impl Global for TestPodReader {}

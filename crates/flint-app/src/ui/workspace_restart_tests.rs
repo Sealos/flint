@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use flint_core::compare::SideRead;
 use flint_core::{ExecRequest, ExecState, ObjectDetail};
-use gpui_kit::TestAppContext;
+use gpui_kit::{AppContext as _, TestAppContext};
 use serde_json::{Value, json};
 
 use super::TestPodReader;
