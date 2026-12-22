@@ -6,6 +6,7 @@ use gpui_kit::{ElementId, TestAppContext};
 use serde_json::{Value, json};
 
 use super::*;
+use crate::ui::support_tests::pods;
 
 const OWNER: &str = "block-owner-0";
 

@@ -91,9 +91,9 @@ async fn a_failing_object_shows_its_evidence_first(cx: &mut TestAppContext) {
         ],
     );
     assert!(order.is_sorted(), "{order:?}");
-    for id in [("container", 0), ("warning", 0)] {
-        assert!(bounds(cx, &t, id).bottom() < px(800.), "{id:?} is in view");
-    }
+    let state = bounds(cx, &t, "container-state-app");
+    let warning = bounds(cx, &t, ("warning", 0usize));
+    assert!(state.bottom() < px(800.) && warning.bottom() < px(800.));
     // Many labels start closed.
     let v = view(cx, &t);
     assert!(!v.read_with(cx, |v, _| v.labels_open()));
@@ -113,7 +113,10 @@ async fn metadata_lines_never_overlap(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = selected_pod(cx, &dir).await;
     show_fetched(cx, &t, healthy_pod());
-    assert!(t.find(cx, ("identifier", 0)).is_none(), "closed at first");
+    assert!(
+        t.find(cx, ("identifier", 0usize)).is_none(),
+        "closed at first"
+    );
     t.click(cx, "toggle-Details");
     for size in [15, *flint_core::settings::TEXT_SIZE_RANGE.end()] {
         t.model.update(cx, |model, _| model.set_text_size(size));
@@ -124,9 +127,9 @@ async fn metadata_lines_never_overlap(cx: &mut TestAppContext) {
         })
         .await;
         cx.run_until_parked();
-        let lines: Vec<_> = [("meta", 0), ("meta", 1), ("meta", 2)]
+        let lines: Vec<_> = [("meta", 0usize), ("meta", 1usize), ("meta", 2usize)]
             .into_iter()
-            .chain([("identifier", 0), ("identifier", 1)])
+            .chain([("identifier", 0usize), ("identifier", 1usize)])
             .map(|id| bounds(cx, &t, id))
             .collect();
         for pair in lines.windows(2) {
@@ -208,7 +211,10 @@ async fn the_open_overview_reads_its_events_again(cx: &mut TestAppContext) {
         note.starts_with("These events are from ") && note.contains("not connected"),
         "{note}"
     );
-    assert!(t.find(cx, ("event", 0)).is_some(), "the last ones stay");
+    assert!(
+        t.find(cx, ("event", 0usize)).is_some(),
+        "the last ones stay"
+    );
     assert!(v.read_with(cx, |v, _| v.refresh_error.is_none()));
 
     v.update(cx, |v, cx| v.mark_gone(cx));

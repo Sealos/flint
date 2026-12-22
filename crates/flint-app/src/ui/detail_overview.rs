@@ -278,7 +278,7 @@ impl DetailView {
                 }))
                 .into_any_element(),
         };
-        Some(section("Usage", None, content, theme).into_any_element())
+        Some(section("Usage", None, content, theme))
     }
 
     fn render_containers(&self, o: &Overview, theme: &Theme) -> Option<AnyElement> {
@@ -292,7 +292,7 @@ impl DetailView {
                 .map(|(i, c)| self.render_container(i, c, theme)),
         );
         let count = o.container_facts.len().to_string();
-        Some(section("Containers", Some(count), containers, theme).into_any_element())
+        Some(section("Containers", Some(count), containers, theme))
     }
 
     /// The conditions at `shown`, under `title`, the failing ones first; nothing without any.
@@ -343,7 +343,7 @@ impl DetailView {
         });
         let count = shown.len().to_string();
         let rows = v_flex().gap_1().children(rows);
-        Some(section(title, Some(count), rows, theme).into_any_element())
+        Some(section(title, Some(count), rows, theme))
     }
 
     /// The newest of the Warning events at `warnings`, for the top of a failing object.
@@ -365,7 +365,7 @@ impl DetailView {
                     .iter()
                     .map(|&i| self.render_event(("warning", i), &self.events.list[i], theme)),
             );
-        Some(section("Warning events", count, rows, theme).into_any_element())
+        Some(section("Warning events", count, rows, theme))
     }
 
     /// Every related event, newest first.
@@ -541,7 +541,7 @@ fn render_owners(o: &Overview, links: &mut Links, theme: &Theme, cx: &App) -> Op
         .collect();
     let count = o.owners.len().to_string();
     let rows = v_flex().gap_0p5().children(rows);
-    Some(section("Owners", Some(count), rows, theme).into_any_element())
+    Some(section("Owners", Some(count), rows, theme))
 }
 
 /// The kind of a related object, where its line's label does not say it.
@@ -578,7 +578,7 @@ pub(super) fn section(
     count: Option<String>,
     content: impl IntoElement,
     theme: &Theme,
-) -> Stateful<Div> {
+) -> AnyElement {
     let heading = match count {
         Some(count) => format!("{} ({count})", title.to_uppercase()),
         None => title.to_uppercase(),
@@ -596,6 +596,7 @@ pub(super) fn section(
         )
         .child(content)
         .test_support()
+        .into_any_element()
 }
 
 /// One metric of the Usage section: its ring, if there is something to compare the use with, and
