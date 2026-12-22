@@ -67,6 +67,7 @@ fn snapshot(availability: Availability, metrics: MetricsCheck) -> TelemetrySnaps
         objects: Arc::default(),
         counts,
         metrics,
+        held: Default::default(),
         capacity: None,
         pods: None,
         inventory: Default::default(),
