@@ -1075,7 +1075,8 @@ fn each_side_is_marked_at_its_own_first_difference() {
     let comparison = compare(&target, &reads, CompareOptions::default());
     let names = ClusterNames::new(clusters.iter().map(String::as_str), &BTreeMap::new());
     let shown = CompareModel::new(&target, &clusters, &names, &comparison, false);
-    let opened = detail::detail(&comparison.rows[0], &shown.headers, &comparison.sides);
+    let row = comparison.rows.iter().find(|row| row.path == "data.mode");
+    let opened = detail::detail(row.unwrap(), &shown.headers, &comparison.sides);
     let marked = |side: usize| {
         let side = &opened.sides[side];
         let line = &side.lines[0];
