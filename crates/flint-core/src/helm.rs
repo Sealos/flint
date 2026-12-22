@@ -32,7 +32,6 @@ use crate::recheck::ContextPin;
 use crate::redact;
 
 mod mask;
-mod reason;
 mod storage;
 
 use mask::HiddenValues;
@@ -47,6 +46,8 @@ pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const RECHECK_EVERY: Duration = Duration::from_millis(250);
 /// The most releases listed, and revisions of one release.
 pub const MAX_ROWS: usize = 1000;
+/// The most stored objects one list reads.
+pub const MAX_STORED: usize = storage::MAX_RECORDS;
 /// Helm's longest release name.
 const MAX_RELEASE_NAME: usize = 53;
 /// Records fetched at once for a history. Each may hold up to [`storage::RESPONSE_CAP`] while
@@ -198,6 +199,8 @@ pub struct HelmDetails {
     pub chart: String,
     pub chart_version: String,
     pub app_version: String,
+    /// Helm stored more of a failure reason than [`Self::description`] shows.
+    pub more_stored: bool,
 }
 
 /// One storage driver's objects, read namespace by namespace because they can't be listed
@@ -281,6 +284,8 @@ pub enum HelmOutput {
         truncated: bool,
         /// The list is incomplete because the cluster did not answer all of it in time.
         timed_out: bool,
+        /// Not every stored object was read: Flint stops after [`MAX_STORED`] of a list.
+        stopped: bool,
         /// What could be read only in some namespaces, or in none, one entry per driver.
         limited: Vec<LimitedView>,
     },
@@ -360,6 +365,7 @@ fn shown(query: &HelmQuery, mut full: Full) -> Result<HelmOutput, HelmError> {
 
 /// A record's details, scrubbed against its revision's values (`hidden`).
 fn details(release: &ReleaseRef, full: Full, hidden: &HiddenValues) -> HelmDetails {
+    let more_stored = full.info.status == "failed" && holds_more(&full.info.description, hidden);
     let chart = full.chart.map(|c| c.metadata).unwrap_or_default();
     let or = |text: String, fallback: &str| {
         if text.is_empty() {
@@ -373,6 +379,7 @@ fn details(release: &ReleaseRef, full: Full, hidden: &HiddenValues) -> HelmDetai
         namespace: or(full.namespace, release.namespace()),
         revision: full.version,
         description: status_text(&full.info.status, &full.info.description, Some(hidden)),
+        more_stored,
         status: full.info.status,
         first_deployed: full.info.first_deployed,
         last_deployed: full.info.last_deployed,
@@ -667,13 +674,13 @@ async fn list(client: &kube::Client, deadline: Instant) -> Result<HelmOutput, He
         releases: releases.into(),
         truncated,
         timed_out: listing.timed_out,
+        stopped: listing.truncated,
         limited: listing.limited,
     })
 }
 
-/// The most of a failure reason shown, after redaction: its lines and their characters.
-const REASON_LINES: usize = 20;
-const REASON_CHARS: usize = 2000;
+/// The most of a failure reason shown, after redaction.
+const REASON_CHARS: usize = 300;
 /// Follows a failure reason that redaction changed.
 pub const REASON_MASKED: &str = "(some values masked)";
 
@@ -703,49 +710,32 @@ fn status_text(status: &str, description: &str, hidden: Option<&HiddenValues>) -
     fixed.to_owned()
 }
 
-/// Helm's stored reason for a failed release, held to the rules for a server's error text
-/// ([`redact::hide_server_values`]): credentials, bearer values and every quoted value are
-/// hidden, then the revision's own values (`hidden`), and only then is it cut
-/// ([`bounded_lines`]). The reason ends at a credential key whose value is on the next line
-/// ([`reason::shown_end`]). A reason redaction changed ends with [`REASON_MASKED`].
-fn failure_reason(description: &str, hidden: &HiddenValues) -> String {
-    let end = hidden.end_outside_values(description, reason::shown_end(description));
-    let shown = hidden.scrub_text(&redact::hide_server_values(&description[..end]));
-    let reason = bounded_lines(&shown);
-    if reason.is_empty() {
-        "Failed. Helm stored no reason.".to_owned()
-    } else if shown == description {
-        format!("Failed: {reason}")
-    } else {
-        format!("Failed: {reason} {REASON_MASKED}")
-    }
+/// Whether a failed release's stored reason holds more than [`failure_reason`] shows: another
+/// line with something on it, or a first line cut short. None of its text is given.
+fn holds_more(description: &str, hidden: &HiddenValues) -> bool {
+    let shown = hidden.scrub_text(&redact::hide_server_values(description));
+    let cut = shown
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .is_some_and(|l| l.chars().count() > REASON_CHARS);
+    cut || description.lines().filter(|l| !l.trim().is_empty()).count() > 1
 }
 
-/// The lines of `text` that say something, up to [`REASON_LINES`] of them and [`REASON_CHARS`]
-/// characters. A cut ends with "…".
-fn bounded_lines(text: &str) -> String {
-    let mut lines = text.lines().map(str::trim_end).filter(|l| !l.is_empty());
-    let mut kept = String::new();
-    let mut left = REASON_CHARS;
-    for line in lines.by_ref().take(REASON_LINES) {
-        let line = if kept.is_empty() {
-            line.trim_start()
-        } else {
-            kept.push('\n');
-            line
-        };
-        if let Some((at, _)) = line.char_indices().nth(left) {
-            kept.push_str(&line[..at]);
-            kept.push('…');
-            return kept;
-        }
-        kept.push_str(line);
-        left -= line.chars().count();
+/// Helm's stored reason for a failed release, on one line and held to the rules for a server's
+/// error text ([`redact::hide_server_values`]): credentials, bearer values and every quoted value
+/// are hidden, then the revision's own values (`hidden`), and only then is the line
+/// cut. A reason redaction changed ends with [`REASON_MASKED`].
+fn failure_reason(description: &str, hidden: &HiddenValues) -> String {
+    let shown = hidden.scrub_text(&redact::hide_server_values(description));
+    let line = redact::first_line(&shown, REASON_CHARS);
+    if line.is_empty() {
+        "Failed. Helm stored no reason.".to_owned()
+    } else if shown == description {
+        format!("Failed: {line}")
+    } else {
+        format!("Failed: {line} {REASON_MASKED}")
     }
-    if lines.next().is_some() {
-        kept.push('…');
-    }
-    kept
 }
 
 #[cfg(test)]

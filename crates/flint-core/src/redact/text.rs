@@ -453,10 +453,10 @@ const VALUE: &str =
 
 /// Credential key names. The key must end with one, so `token_count=5` is left alone; `pass`
 /// and `pwd` must be the whole key or follow a `_`, `-` or `.` (`DB_PASS`), so `bypass` is too.
-pub(crate) const KEYS: &str = r"[A-Za-z0-9_.\-]*(?:password|passwd|secret|token|api[_\-]?key|apikey|access[_\-]?key|secret[_\-]?key|private[_\-]?key|account[_\-]?key|secret[_\-]?key[_\-]?base|(?:encryption|signing|master|ssh)[_\-]?key|credentials?)|(?:[A-Za-z0-9_.\-]*[_.\-])?(?:pass|pwd)";
+const KEYS: &str = r"[A-Za-z0-9_.\-]*(?:password|passwd|secret|token|api[_\-]?key|apikey|access[_\-]?key|secret[_\-]?key|private[_\-]?key|account[_\-]?key|secret[_\-]?key[_\-]?base|(?:encryption|signing|master|ssh)[_\-]?key|credentials?)|(?:[A-Za-z0-9_.\-]*[_.\-])?(?:pass|pwd)";
 
 /// Keys for command-line flags with the value in the next word.
-pub(crate) const FLAG_KEYS: &str = r"[A-Za-z0-9_\-]*(?:password|passwd|secret|token|api[_\-]?key|apikey|credentials?)|(?:[A-Za-z0-9_\-]*[_\-])?(?:pass|pwd)";
+const FLAG_KEYS: &str = r"[A-Za-z0-9_\-]*(?:password|passwd|secret|token|api[_\-]?key|apikey|credentials?)|(?:[A-Za-z0-9_\-]*[_\-])?(?:pass|pwd)";
 
 /// A parameter of a Digest or AWS SigV4 `Authorization` value: `name=value` or `name="value"`.
 const AUTH_PARAM: &str = r#"[A-Za-z0-9_\-]+=(?:\\*"[^"\\\n]*\\*"|[^\s,"'\\\]]+)"#;

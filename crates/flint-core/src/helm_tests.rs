@@ -446,7 +446,7 @@ fn a_failure_reason_is_shown_after_redaction() {
     );
 
     let secret = "Upgrade failed: Secret \"db-creds\" is invalid: data.password: Bearer \
-                  q9bearervalue, password=hunter2\npassword: q9-second";
+                  q9bearervalue, password=hunter2\nsecond line q9-second";
     let (shown, history) = failure_shown(secret);
     assert_eq!(history, REASON_IN_DETAILS);
     assert!(
@@ -465,112 +465,28 @@ fn a_failure_reason_is_shown_after_redaction() {
     let (details, history) = failure_shown("  ");
     assert_eq!(details, "Failed. Helm stored no reason.");
     assert_eq!(history, REASON_IN_DETAILS);
-    let (details, _) = failure_shown(&"x".repeat(5000));
-    assert!(details.chars().count() < REASON_CHARS + 20, "{details}");
-    assert!(details.ends_with('…'), "{details}");
+    let (details, _) = failure_shown(&"x".repeat(1000));
+    assert!(details.chars().count() < 320, "{details}");
 }
 
-// Helm often puts the cause below the first line: the lines are kept, up to a bound that says
-// it cut.
+// The pane is told that Helm stored more than the line shown, and nothing of what it is.
 #[test]
-fn a_failure_reason_keeps_the_lines_that_hold_the_cause() {
-    let (details, _) = failure_shown("UPGRADE FAILED:\n\ncannot patch web: field is immutable");
-    assert_eq!(
-        details,
-        "Failed: UPGRADE FAILED:\ncannot patch web: field is immutable"
-    );
-    let many: Vec<String> = (0..50).map(|n| format!("line {n}")).collect();
-    let (details, _) = failure_shown(&many.join("\n"));
-    assert_eq!(details.lines().count(), REASON_LINES, "{details}");
-    assert!(details.ends_with("line 19…"), "{details}");
-}
-
-// The reason ends at a credential key whose value is on the next line, however the key is
-// written and whether or not the value is indented.
-#[test]
-fn a_failure_reason_ends_at_a_key_whose_value_is_below() {
-    let keys = [
-        "password:",
-        "password: |",
-        "password: >",
-        "password: |-",
-        "password: >+2",
-        "password: !!str |",
-        "\"token\":",
-        "\"token\": [",
-        "secret =",
-        "client_secret: # set below",
-        "api_key: \\",
-        "password: fake-first \\",
-        "--password \\",
-        "--token",
-        "Authorization:",
-        "password: \"",
-        "password: \"fake-first",
-        "password: 'fake-first",
-    ];
-    for key in keys {
-        for (indent, newline) in [("  ", "\n"), ("", "\n"), ("  ", "\r\n")] {
-            let reason = [
-                "apply failed",
-                key,
-                &format!("{indent}fake-value-123\""),
-                "fake-after-line",
-            ]
-            .join(newline);
-            let (details, _) = failure_shown(&reason);
-            let case = format!("{key:?} {indent:?} {newline:?}: {details:?}");
-            assert!(details.starts_with("Failed: apply failed\n"), "{case}");
-            assert!(details.ends_with(REASON_MASKED), "{case}");
-            for hidden in ["fake-value-123", "fake-after-line", "fake-first"] {
-                assert!(!details.contains(hidden), "{case}");
-            }
-        }
-    }
-}
-
-// A PEM block cut off before its end ends the reason at its opening line.
-#[test]
-fn a_failure_reason_ends_at_a_block_that_does_not_end() {
-    for label in ["CERTIFICATE", "RSA PRIVATE KEY"] {
-        let reason =
-            format!("bad block\n-----BEGIN {label}-----\nZmFrZS1mYWtlLWZha2U=\nfake-after");
-        let (details, _) = failure_shown(&reason);
-        assert!(details.starts_with("Failed: bad block\n"), "{details}");
-        assert!(details.ends_with(REASON_MASKED), "{details}");
-        assert!(!details.contains("ZmFrZS1mYWtl"), "{details}");
-        assert!(!details.contains("fake-after"), "{details}");
-    }
-}
-
-// A release value of several lines is not split by the cut, which would leave part of it shown.
-#[test]
-fn a_cut_reason_does_not_split_a_release_value() {
-    let value = "fake-head-line\npassword:\nfake-tail-line";
-    let record = json!({
-        "name": "web", "version": 2,
-        "info": {"status": "failed", "description": format!("rejected: {value}")},
-        "config": {"auth": {"password": value}},
-    });
-    let HelmOutput::Details(details) = shown_for(&HelmQuery::Details(release()), &record) else {
-        panic!("details");
+fn details_say_when_the_stored_reason_holds_more() {
+    let more = |status: &str, reason: &str| {
+        let record = json!({"name": "web", "info": {"status": status, "description": reason}});
+        let HelmOutput::Details(details) = shown_for(&HelmQuery::Details(release()), &record)
+        else {
+            panic!("details");
+        };
+        details.more_stored
     };
-    assert!(
-        !details.description.contains("fake-head"),
-        "{}",
-        details.description
-    );
-}
-
-// Several lines with no value left below a key stay readable.
-#[test]
-fn a_harmless_reason_of_several_lines_stays_whole() {
-    let reason = "UPGRADE FAILED:\n  cannot patch web with kind Deployment:\n    \
-                  spec.selector: Invalid value: field is immutable\n\
-                  -----BEGIN CERTIFICATE-----\nZmFrZQ==\n-----END CERTIFICATE-----\n\
-                  see the events for more";
-    let (details, _) = failure_shown(reason);
-    assert_eq!(details, format!("Failed: {reason}"));
+    assert!(more("failed", "upgrade failed:\n\nfake-cause"));
+    assert!(more("failed", &"x".repeat(REASON_CHARS + 1)));
+    assert!(!more("failed", &"x".repeat(REASON_CHARS)));
+    assert!(!more("failed", "upgrade failed\n\n  \n"));
+    assert!(!more("failed", ""));
+    // Another status's description is not shown at all.
+    assert!(!more("deployed", "one\ntwo"));
 }
 
 // A list too long to show keeps the failed and pending releases, in the list's order.

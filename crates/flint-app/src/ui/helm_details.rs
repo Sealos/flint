@@ -64,20 +64,14 @@ fn rule_for(
         .find(|rule| rule.matches(server, &problem, now))
 }
 
-/// The reason's lines, the status it follows and how many lines both take.
-fn status_and_reason(lines: &Lines) -> (String, String, usize) {
+/// The status, its reason, the note under it if there is one, and how many lines they take.
+fn status_and_reason(lines: &Lines) -> (&str, &str, Option<&str>, usize) {
     let (_, status) = field(lines.line(0));
-    let mut reason = field(lines.line(1)).1.to_owned();
-    let mut next = 2;
-    while let Some(more) = (next < lines.len())
-        .then(|| lines.line(next))
-        .and_then(|line| line.strip_prefix("  "))
-    {
-        reason.push('\n');
-        reason.push_str(more);
-        next += 1;
-    }
-    (status.to_owned(), reason, next)
+    let (_, reason) = field(lines.line(1));
+    let note = (lines.len() > 2)
+        .then(|| lines.line(2))
+        .and_then(|line| line.strip_prefix("  "));
+    (status, reason, note, 2 + usize::from(note.is_some()))
 }
 
 impl HelmView {
@@ -87,7 +81,9 @@ impl HelmView {
         let Some(release) = self.selected_release() else {
             return Vec::new();
         };
-        if self.needs_reopen() {
+        // The feed and the suppression are of the row listed: they say nothing of a newer
+        // revision read since.
+        if self.needs_reopen() || self.read_revision != Some(release.revision) {
             return Vec::new();
         }
         let mut fields = Vec::new();
@@ -132,8 +128,7 @@ impl HelmView {
 
     pub(super) fn render_details(&self, lines: &Lines, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let (status, reason, first_field) = status_and_reason(lines);
-        let status = status.as_str();
+        let (status, reason, note, first_field) = status_and_reason(lines);
         let color = match status {
             "deployed" | "superseded" | "uninstalled" => theme.foreground,
             status => status_color(status, theme),
@@ -185,12 +180,22 @@ impl HelmView {
                             div()
                                 .id("helm-detail-reason")
                                 .w_full()
-                                .aria_label(reason.clone())
-                                .child(reason.clone())
+                                .aria_label(reason.to_owned())
+                                .child(reason.to_owned())
                                 .test_support(),
                         )
                     }),
             )
+            .children(note.map(|note| {
+                div()
+                    .id("helm-detail-more")
+                    .flex_none()
+                    .w_full()
+                    .text_color(theme.muted_foreground)
+                    .aria_label(note.to_owned())
+                    .child(note.to_owned())
+                    .test_support()
+            }))
             .children(
                 self.problem_fields()
                     .into_iter()
@@ -235,17 +240,28 @@ mod tests {
     }
 
     #[test]
-    fn a_reason_of_several_lines_is_read_back_whole() {
-        let details = flint_core::helm::HelmDetails {
+    fn the_note_about_more_text_follows_the_reason() {
+        let mut details = flint_core::helm::HelmDetails {
+            name: "web".into(),
+            namespace: "shop".into(),
             status: "failed".into(),
-            description: "Failed: UPGRADE FAILED:\n  cannot patch: web".into(),
+            description: "Failed: UPGRADE FAILED:".into(),
+            more_stored: true,
             ..Default::default()
         };
         let lines = Lines::new(details_text(&details));
-        let (status, reason, next) = status_and_reason(&lines);
+        let (status, reason, note, next) = status_and_reason(&lines);
         assert_eq!(status, "failed");
-        assert_eq!(reason, "Failed: UPGRADE FAILED:\n  cannot patch: web");
+        assert_eq!(reason, "Failed: UPGRADE FAILED:");
+        assert_eq!(
+            note,
+            Some("Helm stored more text. Read it with: helm history web -n shop")
+        );
         assert_eq!(field(lines.line(next)).0, "Name");
+
+        details.more_stored = false;
+        let lines = Lines::new(details_text(&details));
+        assert_eq!(status_and_reason(&lines).2, None);
     }
 
     #[test]

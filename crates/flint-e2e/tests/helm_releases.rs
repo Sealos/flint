@@ -130,6 +130,7 @@ async fn releases_are_listed_from_their_records() {
         truncated,
         timed_out,
         limited,
+        ..
     } = read(&core, HelmQuery::List).await.unwrap()
     else {
         panic!("a list");
@@ -740,6 +741,7 @@ async fn a_list_out_of_time_shows_what_it_found() {
         truncated,
         timed_out,
         limited,
+        ..
     } = within(Duration::from_secs(5)).await.unwrap()
     else {
         panic!("a list");

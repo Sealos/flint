@@ -11,7 +11,6 @@
 pub(crate) mod patterns;
 mod text;
 
-pub(crate) use text::{FLAG_KEYS, KEYS};
 pub use text::{Redacted, credential_flag, credential_name, redact_credentials};
 
 use serde_json::Value;

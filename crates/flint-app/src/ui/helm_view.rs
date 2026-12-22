@@ -11,8 +11,8 @@ use std::sync::Arc;
 use flint_core::ClusterId;
 use flint_core::handle::CoreHandle;
 use flint_core::helm::{
-    HelmDetails, HelmError, HelmOutput, HelmPin, HelmQuery, HelmRelease, HelmRevision, MAX_ROWS,
-    ReleaseRef,
+    Driver, HelmDetails, HelmError, HelmOutput, HelmPin, HelmQuery, HelmRelease, HelmRevision,
+    LimitedView, MAX_ROWS, ReleaseRef,
 };
 use flint_core::telemetry::TelemetrySnapshot;
 use gpui_kit::base::TestSupportExt as _;
@@ -63,6 +63,12 @@ const NO_PROBLEM_RELEASES: &str = "No failed or stuck releases in this list.";
 const NO_MATCHING_RELEASES: &str = "No release in this list matches the filter.";
 const NO_MATCHING_PROBLEMS: &str =
     "No failed or stuck release matches the filter. Turn off Problems Only to see the others.";
+/// Above a list whose stored objects were not all read ([`flint_core::helm::MAX_STORED`]).
+const STOPPED_NOTE: &str = "Flint stopped after reading 20,000 stored objects, so releases may \
+                            be missing, and a row may not be its release's newest revision.";
+/// Under [`STOPPED_NOTE`], for a list that is also cut to [`MAX_ROWS`].
+const CUT_OF_READ_NOTE: &str = "Of those read, only 1000 releases are shown, failed and \
+                                pending ones first. The counts are of the releases shown.";
 /// Under a list cut to [`MAX_ROWS`].
 const CUT_NOTE: &str = "This list is cut to 1000 releases, keeping failed and pending ones first. \
                         The counts are of the releases shown.";
@@ -175,7 +181,7 @@ pub fn details_text(d: &HelmDetails) -> String {
         _ => d.chart.clone(),
     };
     // The status and its reason come first: the pane draws them as a block of their own.
-    [
+    let mut text: String = [
         ("Status", d.status.as_str()),
         ("Description", d.description.as_str()),
         ("Name", d.name.as_str()),
@@ -187,12 +193,27 @@ pub fn details_text(d: &HelmDetails) -> String {
         ("Last deployed", d.last_deployed.as_str()),
     ]
     .iter()
-    .map(|(label, value)| {
-        // The reason may run to several lines: those after the first are indented.
-        let value: Vec<String> = value.split('\n').map(one_line).collect();
-        format!("{label}: {}\n", value.join("\n  "))
-    })
-    .collect()
+    .map(|(label, value)| format!("{label}: {}\n", one_line(value)))
+    .collect();
+    // An indented line after the reason is Flint's note about it, not Helm's text.
+    if d.more_stored {
+        let at = text
+            .match_indices('\n')
+            .nth(1)
+            .map_or(text.len(), |(at, _)| at + 1);
+        text.insert_str(at, &format!("  {}\n", more_note(d)));
+    }
+    text
+}
+
+/// Where to read the rest of a failure reason. `helm history` prints it in every Helm
+/// version Flint reads; `helm status` does only in some.
+fn more_note(d: &HelmDetails) -> String {
+    format!(
+        "Helm stored more text. Read it with: helm history {} -n {}",
+        one_line(&d.name),
+        one_line(&d.namespace)
+    )
 }
 
 /// A release's revisions, newest first, one to a line.
@@ -249,6 +270,46 @@ fn read_revision(output: &HelmOutput) -> Option<u64> {
         HelmOutput::History { revisions, .. } => revisions.first().map(|r| r.revision),
         HelmOutput::Releases { .. } => None,
     }
+}
+
+/// What a list with no release says: that there are none only when everything was read, else
+/// which part was.
+fn empty_note(limited: &[LimitedView], stopped: bool) -> String {
+    if limited.is_empty() {
+        return if stopped {
+            "No Helm releases in the stored objects read. Flint stopped before reading them all."
+                .to_owned()
+        } else {
+            EMPTY.to_owned()
+        };
+    }
+    let read: Vec<String> = [
+        (Driver::Secrets, "Secrets"),
+        (Driver::ConfigMaps, "ConfigMaps"),
+    ]
+    .into_iter()
+    .filter_map(|(driver, objects)| {
+        let Some(view) = limited.iter().find(|view| view.driver == driver) else {
+            return Some(format!("{objects} across the cluster"));
+        };
+        let mut names = view.read.iter().take(3).cloned().collect::<Vec<_>>();
+        if names.is_empty() {
+            return None;
+        }
+        if view.read.len() > names.len() {
+            names.push(format!("{} more", view.read.len() - names.len()));
+        }
+        Some(format!("{objects} in {}", names.join(", ")))
+    })
+    .collect();
+    if read.is_empty() {
+        return "No Helm releases found, but neither Secrets nor ConfigMaps could be read."
+            .to_owned();
+    }
+    format!(
+        "No Helm releases found in what was read: {}.",
+        read.join("; ")
+    )
 }
 
 /// Where the release named (namespace, name) is in `releases`.
@@ -348,6 +409,8 @@ pub struct HelmView {
     /// A read of the list is in flight.
     refreshing: bool,
     truncated: bool,
+    /// What an empty list says ([`empty_note`]).
+    empty: String,
     /// The selected release's place in `releases`; `None` when the one asked for is not there.
     selected: Option<usize>,
     /// The release (namespace, name) selected or asked for, kept across reads. Another one
@@ -422,6 +485,7 @@ impl HelmView {
             read_error: None,
             refreshing: false,
             truncated: false,
+            empty: EMPTY.to_owned(),
             selected: None,
             chosen: None,
             feed: Feed::default(),
@@ -505,7 +569,7 @@ impl HelmView {
         match &self.releases {
             Load::Loading => vec!["Loading…".to_owned()],
             Load::Failed(error) => vec![error.to_string()],
-            Load::Ready(releases) if releases.is_empty() => vec![EMPTY.to_owned()],
+            Load::Ready(releases) if releases.is_empty() => vec![self.empty.clone()],
             Load::Ready(releases) => {
                 let marks = self.marks_of(releases);
                 marks::shown(releases, &marks, &self.filter, self.problems_only)
@@ -615,19 +679,24 @@ impl HelmView {
                 releases,
                 truncated,
                 timed_out,
+                stopped,
                 limited,
             }) => {
                 let cut = truncated && !timed_out && releases.len() >= MAX_ROWS;
                 let notes: Vec<String> = timed_out
                     .then(|| TIMED_OUT_NOTE.to_owned())
                     .into_iter()
-                    .chain(cut.then(|| CUT_NOTE.to_owned()))
+                    .chain(stopped.then(|| STOPPED_NOTE.to_owned()))
+                    .chain(
+                        cut.then(|| if stopped { CUT_OF_READ_NOTE } else { CUT_NOTE }.to_owned()),
+                    )
                     .chain(limited.iter().map(|limited| limited.note()))
                     .collect();
                 self.limited = (!notes.is_empty()).then(|| notes.join(" "));
                 self.read_at = Some(jiff::Timestamp::now());
                 self.read_error = None;
                 self.truncated = truncated;
+                self.empty = empty_note(&limited, stopped);
                 self.releases = Load::Ready(releases.clone());
                 // A release already chosen is kept or missed, never swapped for another.
                 self.selected = match &self.chosen {
@@ -801,7 +870,10 @@ impl HelmView {
 
     /// Moves focus to the filter over the list.
     pub(in crate::ui) fn focus_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((input, _)) = &self.filter_input {
+        // It is drawn only over a list with releases.
+        if self.release_count() > 0
+            && let Some((input, _)) = &self.filter_input
+        {
             input.update(cx, |input, cx| input.focus(window, cx));
         }
     }
@@ -1596,7 +1668,7 @@ impl Render for HelmView {
                         self.missing()
                             .map(|note| self.message("helm-missing-release", note, cx)),
                     )
-                    .child(self.message("helm-empty", EMPTY.to_owned(), cx))
+                    .child(self.message("helm-empty", self.empty.clone(), cx))
                     .into_any_element(),
                 Load::Ready(_) => {
                     h_flex()
@@ -2061,6 +2133,7 @@ mod tests {
                         releases: [release("api", "shop"), release("web", "shop")].into(),
                         truncated: false,
                         timed_out: false,
+                        stopped: false,
                         limited: Vec::new(),
                     }),
                     cx,
@@ -2088,6 +2161,7 @@ mod tests {
             releases: [release("web", "demo")].into(),
             truncated: false,
             timed_out: false,
+            stopped: false,
             limited: Vec::new(),
         };
         view.update(cx, |view, cx| view.list_loaded(Ok(list()), cx));
@@ -2209,6 +2283,7 @@ mod tests {
             releases: [release("web", "demo")].into(),
             truncated: false,
             timed_out: false,
+            stopped: false,
             limited: Vec::new(),
         };
         view.update(cx, |view, cx| view.list_loaded(Ok(list), cx));
@@ -2589,6 +2664,7 @@ mod tests {
             releases: [release("web", "demo")].into(),
             truncated: false,
             timed_out: false,
+            stopped: false,
             limited,
         };
         view.update(cx, |view, cx| {
@@ -2624,6 +2700,7 @@ mod tests {
             .into(),
             truncated: false,
             timed_out: false,
+            stopped: false,
             limited: Vec::new(),
         };
         let selected = |cx: &mut gpui_kit::TestAppContext| {
@@ -2682,6 +2759,7 @@ mod tests {
             releases: names.iter().map(|name| release(name, "demo")).collect(),
             truncated: false,
             timed_out: false,
+            stopped: false,
             limited: Vec::new(),
         };
 
@@ -2723,6 +2801,7 @@ mod tests {
             releases: names.iter().map(|name| release(name, "demo")).collect(),
             truncated: timed_out,
             timed_out,
+            stopped,
             limited: Vec::new(),
         };
 
@@ -2863,6 +2942,7 @@ mod tests {
             releases: releases.into(),
             truncated: false,
             timed_out: false,
+            stopped: false,
             limited: Vec::new(),
         }
     }
@@ -3060,6 +3140,7 @@ mod tests {
                     releases: [release_with("api", "deployed")].into(),
                     truncated: true,
                     timed_out: false,
+                    stopped: false,
                     limited: Vec::new(),
                 }),
                 cx,
@@ -3145,6 +3226,104 @@ mod tests {
             assert_eq!(view.selected, Some(0));
             assert!(!view.problems_only);
         });
+    }
+
+    // How long a release has failed is said only beside the revision it was said of.
+    #[gpui_kit::test]
+    async fn a_newer_revision_read_carries_no_older_problem(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        let view = seeded(cx, &t, vec![release_with("web", "failed")]);
+        let read = |cx: &mut TestAppContext, revision| {
+            view.update(cx, |view, cx| {
+                let mut problem = helm_problem_of("web", HelmIssue::Failed);
+                problem.since = Some(jiff::Timestamp::UNIX_EPOCH);
+                view.feed.problems = [problem].into();
+                let lines = Lines::new("Status: failed\nDescription: Failed: x\n");
+                view.pane_loaded(Ok((Some(revision), lines)), cx);
+            });
+        };
+        read(cx, 2);
+        t.wait_for_element(cx, ("helm-detail-problem", 0usize))
+            .await;
+        read(cx, 3);
+        assert!(t.find(cx, ("helm-detail-problem", 0usize)).is_none());
+    }
+
+    #[gpui_kit::test]
+    async fn slash_leaves_focus_where_no_filter_is_drawn(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        let view = seeded(cx, &t, Vec::new());
+        t.wait_for_element(cx, "helm-empty").await;
+        let focus = view.read_with(cx, |view, _| view.focus.clone());
+        cx.update_window(t.window, |_, window, cx| window.focus(&focus, cx))
+            .unwrap();
+        t.press(cx, "/");
+        cx.update_window(t.window, |_, window, _| {
+            assert!(focus.is_focused(window));
+        })
+        .unwrap();
+    }
+
+    // The read stopping early and the list being cut are said apart, and an empty list names
+    // what was read.
+    #[gpui_kit::test]
+    async fn an_incomplete_list_says_what_left_it_so(cx: &mut TestAppContext) {
+        use flint_core::helm::{Driver, LimitedView, MAX_ROWS, MAX_STORED};
+        assert_eq!(MAX_STORED, 20_000, "the number the note names");
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        let view = seeded(cx, &t, Vec::new());
+        let list = |count: usize, stopped, limited: Vec<LimitedView>| HelmOutput::Releases {
+            releases: (0..count)
+                .map(|n| release(&format!("app-{n}"), "demo"))
+                .collect(),
+            truncated: stopped || count >= MAX_ROWS,
+            timed_out: false,
+            stopped,
+            limited,
+        };
+        let note = |cx: &mut TestAppContext, output: HelmOutput| {
+            view.update(cx, |view, cx| {
+                view.list_loaded(Ok(output), cx);
+                view.limited.clone()
+            })
+        };
+        assert_eq!(
+            note(cx, list(1, true, Vec::new())).as_deref(),
+            Some(super::STOPPED_NOTE)
+        );
+        assert_eq!(
+            note(cx, list(MAX_ROWS, false, Vec::new())).as_deref(),
+            Some(super::CUT_NOTE)
+        );
+        assert_eq!(
+            note(cx, list(MAX_ROWS, true, Vec::new())),
+            Some(format!(
+                "{} {}",
+                super::STOPPED_NOTE,
+                super::CUT_OF_READ_NOTE
+            ))
+        );
+
+        let secrets = LimitedView {
+            driver: Driver::Secrets,
+            read: vec!["demo".to_owned(), "shop".to_owned()],
+            unread: 3,
+            unanswered: 0,
+        };
+        note(cx, list(0, false, vec![secrets]));
+        t.wait_for_element(cx, "helm-empty").await;
+        assert_eq!(
+            t.label(cx, "helm-empty").as_deref(),
+            Some(
+                "No Helm releases found in what was read: Secrets in demo, shop; ConfigMaps \
+                 across the cluster."
+            )
+        );
+        note(cx, list(0, false, Vec::new()));
+        assert_eq!(t.label(cx, "helm-empty").as_deref(), Some(super::EMPTY));
     }
 
     #[gpui_kit::test]
