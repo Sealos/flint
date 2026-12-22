@@ -24,6 +24,7 @@ use flint_core::display::{
 use flint_core::handle::MemberStatus;
 use flint_core::handle::{AdmittedMember, LeftOutMember, MemberReport, OpenedSet};
 use flint_core::settings::{ClusterPin, Settings, SettingsError};
+use flint_core::sign_in_click::SignInClick;
 use flint_core::{ClusterId, ClusterSummary, KindId, KindSnapshot, NavEntry, SyncState};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -1858,7 +1859,7 @@ impl Workspace {
             &target.member,
             target.definition,
             target.shown,
-            std::time::Instant::now(),
+            SignInClick::now(),
         );
         self.sets.error = None;
         cx.spawn(async move |ws, cx| {

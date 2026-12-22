@@ -247,8 +247,9 @@ pub fn impact_text(setting: &ProxySetting, forwards: usize, live: LiveSessions) 
     });
     if !live.is_empty() {
         text.push_str(&format!(
-            " {} open: they end on a cluster the new setting reaches another way.",
-            live.described()
+            " {} open: they end on a cluster the new setting reaches another way.{}",
+            live.described(),
+            live.shells_leave()
         ));
     }
     text.push_str(

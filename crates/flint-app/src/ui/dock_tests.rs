@@ -266,15 +266,16 @@ async fn closing_a_running_shell_asks_first(cx: &mut TestAppContext) {
     ] {
         ask(cx, action, id);
         let dialog = shown_dialog(cx, window).expect("a question");
-        assert_eq!(dialog.title, "End the shell?");
+        assert_eq!(dialog.title, "Close the shell?");
         assert_eq!(
             dialog.text,
-            "Closing this tab ends the shell in pod web-1, container app, in namespace demo on \
-             test, and anything still running in it. Its output is not kept."
+            "Closing this tab ends Flint's connection to the shell in pod web-1, container app, in \
+             namespace demo on test. A command still running in it may go on in the pod. What \
+             this tab shows is not kept."
         );
         assert_eq!(
             (dialog.ok.as_str(), dialog.default_cancel),
-            ("End Shell", true)
+            ("Close Shell", true)
         );
         cx.update_window(window, |_, window, cx| window.press(key, cx))
             .unwrap();

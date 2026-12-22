@@ -11,7 +11,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::sync::{oneshot, watch};
 
@@ -32,6 +32,7 @@ use crate::protection::{GatedClient, SessionUnlocks, WriteRefusal};
 use crate::read::{KindId, ObjectDetail};
 use crate::recheck::{ContextPin, RECHECK_EVERY};
 use crate::settings::{Appearance, ClusterPin, Settings, WatchMode};
+use crate::sign_in_click::SignInClick;
 use crate::store::{Feed, KindSnapshot, SyncState};
 use crate::view::{self, ViewQuery};
 use crate::watch::HubRegistry;
@@ -426,7 +427,7 @@ pub(crate) enum Request {
         definition: Option<u64>,
         shown: Option<u64>,
         /// When the person clicked: the sign-in window runs from here.
-        clicked: Instant,
+        clicked: SignInClick,
         reply: oneshot::Sender<Result<(), String>>,
     },
     /// Signs `cluster`, kept watching, in once, now, if it is still at `server` on the
@@ -439,21 +440,21 @@ pub(crate) enum Request {
         /// How many times its grant had been ended when clicked.
         revoked: u64,
         /// When the person clicked: the sign-in window runs from here.
-        clicked: Instant,
+        clicked: SignInClick,
         reply: oneshot::Sender<Result<(), String>>,
     },
     /// Signs watched clusters in one after another ([`CoreHandle::start_sign_ins`]), each with
     /// how many times its grant had been ended when clicked.
     StartSignIns {
         targets: Vec<(crate::keep_watching::SignInTarget, u64)>,
-        clicked: Instant,
+        clicked: SignInClick,
         reply: oneshot::Sender<Result<(), String>>,
     },
     /// Agrees to the next runs a sign-in queue asks for ([`CoreHandle::allow_sign_ins`]).
     AllowSignIns {
         queue: u64,
         targets: Vec<crate::keep_watching::SignInTarget>,
-        clicked: Instant,
+        clicked: SignInClick,
         reply: oneshot::Sender<Result<(), String>>,
     },
     /// Connects the slots of `targets` for a fleet action, without selecting any
@@ -488,7 +489,7 @@ pub(crate) enum Request {
     SignInFleet {
         connection: u64,
         targets: Vec<(crate::keep_watching::SignInTarget, u64)>,
-        clicked: Instant,
+        clicked: SignInClick,
         reply: oneshot::Sender<Result<(), String>>,
     },
     /// The read client of `member`, checked in the same step.
@@ -747,6 +748,19 @@ pub(crate) enum Request {
         member: Option<AdmittedMember>,
         reply: oneshot::Sender<Result<kube::Client, HelmError>>,
     },
+}
+
+impl Request {
+    /// Whether it selects a cluster or opens a cluster set, which may take over a slot connected
+    /// for a fleet action. None of these is answered with a client.
+    pub(crate) fn chooses_clusters(&self) -> bool {
+        matches!(
+            self,
+            Self::ActivatePinned { .. }
+                | Self::AdmitRunningSet { .. }
+                | Self::OpenRunningSet { .. }
+        )
+    }
 }
 
 /// The client for one request of a reviewed write, its context's pin, and its connection's
@@ -1443,6 +1457,16 @@ impl CoreHandle {
         self.telemetry.get_on(member.context(), &member.at)
     }
 
+    /// [`Self::telemetry`] for a Helm view, only from a feed on the endpoint the view's `pin`
+    /// reads, so a context pointed elsewhere says nothing of the releases listed before.
+    pub fn helm_telemetry(
+        &self,
+        cluster: &str,
+        pin: &HelmPin,
+    ) -> Option<crate::telemetry::ClusterTelemetry> {
+        self.telemetry.get_on(cluster, &pin.pin)
+    }
+
     /// [`Self::telemetry`] of every cluster with a running feed, by cluster name.
     pub fn all_telemetry(&self) -> Vec<crate::telemetry::ClusterTelemetry> {
         self.telemetry.all()
@@ -1484,6 +1508,15 @@ impl CoreHandle {
     /// Wakes when any cluster's telemetry changes, or a feed starts or stops.
     pub fn telemetry_updates(&self) -> crate::telemetry::TelemetryUpdates {
         self.telemetry.updates()
+    }
+
+    /// Wakes when the telemetry of one of `clusters` changes, or a feed of theirs starts or
+    /// stops, and for no other cluster: what a view of these clusters follows.
+    pub fn telemetry_updates_of<'a>(
+        &self,
+        clusters: impl IntoIterator<Item = &'a str>,
+    ) -> crate::telemetry::TelemetryUpdates {
+        self.telemetry.updates_of(clusters)
     }
 
     /// Has `cluster`'s feed poll `need` while the result lives: Warning events and claims, or pod
@@ -1765,14 +1798,14 @@ impl CoreHandle {
     /// ([`KeepWatchView::shown_sign_in`](crate::keep_watching::KeepWatchView)). The click is the
     /// consent for that one start of the program: nothing is saved, nothing retries it, and it
     /// turns no background sign-in on. A change since refuses it, and nothing runs. Its program
-    /// must start within a minute of `clicked`, the click's instant, or it runs nothing. Resolves
+    /// must start within a minute of `clicked`, asleep or awake, or it runs nothing. Resolves
     /// once the attempt is asked for; its result arrives as the member's status.
     pub fn sign_in_member(
         &self,
         member: &AdmittedMember,
         definition: Option<u64>,
         shown: Option<u64>,
-        clicked: Instant,
+        clicked: SignInClick,
     ) -> impl Future<Output = Result<(), String>> + Send + 'static {
         let (reply, rx) = oneshot::channel();
         let sent = self.requests.push(Request::SignInMember {
@@ -1799,7 +1832,7 @@ impl CoreHandle {
     /// drawn. The same rules as [`Self::sign_in_member`]: the click is the consent for that one
     /// start of the program, with no input; nothing is saved, nothing retries it, and it turns no
     /// background sign-in on. A change since refuses it, and nothing runs. Its program must start
-    /// within a minute of `clicked`, the click's instant, or it runs nothing. Resolves once the
+    /// within a minute of `clicked`, asleep or awake, or it runs nothing. Resolves once the
     /// connection is started; its result arrives as the cluster's keep-watching state.
     pub fn sign_in_watched(
         &self,
@@ -1807,7 +1840,7 @@ impl CoreHandle {
         server: &str,
         definition: Option<u64>,
         shown: Option<u64>,
-        clicked: Instant,
+        clicked: SignInClick,
     ) -> impl Future<Output = Result<(), String>> + Send + 'static {
         let (reply, rx) = oneshot::channel();
         let sent = self.requests.push(Request::SignInWatched {
@@ -1842,7 +1875,7 @@ impl CoreHandle {
     pub fn start_sign_ins(
         &self,
         targets: Vec<crate::keep_watching::SignInTarget>,
-        clicked: Instant,
+        clicked: SignInClick,
     ) -> impl Future<Output = Result<(), String>> + Send + 'static {
         // As in `sign_in_watched`: a stop or disconnect since refuses that cluster's run.
         let targets = targets
@@ -1866,7 +1899,7 @@ impl CoreHandle {
         &self,
         queue: u64,
         targets: Vec<crate::keep_watching::SignInTarget>,
-        clicked: Instant,
+        clicked: SignInClick,
     ) -> impl Future<Output = Result<(), String>> + Send + 'static {
         self.ask_sign_ins(move |reply| Request::AllowSignIns {
             queue,
@@ -2303,6 +2336,13 @@ impl CoreHandle {
         need: crate::telemetry::SideNeed,
     ) -> bool {
         self.telemetry.side_demand(cluster).borrow().wants(need)
+    }
+
+    /// How many follow `cluster`'s telemetry alone, and how many follow every cluster's, for
+    /// front-end tests of what wakes a view.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn telemetry_followers_for_tests(&self, cluster: &str) -> (usize, usize) {
+        self.telemetry.followers(cluster)
     }
 
     /// How many unattended plugin runs hold a turn in the app's queue, and how many wait for

@@ -804,13 +804,20 @@ impl ClusterManager {
                     // Every CoreHandle is gone.
                     Err(_) => break,
                 },
-                // First what ended port-forwards leave: one may have ended since the last sync,
-                // and no message after that gets the connection it had.
+                // First what an ended fleet connection, a cluster left out of one and ended
+                // port-forwards leave: one may have ended since the last sync, and no message after
+                // that gets the connection it had. One that chooses clusters goes before what a
+                // fleet connection leaves, as every command does: it gives no client out, and may
+                // take a slot over.
                 Ok(request) = requests.recv() => {
+                    if !request.chooses_clusters() {
+                        self.release_fleet_slots();
+                    }
                     self.release_background_slots();
                     self.handle_request(request);
                 }
                 Some(msg) = internal_rx.recv() => {
+                    self.release_fleet_slots();
                     self.release_background_slots();
                     self.handle_internal(msg).await;
                 }

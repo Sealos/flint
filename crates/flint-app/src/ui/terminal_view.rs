@@ -20,7 +20,8 @@
 //! - **Mouse:** dragging selects (double click: words, triple click: lines, Option: a block);
 //!   the wheel scrolls the history, or sends arrow keys to full-screen programs that ask for it.
 //! - **After the command ends** the screen stays scrollable and copyable until the tab closes;
-//!   closing the tab drops the session, which ends the command.
+//!   closing the tab drops the session, which ends the connection. What runs in the pod may
+//!   go on.
 //!
 //! Callbacks scheduled from here (the snapshot pump, timers, deferred resizes, the text input)
 //! hold the view weakly, so a closed tab is freed at once.
@@ -125,7 +126,7 @@ enum NoteKind {
 
 pub struct TerminalView {
     request: ShellRequest,
-    /// Dropping the view drops the session, which ends the command.
+    /// Dropping the view drops the session, which ends the connection: the command may go on.
     session: ExecSession,
     /// The snapshot drawn.
     snapshot: Arc<ExecSnapshot>,

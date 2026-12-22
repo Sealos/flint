@@ -71,6 +71,8 @@ pub mod rollout_follow;
 pub mod rollout_undo;
 pub mod secret_edit;
 pub mod settings;
+pub mod sign_in_click;
+mod sleep_clock;
 pub mod store;
 pub mod suppressions;
 pub mod table;
@@ -103,10 +105,11 @@ pub use handle::{
 };
 pub use kind_use::{KindUse, ObjectCount, UseTracker};
 pub use logs::{
-    FilterSpec, Freshness, JOB_UID_LABELS, LatestJob, LineFormat, LineId, LineKey, LineSelection,
-    LineSource, LogFilter, LogLine, LogLines, LogOptions, LogOrder, LogRange, LogSearch, LogSince,
-    LogSnapshot, LogState, LogSubject, LogTarget, PodSet, PodSetStatus, RowEdit, SearchQuery,
-    Severity, StreamStatus, WorkloadKind, WorkloadPod, WorkloadTarget, diff_rows,
+    FilterSpec, Freshness, JOB_UID_LABELS, LatestJob, LevelChoice, LineFormat, LineId, LineKey,
+    LineSelection, LineSource, LogFilter, LogLine, LogLines, LogOptions, LogOrder, LogRange,
+    LogSearch, LogSince, LogSnapshot, LogState, LogSubject, LogTarget, PodSet, PodSetStatus,
+    RowEdit, SearchQuery, Severity, StreamStatus, WorkloadKind, WorkloadPod, WorkloadTarget,
+    diff_rows,
 };
 pub use metrics::{MetricsError, MetricsList, MetricsPoll, NodeMetrics, PodMetrics};
 pub use problems::{

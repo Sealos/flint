@@ -19,7 +19,8 @@
 //! be: an exec goes by the pod's name, which a replacement may have since. The session then reads
 //! the pod before each exec and sends none unless the uid is the same. The API takes no uid with an
 //! exec, so a pod replaced after it was read is not caught; that read is never older than two
-//! seconds when the exec is started (reaching the API server may add to that). Such a request also
+//! seconds when the exec is started, time asleep included (reaching the API server, or a sleep just
+//! then, may add to that). Such a request also
 //! names the connection it was chosen on ([`ExecRequest::on_connection`]), and no exec is sent on
 //! another.
 //!
@@ -52,6 +53,7 @@ use crate::cluster::{ClusterError, ClusterId};
 use crate::handle::SlotBinding;
 use crate::protection::{GatedClient, WriteRefusal};
 use crate::recheck::Recheck;
+use crate::sleep_clock;
 use crate::terminal::{SelectionKind, Side, TerminalModel, TerminalSize, TerminalSnapshot};
 use budget::{Charge, InputBudget};
 
@@ -91,7 +93,8 @@ const DRAIN_WAIT: Duration = Duration::from_millis(250);
 
 /// How long checking the pod a session is for ([`ExecRequest::in_pod`]) may take, from before the
 /// pod is read until the write gate, asked after it, has answered. So what the read says is never
-/// older than this when the exec is started; a check that takes longer starts over.
+/// older than this when the exec is started; a check that takes longer starts over. Time the
+/// computer sleeps counts ([`Launcher::now`]).
 const POD_CHECK_WITHIN: Duration = Duration::from_secs(2);
 
 /// How many times the pod is checked for one command before the session gives up.
@@ -689,8 +692,8 @@ impl ExecSession {
         async move { rx.await.ok().flatten() }
     }
 
-    /// Ends the command and the session, before any input still waiting. Dropping the
-    /// session does the same.
+    /// Ends the session and its connection, before any input still waiting. The pod is sent
+    /// nothing, so the command may go on there. Dropping the session does the same.
     pub fn close(&self) {
         self.close.send_replace(true);
     }
@@ -811,6 +814,11 @@ pub(crate) trait Launcher: Send + Sync + 'static {
     fn launch(&self, command: Vec<String>) -> BoxFuture<'static, Result<Process, LaunchError>>;
     /// Reads the pod and compares its uid with `uid`.
     fn confirm(&self, uid: &str) -> BoxFuture<'static, Result<(), ExecFailure>>;
+    /// The time a read is dated with: it goes on while the computer sleeps. `None` if it can't be
+    /// read, which dates nothing.
+    fn now(&self) -> Option<Duration> {
+        sleep_clock::now()
+    }
 }
 
 /// Runs commands with `Api::<Pod>::exec`.
@@ -1037,9 +1045,19 @@ enum PodAnswer {
     Closed,
 }
 
+/// Whether what was read at `since` is no older than [`POD_CHECK_WITHIN`] at `now`. Without both
+/// times it counts as older.
+fn within_check(since: Option<Duration>, now: Option<Duration>) -> bool {
+    let age = since
+        .zip(now)
+        .and_then(|(since, now)| now.checked_sub(since));
+    age.is_some_and(|age| age <= POD_CHECK_WITHIN)
+}
+
 /// Reads the pod, then asks the write gate again, taking in what is typed meanwhile. The read is
 /// dated from before it is sent, since its answer may have been on the way for long: when the two
-/// together take longer than [`POD_CHECK_WITHIN`], both are asked again.
+/// together take longer than [`POD_CHECK_WITHIN`], both are asked again. The timer that ends a slow
+/// read stands still while the computer sleeps, so an answer is also dated by [`Launcher::now`].
 async fn confirm_pod(
     launcher: &impl Launcher,
     (pod, uid): (&str, &str),
@@ -1048,6 +1066,7 @@ async fn confirm_pod(
     pending: &mut Replay,
 ) -> PodAnswer {
     for _ in 0..POD_CHECKS {
+        let since = launcher.now();
         let until = Instant::now() + POD_CHECK_WITHIN;
         let mut read = launcher.confirm(uid);
         let answer = loop {
@@ -1064,12 +1083,14 @@ async fn confirm_pod(
             }
         };
         match answer {
+            None => continue,
+            // From before a sleep: a slow answer, which says nothing of the pod or the server now.
+            Some(_) if !within_check(since, launcher.now()) => continue,
             Some(Ok(())) => {}
             Some(Err(failure)) => return PodAnswer::Failed(failure),
-            None => continue,
         }
         match ask_gate(session, watch.may_launch(), pending).await {
-            GateAnswer::Open if Instant::now() <= until => return PodAnswer::Same,
+            GateAnswer::Open if within_check(since, launcher.now()) => return PodAnswer::Same,
             GateAnswer::Open => {}
             GateAnswer::Refused(refusal) => return PodAnswer::Failed(refused(&refusal, false)),
             GateAnswer::Closed => return PodAnswer::Closed,
@@ -1654,7 +1675,7 @@ impl Session {
     /// keeps them (with what is typed next) until the output shows the command started (it
     /// cannot be a runtime's launch error any more), as long as the input budget has room for
     /// the copy; otherwise it is emptied at once. When `watch` finds the context changed, the
-    /// command ends at once: returning drops the connection, as closing the session does.
+    /// session ends at once: returning drops the connection, as closing the session does.
     async fn drive(
         &mut self,
         process: Process,
@@ -2111,6 +2132,21 @@ mod tests {
         pod: Arc<Mutex<(String, usize)>>,
         /// How long the answers of the next reads are on the way; then none is.
         read_delays: Arc<Mutex<VecDeque<Duration>>>,
+        clock: FakeClock,
+    }
+
+    /// The runtime's clock and how long the computer slept, which that one does not count.
+    #[derive(Clone, Default)]
+    struct FakeClock {
+        started: Arc<std::sync::OnceLock<Instant>>,
+        slept: Arc<Mutex<Duration>>,
+        broken: bool,
+    }
+
+    impl FakeClock {
+        fn sleep(&self, time: Duration) {
+            *self.slept.lock().unwrap() += time;
+        }
     }
 
     impl FakeLauncher {
@@ -2135,6 +2171,11 @@ mod tests {
                 same.then_some(()).ok_or_else(replaced)
             }
             .boxed()
+        }
+
+        fn now(&self) -> Option<Duration> {
+            let awake = self.clock.started.get_or_init(Instant::now).elapsed();
+            (!self.clock.broken).then(|| awake + *self.clock.slept.lock().unwrap())
         }
 
         fn launch(&self, command: Vec<String>) -> BoxFuture<'static, Result<Process, LaunchError>> {
@@ -2673,6 +2714,94 @@ mod tests {
         );
         assert_eq!(launcher.launched(), Vec::<Vec<String>>::new());
         assert_eq!(launcher.pod.lock().unwrap().1, POD_CHECKS);
+    }
+
+    // covers UP-41: the computer sleeps for an hour, with the read's answer on the way or while the
+    // write gate is asked, and the pod is replaced meanwhile. The runtime's clock stood still, yet
+    // the old answer is not believed: the pod is read again, and found replaced.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_from_before_a_sleep_is_not_believed() {
+        for slept_at_gate in [false, true] {
+            let launcher = FakeLauncher::default();
+            let (zsh, _remote) = process();
+            launcher.push(Ok(zsh));
+            launcher.pod.lock().unwrap().0 = "uid-1".into();
+            let on_the_way = Duration::from_millis(100);
+            launcher.read_delays.lock().unwrap().push_back(on_the_way);
+            let sleeper = launcher.clone();
+            let sleep = move || {
+                sleeper.clock.sleep(Duration::from_secs(3600));
+                sleeper.pod.lock().unwrap().0 = "uid-2".into();
+            };
+            let at_gate = sleep.clone();
+            let mut session = open_bound(&launcher, move |ask| {
+                if slept_at_gate && ask == 2 {
+                    at_gate();
+                }
+                async { Ok(()) }.boxed()
+            });
+            if !slept_at_gate {
+                tokio::time::sleep(on_the_way / 2).await;
+                assert_eq!(launcher.pod.lock().unwrap().1, 1, "the read is on the way");
+                sleep();
+            }
+            let ended = |s: &ExecSnapshot| s.state != ExecState::Connecting;
+            let state = wait_for(&mut session, "the end", ended).await.state.clone();
+            assert!(
+                matches!(&state, ExecState::Failed(f)
+                    if f.kind == ExecFailureKind::NotStartedReplaced),
+                "slept at the gate: {slept_at_gate}, {state:?}"
+            );
+            assert_eq!(launcher.launched(), Vec::<Vec<String>>::new());
+            assert_eq!(launcher.pod.lock().unwrap().1, 2);
+        }
+    }
+
+    // covers UP-41: a sleep costs a repeat, not the command, when the pod is still the same.
+    #[tokio::test(start_paused = true)]
+    async fn the_same_pod_after_a_sleep_runs_the_command() {
+        let launcher = FakeLauncher::default();
+        let (zsh, _remote) = process();
+        launcher.push(Ok(zsh));
+        launcher.pod.lock().unwrap().0 = "uid-1".into();
+        let clock = launcher.clock.clone();
+        let mut session = open_bound(&launcher, move |ask| {
+            if ask == 2 {
+                clock.sleep(POD_CHECK_WITHIN + Duration::from_millis(1));
+            }
+            async { Ok(()) }.boxed()
+        });
+        let ended = |s: &ExecSnapshot| s.state != ExecState::Connecting;
+        let state = wait_for(&mut session, "the end", ended).await.state.clone();
+        assert!(matches!(&state, ExecState::Running { .. }), "{state:?}");
+        assert_eq!(launcher.launched(), [vec!["zsh".to_owned()]]);
+        assert_eq!(launcher.pod.lock().unwrap().1, 2);
+    }
+
+    // covers UP-41: with no clock to date a read by, nothing is sent.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_that_cannot_be_dated_is_not_believed() {
+        let mut launcher = FakeLauncher::default();
+        launcher.clock.broken = true;
+        let state = read_slowly(&launcher, &[]).await;
+        assert!(
+            matches!(&state, ExecState::Failed(f)
+                if f.kind == ExecFailureKind::NotStartedUnconfirmed),
+            "{state:?}"
+        );
+        assert_eq!(launcher.launched(), Vec::<Vec<String>>::new());
+    }
+
+    // A clock that went back says nothing of how old a read is.
+    #[test]
+    fn a_read_is_dated_by_both_times() {
+        let at = |millis| Some(Duration::from_millis(millis));
+        assert!(within_check(at(5_000), at(5_000)));
+        assert!(within_check(at(5_000), at(7_000)));
+        assert!(!within_check(at(5_000), at(7_001)));
+        assert!(!within_check(at(5_000), at(4_999)));
+        assert!(!within_check(None, at(5_000)));
+        assert!(!within_check(at(5_000), None));
     }
 
     // covers UP-41: a slow but healthy cluster still runs the command.
