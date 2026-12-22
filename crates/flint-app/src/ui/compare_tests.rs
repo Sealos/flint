@@ -913,6 +913,12 @@ fn five_clusters_scroll_sideways_at_a_usable_width(cx: &mut TestAppContext) {
             window.render_frame(cx);
             window.render_frame(cx);
             let header = |ix: usize| window.find(("compare-side", ix)).bounds();
+            let cell = window.find(("compare-cell", 4usize)).bounds();
+            assert_eq!(
+                cell.left(),
+                header(4).left(),
+                "cells stay under their header"
+            );
             (header(0), header(4))
         })
         .unwrap()
@@ -930,4 +936,25 @@ fn five_clusters_scroll_sideways_at_a_usable_width(cx: &mut TestAppContext) {
     let (_, scrolled) = draw(cx);
     assert_eq!(scrolled.left(), last.left() - max.x);
     assert!(scrolled.right() <= px(760.), "{scrolled:?}");
+}
+
+#[gpui_kit::test]
+fn the_field_column_grows_with_the_text_size(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let kind = KindId::new("", "configmaps");
+    let (window, _, view) = open_view(cx, dir.path(), kind, &[EU, US], &[EU, US]);
+    answer(cx, &view, &["a", "b"]);
+    let width = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.find("compare-field-header").bounds().size.width
+        })
+        .unwrap()
+    };
+    let before = width(cx);
+    assert_eq!(before, px(PATH_WIDTH));
+    cx.update(|cx| crate::ui::text_size::show(20, cx));
+    let after = width(cx);
+    assert!(after > before, "{before:?} {after:?}");
 }

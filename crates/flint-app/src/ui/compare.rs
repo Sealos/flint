@@ -955,6 +955,7 @@ impl CompareView {
                             detail::tooltip(text, window, cx)
                         })
                         .child(cell.clone())
+                        .test_support()
                 });
                 Some(
                     h_flex()
@@ -1184,7 +1185,14 @@ impl Render for CompareView {
                         .border_color(theme.border)
                         // The rows' own border, so headers and cells line up.
                         .border_x_1()
-                        .child(div().w(at_base(PATH_WIDTH)).flex_none().child("Field"))
+                        .child(
+                            div()
+                                .id("compare-field-header")
+                                .w(at_base(PATH_WIDTH))
+                                .flex_none()
+                                .child("Field")
+                                .test_support(),
+                        )
                         .child(self.columns("compare-headers", headers)),
                 )
                 .child(
