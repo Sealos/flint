@@ -128,6 +128,9 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - **When** I open Pods (all namespaces) on the active cluster.
 - **Then** the list shows the same columns `kubectl get` shows, and changes appear within about a second: scaling,
   deleting, a pod going from Pending to Running. Age keeps counting.
+- In a 1280 px window with both sidebars open, every default column of Pods and Deployments is in view, CPU and Memory
+  included: the namespace, the usage bars and then the name narrow first, and a cut name is whole in its tooltip.
+  Columns that still do not fit are reached by scrolling sideways, and the name stays in view.
 - Tests: cluster, ui.
 
 ### UP-21 Find what I'm looking for
@@ -849,7 +852,9 @@ M5.5 was added after M5 and M6 were numbered, so it shares the 7x block with M5 
   crashing ones first. The group-by-cluster toggle shows one section per cluster instead. Opening a row shows its
   detail from its own cluster. Right-clicking a row (or Shift-F10 on the selected one) opens its menu on its own
   cluster, as on a single cluster's list; an action that needs that cluster open (Show Pods) is disabled with the
-  reason, and once the row's cluster changes or leaves the set, the menu closes and its actions are refused.
+  reason, and once the row's cluster changes or leaves the set, the menu closes and its actions are refused. The
+  columns fit by the rules of a single cluster's list (UP-20), and the cluster and the name both stay in view when the
+  table is scrolled sideways.
 - From the keyboard, once I am choosing (after a Cmd-click, or Choose Several Clusters), Space on the sidebar adds the
   cluster under the cursor to the choice or takes it out, as a click does, and Enter does not connect. Open Together
   takes at most five. A 33rd cluster is refused with a notice, whether the sidebar is open or collapsed. Space on a
