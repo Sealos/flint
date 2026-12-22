@@ -55,7 +55,9 @@ the last one to hold it drops it. So the slots are let go of:
   click for a plugin;
 - when the window or Flint closes.
 
-A run already writing keeps them until it has ended. Letting go also withdraws a sign-in that waits and ends one under
+A run already writing keeps them until it has ended. From the end on, nothing asked of the core gets a connection that
+goes with the action: it is let go of before the next request is handled. Only choosing a cluster or opening a set goes
+first, so a slot chosen just before the end is kept. Letting go also withdraws a sign-in that waits and ends one under
 way. There is no idle time: a slot is never warm for longer than the action, and none of them counts as recently used.
 
 One cluster's slot ends earlier when the cluster is disconnected, paused or changed, or its connection fails. A
