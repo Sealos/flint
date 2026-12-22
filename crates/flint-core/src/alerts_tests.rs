@@ -2287,35 +2287,26 @@ fn overflow_is_reported_while_part_of_a_kind_is_deferred() {
     assert!(!again.iter().any(|e| e.contains("untracked=")), "{again:?}");
 }
 
-/// A large cluster during a mass incident: 10,000 ExternalSecrets whose targets cannot be
-/// verified, 10,000 crash-looping pods over 2,000 Deployments, 2,000 short StatefulSets inside
-/// their hold-down, and pods of unknown owner in 500 namespaces. Every lookup a pass makes is
-/// constant time, so it stays linear in what the cluster holds.
-#[test]
-fn a_pass_over_ten_thousand_unverified_external_secrets_and_problems_is_linear() {
-    const SECRETS: usize = 10_000;
-    const CRASHES: usize = 10_000;
-    const STATEFUL_SETS: usize = 2_000;
-    const NAMESPACES: usize = 500;
-    const PASSES: i64 = 5;
-    // Far above the 0.2 s these passes take in a debug build, so a loaded CI runner cannot fail
-    // it, but well below the 7 s they took while each lookup scanned the unverified targets.
-    const LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
-
-    let unverified: Vec<AlertKey> = (0..SECRETS)
+/// A large cluster during a mass incident, a quarter of its full size for each of `quarters`. In
+/// full: 10,000 ExternalSecrets whose targets cannot be verified, 10,000 crash-looping pods over
+/// 2,000 Deployments, 2,000 short StatefulSets inside their hold-down, and pods of unknown owner in
+/// 500 namespaces.
+fn mass_incident(quarters: usize) -> (Vec<Problem>, Vec<AlertKey>) {
+    let unverified = (0..2_500 * quarters)
         .map(|i| target_missing(&format!("es-{i}")).1)
         .collect();
-    let mut problems: Vec<Problem> = (0..CRASHES)
-        .map(|i| crash(&format!("web-{}", i % 2_000), &format!("p-{i}")))
+    let deployments = 500 * quarters;
+    let mut problems: Vec<Problem> = (0..2_500 * quarters)
+        .map(|i| crash(&format!("web-{}", i % deployments), &format!("p-{i}")))
         .collect();
-    problems.extend((0..STATEFUL_SETS).map(|i| {
+    problems.extend((0..500 * quarters).map(|i| {
         shortfall(
             WorkloadKind::StatefulSet,
             &format!("db-{i}"),
             &format!("uid-db-{i}"),
         )
     }));
-    problems.extend((0..NAMESPACES).map(|i| {
+    problems.extend((0..125 * quarters).map(|i| {
         let mut problem = crash("unknown", &format!("orphan-{i}"));
         if let ProblemSubject::Container { namespace, .. } = &mut problem.id.subject {
             *namespace = format!("ns-{i}");
@@ -2323,25 +2314,84 @@ fn a_pass_over_ten_thousand_unverified_external_secrets_and_problems_is_linear()
         problem.owner_known = false;
         problem
     }));
+    (problems, unverified)
+}
 
+/// The CPU time this thread has used. Unlike the wall clock it does not count the time other
+/// threads and programs take from it.
+fn thread_cpu_time() -> std::time::Duration {
+    let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: `clock_gettime` fills in the timespec when it returns 0, which is asserted.
+    let time = unsafe {
+        assert_eq!(
+            libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, time.as_mut_ptr()),
+            0
+        );
+        time.assume_init()
+    };
+    std::time::Duration::new(
+        u64::try_from(time.tv_sec).unwrap(),
+        u32::try_from(time.tv_nsec).unwrap(),
+    )
+}
+
+/// The CPU time each of the first passes over `mass_incident(quarters)` takes, a minute apart.
+fn pass_times(quarters: usize) -> [std::time::Duration; 5] {
+    let (problems, unverified) = mass_incident(quarters);
     let mut engine = AlertEngine::new(config());
     // A first check with nothing wrong, so every kind is baselined: the crash loops are grouped
     // and the unknown owners fill their index instead of leaving the kind unchecked.
     observe_unverified(&mut engine, 0, &[], &unverified);
-    let started = std::time::Instant::now();
-    for minute in 1..=PASSES {
+    let times = [1, 2, 3, 4, 5].map(|minute| {
+        let started = thread_cpu_time();
         observe_unverified(&mut engine, minute, &problems, &unverified);
-    }
-    let elapsed = started.elapsed();
-    eprintln!(
-        "{PASSES} passes over {SECRETS} unverified targets and {} problems: {elapsed:?}",
-        problems.len()
-    );
-    assert!(elapsed < LIMIT, "took {elapsed:?}");
+        thread_cpu_time() - started
+    });
     let open = engine.open(&cluster());
     assert!(
         open.iter()
             .any(|alert| alert.key.kind == ProblemKind::CrashLoop)
+    );
+    times
+}
+
+/// Every lookup a pass makes is constant time, so a pass stays linear in what the cluster holds.
+/// Two sizes are compared instead of setting a time limit, which a slow runner or a sanitizer
+/// build would exceed.
+#[test]
+fn a_pass_over_ten_thousand_unverified_external_secrets_and_problems_is_linear() {
+    const RUNS: usize = 4;
+    const MOST_RUNS: usize = 12;
+    // Four times the cluster takes about 4 times as long, also under AddressSanitizer. It took 15
+    // times as long while each lookup scanned the unverified targets, and 8.6 times in the first
+    // pass alone when only that one scanned the problems it had seen.
+    const MOST: f64 = 7.0;
+
+    // The sizes take turns and each minute keeps its fastest run. A busy machine can still slow
+    // one size more, through slower cores and cold caches, so growth over the limit is measured
+    // again: load passes, a slow lookup stays.
+    let mut fastest = [[std::time::Duration::MAX; 5]; 2];
+    let mut growth = [f64::MAX; 5];
+    let mut runs = 0;
+    while runs < RUNS || (runs < MOST_RUNS && growth.iter().any(|growth| *growth >= MOST)) {
+        for (fastest, quarters) in fastest.iter_mut().zip([1, 4]) {
+            for (fastest, took) in fastest.iter_mut().zip(pass_times(quarters)) {
+                *fastest = took.min(*fastest);
+            }
+        }
+        // Each minute on its own: the first passes also start and end the hold-downs, and a slow
+        // lookup there must not hide behind the later ones.
+        let [small, large] = &fastest;
+        growth = std::array::from_fn(|i| large[i].as_secs_f64() / small[i].as_secs_f64());
+        runs += 1;
+    }
+    let [small, large] = fastest;
+    eprintln!(
+        "a pass: {small:?}, over four times as much: {large:?}, growth {growth:.1?} in {runs} runs"
+    );
+    assert!(
+        growth.iter().all(|growth| *growth < MOST),
+        "{small:?} grew to {large:?}: {growth:.1?} times"
     );
 }
 
