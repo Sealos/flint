@@ -1307,19 +1307,19 @@ fn pod_picker(a: &RowActions) -> Option<&[ShellPod]> {
 }
 
 /// One row of the Shell pod picker: a container of a pod, which opens a shell in it.
-struct PodChoice {
-    label: String,
-    action: OpenContainerShell,
+pub(in crate::ui) struct PodChoice {
+    pub label: String,
+    pub action: OpenContainerShell,
     /// The pod's uid, if known.
     uid: Option<String>,
     /// The row the Shell key opens: the first pod's default container.
-    key: bool,
+    pub key: bool,
 }
 
 /// The rows of the Shell pod picker: a pod with one container is one row, a pod with several is
 /// a row per container, so the picker has no nested menu (whose keys depend on the side it
 /// opens at, and which costs a menu and a window observer per pod).
-fn pod_choices(pods: &[ShellPod]) -> Vec<PodChoice> {
+pub(in crate::ui) fn pod_choices(pods: &[ShellPod]) -> Vec<PodChoice> {
     let mut choices = Vec::new();
     for (ix, pod) in pods.iter().enumerate() {
         let several = pod.containers.len() > 1;

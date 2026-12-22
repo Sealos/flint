@@ -44,6 +44,7 @@ mod dock;
 mod dock_model;
 #[cfg(test)]
 mod dock_tests;
+mod error_copy;
 mod external_secrets;
 mod external_secrets_batches;
 mod external_secrets_rows;
@@ -64,6 +65,7 @@ mod keep_watching;
 mod keymap;
 mod list;
 mod list_combined_usage;
+mod list_coverage;
 mod list_model;
 mod list_namespaces;
 #[cfg(test)]
@@ -87,6 +89,7 @@ mod palette_model;
 mod pending_threshold;
 mod port_forward_row;
 mod port_forward_view;
+mod problem_coverage;
 mod quit_flush;
 mod quit_prompt;
 mod recordings;

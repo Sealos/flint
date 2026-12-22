@@ -12,6 +12,7 @@
 
 // module-tests: list_problems_tests.rs
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -21,15 +22,43 @@ use flint_core::problems::{ProblemSeverity, Scaler};
 use flint_core::telemetry::{
     Availability, CheckedObjects, KindCheck, TelemetrySnapshot, WatchedKind,
 };
-use flint_core::{ClusterId, KindId, Row};
+use flint_core::{ClusterId, ColumnRole, KindId, Row};
+use gpui_kit::component::Theme;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{IconName, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{AnyElement, SharedString};
 
 use super::CountedObjects;
+use crate::ui::list_model::{CHAR_WIDTH, MARKER_CHARS};
 
 /// The element id of the banner saying a kind could not be checked.
 pub const UNCHECKED_BANNER: &str = "list-problems-unchecked";
+
+/// What the marker of a row says that is shown only because the feed has not judged it yet.
+pub(in crate::ui) const UNJUDGED: &str = "Not checked for problems yet";
+
+/// The marker of such a row, after its name. `id` tells the row from any other of the list.
+pub(super) fn unjudged_marker(id: &str, theme: &Theme) -> AnyElement {
+    let tip = SharedString::new_static(UNJUDGED);
+    crate::ui::held::tag(format!("unjudged-{id}"), "New", tip, theme)
+}
+
+/// What that marker takes from the cell of `role`. It is gone with the next check, so the
+/// column is not widened for it.
+pub(super) fn unjudged_room(unjudged: bool, role: ColumnRole) -> f32 {
+    if unjudged && role == ColumnRole::Name {
+        MARKER_CHARS as f32 * CHAR_WIDTH
+    } else {
+        0.
+    }
+}
+
+/// The notes that apply, as one.
+pub(super) fn joined(notes: impl IntoIterator<Item = Option<String>>) -> Option<String> {
+    let notes: Vec<String> = notes.into_iter().flatten().collect();
+    (!notes.is_empty()).then(|| notes.join(" "))
+}
 
 /// Whether the toggle shows its icon alone. An unknown width (before the first layout) counts
 /// as wide, so a wide list does not flash the compact toolbar.
@@ -419,6 +448,51 @@ impl ProblemBadge {
     }
 }
 
+/// What the problems of one kind come to.
+#[derive(Default)]
+struct Count {
+    found: usize,
+    worst: Option<ProblemSeverity>,
+    /// Clusters whose count is not known.
+    unchecked: usize,
+}
+
+/// The objects of `kind` with a problem over `clusters`, in `namespaces` (all when empty).
+fn count(kind: ProblemListKind, clusters: &[ClusterProblems], namespaces: &[String]) -> Count {
+    let mut total = Count::default();
+    for cluster in clusters {
+        let tally = match cluster.of(kind) {
+            KindProblems::Unchecked => None,
+            KindProblems::Checked(findings) => findings.tally.as_ref(),
+        };
+        match tally {
+            Some(tally) => {
+                let (found, worst) = tally.summary_in_namespaces(namespaces);
+                total.found += found as usize;
+                total.worst = total.worst.max(worst);
+            }
+            None => total.unchecked += 1,
+        }
+    }
+    total
+}
+
+fn badge(
+    kind: ProblemListKind,
+    clusters: &[ClusterProblems],
+    namespaces: &[String],
+) -> Option<ProblemBadge> {
+    let count = count(kind, clusters, namespaces);
+    let scoped = !namespaces.is_empty() && kind.namespaced();
+    ProblemBadge::new(
+        count.found,
+        count.worst,
+        count.unchecked,
+        clusters.len(),
+        scoped,
+    )
+}
+
 /// The navigation's badges over `clusters`, counting only `namespaces` (all when empty), the same
 /// scope the list shows.
 pub fn nav_badges(
@@ -427,27 +501,7 @@ pub fn nav_badges(
 ) -> HashMap<KindId, ProblemBadge> {
     ProblemListKind::ALL
         .into_iter()
-        .filter_map(|kind| {
-            let mut found = 0;
-            let mut severity = None;
-            let mut unchecked = 0;
-            for cluster in clusters {
-                match cluster.of(kind) {
-                    KindProblems::Unchecked => unchecked += 1,
-                    KindProblems::Checked(findings) => match &findings.tally {
-                        Some(tally) => {
-                            let (count, worst) = tally.summary_in_namespaces(namespaces);
-                            found += count as usize;
-                            severity = severity.max(worst);
-                        }
-                        None => unchecked += 1,
-                    },
-                }
-            }
-            let scoped = !namespaces.is_empty() && kind.namespaced();
-            let badge = ProblemBadge::new(found, severity, unchecked, clusters.len(), scoped)?;
-            Some((kind.kind_id(), badge))
-        })
+        .filter_map(|kind| Some((kind.kind_id(), badge(kind, clusters, namespaces)?)))
         .collect()
 }
 
@@ -549,6 +603,40 @@ impl ProblemFilter {
         })
     }
 
+    /// `cluster`'s problems of `kind` in `namespaces`, counted as the navigation counts them,
+    /// whether the toggle is on or not. `None` when it was checked and has none.
+    pub fn member_badge(
+        &self,
+        kind: &KindId,
+        cluster: &str,
+        namespaces: &[String],
+    ) -> Option<ProblemBadge> {
+        let kind = ProblemListKind::of(kind)?;
+        badge(kind, &[self.cluster(cluster)], namespaces)
+    }
+
+    /// `members` by their worst problem of `kind` and then how many they have, the ones that
+    /// could not be checked before those without any. Equal ones keep their order.
+    pub fn worst_first<'a>(
+        &self,
+        kind: &KindId,
+        members: impl Iterator<Item = &'a str>,
+        namespaces: &[String],
+    ) -> Vec<ClusterId> {
+        let Some(kind) = ProblemListKind::of(kind) else {
+            return Vec::new();
+        };
+        let mut ranked: Vec<_> = members
+            .map(|id| {
+                let count = count(kind, &[self.cluster(id)], namespaces);
+                let healthy = count.found == 0 && count.unchecked == 0;
+                (Reverse(count.worst), Reverse(count.found), healthy, id)
+            })
+            .collect();
+        ranked.sort_by_key(|&(worst, found, healthy, _)| (worst, found, healthy));
+        ranked.into_iter().map(|(.., id)| id.to_owned()).collect()
+    }
+
     /// Whether the toggle is hiding rows of `kind` on `cluster`.
     pub fn is_checked(&self, kind: &KindId, cluster: &str) -> bool {
         self.on && ProblemListKind::of(kind).is_some_and(|kind| self.cluster(cluster).checked(kind))
@@ -612,6 +700,12 @@ impl MemberFilter {
         self.members
             .get(member)
             .is_none_or(|problems| problems.keeps(self.kind, row))
+    }
+
+    /// A member's problems in `namespaces`, as [`ProblemFilter::member_badge`] counts them.
+    pub fn badge(&self, member: usize, namespaces: &[String]) -> Option<ProblemBadge> {
+        let problems = self.members.get(member).cloned().unwrap_or_default();
+        badge(self.kind, &[problems], namespaces)
     }
 
     /// Whether `row` is kept only because the feed has not judged it yet.

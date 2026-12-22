@@ -40,6 +40,7 @@ use serde_json::Value;
 
 use super::alert_center::inbox::{
     ClearAlertFilters, CloseAlertHistory, SetAlertFilter, ShowAlertHistory,
+    suppressions::{EndSuppression, ShowSuppressed, ToggleSuppressed},
 };
 pub use super::alert_center::{
     AcknowledgeAlert, AcknowledgeAlerts, AcknowledgeAllAlerts, InvestigateAlert, OpenAlert,
@@ -59,6 +60,7 @@ pub use super::dashboard::set::{OpenSetMember, OpenSetProblem};
 use super::list::combined::{
     SelectCombinedRow, ShowAllCombinedRows, SortCombined, ToggleClusterFilter, ToggleClusterGroup,
     ToggleCombinedOldRevisions, ToggleCombinedProblems, ToggleCombinedWide, ToggleGroupByCluster,
+    ToggleGroupsWorstFirst,
 };
 pub use super::pending_threshold::SetPendingThreshold;
 pub use super::settings_auto_record::EditClusterAutoRecord;
@@ -508,6 +510,8 @@ actions!(
         ReconnectLogs,
         /// Start a new shell once the active shell tab's exited or failed, in a new tab beside it.
         RestartShell,
+        /// Open the logs of the container the active shell tab found no shell in.
+        OpenShellLogs,
         /// Copy the full error text of the active shell or log tab that failed.
         CopyTabError,
         /// Show or hide the full error text of the active shell or log tab that failed.
@@ -2516,6 +2520,19 @@ pub fn init(cx: &mut App) {
             Err(e) => tracing::error!(keys, "invalid terminal key: {e}"),
         }
     }
+    // Once the shell ended, Tab goes on to the tab's buttons and the next pane, and the page keys
+    // scroll what it printed. Later than the keys above, so first in precedence. Every other key
+    // stays the tab's: one meant for the program as it ends must not act on the app.
+    let ended = Some(parse(ENDED_SHELL));
+    let ended_keys: [(&str, Box<dyn Action>); 4] = [
+        ("tab", Box::new(FocusNextPane)),
+        ("shift-tab", Box::new(FocusPreviousPane)),
+        ("pageup", Box::new(ScrollPageUp)),
+        ("pagedown", Box::new(ScrollPageDown)),
+    ];
+    for (keys, action) in ended_keys {
+        push(&mut bindings, keys, action, &ended, cx);
+    }
     // The pane toggles are the window's, not a text field's: typing in a field never collapses a
     // pane, whichever keys the field's own editing binds.
     let field = Some(parse(TEXT_FIELD));
@@ -2848,6 +2865,10 @@ const HELM_FIND_INPUT: &str = "HelmText > Input";
 pub const LOG_VIEW: &str = "LogView";
 /// A shell tab's key context.
 pub const TERMINAL: &str = "Terminal";
+/// The same once the shell ended: Tab and the page keys are the app's again.
+pub const TERMINAL_ENDED: &str = "Terminal TerminalEnded";
+/// The identifier [`TERMINAL_ENDED`] adds.
+const ENDED_SHELL: &str = "TerminalEnded";
 /// Plain keys in a log tab, but not while typing in its search field.
 const LOG_PLAIN: &str = "LogView && !Input";
 /// Keys meant for the log tab's search field itself (Esc), which the field passes on.
@@ -3250,6 +3271,7 @@ const HOME_FLEET: &[Arg] = &[
         ArgKind::List,
     ),
 ];
+const SUPPRESSION: &[Arg] = &[arg("suppression", "the suppression's id", ArgKind::Text)];
 const EXTERNAL_SECRETS_ROW: &[Arg] =
     &[arg("row", "the root cause row's element id", ArgKind::Text)];
 const EXTERNAL_SECRETS_LIST: &[Arg] = &[arg(
@@ -3778,6 +3800,24 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<CloseAlertHistory>(
             "Close Alert History",
             "Return to the filtered alerts list.",
+        )
+        .of(C::Flint, S::Workspace)
+        .hidden(),
+        Spec::unit::<ShowSuppressed>(
+            "Show Suppressed Problems",
+            "Open Alerts at the list of what is suppressed, until when, and by whom.",
+        )
+        .of(C::View, S::Workspace),
+        Spec::unit::<ToggleSuppressed>(
+            "Toggle All Suppressed",
+            "Show every suppression in Alerts, or only the first ones.",
+        )
+        .of(C::Flint, S::Workspace)
+        .hidden(),
+        Spec::with_args::<EndSuppression>(
+            "End Suppression…",
+            "End a suppression before it expires, so its problems count and alert again.",
+            SUPPRESSION,
         )
         .of(C::Flint, S::Workspace)
         .hidden(),
@@ -4755,6 +4795,11 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::View, S::Dashboard)
         .hidden(),
+        Spec::unit::<super::dashboard::ToggleOverviewProblems>(
+            "Toggle All Overview Problems",
+            "Show every problem row of the cluster overview, or only its top rows.",
+        )
+        .of(C::View, S::Dashboard),
         // Tab moves between panes, so the arrows move between the overview's links.
         Spec::unit::<super::dashboard::FocusNextLink>(
             "Focus Next Overview Link",
@@ -5317,6 +5362,11 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Turn grouping the combined list by cluster on or off.",
         )
         .of(C::List, S::CombinedList),
+        Spec::unit::<ToggleGroupsWorstFirst>(
+            "Order Cluster Groups Worst First",
+            "Group the combined list by cluster with the worst problems first, or by name again.",
+        )
+        .of(C::List, S::CombinedList),
         Spec::unit::<ToggleCombinedWide>(
             "Toggle Wide Combined Columns",
             "Show or hide the combined list's extra columns.",
@@ -5827,14 +5877,21 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<RestartShell>(
             "Restart Shell",
             "Start a new shell once the active shell tab's exited or failed, in a new tab beside \
-             it (the ended tab keeps its output), on the API server its context points at now.",
+             it (the ended tab keeps its output), on the API server the tab was opened on. Not \
+             after a failure that would only repeat.",
         )
         .of(C::Terminal, S::Dock)
         .keys(RESTART_SHELL, Some(DOCK)),
+        Spec::unit::<OpenShellLogs>(
+            "Open Logs of Shell's Container",
+            "Open the logs of the container the active shell tab found no shell in.",
+        )
+        .of(C::Logs, S::Workspace),
         Spec::unit::<CopyTabError>(
             "Copy Tab Error",
             "Copy the full error text of the active shell or log tab that failed, as the tab has \
-             it (anything hidden from the tab stays hidden).",
+             it (anything hidden from the tab stays hidden), under a line saying where and when \
+             it failed.",
         )
         .of(C::View, S::Dock),
         Spec::unit::<ToggleTabErrorDetails>(
@@ -6398,6 +6455,8 @@ pub mod tests {
             "workspace::ClearAlertFilters",
             "workspace::ShowAlertHistory",
             "workspace::CloseAlertHistory",
+            "workspace::ToggleSuppressed",
+            "workspace::EndSuppression",
             "workspace::SetPaneWidth",
             "workspace::SetClusterPinned",
             "resource_list::SelectRow",

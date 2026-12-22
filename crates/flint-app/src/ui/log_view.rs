@@ -51,10 +51,12 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
 use super::confirm::{self, DialogText};
 use super::dock::{DockItem, TabKey, TabStatus};
+use super::error_copy::copied_error;
 use super::log_model::{self, ListChange, SourceLabels, Tone};
 use super::menu_record;
 use super::notice::{details_button, error_detail, notice, notice_with_disclosure};
@@ -141,6 +143,8 @@ pub struct LogView {
     session: LogSession,
     /// The snapshot drawn. The list has exactly one item per line in it.
     snapshot: Arc<LogSnapshot>,
+    /// When the state shown began: when a failed tab failed, for its copied error.
+    state_since: Timestamp,
     show_error_details: bool,
     /// Why Reconnect cannot run now (`Workspace::sessions_blocked`): disabled, saying so.
     reconnect_blocked: Option<String>,
@@ -358,6 +362,20 @@ impl LogView {
         Self::with_session(core, session, request, window, cx)
     }
 
+    /// As [`Self::read_on`], for a tab on one pod: it reads only the pod with `uid`.
+    pub fn read_on_pod(
+        core: CoreHandle,
+        request: LogRequest,
+        target: flint_core::LogTarget,
+        (read_on, uid): (flint_core::handle::ReadOn, String),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let session =
+            core.open_pod_logs_read(&request.cluster, read_on, target, uid, request.options());
+        Self::with_session(core, session, request, window, cx)
+    }
+
     fn with_session(
         core: CoreHandle,
         session: LogSession,
@@ -407,6 +425,7 @@ impl LogView {
             retaining_range: false,
             core,
             session,
+            state_since: Timestamp::now(),
             show_error_details: false,
             snapshot: Arc::new(LogSnapshot {
                 lines: Default::default(),
@@ -573,6 +592,9 @@ impl LogView {
     }
 
     fn take_snapshot(&mut self, snapshot: Arc<LogSnapshot>, cx: &mut Context<Self>) {
+        if snapshot.state != self.snapshot.state {
+            self.state_since = Timestamp::now();
+        }
         // A snapshot queued before a trim must not bring its lines back. Its blocks are let go
         // off the UI thread.
         let cutoff = self.trim_cutoff();
@@ -1293,11 +1315,14 @@ impl LogView {
         }
     }
 
-    /// Copy Tab Error: puts [`Self::error_text`] on the clipboard.
+    /// Copy Tab Error: puts [`Self::error_text`] on the clipboard, led by where and when it was.
     pub(super) fn copy_error(&mut self, cx: &mut Context<Self>) {
         let Some(text) = self.error_text() else {
             return;
         };
+        let r = &self.request;
+        let what = log_model::copied_subject(&r.cluster, &r.subject, r.previous);
+        let text = copied_error(&what, self.state_since, &text);
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.set_note(Tone::Muted, "Copied the error.".to_owned(), cx);
         cx.notify();
