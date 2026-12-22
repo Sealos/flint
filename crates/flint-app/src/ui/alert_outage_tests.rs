@@ -11,7 +11,7 @@ use super::super::tests::{
     AlertTracker, PROD, TrackerInput, at, bad_node, complete, connected, feed_of, input, kept,
     snapshot, tracker,
 };
-use super::super::{Delivery, Reading};
+use super::super::{AlertOrigin, Delivery, Reading};
 use CoverageLoss::{NotInKubeconfig, SignIn, Unreachable};
 
 /// The grace of [`tracker`], in seconds.
@@ -316,24 +316,99 @@ fn what_is_not_known_changes_nothing() {
     }
 }
 
-// Back on the same server, it waits for its turn to connect: nothing is known of it meanwhile, and
-// the grace runs on. It is told at the first check it misses after that.
+/// A pass over `prod` while nothing is known of it.
+fn unknown(prod: &ClusterSummary) -> TrackerInput<'static> {
+    TrackerInput {
+        unsure: true,
+        provisional: true,
+        left: true,
+        ..input(prod, Reading::NotWatched)
+    }
+}
+
+// Back on the same server, it waits for its turn to connect: nothing is known of it meanwhile, so
+// that time neither ends the grace nor counts for it.
 #[test]
-fn a_grace_runs_on_while_nothing_is_known() {
+fn a_grace_stands_still_while_nothing_is_known() {
     for way in [Way::Plain, Way::Drops] {
         let mut outage = Outage::new(way);
         outage.miss(0, Reading::Missing);
         outage.new_slot();
-        for second in [GRACE - 60, GRACE - 20, GRACE + 60] {
+        for second in [GRACE - 60, GRACE, GRACE + 3600] {
             let waiting = TrackerInput {
                 unsure: true,
                 ..input(&outage.prod.clone(), Reading::NotWatched)
             };
             outage.step(second, waiting);
-            assert_eq!(outage.state(), (vec![], 0, 0), "{way:?}");
         }
-        outage.miss(GRACE + 61, Reading::Lost);
+        // An hour of it, and one check missed: the grace still has its last minute.
+        outage.miss(GRACE + 3601, Reading::Lost);
+        outage.miss(GRACE + 3650, Reading::Lost);
+        assert_eq!(outage.state(), (vec![], 0, 0), "{way:?}");
+        outage.miss(GRACE + 3661, Reading::Lost);
         assert_eq!(outage.state(), (vec![Unreachable], 1, 1), "{way:?}");
+    }
+}
+
+// Behind a broken kubeconfig file another server shows for a moment. It is not confirmed, so it is
+// no move, and the grace goes on where it was.
+#[test]
+fn a_fallback_server_does_not_end_the_grace() {
+    for way in [Way::Plain, Way::Drops] {
+        let mut outage = Outage::new(way);
+        outage.miss(0, Reading::Lost);
+        let mut fallback = outage.prod.clone();
+        fallback.info.server = Some("https://elsewhere.example".into());
+        outage.step(GRACE / 2, unknown(&fallback));
+        outage.miss(GRACE / 2 + 10, Reading::Lost);
+        outage.miss(GRACE + 10, Reading::Lost);
+        assert_eq!(outage.state(), (vec![Unreachable], 1, 1), "{way:?}");
+    }
+}
+
+// Repointed and back while a pass ran: the inbox closed the outage, and the pass that would have told
+// the engine was dropped. The inbox counts, so the server that is still down is told again.
+#[test]
+fn an_outage_closed_beside_a_dropped_pass_is_told_again() {
+    let mut outage = Outage::told(Way::Plain);
+    let mut elsewhere = outage.prod.clone();
+    elsewhere.generation += 1;
+    elsewhere.info.server = Some("https://elsewhere.example".into());
+    let judged = (outage.tracker).start(&[kept(&elsewhere, Reading::Lost)], at(2 * GRACE));
+    let back = kept(&outage.prod, Reading::Lost);
+    assert!(outage.tracker.finish(judged, &[back]).is_none(), "dropped");
+    assert_eq!(outage.state(), (vec![], 1, 1), "over on the first server");
+    for grace in 2..5 {
+        outage.miss(grace * GRACE + 1, Reading::Lost);
+    }
+    assert_eq!(outage.state(), (vec![Unreachable], 2, 2));
+}
+
+// The history keeps 30 days. An outage that lasts longer is still the one that was told.
+#[test]
+fn an_open_outage_outlasts_the_history() {
+    const DAY: i64 = 24 * 3600;
+    let mut outage = Outage::told(Way::Restarts);
+    for second in [31 * DAY, 31 * DAY + GRACE, 32 * DAY] {
+        outage.miss(second, Reading::Missing);
+    }
+    assert_eq!(outage.state(), (vec![NotInKubeconfig], 1, 1));
+    // Closed, it goes with the rest.
+    outage.check(33 * DAY);
+    outage.check(70 * DAY);
+    assert_eq!(outage.state().1, 0);
+}
+
+// Open and Investigate act on the cluster as it is now, whether or not the reason changed.
+#[test]
+fn an_open_outage_follows_its_cluster_to_a_new_definition() {
+    for way in WAYS {
+        let mut outage = Outage::told(way);
+        outage.new_slot();
+        outage.miss(2 * GRACE, Reading::Missing);
+        let entry = outage.tracker.recent().next().unwrap();
+        assert_eq!(entry.origin, AlertOrigin::of(&outage.prod), "{way:?}");
+        assert_eq!(outage.state(), (vec![NotInKubeconfig], 1, 1), "{way:?}");
     }
 }
 

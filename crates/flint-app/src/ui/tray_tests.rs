@@ -125,11 +125,20 @@ fn the_item_follows_kept_watches_and_the_worst_problem() {
     let sign_in = rows(&["alpha", "beta"]);
     assert_eq!(state(0, std::iter::empty(), Vec::new()), None);
 
-    let quiet = state(1, [counts(0, 0, false)].into_iter(), sign_in.clone()).unwrap();
+    let quiet = state(1, [counts(0, 0, false)].into_iter(), Vec::new()).unwrap();
     assert_eq!(quiet.icon, Icon::Watching);
     assert_eq!(quiet.count, "0");
     assert_eq!(quiet.summary, "Flint · Watching · 0 problems");
-    assert_eq!(quiet.sign_in, sign_in);
+
+    // Those that wait for a sign-in are not checked, however quiet the others are.
+    let waiting = state(1, [counts(0, 0, false)].into_iter(), sign_in.clone()).unwrap();
+    assert_eq!(waiting.icon, Icon::NotChecked);
+    assert_eq!(waiting.count, "?");
+    assert_eq!(
+        waiting.summary,
+        "Flint · Not checked · 2 clusters not checked"
+    );
+    assert_eq!(waiting.sign_in, sign_in);
 
     let warning = counts(0, 1, false);
     let one = state(1, [warning].into_iter(), vec![]).unwrap();
