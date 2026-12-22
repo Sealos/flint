@@ -47,7 +47,7 @@ use anyhow::{Context as _, Result, bail};
 use serde_json::{Value, json};
 
 use crate::binaries;
-use crate::scratch::Scratch;
+use crate::scratch::{self, Scratch};
 use crate::teardown::{self, Teardown};
 
 /// The default wait for data to arrive in the app: most waits end in well under a second, but a
@@ -148,6 +148,7 @@ pub struct AppOptions {
     cluster_at_startup: Option<String>,
     kept_watching: Vec<String>,
     pane_save_delay: Option<Duration>,
+    login_shell: Option<PathBuf>,
 }
 
 impl AppOptions {
@@ -166,6 +167,7 @@ impl AppOptions {
             cluster_at_startup: None,
             kept_watching: Vec::new(),
             pane_save_delay: None,
+            login_shell: None,
         }
     }
 
@@ -180,6 +182,7 @@ impl AppOptions {
             cluster_at_startup: None,
             kept_watching: Vec::new(),
             pane_save_delay: None,
+            login_shell: None,
         }
     }
 
@@ -216,6 +219,13 @@ impl AppOptions {
     /// test can tell a save on quit from the one after a pause.
     pub fn pane_save_delay(mut self, delay: Duration) -> Self {
         self.pane_save_delay = Some(delay);
+        self
+    }
+
+    /// Leaves the fixed `PATH` out of the settings, so the app asks `shell` (its `SHELL`) for one,
+    /// as it does on a person's machine.
+    pub fn login_shell(mut self, shell: impl Into<PathBuf>) -> Self {
+        self.login_shell = Some(shell.into());
         self
     }
 
@@ -362,7 +372,12 @@ impl App {
             None => Scratch::new()?,
         };
         if !reused {
-            scratch.write_settings(&options.settings)?;
+            match &options.login_shell {
+                Some(_) => {
+                    scratch::write_settings_as_given(&scratch.config_dir(), &options.settings)?
+                }
+                None => scratch.write_settings(&options.settings)?,
+            }
         }
         let config_dir = std::fs::canonicalize(scratch.config_dir())?;
         let socket = config_dir.join("automation.sock");
@@ -426,6 +441,9 @@ impl App {
             .stderr(std::fs::File::create(&log)?)
             // Its own process group, so drop can kill it and anything it started.
             .process_group(0);
+        if let Some(shell) = &options.login_shell {
+            command.env("SHELL", shell);
+        }
         if shots_env.is_some() {
             command.env(SCREENSHOTS_ENV, &screenshots);
         }

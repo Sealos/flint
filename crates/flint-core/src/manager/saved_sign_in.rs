@@ -91,7 +91,8 @@ impl ClusterManager {
     /// behind an unreadable file, on another route, not kept watching) is tried and fails, so it
     /// is removed. One past the cap waits for a slot: nothing runs for it meanwhile.
     fn restore_saved_sign_ins(&mut self) {
-        if !self.definitions_settled() {
+        // Without a `PATH` none could be checked, and each would be removed.
+        if !self.definitions_settled() || crate::env_path::pending() {
             return;
         }
         let saved: Vec<(ClusterId, String, SavedSignIn)> = self
