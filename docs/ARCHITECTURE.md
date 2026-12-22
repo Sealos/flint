@@ -141,7 +141,7 @@ CLI or a different UI later. And if GPUI ever has to be replaced, the work is li
   `gke-gcloud-auth-plugin`, `kubelogin`, …). `kube` handles all of these.
 - **PATH:** apps started from Finder (or from some Linux desktop launchers) do not get the user's shell `PATH`, so
   exec plugins would not be found. When Flint starts, it runs the user's shell once as an interactive login shell (`$SHELL -ilc env`), so that
-  both `.zprofile` and `.zshrc` are read. The call has a timeout (3 s). If it fails, Flint falls back to the current
+  both `.zprofile` and `.zshrc` are read. The call has a timeout (3 s), which counts starting the shell too. If it fails, Flint falls back to the current
   `PATH` plus `/opt/homebrew/bin:/usr/local/bin`. A `path` value in `settings.toml` overrides all of this.
   - **The window does not wait for the shell** (`env_path`). It runs on a thread of its own while the window opens and
     lists the clusters. Clusters whose credential runs no program connect at once. What needs the `PATH` waits for the

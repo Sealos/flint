@@ -193,6 +193,8 @@ pub fn run(boot: Bootstrap) {
         Ok(core) => core,
         Err(e) => {
             tracing::error!("could not start the core runtime: {e}");
+            // The login shell leads a session of its own: nothing else ends it.
+            flint_core::bootstrap::stop_path_lookup();
             flint_core::bootstrap::flush_logs();
             std::process::exit(1);
         }

@@ -802,8 +802,13 @@ impl ClusterManager {
         self.start_auto_ticker();
         // Every loaded cluster's state, before the first message, so no view waits for one.
         self.publish_cluster_status();
+        // A pass once Flint's `PATH` is known: what waited for it (a saved sign-in that came with
+        // a settings change meanwhile, say) has no message of its own to wake the loop.
+        let mut path_known = std::pin::pin!(crate::env_path::settled());
+        let mut path_pending = crate::env_path::pending();
         loop {
             tokio::select! {
+                _ = &mut path_known, if path_pending => path_pending = false,
                 Ok(()) = sign_in_waits.changed() => {
                     let waits = Arc::new(sign_in_waits.borrow_and_update().clone());
                     self.sign_in_waits = Arc::clone(&waits);

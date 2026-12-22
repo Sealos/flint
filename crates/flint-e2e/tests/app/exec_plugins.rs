@@ -287,6 +287,9 @@ fn up_04_hanging_exec_plugin_times_out_and_retries() -> Result<()> {
     Ok(())
 }
 
+/// How long a debug build gives the login shell, in milliseconds.
+const SHELL_TIMEOUT_ENV: &str = "FLINT_SHELL_TIMEOUT_MS";
+
 /// A login shell that notes its process id in `asked`, waits for `go` and then runs the script it
 /// is given as a shell does, with the stub plugin's directory on its `PATH`.
 const LOGIN_SHELL: &str = r#"#!/bin/sh
@@ -324,7 +327,12 @@ fn up_05_the_window_shows_before_the_login_shell_answers() -> Result<()> {
     plugin.install()?;
     plugin.answer()?;
     let shell = plugin.login_shell()?;
-    let app = App::launch(AppOptions::new(two.kubeconfig()).login_shell(shell))?;
+    // A limit that a slow machine never reaches: the test says when the shell answers.
+    let app = App::launch(
+        AppOptions::new(two.kubeconfig())
+            .login_shell(shell)
+            .env(SHELL_TIMEOUT_ENV, "600000"),
+    )?;
     app.wait_for("/kubeconfig/loaded", Equals(true.into()))?;
     app.select_cluster(TwoClusters::A)?;
     app.wait_for("/main/view", Equals("connecting".into()))?;
@@ -353,7 +361,12 @@ fn up_05_a_login_shell_that_hangs_falls_back() -> Result<()> {
     plugin.install()?;
     plugin.answer()?;
     let shell = plugin.login_shell()?;
-    let app = App::launch(AppOptions::new(two.kubeconfig()).login_shell(&shell))?;
+    // Longer than the 3 s of a release, so a slow machine has the window up well before it.
+    let app = App::launch(
+        AppOptions::new(two.kubeconfig())
+            .login_shell(&shell)
+            .env(SHELL_TIMEOUT_ENV, "12000"),
+    )?;
     app.wait_for("/kubeconfig/loaded", Equals(true.into()))?;
     let asked = until(
         "the login shell to be asked",
@@ -374,7 +387,11 @@ fn up_05_a_login_shell_that_hangs_falls_back() -> Result<()> {
         "{error}"
     );
     assert!(plugin.starts().is_empty());
-    assert!(!exists(asked), "the login shell is gone");
+    until(
+        "the login shell to be ended",
+        || exists(asked),
+        |there| !there,
+    )?;
     assert!(app.log().contains("PATH from fallback"));
     Ok(())
 }

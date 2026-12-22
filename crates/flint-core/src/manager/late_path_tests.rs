@@ -103,6 +103,11 @@ impl Tools {
 
     /// The core on a kubeconfig for `server`, with the settings saved so far.
     fn core(&self, server: &str) -> CoreHandle {
+        self.core_watching(server, false)
+    }
+
+    /// [`Tools::core`], reading changed files again if `watch_files`.
+    fn core_watching(&self, server: &str, watch_files: bool) -> CoreHandle {
         let config_dir = self.config_dir();
         CoreHandle::start(CoreConfig {
             settings: load_settings(&config_dir).unwrap(),
@@ -110,7 +115,7 @@ impl Tools {
             settings_error: None,
             kubeconfig_base: vec![self.kubeconfig(server)],
             home: None,
-            watch_files: false,
+            watch_files,
             watch_timing: Default::default(),
         })
         .unwrap()
@@ -167,7 +172,15 @@ async fn api() -> String {
 
 /// Waits for an event `wanted` gives something for.
 async fn event<T>(core: &CoreHandle, what: &str, wanted: impl Fn(&Event) -> Option<T>) -> T {
-    let events = core.events();
+    event_on(&core.events(), what, wanted).await
+}
+
+/// [`event`], on `events`.
+async fn event_on<T>(
+    events: &crate::events::Events,
+    what: &str,
+    wanted: impl Fn(&Event) -> Option<T>,
+) -> T {
     tokio::time::timeout(LIMIT, async {
         loop {
             let event = events.recv().await.expect("the core runs");
@@ -455,4 +468,58 @@ async fn restored_child() {
     assert_eq!(view.sign_in, BackgroundSignIn::On);
     tools.only_the_shells_ran();
     assert_eq!(saved(&tools), before);
+}
+
+// #1166: a saved background sign-in that comes with a settings change while the PATH is looked up
+// is read back once the PATH is known, though nothing else happens to wake the core then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_consent_that_comes_while_the_path_is_looked_up_is_read_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let tools = Tools::make(dir.path());
+    std::fs::write(dir.path().join("server"), api().await).unwrap();
+    in_child("earlier_run_child", &tools, "shell");
+    std::fs::remove_file(dir.path().join("runs")).unwrap();
+    let settings = tools.config_dir().join("settings.toml");
+    std::fs::rename(&settings, dir.path().join("saved.toml")).unwrap();
+    in_child("settings_while_pending_child", &tools, "inherited");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn settings_while_pending_child() {
+    let Some(tools) = child() else { return };
+    env_path::expect_for_tests();
+    let core = tools.core_watching(&tools.kept_server(), true);
+    // Only events from here on: a request would wake the core by itself.
+    let events = core.events();
+    clusters_listed(&core).await;
+    std::fs::rename(
+        tools.0.join("saved.toml"),
+        tools.config_dir().join("settings.toml"),
+    )
+    .unwrap();
+    let kept = event_on(&events, "the saved entry", |event| {
+        dev_view(event).filter(|view| view.saved)
+    })
+    .await;
+    assert_ne!(
+        kept.status,
+        KeepWatching::Watching,
+        "not before the PATH is known"
+    );
+    assert_eq!(tools.runs(), [""; 0]);
+
+    tools.answer();
+    event_on(&events, "the feed up under the saved consent", |event| {
+        dev_view(event).filter(|view| view.feed_up)
+    })
+    .await;
+    tools.only_the_shells_ran();
+}
+
+/// `dev`'s toggles, if `event` gives them.
+fn dev_view(event: &Event) -> Option<KeepWatchView> {
+    match event {
+        Event::KeepWatchingChanged(views) => views.get("dev").cloned(),
+        _ => None,
+    }
 }

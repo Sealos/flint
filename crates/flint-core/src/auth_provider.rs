@@ -5,10 +5,36 @@
 //! shell that sets `PATH` and then replaces itself with the command, which so is found on that
 //! `PATH` and passes it on to what it starts (`gcloud` finds its Python that way).
 
+use std::os::unix::fs::PermissionsExt as _;
+
 use kube::config::AuthInfo;
 
 /// The shell, by a path every system Flint runs on has.
 const SHELL: &str = "/bin/sh";
+
+/// What the wrapper prints, and nothing else, when the command is not there, or cannot be run.
+/// Only the wrapper says so: a provider's own exit status keeps its meaning.
+const NOT_FOUND: &str = "__FLINT_PROVIDER_COMMAND_NOT_FOUND__";
+const NOT_RUNNABLE: &str = "__FLINT_PROVIDER_COMMAND_NOT_RUNNABLE__";
+
+/// Why the wrapper did not run the provider's command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NotRun {
+    NotFound,
+    /// It is a directory, or may not be executed.
+    NotRunnable,
+}
+
+impl NotRun {
+    /// What the wrapper printed on `stdout`, if it ran nothing.
+    pub(crate) fn of(stdout: &[u8]) -> Option<Self> {
+        match stdout {
+            out if out == NOT_FOUND.as_bytes() => Some(NotRun::NotFound),
+            out if out == NOT_RUNNABLE.as_bytes() => Some(NotRun::NotRunnable),
+            _ => None,
+        }
+    }
+}
 
 /// Has kube run the provider's command of `auth`, if it has one, with `path` as its `PATH`, at
 /// each refresh too. Nothing changes if the environment has that `PATH` already, or if the
@@ -33,20 +59,78 @@ pub(crate) fn give_path(auth: &mut AuthInfo, path: &str) {
         return;
     };
     let args = config.get("cmd-args").map_or("", String::as_str);
-    let script = script(path, command, args);
+    let script = script(path, &program(command, path), args);
     config.insert("cmd-args".to_owned(), format!("-c {script}"));
     config.insert("cmd-path".to_owned(), SHELL.to_owned());
 }
 
-/// A script that runs `command` with `args`, split as kube splits them, with `path` as its
-/// `PATH`. It holds no space, since kube splits its own arguments at each one: tabs and newlines
-/// separate its words, and `$s` is a space inside one.
-fn script(path: &str, command: &str, args: &str) -> String {
-    let mut run = format!("exec\t{}", quoted(command));
-    for arg in args.trim().split(' ') {
-        run.push('\t');
-        run.push_str(&quoted(arg));
+/// What `command` names, looked up on `path` as running it would.
+#[derive(Debug, PartialEq, Eq)]
+enum Program {
+    /// By a path that starts with `/` or `.`, so the shell can never read it as an option.
+    At(String),
+    NotFound,
+    NotRunnable,
+}
+
+/// `command` as the shell runs it. A name without a slash is looked up on `path` here, the way
+/// `execvp` does: the first executable file wins, and one that is there but can't be run counts
+/// only if no other can.
+fn program(command: &str, path: &str) -> Program {
+    let anchored = |at: String| match at.starts_with(['/', '.']) {
+        true => at,
+        false => format!("./{at}"),
+    };
+    if command.contains('/') {
+        return Program::At(anchored(command.to_owned()));
     }
+    if command.is_empty() {
+        return Program::NotFound;
+    }
+    let mut there = false;
+    for dir in path.split(':') {
+        let dir = if dir.is_empty() { "." } else { dir };
+        let at = std::path::Path::new(dir).join(command);
+        let Ok(meta) = std::fs::metadata(&at) else {
+            continue;
+        };
+        there = true;
+        if meta.is_file() && meta.permissions().mode() & 0o111 != 0 {
+            return Program::At(anchored(at.display().to_string()));
+        }
+    }
+    if there {
+        Program::NotRunnable
+    } else {
+        Program::NotFound
+    }
+}
+
+/// A script that runs `program` with `args`, split as kube splits them, with `path` as its
+/// `PATH`. It holds no space, since kube splits its own arguments at each one: tabs and newlines
+/// separate its words, and `$s` is a space inside one. A program that is not there, or can't be
+/// run, when the script runs is said on its own output, as [`NotRun`] reads it.
+fn script(path: &str, program: &Program, args: &str) -> String {
+    let say = |what: &str, status: u8| format!("printf\t'%s'\t{}\nexit\t{status}", quoted(what));
+    let run = match program {
+        Program::NotFound => say(NOT_FOUND, 127),
+        Program::NotRunnable => say(NOT_RUNNABLE, 126),
+        Program::At(at) => {
+            let at = quoted(at);
+            let mut run = format!(
+                "if\t[\t!\t-e\t{at}\t];\tthen\n{}\nfi\n\
+                 if\t[\t-d\t{at}\t]\t||\t[\t!\t-x\t{at}\t];\tthen\n{}\nfi\n\
+                 exec\t{at}",
+                say(NOT_FOUND, 127),
+                say(NOT_RUNNABLE, 126),
+            );
+            for arg in args.trim().split(' ') {
+                run.push('\t');
+                run.push_str(&quoted(arg));
+            }
+            run
+        }
+    };
     format!(
         "s=$(printf\t'\\040')\nPATH={}\nexport\tPATH\n{run}",
         quoted(path)
@@ -123,6 +207,71 @@ mod tests {
             let text = String::from_utf8(out.stdout).unwrap();
             assert_eq!(text, format!("{seen}{path}"));
         }
+    }
+
+    /// An executable `name` in `dir` that runs `body`.
+    fn tool(dir: &std::path::Path, name: &str, body: &str) {
+        let tool = dir.join(name);
+        std::fs::write(&tool, format!("#!/bin/sh\n{body}")).unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// What Flint says when the command of `auth`, run as kube does, failed.
+    fn failure(auth: &AuthInfo) -> String {
+        let out = run(auth);
+        assert!(!out.status.success(), "{out:?}");
+        let failed = kube::client::AuthError::AuthExecRun {
+            cmd: "the command".to_owned(),
+            out: Box::new(out),
+        };
+        crate::cluster::ClusterError::kube(kube::Error::Auth(failed)).to_string()
+    }
+
+    // #1166: a command named like an option is still the program run, never an option of the
+    // shell's `exec`, which would run its first argument instead.
+    #[test]
+    fn a_command_named_like_an_option_is_the_program_run() {
+        let scratch = tempfile::tempdir().unwrap();
+        tool(scratch.path(), "-c", "printf 'the tool|%s' \"$*\"\n");
+        let path = format!("{}:/usr/bin:/bin", scratch.path().display());
+        let mut auth = provider("gcp", &[("cmd-path", "-c"), ("cmd-args", "/bin/echo hi")]);
+        give_path(&mut auth, &path);
+        let out = run(&auth);
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            "the tool|/bin/echo hi",
+            "{:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // #1166: a command that is not there, or can't be run, is said to be so. A command that
+    // fails with the same status on its own is not.
+    #[test]
+    fn a_missing_or_unrunnable_command_says_so() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
+        std::fs::write(dir.join("plain"), "not a program").unwrap();
+        std::fs::create_dir(dir.join("folder")).unwrap();
+        tool(dir, "fails", "exit 127\n");
+        let path = format!("{}:/usr/bin:/bin", dir.display());
+        let command = |command: &str| {
+            let mut auth = provider("gcp", &[("cmd-path", command), ("cmd-args", "config")]);
+            give_path(&mut auth, &path);
+            failure(&auth)
+        };
+        let gone = format!("{}/gone", dir.display());
+        for missing in ["flint-no-such-command", gone.as_str()] {
+            let said = command(missing);
+            assert!(said.contains("not found on PATH"), "{missing}: {said}");
+        }
+        let at = |name: &str| dir.join(name).display().to_string();
+        for unrunnable in ["plain".to_owned(), at("plain"), at("folder")] {
+            let said = command(&unrunnable);
+            assert!(said.contains("is not executable"), "{unrunnable}: {said}");
+        }
+        let said = command("fails");
+        assert!(said.contains("exited with exit status: 127"), "{said}");
     }
 
     #[test]

@@ -18,7 +18,7 @@ use std::os::unix::process::CommandExt as _;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::SetOnce;
 
@@ -213,30 +213,81 @@ pub(crate) unsafe fn install_settings_path(setting: Option<&str>) {
 /// answer, or the fallback once [`SHELL_TIMEOUT`] passed, is what [`settled`] waits for. The
 /// environment is only read.
 pub(crate) fn start_lookup() {
-    if !pending() {
+    let shell = std::env::var("SHELL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "SHELL is not set".to_owned());
+    look_up(&APP_PATH, &LOOKUP, shell, shell_timeout());
+}
+
+/// How long the login shell may take: [`SHELL_TIMEOUT`]. A debug build takes another from
+/// `FLINT_SHELL_TIMEOUT_MS`, for tests that must not race it.
+fn shell_timeout() -> Duration {
+    #[cfg(debug_assertions)]
+    {
+        let set = std::env::var("FLINT_SHELL_TIMEOUT_MS").ok();
+        if let Some(ms) = set.and_then(|ms| ms.parse().ok()) {
+            return Duration::from_millis(ms);
+        }
+    }
+    SHELL_TIMEOUT
+}
+
+/// [`start_lookup`] into `app`, with `run` holding the shell. The limit counts from now and
+/// covers starting the shell too, which can block for good (a `SHELL` on a network mount that
+/// does not answer): a thread of its own waits for the answer, and gives the fallback once
+/// `timeout` passed. Only the first answer counts, so one that comes later changes nothing.
+fn look_up(
+    app: &'static AppPath,
+    run: &'static ShellRun,
+    shell: Result<String, String>,
+    timeout: Duration,
+) {
+    if !app.pending() {
         return;
     }
-    let spawned = std::thread::Builder::new()
+    let deadline = Instant::now() + timeout;
+    let name = shell.clone().unwrap_or_default();
+    let (answered, answer) = mpsc::channel();
+    let asking = std::thread::Builder::new()
         .name("flint-path".into())
-        .spawn(|| {
+        .spawn(move || {
+            let asked = std::panic::catch_unwind(|| {
+                shell.and_then(|shell| shell_path(&shell, deadline, run))
+            })
+            .unwrap_or_else(|_| Err("the lookup ended unexpectedly".to_owned()));
+            let _ = answered.send(asked);
+        });
+    if let Err(e) = asking {
+        finish_lookup(app, Err(format!("could not start the lookup thread: {e}")));
+        return;
+    }
+    let waiting = std::thread::Builder::new()
+        .name("flint-path-limit".into())
+        .spawn(move || {
+            let left = deadline.saturating_duration_since(Instant::now());
             // Whatever happens, there is an answer: plugins would wait for good without one.
-            let answer = std::panic::catch_unwind(|| login_shell_path(SHELL_TIMEOUT, &LOOKUP))
-                .unwrap_or_else(|_| Err("the lookup ended unexpectedly".to_owned()));
+            let answer = answer
+                .recv_timeout(left)
+                .unwrap_or_else(|_| Err(format!("{name} did not answer within {timeout:?}")));
             // While quitting, what waits for the answer must not start any more.
-            if !LOOKUP.lock().stopped {
-                finish_lookup(answer);
+            if !run.lock().stopped {
+                finish_lookup(app, answer);
             }
         });
-    if let Err(e) = spawned {
-        finish_lookup(Err(format!("could not start the lookup thread: {e}")));
+    if let Err(e) = waiting {
+        finish_lookup(app, Err(format!("could not start the lookup thread: {e}")));
     }
 }
 
 /// Takes what the login shell answered, logs where the `PATH` came from and lets go what waits.
-fn finish_lookup(answer: Result<String, String>) {
+fn finish_lookup(app: &AppPath, answer: Result<String, String>) {
+    if !app.pending() {
+        return;
+    }
     let path = from_shell(answer, &std::env::var("PATH").unwrap_or_default());
     log_source(&path);
-    APP_PATH.resolve(path);
+    app.resolve(path);
 }
 
 /// The login shell's `PATH`, or the `inherited` one with the usual directories.
@@ -280,7 +331,7 @@ pub(crate) fn expect_for_tests() {
 /// The login shell answers `path`.
 #[cfg(test)]
 pub(crate) fn answer_for_tests(path: &str) {
-    finish_lookup(Ok(path.to_owned()));
+    finish_lookup(&APP_PATH, Ok(path.to_owned()));
 }
 
 /// Ends the login shell if it still runs, on the way out of the app: it leads a session of its
@@ -330,17 +381,10 @@ impl ShellState {
     }
 }
 
-fn login_shell_path(timeout: Duration, run: &ShellRun) -> Result<String, String> {
-    let shell = std::env::var("SHELL")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "SHELL is not set".to_owned())?;
-    shell_path(&shell, timeout, run)
-}
-
-/// The `PATH` `shell` has as an interactive login shell, killed once it answered or took longer
-/// than `timeout`.
-fn shell_path(shell: &str, timeout: Duration, run: &ShellRun) -> Result<String, String> {
+/// The `PATH` `shell` has as an interactive login shell, killed once it answered or `deadline`
+/// passed. `run` is never locked while the shell starts, so a quit never waits for that, and a
+/// shell that starts after the quit is ended at once.
+fn shell_path(shell: &str, deadline: Instant, run: &ShellRun) -> Result<String, String> {
     let script = format!("echo {BEGIN_MARKER}; env; echo {END_MARKER}");
     let mut command = Command::new(shell);
     command
@@ -362,17 +406,27 @@ fn shell_path(shell: &str, timeout: Duration, run: &ShellRun) -> Result<String, 
             Ok(())
         });
     }
-    let mut child = {
+    #[cfg(test)]
+    tests::stall_the_launch(&mut command);
+    if run.lock().stopped {
+        return Err("Flint is quitting".to_owned());
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("could not start {shell}: {e}"))?;
+    let stopped = {
         let mut state = run.lock();
-        if state.stopped {
-            return Err("Flint is quitting".to_owned());
-        }
-        let child = command
-            .spawn()
-            .map_err(|e| format!("could not start {shell}: {e}"))?;
         state.group = libc::pid_t::try_from(child.id()).ok();
-        child
+        if state.stopped {
+            state.kill();
+        }
+        state.stopped
     };
+    if stopped {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("Flint is quitting".to_owned());
+    }
 
     // Read stdout on a helper thread and stop at the end marker. Waiting for EOF is not enough:
     // daemons started from rc files (ssh-agent, gpg-agent) can inherit stdout and keep it open.
@@ -398,13 +452,14 @@ fn shell_path(shell: &str, timeout: Duration, run: &ShellRun) -> Result<String, 
         })
         .map_err(|e| format!("could not start reader thread: {e}"));
 
-    let result = reader.map(|_| rx.recv_timeout(timeout));
+    let result =
+        reader.map(|_| rx.recv_timeout(deadline.saturating_duration_since(Instant::now())));
     // The shell has printed everything we need (or ran out of time); do not leave it, or
     // anything it started in its process group, running.
     run.lock().kill();
     let _ = child.kill();
     let _ = child.wait();
-    let bytes = result?.map_err(|_| format!("{shell} did not answer within {timeout:?}"))?;
+    let bytes = result?.map_err(|_| format!("{shell} did not answer in time"))?;
     let text = String::from_utf8_lossy(&bytes);
     parse_env_path(&text).ok_or_else(|| format!("{shell} printed no PATH"))
 }
@@ -608,14 +663,15 @@ mod tests {
         );
         let run = ShellRun::new();
         assert_eq!(
-            shell_path(&shell, Duration::from_secs(30), &run).as_deref(),
+            shell_path(&shell, in_secs(30), &run).as_deref(),
             Ok("/from/rc:/usr/bin:/bin")
         );
         assert!(run.lock().group.is_none());
 
         let hangs = script(dir.path(), "exec sleep 600\n");
-        let failed = shell_path(&hangs, Duration::from_millis(50), &run).unwrap_err();
-        assert!(failed.contains("did not answer within"), "{failed}");
+        let soon = Instant::now() + Duration::from_millis(50);
+        let failed = shell_path(&hangs, soon, &run).unwrap_err();
+        assert!(failed.contains("did not answer in time"), "{failed}");
     }
 
     #[test]
@@ -624,7 +680,7 @@ mod tests {
         let shell = script(dir.path(), "exec sleep 600\n");
         let run = ShellRun::new();
         std::thread::scope(|scope| {
-            let asked = scope.spawn(|| shell_path(&shell, Duration::from_secs(60), &run));
+            let asked = scope.spawn(|| shell_path(&shell, in_secs(60), &run));
             while run.lock().group.is_none() {
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -632,7 +688,104 @@ mod tests {
             let failed = asked.join().unwrap().unwrap_err();
             assert!(failed.contains("printed no PATH"), "{failed}");
         });
-        let refused = shell_path(&shell, Duration::from_secs(60), &run).unwrap_err();
+        let refused = shell_path(&shell, in_secs(60), &run).unwrap_err();
         assert_eq!(refused, "Flint is quitting");
+    }
+
+    fn in_secs(secs: u64) -> Instant {
+        Instant::now() + Duration::from_secs(secs)
+    }
+
+    /// Shells whose start takes this long, as one on a network mount that does not answer.
+    static STALLED: Mutex<Vec<(OsString, Duration)>> = Mutex::new(Vec::new());
+
+    fn stall(shell: &str, by: Duration) {
+        STALLED.lock().unwrap().push((shell.into(), by));
+    }
+
+    /// Has `command` start late if its shell is [`STALLED`]. The child waits before it runs the
+    /// shell, so `spawn` waits as long, as it does for an `exec` that hangs.
+    pub(super) fn stall_the_launch(command: &mut Command) {
+        use std::os::unix::process::CommandExt as _;
+        let program = command.get_program().to_owned();
+        let stalls = STALLED.lock().unwrap();
+        let Some((_, by)) = stalls.iter().find(|(shell, _)| *shell == program) else {
+            return;
+        };
+        let by = libc::timespec {
+            tv_sec: by.as_secs() as libc::time_t,
+            tv_nsec: by.subsec_nanos().into(),
+        };
+        // SAFETY: `nanosleep` is async-signal-safe and touches no memory of this process.
+        unsafe {
+            command.pre_exec(move || {
+                libc::nanosleep(&by, std::ptr::null_mut());
+                Ok(())
+            });
+        }
+    }
+
+    fn leak<T>(value: T) -> &'static T {
+        Box::leak(Box::new(value))
+    }
+
+    /// What `app` holds once it is known, waiting `within` at most.
+    fn known_within(app: &AppPath, within: Duration) -> Option<ResolvedPath> {
+        let until = Instant::now() + within;
+        while Instant::now() < until {
+            if let Some(path) = app.resolved.get() {
+                return Some(path.clone());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        app.resolved.get().cloned()
+    }
+
+    // covers UP-05 (#1166): a shell that takes long to start is given up on in time, and its
+    // late answer changes nothing.
+    #[test]
+    fn the_limit_covers_starting_the_shell_and_a_late_answer_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = script(
+            dir.path(),
+            "echo __FLINT_ENV_BEGIN__; echo PATH=/late; echo __FLINT_ENV_END__\n",
+        );
+        stall(&shell, Duration::from_millis(1500));
+        let (app, run) = (leak(AppPath::new()), leak(ShellRun::new()));
+        app.expect();
+        look_up(app, run, Ok(shell), Duration::from_millis(200));
+
+        let path = known_within(app, Duration::from_secs(1)).expect("the fallback, in time");
+        assert!(matches!(path.source, PathSource::Fallback(_)), "{path:?}");
+        // The shell started and answered since.
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(app.resolved.get(), Some(&path));
+    }
+
+    // covers UP-05 (#1166): quitting while the shell starts waits for nothing, and the shell is
+    // ended as soon as it is there.
+    #[test]
+    fn quitting_never_waits_for_the_shell_to_start_and_ends_it_once_it_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let done = dir.path().join("done");
+        let shell = script(
+            dir.path(),
+            &format!("sleep 0.3\ntouch '{}'\n", done.display()),
+        );
+        stall(&shell, Duration::from_millis(800));
+        let run = leak(ShellRun::new());
+        let asked = std::thread::spawn(move || shell_path(&shell, in_secs(60), run));
+        std::thread::sleep(Duration::from_millis(100));
+
+        let quitting = Instant::now();
+        run.stop();
+        assert!(
+            quitting.elapsed() < Duration::from_millis(200),
+            "{:?}",
+            quitting.elapsed()
+        );
+        assert_eq!(asked.join().unwrap().unwrap_err(), "Flint is quitting");
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(!done.exists(), "the shell was ended before it got anywhere");
     }
 }

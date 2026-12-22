@@ -251,6 +251,20 @@ impl ClusterError {
         {
             return ClusterError::ExecPlugin { command, problem };
         }
+        if let Some(kube::client::AuthError::AuthExecRun { out, .. }) = find_auth_error(err) {
+            match crate::auth_provider::NotRun::of(&out.stdout) {
+                Some(crate::auth_provider::NotRun::NotFound) => {
+                    return ClusterError::ExecPluginNotFound { command: None };
+                }
+                Some(crate::auth_provider::NotRun::NotRunnable) => {
+                    return ClusterError::ExecPlugin {
+                        command: None,
+                        problem: PluginProblem::NotExecutable,
+                    };
+                }
+                None => {}
+            }
+        }
         match ApiError::from_kube(err) {
             Some(api) => match api.explanation() {
                 Some(message) => ClusterError::Api(message),
@@ -1303,11 +1317,17 @@ pub(crate) fn find_auth_error<'a>(
 pub(crate) fn auth_error_message(err: &kube::client::AuthError) -> String {
     use kube::client::AuthError as A;
     match err {
-        A::AuthExecRun { out, .. } => format!(
-            "authentication failed: the exec auth plugin exited with {}. Run it in a terminal \
-             (for example, log in again) and retry.",
-            out.status
-        ),
+        A::AuthExecRun { out, .. } => match crate::auth_provider::NotRun::of(&out.stdout) {
+            Some(crate::auth_provider::NotRun::NotFound) => exec_not_found_message(None),
+            Some(crate::auth_provider::NotRun::NotRunnable) => {
+                plugin_problem_message(None, &PluginProblem::NotExecutable)
+            }
+            None => format!(
+                "authentication failed: the exec auth plugin exited with {}. Run it in a \
+                 terminal (for example, log in again) and retry.",
+                out.status
+            ),
+        },
         A::AuthExecParse(_) => {
             format!(
                 "authentication failed: {}",
