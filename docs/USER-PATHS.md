@@ -1178,6 +1178,8 @@ Deferred until cluster sets are scheduled (#199).
   cluster that had nothing when it was last read says when that was, not that it has nothing.
 - The screen shows every namespace: the header names it, and the namespace filter is off, reads All namespaces and
   keeps its value for the lists.
+- What is wrong with a row can be read without opening it: in a narrow window the message has a line of its own below
+  the row, and hovering a row or a cluster's line shows all of its text.
 - Tab reaches the screen, Up and Down walk its rows and their Refresh buttons, scrolling to each, and Enter opens a row.
 - A resource is failing when a sync failed, a store is not ready, a `ClusterExternalSecret` has failing namespaces,
   or its target Secret is missing. A periodically refreshed `ExternalSecret` is also failing when it is stale: two
@@ -1221,6 +1223,12 @@ Deferred until cluster sets are scheduled (#199).
   as its button says ("Refresh Next 50 of 150…"), and its confirmation says how many an earlier one covered or could
   not refresh. Once all had their turn it starts over. While one runs, no
   other starts behind the same store, and none of its `ExternalSecret`s is refreshed alone.
+- The screen says how far a store's refresh is: how many are reviewed, then how many were asked for. A second click
+  meanwhile starts nothing.
+- Afterwards it says, for each refresh asked for from the open screen, only what the cluster has confirmed: how many
+  synced since, how many still wait for the operator, and after two minutes how many are still failing or did not sync.
+  An `ExternalSecret` counts as synced only once its own status shows a later sync than the one the refresh found.
+  While the cluster cannot be read, those not seen to sync are "not known". It reads every ten seconds meanwhile.
 - On a protected cluster, or one whose writes are paused, every Refresh is off and the screen says why.
 - Tests: unit, ui, e2e (fake API).
 

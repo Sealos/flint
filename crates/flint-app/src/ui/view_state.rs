@@ -98,6 +98,8 @@ pub struct ExternalSecretsState {
     pub status: ExternalSecretsStatus,
     /// Said when the lists may be out of date.
     pub stale: Option<String>,
+    /// The refreshes under way, then what became of those asked for.
+    pub refreshes: Vec<String>,
     pub counts: Vec<ExternalSecretsCountState>,
     pub attention: Vec<ExternalSecretsRowState>,
     pub attention_more: usize,

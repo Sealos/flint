@@ -35,7 +35,7 @@ use flint_core::handle::{CoreHandle, PinnedReadError, ReadPin, SlotBinding};
 use flint_core::table::human_duration;
 use flint_core::write::ReadBinding;
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::{ActiveTheme as _, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Theme, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jiff::Timestamp;
@@ -44,6 +44,7 @@ use super::external_secrets_batches::{Batch, Batches};
 use super::external_secrets_draw::{
     Drawing, Item, Left, attention_list, note, section, stores_table,
 };
+use super::external_secrets_follow::{Asked, FOLLOW_EVERY, Follows, Outcome, Subject as Followed};
 pub use super::external_secrets_rows::Opened;
 use super::external_secrets_rows::{OPEN_GROUP_UP_TO, grouped};
 use super::external_secrets_tiles::{Tile, Tone, tiles};
@@ -315,6 +316,8 @@ pub struct AttentionRow {
     pub open: OpenObject,
     /// For an `ExternalSecret`, while the screen reads: its Refresh.
     pub refresh: Option<RefreshExternalSecret>,
+    /// Why its Refresh is off, when a refresh behind its store is under way.
+    pub refresh_off: Option<String>,
     /// Drawn under the root cause above it.
     pub child: bool,
     /// What fails behind this root cause, when anything does.
@@ -409,6 +412,8 @@ pub struct StoreRow {
     /// While the screen reads and something behind the store fails or is stale: what the next
     /// refresh takes, and the refresh.
     pub refresh: Option<(Takes, RefreshExternalSecretsBehindStore)>,
+    /// Why its refresh is off, when one is under way.
+    pub refresh_off: Option<String>,
 }
 
 /// How many of those failing or stale behind a store its next refresh takes.
@@ -479,6 +484,10 @@ pub struct ScreenModel {
     pub status: Status,
     /// Said above the lists when what they show may be out of date.
     pub stale: Option<String>,
+    /// The refreshes under way, by store.
+    pub under_way: Vec<String>,
+    /// What is known of the refreshes asked for from the screen.
+    pub outcomes: Vec<Outcome>,
     pub counts: Vec<CountRow>,
     pub attention: Vec<AttentionRow>,
     /// Root causes beyond those drawn.
@@ -530,6 +539,8 @@ impl ScreenModel {
         let mut model = ScreenModel {
             status: Status::Loading,
             stale: None,
+            under_way: Vec::new(),
+            outcomes: Vec::new(),
             counts: Vec::new(),
             attention: Vec::new(),
             attention_more: 0,
@@ -819,6 +830,7 @@ fn attention_row(
                 cluster: Some(input.scope.cluster.clone()),
                 server: input.scope.server.clone(),
             }),
+        refresh_off: None,
         child: false,
         group: None,
     }
@@ -903,6 +915,7 @@ fn store_rows(loaded: &Loaded, input: &Input, refreshes: bool) -> Vec<StoreRow> 
                     .clone()
                     .unwrap_or_else(|| NO_VALUE.to_owned()),
                 readers: readers(&store.key, inventory),
+                refresh_off: None,
                 ready: match &store.ready {
                     flint_core::external_secrets::Readiness::Ready { .. } => StoreStatus::Ready,
                     flint_core::external_secrets::Readiness::NotReady { .. } => {
@@ -1081,6 +1094,16 @@ pub(in crate::ui) fn core_reads(
     Rc::new(CoreReads { core, cluster, pin })
 }
 
+/// A refresh behind a store that is under way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::ui) struct UnderWay {
+    pub store: StoreKey,
+    /// How far it is.
+    pub text: String,
+    /// Why nothing else behind the store may be refreshed meanwhile.
+    pub busy: String,
+}
+
 /// What the read loop does after a list read.
 enum Next {
     /// Check these target Secrets.
@@ -1107,6 +1130,12 @@ pub struct ExternalSecretsView {
     read_only: Option<String>,
     /// The stores being refreshed in batches.
     batches: Batches,
+    /// The refreshes under way behind a store, as the workspace tells: which store, and how far.
+    under_way: Vec<UnderWay>,
+    /// What became of the refreshes asked for.
+    follows: Follows,
+    /// When the target Secrets were last checked.
+    targets_at: Option<Timestamp>,
     kinds: EsoKinds,
     loaded: Option<Loaded>,
     read_error: Option<String>,
@@ -1174,6 +1203,9 @@ impl ExternalSecretsView {
             refresh_on: None,
             read_only: None,
             batches: Batches::default(),
+            under_way: Vec::new(),
+            follows: Follows::default(),
+            targets_at: None,
             kinds,
             loaded: None,
             read_error: None,
@@ -1255,9 +1287,22 @@ impl ExternalSecretsView {
                         }
                     }
                 }
-                cx.background_executor().timer(READ_EVERY).await;
+                let every = this.update(cx, |view, _| view.read_every());
+                cx.background_executor()
+                    .timer(every.unwrap_or(READ_EVERY))
+                    .await;
             }
         })
+    }
+
+    /// How long to wait for the next read: less while the operator's answer to a refresh is
+    /// waited for.
+    fn read_every(&self) -> Duration {
+        if self.follows.waits() {
+            FOLLOW_EVERY
+        } else {
+            READ_EVERY
+        }
     }
 
     /// The lists the loop read at `now`. Until their target Secrets are checked again, those
@@ -1289,6 +1334,16 @@ impl ExternalSecretsView {
                 if let (Some(loaded), Some(before)) = (&mut self.loaded, before) {
                     loaded.set_secrets(before);
                 }
+                // The reads in between, while a refresh is followed, are for the lists alone: the
+                // target Secrets are one request each.
+                let checked = |at: Timestamp| {
+                    now.duration_since(at).unsigned_abs() + FOLLOW_EVERY / 2 < READ_EVERY
+                };
+                if self.follows.waits() && self.targets_at.is_some_and(checked) {
+                    self.hold_open();
+                    return Next::Wait;
+                }
+                self.targets_at = Some(now);
                 self.targets_pending = true;
                 Next::Targets(targets)
             }
@@ -1359,6 +1414,12 @@ impl ExternalSecretsView {
                     loaded.inventory.secrets.exists(namespace, name).is_some()
                 });
                 self.lists_outdated = false;
+                if !loaded.kept.contains_key(&EsKind::ExternalSecret)
+                    && loaded.inventory.external_secrets.is_listed()
+                {
+                    self.follows
+                        .read(loaded.inventory.external_secrets.items(), now);
+                }
                 // Answers kept with an old list were not asked for again.
                 if checked && !loaded.kept.contains_key(&EsKind::ExternalSecret) {
                     self.targets_outdated = false;
@@ -1496,15 +1557,12 @@ impl ExternalSecretsView {
             })
     }
 
-    /// Whether the `ExternalSecret` `target` reads from `store`, as last read.
-    pub(in crate::ui) fn reads_from(&self, target: &RefreshTarget, store: &StoreKey) -> bool {
+    /// Whether the `ExternalSecret` `namespace`/`name` reads from `store`, as last read.
+    pub(in crate::ui) fn reads_from(&self, namespace: &str, name: &str, store: &StoreKey) -> bool {
         self.loaded.as_ref().is_some_and(|loaded| {
             let mut listed = loaded.inventory.external_secrets.items().iter();
-            listed.any(|es| {
-                es.namespace == target.namespace
-                    && es.name == target.name
-                    && es.stores.contains(store)
-            })
+            listed
+                .any(|es| es.namespace == namespace && es.name == name && es.stores.contains(store))
         })
     }
 
@@ -1529,6 +1587,21 @@ impl ExternalSecretsView {
         results: &[(RefreshTarget, RefreshResult)],
     ) {
         self.batches.went_through(store, batch, results);
+    }
+
+    /// The cluster and server the screen is of.
+    pub(in crate::ui) fn scope(&self) -> (&str, Option<&str>) {
+        (&self.scope.cluster, self.scope.server.as_deref())
+    }
+
+    /// Follows a refresh the cluster stored at `at`: `asked` for `what`.
+    pub(in crate::ui) fn follow(&mut self, what: Followed, asked: Vec<Asked>, at: Timestamp) {
+        self.follows.add(what, asked, at);
+    }
+
+    /// The refreshes under way behind a store of this cluster. Told as [`Self::set_read_only`].
+    pub(in crate::ui) fn set_under_way(&mut self, under_way: Vec<UnderWay>) {
+        self.under_way = under_way;
     }
 
     /// Why nothing may be changed on the cluster now, if so. The workspace tells the screen as it
@@ -1611,6 +1684,7 @@ impl ExternalSecretsView {
                 .collect();
             model.add_unread(&unread);
         }
+        self.add_refreshes(&mut model, now);
         // A screen without a pin has nothing to review a refresh on.
         if self.pin.is_none() || self.refresh_on.is_none() {
             model
@@ -1623,10 +1697,91 @@ impl ExternalSecretsView {
     }
 }
 
+impl ExternalSecretsView {
+    /// Says in `model` which refreshes are under way, what became of the others, and on each row
+    /// what of them it is part of.
+    fn add_refreshes(&self, model: &mut ScreenModel, now: Timestamp) {
+        let listed = self.loaded.as_ref().is_some_and(|loaded| {
+            loaded.inventory.external_secrets.is_listed()
+                && !loaded.kept.contains_key(&EsKind::ExternalSecret)
+        });
+        let readable = self.connected
+            && self.refused.is_none()
+            && self.read_error.is_none()
+            && !self.lists_outdated
+            && listed;
+        model.under_way = self.under_way.iter().map(|run| run.text.clone()).collect();
+        model.outcomes = self.follows.outcomes(now, readable);
+        for row in &mut model.attention {
+            let Some(action) = &row.refresh else {
+                continue;
+            };
+            if let Some(at) = self
+                .follows
+                .waited_since(Some(&action.namespace), &action.name)
+                && let Some(age) = age_since(Some(at), now)
+            {
+                row.message
+                    .push_str(&format!(" Refresh asked for {age} ago."));
+            }
+            let busy = self
+                .under_way
+                .iter()
+                .find(|run| self.reads_from(&action.namespace, &action.name, &run.store));
+            row.refresh_off = busy.map(|run| run.busy.clone());
+        }
+        for row in &mut model.stores {
+            let Some((_, action)) = &row.refresh else {
+                continue;
+            };
+            let key = store_key(&action.kind, action.namespace.as_deref(), &action.name);
+            let busy = self
+                .under_way
+                .iter()
+                .find(|run| Some(&run.store) == key.as_ref());
+            row.refresh_off = busy.map(|run| run.busy.clone());
+        }
+    }
+}
+
 impl Focusable for ExternalSecretsView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
     }
+}
+
+/// The refreshes under way and what became of those asked for, when there are any.
+fn refreshes_section(model: &ScreenModel, theme: &Theme) -> Option<Div> {
+    if model.under_way.is_empty() && model.outcomes.is_empty() {
+        return None;
+    }
+    let under_way = model.under_way.iter().enumerate().map(|(i, text)| {
+        note(
+            ("external-secrets-under-way", i),
+            text.clone(),
+            theme.foreground,
+        )
+    });
+    let outcomes = model.outcomes.iter().enumerate().map(|(i, outcome)| {
+        let tally = outcome.tally;
+        let color = if tally.failing > 0 {
+            theme.danger
+        } else if tally.unknown + tally.not_synced > 0 {
+            theme.warning
+        } else {
+            theme.foreground
+        };
+        note(
+            ("external-secrets-refreshed", i),
+            outcome.text.clone(),
+            color,
+        )
+    });
+    Some(
+        section("Refreshes", theme)
+            .children(under_way)
+            .children(outcomes),
+    )
 }
 
 fn attention_section(model: &ScreenModel, on: &mut Drawing<'_, '_>) -> impl IntoElement + use<> {
@@ -1725,6 +1880,7 @@ impl Render for ExternalSecretsView {
             Status::Empty => Some((EMPTY.to_owned(), theme.muted_foreground)),
             Status::Ready => None,
         };
+        let refreshes = refreshes_section(&model, theme);
         let mut reveals = Reveals::new(&self.blocks, &self.scroll);
         let read = (model.status == Status::Ready).then(|| {
             let mut on = Drawing {
@@ -1772,6 +1928,7 @@ impl Render for ExternalSecretsView {
         .when_some(message, |el, (text, color)| {
             el.child(note("external-secrets-status", text, color))
         })
+        .children(refreshes)
         .when_some(read, |el, (counts, attention, stores)| {
             el.child(counts).child(attention).child(stores)
         });

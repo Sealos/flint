@@ -136,7 +136,7 @@ fn screen_of<'a>(
 fn read(cluster: &str, inventory: Inventory) -> Source {
     let loaded = Loaded::new(inventory, now());
     Source::Screen {
-        model: screen_of(cluster, Some(&loaded), |_| {}),
+        model: Box::new(screen_of(cluster, Some(&loaded), |_| {})),
         down: None,
     }
 }
@@ -182,7 +182,7 @@ fn mixed_members() -> Vec<MemberFacts> {
         fact(
             "forbidden",
             Source::Screen {
-                model: screen_of("forbidden", Some(&denied), |_| {}),
+                model: Box::new(screen_of("forbidden", Some(&denied), |_| {})),
                 down: None,
             },
         ),
@@ -348,7 +348,7 @@ fn a_member_that_went_down_keeps_its_rows_marked_out_of_date() {
     let set = set_model(&[fact(
         "one",
         Source::Screen {
-            model,
+            model: Box::new(model),
             down: Some("Reconnecting: boom".into()),
         },
     )]);
@@ -365,7 +365,7 @@ fn a_member_that_went_down_keeps_its_rows_marked_out_of_date() {
     let set = set_model(&[fact(
         "two",
         Source::Screen {
-            model: nothing,
+            model: Box::new(nothing),
             down: Some("Sign-in needed: expired".into()),
         },
     )]);
@@ -383,21 +383,21 @@ fn before_the_first_read_and_after_a_refused_or_failed_one_the_member_says_so() 
         fact(
             "one",
             Source::Screen {
-                model: first,
+                model: Box::new(first),
                 down: None,
             },
         ),
         fact(
             "two",
             Source::Screen {
-                model: refused,
+                model: Box::new(refused),
                 down: None,
             },
         ),
         fact(
             "three",
             Source::Screen {
-                model: failed,
+                model: Box::new(failed),
                 down: None,
             },
         ),
@@ -495,7 +495,7 @@ fn a_set_with_a_gap_anywhere_does_not_say_all_is_well() {
         fact(
             "two",
             Source::Screen {
-                model: waiting,
+                model: Box::new(waiting),
                 down: None,
             },
         ),
@@ -555,7 +555,7 @@ fn a_member_unchecked_or_out_of_date_is_not_an_all_clear() {
     let set = set_model(&[fact(
         "one",
         Source::Screen {
-            model: stale,
+            model: Box::new(stale),
             down: None,
         },
     )]);
@@ -570,7 +570,9 @@ fn lost(cluster: &str, inventory: Inventory) -> Source {
         Timestamp::from_second(now().as_second() - 300).unwrap(),
     );
     Source::Screen {
-        model: screen_of(cluster, Some(&loaded), |input| input.connected = false),
+        model: Box::new(screen_of(cluster, Some(&loaded), |input| {
+            input.connected = false
+        })),
         down: Some("Reconnecting: boom".into()),
     }
 }
@@ -659,7 +661,7 @@ fn a_total_without_a_member_does_not_look_healthy() {
         count(&set, EsKind::ExternalSecret).tile()
     };
     let screen = |loaded: Option<&Loaded>, change: fn(&mut Input)| Source::Screen {
-        model: screen_of("two", loaded, change),
+        model: Box::new(screen_of("two", loaded, change)),
         down: None,
     };
     let denied = Loaded::new(denied(), now());

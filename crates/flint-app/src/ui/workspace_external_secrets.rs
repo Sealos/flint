@@ -194,8 +194,13 @@ impl Workspace {
             && !self.dock_maximized;
         let cluster = self.cluster.clone();
         let read_only = cluster.and_then(|cluster| self.refresh_blocked(&cluster, cx));
+        let under_way = {
+            let (cluster, server) = view.read(cx).scope();
+            self.refreshes_under_way(cluster, server)
+        };
         view.update(cx, |view, cx| {
             view.set_read_only(read_only);
+            view.set_under_way(under_way);
             view.set_shown(shown, cx);
         });
     }

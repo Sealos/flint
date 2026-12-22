@@ -23,6 +23,7 @@ use flint_core::external_secrets::{EsKind, EsoKinds};
 use flint_core::handle::ReadPin;
 use flint_core::settings::ClusterTag;
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -39,6 +40,7 @@ use super::external_secrets_draw::{
 use super::external_secrets_rows::{ATTENTION_LIST, STORES_LIST, kind_rank};
 use super::external_secrets_tiles::{OUT_OF_DATE, Tile, Tone, tiles};
 use super::focus::{RevealBlocks, Reveals, link_focus_then};
+use super::tooltip_text::{SHOW_DELAY, cap_width};
 
 pub const NO_MEMBER_COUNTS: &str = "No cluster in this set can show External Secrets yet.";
 pub const NOTHING_TO_ATTEND: &str = "Nothing needs attention on the clusters counted.";
@@ -320,7 +322,7 @@ pub enum Source {
     /// Read by its own screen, which is `down` for the reason given while the member is not
     /// connected.
     Screen {
-        model: ScreenModel,
+        model: Box<ScreenModel>,
         down: Option<String>,
     },
 }
@@ -367,7 +369,7 @@ impl SetModel {
             .map(|(index, fact)| {
                 let (state, detail) = classify(&fact.source);
                 let model = match &fact.source {
-                    Source::Screen { model, .. } if state.counts() => Some(model),
+                    Source::Screen { model, .. } if state.counts() => Some(model.as_ref()),
                     _ => None,
                 };
                 let failing = |stores: bool| {
@@ -900,7 +902,7 @@ impl ExternalSecretsSetView {
                         opened.attention = self.opened.attention;
                         opened.stores = self.opened.stores;
                         Source::Screen {
-                            model: view.read(cx).model_opened(now, &opened),
+                            model: Box::new(view.read(cx).model_opened(now, &opened)),
                             down: down.clone(),
                         }
                     }
@@ -973,6 +975,11 @@ fn members_section(model: &SetModel, theme: &Theme) -> impl IntoElement {
                             .text_color(theme.muted_foreground)
                             .child(line.detail.clone()),
                     )
+                    .tooltip({
+                        let text = line.description();
+                        move |window, cx| cap_width(Tooltip::new(text.clone())).build(window, cx)
+                    })
+                    .tooltip_show_delay(SHOW_DELAY)
                     .test_support()
             })),
     )

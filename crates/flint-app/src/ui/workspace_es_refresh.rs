@@ -10,6 +10,10 @@
 //!   not be refreshed where its review did not go through, and names the cluster, server and
 //!   store. Confirming runs them one at a time; a dialog then says what became of each.
 //!
+//! While a store's refresh is reviewed or runs, the screen says how far it is and nothing else
+//! behind the store is refreshed. What the cluster stored is then followed on the screen until each
+//! `ExternalSecret`'s own status says it synced (`external_secrets_follow`).
+//!
 //! The confirmations hold only while the connection they were asked on does. Nothing is retried.
 //!
 //! [`CoreHandle::review_write_on`]: flint_core::CoreHandle::review_write_on
@@ -17,6 +21,7 @@
 //! [`ExternalSecretsView::refresh_pin`]: super::super::external_secrets::ExternalSecretsView::refresh_pin
 
 use std::cell::Cell;
+use std::rc::{Rc, Weak};
 
 use flint_core::ClusterId;
 use flint_core::display::single_line;
@@ -25,12 +30,16 @@ use flint_core::external_secrets::refresh::{
     MAX_TARGETS, RefreshResult, RefreshReview, RefreshTarget,
 };
 use flint_core::write::{ReadBinding, Stored, WriteError, WriteProposal};
+use futures::StreamExt as _;
+use futures::channel::mpsc;
 use gpui_kit::*;
+use jiff::Timestamp;
 
 use super::super::confirm::{self, DialogText};
 use super::super::detail::protected_reason;
-use super::super::external_secrets::store_key;
+use super::super::external_secrets::{UnderWay, store_key};
 use super::super::external_secrets_batches::{Batch, refreshed};
+use super::super::external_secrets_follow::{Asked as AskedFor, Subject};
 use super::super::registry::{
     ActionError, RefreshExternalSecret, RefreshExternalSecretsBehindStore,
 };
@@ -62,13 +71,50 @@ pub(super) struct StoreRun {
     store: StoreKey,
 }
 
-impl StoreRun {
-    /// Why no other refresh behind the store may start.
-    fn busy(&self) -> String {
-        format!(
-            "a refresh behind {} is still running; its results will say what it covered",
-            store_name(&self.store)
-        )
+/// How far a store refresh is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// This many are being reviewed. Nothing is written.
+    Reviewing(usize),
+    Running {
+        done: usize,
+        of: usize,
+    },
+}
+
+/// A store refresh under way.
+pub(super) struct Busy {
+    run: StoreRun,
+    phase: Phase,
+    /// Held by the task doing it: a review another one replaced is gone with its task.
+    alive: Weak<()>,
+}
+
+impl Busy {
+    fn is_alive(&self) -> bool {
+        self.alive.strong_count() > 0
+    }
+
+    /// Why nothing else behind the store may be refreshed.
+    fn why(&self) -> String {
+        let store = store_name(&self.run.store);
+        match self.phase {
+            Phase::Reviewing(_) => format!("a refresh behind {store} is being reviewed"),
+            Phase::Running { .. } => format!(
+                "a refresh behind {store} is still running; its results will say what it covered"
+            ),
+        }
+    }
+
+    /// How far it is, as the screen says it.
+    fn text(&self) -> String {
+        let store = store_name(&self.run.store);
+        match self.phase {
+            Phase::Reviewing(n) => format!("Reviewing {} behind {store}…", count_of(n)),
+            Phase::Running { done, of } => {
+                format!("Asking for a refresh behind {store}: {done} of {of}…")
+            }
+        }
     }
 }
 
@@ -154,7 +200,7 @@ impl Workspace {
             &target,
             cx,
         ) {
-            return Err(ActionError::rejected::<RefreshExternalSecret>(run.busy()));
+            return Err(ActionError::rejected::<RefreshExternalSecret>(run.why()));
         }
         Ok((asked, target))
     }
@@ -166,13 +212,55 @@ impl Workspace {
         server: Option<&str>,
         target: &RefreshTarget,
         cx: &App,
-    ) -> Option<&StoreRun> {
+    ) -> Option<&Busy> {
         let view = self.external_secrets.as_ref()?.read(cx);
-        self.store_refreshes.iter().find(|run| {
-            run.cluster == cluster
+        self.store_refreshes.iter().find(|busy| {
+            let run = &busy.run;
+            busy.is_alive()
+                && run.cluster == cluster
                 && run.server.as_deref() == server
-                && view.reads_from(target, &run.store)
+                && view.reads_from(&target.namespace, &target.name, &run.store)
         })
+    }
+
+    /// The refresh under way behind the store of `run`.
+    fn busy_with(&self, run: &StoreRun) -> Option<&Busy> {
+        let mut busy = self.store_refreshes.iter();
+        busy.find(|busy| busy.run == *run && busy.is_alive())
+    }
+
+    /// Marks `run` as under way until the task holding the answer ends or [`Self::end_refresh`].
+    fn mark_refresh(&mut self, run: &StoreRun, phase: Phase) -> Rc<()> {
+        let alive = Rc::new(());
+        self.store_refreshes
+            .retain(|busy| busy.is_alive() && busy.run != *run);
+        self.store_refreshes.push(Busy {
+            run: run.clone(),
+            phase,
+            alive: Rc::downgrade(&alive),
+        });
+        alive
+    }
+
+    fn end_refresh(&mut self, run: &StoreRun) {
+        self.store_refreshes.retain(|busy| busy.run != *run);
+    }
+
+    /// The refreshes under way on `cluster` at `server`, as its screen says them.
+    pub(super) fn refreshes_under_way(&self, cluster: &str, server: Option<&str>) -> Vec<UnderWay> {
+        self.store_refreshes
+            .iter()
+            .filter(|busy| {
+                busy.is_alive()
+                    && busy.run.cluster == cluster
+                    && busy.run.server.as_deref() == server
+            })
+            .map(|busy| UnderWay {
+                store: busy.run.store.clone(),
+                text: busy.text(),
+                busy: busy.why(),
+            })
+            .collect()
     }
 
     /// What [`RefreshExternalSecretsBehindStore`] refreshes: every failing and stale
@@ -200,9 +288,9 @@ impl Workspace {
             server: asked.read.pin.server.clone(),
             store: store.clone(),
         };
-        if self.store_refreshes.contains(&run) {
+        if let Some(busy) = self.busy_with(&run) {
             return Err(ActionError::rejected::<RefreshExternalSecretsBehindStore>(
-                run.busy(),
+                busy.why(),
             ));
         }
         let batch = self
@@ -254,6 +342,10 @@ impl Workspace {
                         Err(error) => return ws.refuse(not_reviewed(&target, &error), cx),
                     };
                     let names = ws.cluster_names(cx);
+                    let on = (
+                        review.target().cluster.clone(),
+                        review.target().server.clone(),
+                    );
                     let this = cx.weak_entity();
                     write_confirm::open_noted(
                         window,
@@ -268,8 +360,15 @@ impl Workspace {
                         |_, _| {},
                         move |result, cx| {
                             let _ = this.update(cx, |ws, cx| {
-                                if let Err(error) = &result {
-                                    ws.refuse(not_refreshed(&target, error), cx);
+                                match &result {
+                                    Ok(outcome) => {
+                                        let result =
+                                            RefreshResult::Refreshed(Box::new(outcome.clone()));
+                                        let asked = [(target.clone(), result)];
+                                        let on = (on.0.as_str(), on.1.as_deref());
+                                        ws.follow_refresh(on, Subject::One, &asked, cx);
+                                    }
+                                    Err(error) => ws.refuse(not_refreshed(&target, error), cx),
                                 }
                                 ws.read_external_secrets_again(cx);
                             });
@@ -301,11 +400,21 @@ impl Workspace {
             &asked.store,
             asked.batch.targets.clone(),
         );
+        let run = StoreRun {
+            cluster: asked.asked.cluster.clone(),
+            server: asked.asked.read.pin.server.clone(),
+            store: asked.store.clone(),
+        };
+        let alive = self.mark_refresh(&run, Phase::Reviewing(asked.batch.targets.len()));
         let handle = window.window_handle();
         let task = cx.spawn(async move |this, cx| {
             let result = review.await;
+            // A dialog or a refusal says what came of it.
+            drop(alive);
             let _ = cx.update_window(handle, |_, window, cx| {
                 let _ = this.update(cx, |ws, cx| {
+                    ws.end_refresh(&run);
+                    cx.notify();
                     if !guard.holds(cx) {
                         return ws.refuse_held(connection_changed_text(), cx);
                     }
@@ -324,6 +433,7 @@ impl Workspace {
             });
         });
         self.set_write_review(task);
+        cx.notify();
     }
 
     /// Asks to confirm `review`, then runs it and says what became of each target.
@@ -393,14 +503,24 @@ impl Workspace {
                 return true;
             }
             // One asked for before another was confirmed waits for it too.
-            let begun = this.update(cx, |ws, cx| ws.begin_store_refresh(&run, cx));
-            if !begun.unwrap_or(false) {
+            let of = review.entries().len();
+            let begun = this.update(cx, |ws, cx| ws.begin_store_refresh(&run, of, cx));
+            let Ok(Some(alive)) = begun else {
                 return true;
-            }
-            let running = core.run_refresh(review.clone());
+            };
+            let (tell, mut told) = mpsc::unbounded();
+            let running = core.run_refresh_reporting(review.clone(), move |done| {
+                let _ = tell.unbounded_send(done);
+            });
             let (this, run, batch) = (this.clone(), run.clone(), batch.clone());
             cx.spawn(async move |cx| {
-                let results = running.await;
+                let progress = async {
+                    while let Some(done) = told.next().await {
+                        let _ = this.update(cx, |ws, cx| ws.refresh_got_to(&run, done, cx));
+                    }
+                };
+                let (results, ()) = futures::join!(running, progress);
+                drop(alive);
                 let _ = cx.update_window(handle, |_, window, cx| {
                     let _ = this.update(cx, |ws, cx| {
                         let shown = ws.cluster_names(cx).with_real(&run.cluster);
@@ -424,8 +544,11 @@ impl Workspace {
                             results_text(&place, &said, refreshed),
                             |_, _| {},
                         );
-                        ws.store_refreshes.retain(|running| *running != run);
+                        ws.end_refresh(&run);
                         ws.remember_refresh(&run, &batch, &results, cx);
+                        let on = (run.cluster.as_str(), run.server.as_deref());
+                        let what = Subject::Behind(run.store.clone());
+                        ws.follow_refresh(on, what, &results, cx);
                         ws.read_external_secrets_again(cx);
                     });
                 });
@@ -436,15 +559,59 @@ impl Workspace {
         confirm::open_pinned_guarded(window, cx, text, pinned, None, guard, on_ok);
     }
 
-    /// Marks `run` as running; `false`, saying why, when one behind its store runs already. Kept by
-    /// the window and not the screen, which can be closed and opened again meanwhile.
-    fn begin_store_refresh(&mut self, run: &StoreRun, cx: &mut Context<Self>) -> bool {
-        if self.store_refreshes.contains(run) {
-            self.refuse(format!("Nothing was refreshed: {}.", run.busy()), cx);
-            return false;
+    /// Marks `run` of `of` targets as running while the answer is held; `None`, saying why, when one
+    /// behind its store is under way. Kept by the window and not the screen, which can be closed and
+    /// opened again meanwhile.
+    fn begin_store_refresh(
+        &mut self,
+        run: &StoreRun,
+        of: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<Rc<()>> {
+        if let Some(busy) = self.busy_with(run) {
+            self.refuse(format!("Nothing was refreshed: {}.", busy.why()), cx);
+            return None;
         }
-        self.store_refreshes.push(run.clone());
-        true
+        cx.notify();
+        Some(self.mark_refresh(run, Phase::Running { done: 0, of }))
+    }
+
+    /// The running refresh `run` went through `count` of its targets.
+    fn refresh_got_to(&mut self, run: &StoreRun, count: usize, cx: &mut Context<Self>) {
+        for busy in &mut self.store_refreshes {
+            if busy.run == *run
+                && let Phase::Running { done, .. } = &mut busy.phase
+            {
+                *done = count;
+                cx.notify();
+            }
+        }
+    }
+
+    /// Has the open screen follow those of `results` the cluster stored.
+    fn follow_refresh(
+        &mut self,
+        (cluster, server): (&str, Option<&str>),
+        what: Subject,
+        results: &[(RefreshTarget, RefreshResult)],
+        cx: &mut Context<Self>,
+    ) {
+        let asked = results
+            .iter()
+            .filter(|(_, result)| refreshed(result))
+            .filter_map(|(target, result)| match result {
+                RefreshResult::Refreshed(outcome) => Some(AskedFor {
+                    target: target.clone(),
+                    before: outcome.synced_before,
+                }),
+                _ => None,
+            })
+            .collect();
+        if let Some(view) = &self.external_secrets
+            && view.read(cx).is_on(cluster, server)
+        {
+            view.update(cx, |view, _| view.follow(what, asked, Timestamp::now()));
+        }
     }
 
     /// Tells the open screen what became of the refresh `run` of `batch`.

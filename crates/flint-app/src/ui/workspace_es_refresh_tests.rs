@@ -9,13 +9,13 @@ use flint_core::external_secrets::{
 };
 use flint_core::handle::PinnedReadError;
 use flint_core::write::WriteError;
-use gpui_kit::TestAppContext;
-use gpui_kit::test::TestAppContextExt as _;
+use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
+use gpui_kit::{AppContext as _, TestAppContext};
 use jiff::Timestamp;
 use serde_json::{Value, json};
 
 use super::{
-    Entry, Place, StoreRun, nothing_to_refresh_text, result_text, results_text, review_text,
+    Entry, Phase, Place, StoreRun, nothing_to_refresh_text, result_text, results_text, review_text,
 };
 use crate::ui::detail::protected_reason;
 use crate::ui::external_secrets::{Input, Loaded, OpenScope, Opened, ScreenModel};
@@ -644,7 +644,7 @@ async fn a_protected_cluster_turns_each_refresh_off_until_it_is_unlocked(cx: &mu
 // and Enter opens a row. Focus lost on the screen comes back to it.
 #[gpui_kit::test]
 async fn the_screen_is_walked_from_the_keyboard(cx: &mut TestAppContext) {
-    use gpui_kit::{AppContext as _, px};
+    use gpui_kit::px;
 
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
@@ -809,12 +809,40 @@ async fn a_confirmed_refresh_is_remembered_and_runs_alone(cx: &mut TestAppContex
     };
 
     // The row is below the window's edge, so the action is taken as a click there takes it.
+    let lines = |t: &TestWorkspace, cx: &mut TestAppContext| {
+        t.workspace.read_with(cx, |ws, cx| {
+            let view = ws.external_secrets_view().unwrap();
+            view.read(cx)
+                .model_at(Timestamp::now())
+                .view_state()
+                .refreshes
+        })
+    };
+    let (hold, reviewing) = Fault::hold();
+    api.inject(hold.on(&secrets).verb(Verb::Other));
     t.dispatch(cx, STORE, args.clone()).unwrap();
+    draw(cx, &t);
+    assert_eq!(
+        lines(&t, cx),
+        ["Reviewing 100 ExternalSecrets behind SecretStore demo/vault…"]
+    );
+    let refused = t.dispatch(cx, STORE, args.clone()).unwrap_err();
+    assert!(
+        format!("{refused:?}").contains("is being reviewed"),
+        "a second click starts nothing: {refused:?}"
+    );
+    assert_eq!(t.find(cx, button).unwrap().disabled(), Some(true));
+    reviewing.release();
     t.wait_for_element(cx, "external-secrets-refresh-description")
         .await;
     let (hold, held) = Fault::hold();
     api.inject(hold.on(&secrets).verb(Verb::Other));
     t.click(cx, "ok");
+    draw(cx, &t);
+    assert_eq!(
+        lines(&t, cx),
+        ["Asking for a refresh behind SecretStore demo/vault: 0 of 100…"]
+    );
     let refused = t.dispatch(cx, STORE, args.clone()).unwrap_err();
     assert!(
         format!("{refused:?}").contains("still running"),
@@ -843,4 +871,67 @@ async fn a_confirmed_refresh_is_remembered_and_runs_alone(cx: &mut TestAppContex
         assert!(ws.refresh_store_targets(&action, cx).is_ok(), "it ended");
         assert!(ws.refresh_one_target(&one, cx).is_ok());
     });
+
+    // Asked for is all that is known until an ExternalSecret's own status shows a later sync.
+    let said = lines(&t, cx);
+    assert_eq!(said.len(), 1);
+    assert!(
+        said[0].ends_with("100 waiting for the operator."),
+        "{said:?}"
+    );
+    let mut synced = api.object(&secrets, Some("demo"), "es000").unwrap();
+    synced["status"] = json!({"refreshTime": "2026-11-30T12:00:00Z",
+        "conditions": [{"type": "Ready", "status": "True", "reason": "SecretSynced"}]});
+    api.set_object(&secrets, synced);
+    let view = t
+        .workspace
+        .read_with(cx, |ws, _| ws.external_secrets_view())
+        .unwrap();
+    view.update(cx, |view, cx| view.read_again(cx));
+    let seen = view.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        let model = seen.read(cx).model_at(Timestamp::now());
+        model.outcomes[0].tally.synced == 1
+    })
+    .await;
+    // The cluster goes away half way: nothing is known of the others.
+    view.update(cx, |view, cx| view.set_connected(false, cx));
+    let said = lines(&t, cx);
+    assert!(
+        said[0].ends_with("1 synced since, 99 not known."),
+        "{said:?}"
+    );
+}
+
+fn draw(cx: &mut TestAppContext, t: &TestWorkspace) {
+    cx.run_until_parked();
+    cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    cx.run_until_parked();
+}
+
+// covers UP-131: a review that another one took the place of holds nothing up.
+#[gpui_kit::test]
+async fn a_replaced_review_is_not_under_way(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let (cluster, server) = screen(cx, &t).await;
+    let run = StoreRun {
+        cluster: cluster.clone(),
+        server: server.clone(),
+        store: vault(),
+    };
+    let under_way = |cx: &mut TestAppContext| {
+        t.workspace.read_with(cx, |ws, _| {
+            ws.refreshes_under_way(&cluster, server.as_deref()).len()
+        })
+    };
+    let alive = t
+        .workspace
+        .update(cx, |ws, _| ws.mark_refresh(&run, Phase::Reviewing(2)));
+    assert_eq!(under_way(cx), 1);
+    drop(alive);
+    assert_eq!(under_way(cx), 0);
+    t.workspace
+        .read_with(cx, |ws, _| assert!(ws.busy_with(&run).is_none()));
 }

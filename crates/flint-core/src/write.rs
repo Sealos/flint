@@ -444,6 +444,9 @@ pub struct WriteOutcome {
     pub stored: Stored,
     /// What a drain did, also when it stopped early.
     pub drain: Option<DrainReport>,
+    /// For a refresh of an `ExternalSecret`: when it had last synced as the refresh was stored, so
+    /// a later sync is known to have come after it. `None` for one that had never synced.
+    pub synced_before: Option<jiff::Timestamp>,
     /// Its entry in the action log.
     pub entry: Option<EntryId>,
 }
@@ -459,6 +462,7 @@ impl WriteOutcome {
                 .generation
                 .map_or(Stored::Unknown, Stored::Generation),
             drain: None,
+            synced_before: None,
             entry: None,
         }
     }

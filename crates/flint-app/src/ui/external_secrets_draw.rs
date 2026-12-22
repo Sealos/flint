@@ -6,6 +6,7 @@
 use flint_core::settings::ClusterTag;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Sizable as _, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -16,6 +17,7 @@ use super::external_secrets_rows::{ATTENTION_LIST, MAX_ROWS, STORES_LIST};
 use super::external_secrets_tiles::OUT_OF_DATE;
 use super::focus::Reveals;
 use super::registry::{self, ShowMoreExternalSecrets, ToggleExternalSecretsGroup};
+use super::tooltip_text::{SHOW_DELAY, cap_width};
 
 /// What a screen's lists are drawn with.
 pub struct Drawing<'a, 'b> {
@@ -36,15 +38,20 @@ impl Drawing<'_, '_> {
         self.reveals.block(key, child, self.cx)
     }
 
-    fn list(&self, name: &str, columns: &[Column], width: f32) -> Stateful<Div> {
+    /// The columns' names.
+    fn heading(&self, columns: &[Column]) -> Div {
         let cluster = self.set.then_some(CLUSTER_COLUMN);
         let columns: Vec<Column> = cluster.into_iter().chain(columns.iter().copied()).collect();
+        heading(&columns, self.theme)
+    }
+
+    fn list(&self, name: &str, heading: Div, width: f32) -> Stateful<Div> {
         v_flex()
             .id(SharedString::from(format!("{}-{name}", self.prefix)))
             .w_full()
             .min_w_0()
             .gap_px()
-            .child(with_refresh(heading(&columns, self.theme), None, width))
+            .child(with_refresh(heading, None, width))
     }
 }
 
@@ -126,7 +133,6 @@ fn heading(columns: &[Column], theme: &Theme) -> Div {
         .w_full()
         .min_w_0()
         .gap_3()
-        .px_2()
         .text_xs()
         .text_color(theme.muted_foreground)
         .children(
@@ -219,14 +225,49 @@ fn refresh_button(
         .into_any_element()
 }
 
-const ATTENTION_COLUMNS: [Column; 6] = [
+const ATTENTION_COLUMNS: [Column; 5] = [
     column("Kind", Some(150.), 0.),
     column("Name", None, 40.),
     column("Namespace", Some(130.), 0.),
     column("Type", Some(140.), 70.),
-    column("Message", None, 0.),
     column("Last synced", Some(80.), 60.),
 ];
+
+/// The room the message wants beside the other cells. With less it has a line of its own below
+/// them, so the reason can be read in a narrow window without opening the row.
+const MESSAGE_WIDTH: f32 = 260.;
+
+/// `cells` with `message` beside them, or below where there is no room for both.
+fn with_message(cells: Div, message: Div, set: bool) -> Div {
+    let width = if set { 700. } else { 540. };
+    h_flex()
+        .flex_wrap()
+        .w_full()
+        .min_w_0()
+        .gap_x_3()
+        .child(
+            cells
+                .flex_grow(1.)
+                .flex_shrink(1.)
+                .flex_basis(px(width))
+                .min_w_0(),
+        )
+        .child(
+            message
+                .flex_grow(1.)
+                .flex_shrink(1.)
+                .flex_basis(px(MESSAGE_WIDTH))
+                .min_w_0()
+                .truncate(),
+        )
+}
+
+/// `row`, whose cells may be cut, with all of `text` on hover.
+fn with_full_text(row: Div, id: &str, text: String) -> Stateful<Div> {
+    row.id(SharedString::from(format!("{id}/cells")))
+        .tooltip(move |window, cx| cap_width(Tooltip::new(text.clone())).build(window, cx))
+        .tooltip_show_delay(SHOW_DELAY)
+}
 
 /// The needs-attention list: each root cause, what is behind it while its group is open, and the
 /// controls that show more.
@@ -240,7 +281,12 @@ pub fn attention_list(
     } else {
         0.
     };
-    let mut list = on.list("attention", &ATTENTION_COLUMNS, width);
+    let message = div()
+        .text_xs()
+        .text_color(on.theme.muted_foreground)
+        .child("Message");
+    let heading = with_message(on.heading(&ATTENTION_COLUMNS), message, on.set).px_2();
+    let mut list = on.list("attention", heading, width);
     // The group whose "show more" comes after its last child.
     let mut open_group: Option<(&str, usize)> = None;
     let mut rows = items.iter().peekable();
@@ -256,7 +302,7 @@ pub fn attention_list(
                     row.namespace.as_deref().unwrap_or_default()
                 ),
                 action,
-                on.read_only,
+                on.read_only.or(row.refresh_off.as_deref()),
             )
         });
         let drawn = with_refresh(attention_row(item, on.theme), refresh, width)
@@ -280,34 +326,41 @@ pub fn attention_list(
 }
 
 fn attention_row(item: &Item<'_, AttentionRow>, theme: &Theme) -> impl IntoElement + use<> {
-    let [kind, name, namespace, failure, message, synced] = ATTENTION_COLUMNS;
+    let [kind, name, namespace, failure, synced] = ATTENTION_COLUMNS;
     let row = item.row;
+    let cells = h_flex()
+        .gap_3()
+        .text_xs()
+        .children(
+            item.member
+                .map(|member| cluster_cell(item.id, member, theme)),
+        )
+        .child(cell(kind, row.kind.kind(), theme))
+        .child(cell(name, row.name.clone(), theme))
+        .child(cell(
+            namespace,
+            row.namespace.clone().unwrap_or_else(|| NO_VALUE.to_owned()),
+            theme,
+        ))
+        .child(cell(failure, row.failure.clone(), theme).text_color(theme.danger))
+        .child(cell(synced, row.last_synced.clone(), theme));
+    let message = div().text_xs().text_color(theme.muted_foreground).child(
+        div()
+            .id(SharedString::from(format!("{}/message", item.id)))
+            .aria_label(row.message.clone())
+            .truncate()
+            .child(row.message.clone())
+            .test_support(),
+    );
+    let shown = with_message(cells, message, item.member.is_some());
     Button::new(SharedString::from(item.id.to_owned()))
         .accessibility_label(format!("Open {}", item.description))
         .ghost()
         .small()
+        .h_auto()
+        .py_0p5()
         .w_full()
-        .child(
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .gap_3()
-                .text_xs()
-                .children(
-                    item.member
-                        .map(|member| cluster_cell(item.id, member, theme)),
-                )
-                .child(cell(kind, row.kind.kind(), theme))
-                .child(cell(name, row.name.clone(), theme))
-                .child(cell(
-                    namespace,
-                    row.namespace.clone().unwrap_or_else(|| NO_VALUE.to_owned()),
-                    theme,
-                ))
-                .child(cell(failure, row.failure.clone(), theme).text_color(theme.danger))
-                .child(cell(message, row.message.clone(), theme).text_color(theme.muted_foreground))
-                .child(cell(synced, row.last_synced.clone(), theme)),
-        )
+        .child(with_full_text(shown, item.id, item.description.clone()))
         .on_click(registry::on_click(row.open.clone()))
 }
 
@@ -388,7 +441,7 @@ pub fn stores_table(
     } else {
         0.
     };
-    let mut list = on.list("stores", &STORE_COLUMNS, width);
+    let mut list = on.list("stores", on.heading(&STORE_COLUMNS).px_2(), width);
     for item in items {
         let row = item.row;
         let refresh = row.refresh.clone().map(|(takes, action)| {
@@ -402,7 +455,7 @@ pub fn stores_table(
                     row.name
                 ),
                 action,
-                on.read_only,
+                on.read_only.or(row.refresh_off.as_deref()),
             )
         });
         let drawn = with_refresh(store_row(item, on.theme), refresh, width);
@@ -420,7 +473,7 @@ fn store_row(item: &Item<'_, StoreRow>, theme: &Theme) -> impl IntoElement + use
         .ghost()
         .small()
         .w_full()
-        .child(
+        .child(with_full_text(
             h_flex()
                 .w_full()
                 .min_w_0()
@@ -451,6 +504,8 @@ fn store_row(item: &Item<'_, StoreRow>, theme: &Theme) -> impl IntoElement + use
                         .id(SharedString::from(format!("{}/read-by", item.id)))
                         .test_support(),
                 ),
-        )
+            item.id,
+            item.description.clone(),
+        ))
         .on_click(registry::on_click(row.open.clone()))
 }
