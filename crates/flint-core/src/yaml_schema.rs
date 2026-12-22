@@ -7,7 +7,7 @@
 //! quantities) and the Kubernetes extensions that loosen a check. Anything it does not read is
 //! accepted: the server's dry run still decides. Messages name fields and types, never values.
 //!
-//! A document read is kept for the connection it was read on ([`SchemaCache`]) and served again
+//! A document read is kept for the connection it was read on and served again
 //! only while the cluster's index still names that same content.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};

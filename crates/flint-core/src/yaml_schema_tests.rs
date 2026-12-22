@@ -278,11 +278,10 @@ impl Server {
             let body = Body::from(serde_json::to_vec(&body).unwrap());
             std::future::ready(Ok::<_, std::convert::Infallible>(Response::new(body)))
         });
-        Server {
-            client: kube::Client::new(service, "default"),
-            hash,
-            sent,
-        }
+        // A stand-in server, with no kubeconfig behind it.
+        #[allow(clippy::disallowed_methods)]
+        let client = kube::Client::new(service, "default");
+        Server { client, hash, sent }
     }
 
     /// Reads apps/v1 on `connection`, and says whether the document itself was asked for.
