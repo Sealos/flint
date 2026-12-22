@@ -7,13 +7,15 @@ use flint_core::handle::{MemberReport, MemberStatus};
 use flint_core::settings::ClusterPin;
 use flint_core::{ClusterId, ClusterSummary};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use flint_core::handle::AdmittedMember;
-use gpui_kit::{App, ClickEvent, WeakEntity, Window};
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::{App, ClickEvent, SharedString, WeakEntity, Window};
 
-use super::registry::{self, SelectCluster};
+use super::registry::{self, RetrySetMember, SelectCluster};
 use super::workspace::Workspace;
 
 /// Why a member's rows cannot be shown or acted on now.
@@ -214,6 +216,13 @@ impl MemberSignIn {
         }
     }
 
+    /// Whether `cluster`'s control runs its sign-in, rather than select it.
+    fn runs_in_place(&self, cluster: &str) -> bool {
+        self.targets
+            .get(cluster)
+            .is_some_and(|target| target.in_place)
+    }
+
     /// The click handler of `cluster`'s Sign in. It stops the click there, so a control inside
     /// a member's chip never also toggles the chip's filter.
     pub(super) fn on_click(
@@ -238,10 +247,89 @@ impl MemberSignIn {
     }
 }
 
-/// What Retry does for a failed member: selects it, which connects it and shows its own retry.
-pub(super) fn retry_member(cluster: &str) -> SelectCluster {
-    SelectCluster {
+/// What Retry does for a failed member: connects it again now, in the open set.
+pub(super) fn retry_member(cluster: &str) -> RetrySetMember {
+    RetrySetMember {
         cluster: cluster.to_owned(),
+    }
+}
+
+/// The Retry beside a failed member's chip or on its dashboard card. It stops its click there,
+/// so it never also toggles the chip's filter.
+fn retry_button(place: &str, cluster: &str, shown: &str) -> Button {
+    let action = retry_member(cluster);
+    Button::new(SharedString::from(format!("{place}-retry-{cluster}")))
+        .label(MemberAction::Retry.label())
+        .xsmall()
+        .outline()
+        .accessibility_label(format!("Retry {shown}"))
+        .on_click(move |event, window, cx| {
+            cx.stop_propagation();
+            registry::on_click(action.clone())(event, window, cx);
+        })
+}
+
+/// The members that need the person, and what the set view offers each: one place for the chips
+/// beside the list and the cards of the dashboard.
+#[derive(Clone, Default)]
+pub(super) struct MemberHelp {
+    /// Members that need a sign-in.
+    pub(super) signed_out: HashSet<ClusterId>,
+    /// Members whose connection failed.
+    pub(super) failed: HashSet<ClusterId>,
+    /// Members whose Sign In click waits for the sign-in slot, with what it waits for.
+    pub(super) waits: HashMap<ClusterId, String>,
+    /// What a signed-out member's Sign In runs.
+    pub(super) sign_in: Option<MemberSignIn>,
+}
+
+impl MemberHelp {
+    /// Whether it shows what `other` shows. What a Sign In is bound to is not shown: the core
+    /// refuses a click bound to anything that changed since.
+    pub(super) fn shows_same(&self, other: &Self) -> bool {
+        self.signed_out == other.signed_out
+            && self.failed == other.failed
+            && self.waits == other.waits
+    }
+
+    /// The Retry beside the chip of `cluster`, if its connection failed.
+    pub(super) fn chip_retry(&self, cluster: &str, shown: &str) -> Option<Button> {
+        self.failed
+            .contains(cluster)
+            .then(|| retry_button("member", cluster, shown))
+    }
+
+    /// What the dashboard card of `cluster`, called `shown`, offers: Retry after a failed
+    /// connection, or its one-time Sign In.
+    pub(super) fn card_action(&self, cluster: &str, shown: &str) -> Option<Button> {
+        if self.failed.contains(cluster) {
+            return Some(retry_button("set-card", cluster, shown));
+        }
+        if !self.signed_out.contains(cluster) || self.waits.contains_key(cluster) {
+            return None;
+        }
+        let sign_in = self.sign_in.as_ref()?;
+        let (label, tip) = if sign_in.runs_in_place(cluster) {
+            (
+                format!("Sign in once to {shown}"),
+                format!("Run {shown}'s sign-in command once, now."),
+            )
+        } else {
+            (
+                format!("Select {shown} to sign in"),
+                format!("Select {shown}, which signs in as the selected cluster."),
+            )
+        };
+        Some(
+            Button::new(SharedString::from(format!("set-card-sign-in-{cluster}")))
+                .label(sign_in.label(cluster))
+                .xsmall()
+                .outline()
+                .accessibility_label(label)
+                .tooltip(tip)
+                // not-an-action: the click is the consent for one sign-in run.
+                .on_click(sign_in.on_click(cluster)),
+        )
     }
 }
 

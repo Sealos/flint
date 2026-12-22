@@ -1956,8 +1956,13 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let problems = match event {
-            DashboardEvent::OpenFilteredList(category) => view.read(cx).problem_list(*category),
-            DashboardEvent::OpenShortWorkloads(kind) => view.read(cx).short_workloads(kind),
+            DashboardEvent::OpenFilteredList(category) => {
+                view.read(cx).problem_list(*category).cloned()
+            }
+            DashboardEvent::OpenShortWorkloads(kind) => {
+                view.read(cx).short_workloads(kind).cloned()
+            }
+            DashboardEvent::OpenHeldObjects(kind) => view.read(cx).held_list(kind),
             DashboardEvent::CannotOpen(why) => {
                 self.refuse(why.clone(), cx);
                 return;
@@ -1967,7 +1972,7 @@ impl Workspace {
                 return;
             }
         };
-        let Some(problems) = problems.cloned() else {
+        let Some(problems) = problems else {
             return;
         };
         self.open_problem_list(problems, window, cx);

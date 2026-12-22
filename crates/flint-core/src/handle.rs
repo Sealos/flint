@@ -419,6 +419,11 @@ pub(crate) enum Request {
         revoked: std::collections::HashMap<ClusterId, u64>,
         reply: oneshot::Sender<crate::keep_watching::SetWatchOutcome>,
     },
+    /// Connects `member` again now if its connection failed ([`CoreHandle::retry_member`]).
+    RetryMember {
+        member: AdmittedMember,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     /// Signs `member` in once, now, if it is still on the definitions the view showed
     /// ([`CoreHandle::sign_in_member`]).
     SignInMember {
@@ -1755,6 +1760,28 @@ impl CoreHandle {
             }
             rx.await
                 .unwrap_or_else(|_| not_sent("the core stopped before answering"))
+        }
+    }
+
+    /// Connects a member of the running set again now, if its connection failed, rather than when
+    /// its backoff ends. It stays in the set and in the background, and runs no sign-in the
+    /// backoff's own retry would not run. A member that changed is refused. Resolves once the
+    /// attempt is asked for; its result arrives as the member's status.
+    pub fn retry_member(
+        &self,
+        member: &AdmittedMember,
+    ) -> impl Future<Output = Result<(), String>> + Send + 'static {
+        let (reply, rx) = oneshot::channel();
+        let sent = self.requests.push(Request::RetryMember {
+            member: member.clone(),
+            reply,
+        });
+        async move {
+            if sent.is_err() {
+                return Err("the core is not running".to_owned());
+            }
+            rx.await
+                .unwrap_or_else(|_| Err("the core stopped before answering".to_owned()))
         }
     }
 

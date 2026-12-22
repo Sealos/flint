@@ -1993,9 +1993,10 @@ impl ResourceList {
                         theme,
                     ))
                     .when(column.role == ColumnRole::Name, |el| {
-                        el.children(
-                            managed::marker(row, secrets, theme)
-                                .or_else(|| super::held::marker(row, theme)),
+                        el.children(managed::marker(row, secrets, theme)).children(
+                            (!secrets)
+                                .then(|| super::held::marker(&row.uid, row, theme))
+                                .flatten(),
                         )
                     })
                     .when_some(tooltip, |el, text| el.tooltip(list_tooltip(text)));

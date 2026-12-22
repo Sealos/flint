@@ -77,6 +77,7 @@ pub use self::checked::CheckedObjects;
 use crate::alerts::{AlertKey, ClusterSnapshot};
 use crate::cluster::{SafeErrorText, Target};
 use crate::dashboard::{ProblemCategory, ProblemCounts, ProblemSnapshot, ProblemSummariser};
+use crate::held::HeldObjects;
 use crate::metrics::MetricsError;
 use crate::metrics_trend::TrendStore;
 use crate::problem_objects::{KindTally, ObjectKind, ProblemObjects, SeverityCounts};

@@ -456,10 +456,7 @@ pub(super) trait Tracked:
 }
 
 /// The labels or annotations of `all` named in `names`, if there are any.
-fn kept(
-    all: Option<BTreeMap<String, String>>,
-    names: &[&str],
-) -> Option<BTreeMap<String, String>> {
+fn kept(all: Option<BTreeMap<String, String>>, names: &[&str]) -> Option<BTreeMap<String, String>> {
     let mut all = all?;
     all.retain(|name, _| names.contains(&name.as_str()));
     (!all.is_empty()).then_some(all)

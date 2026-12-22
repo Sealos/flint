@@ -188,8 +188,7 @@ mod tests {
                 object["metadata"]["annotations"] = json!({HPA_HELD: held});
             }
             if let Some(owner) = owner {
-                object["metadata"]["ownerReferences"] =
-                    json!([{"kind": owner, "apiVersion": "keda.sh/v1alpha1", "name": "s", "uid": "o"}]);
+                object["metadata"]["ownerReferences"] = json!([{"kind": owner, "apiVersion": "keda.sh/v1alpha1", "name": "s", "uid": "o"}]);
             }
             hpa(&serde_json::from_value(object).unwrap())
         };
@@ -207,13 +206,17 @@ mod tests {
     #[test]
     fn a_node_counts_only_when_karpenter_would_leave_it() {
         let of = |labels, annotations| {
-            let object = json!({"metadata": {"name": "n", "labels": labels, "annotations": annotations}});
+            let object =
+                json!({"metadata": {"name": "n", "labels": labels, "annotations": annotations}});
             node(&serde_json::from_value(object).unwrap())
         };
         let pool = json!({"karpenter.sh/nodepool": "default"});
         let protects = json!({"karpenter.sh/do-not-disrupt": "true"});
         assert!(of(pool.clone(), protects.clone()).is_some());
         assert_eq!(of(json!({}), protects), None);
-        assert_eq!(of(pool, json!({"karpenter.sh/do-not-disrupt": "yes"})), None);
+        assert_eq!(
+            of(pool, json!({"karpenter.sh/do-not-disrupt": "yes"})),
+            None
+        );
     }
 }

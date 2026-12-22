@@ -1384,6 +1384,64 @@ async fn a_signed_out_member_signs_in_once_from_the_set_view() {
     assert_eq!(manager.keep_status("dev"), KeepWatching::Off);
 }
 
+// A click on a failed member's Retry (`member_retry.rs`): it connects now, not when its backoff
+// ends, and stays a background member of the set.
+#[tokio::test]
+async fn a_failed_member_connects_again_when_retried() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let (mut manager, _, members) = signed_out_members(&plugin, config.path().to_owned());
+    let other = &members[1];
+    let attempt = manager.cluster_mut("other").unwrap().member_attempt.take();
+    assert!(attempt.is_some(), "its first attempt is under way");
+    let failed = AttemptOutcome::Failed(crate::SafeErrorText::reduced("refused"));
+    manager.finish_member_attempt("other", attempt, failed, Instant::now());
+    if let Some(task) = manager.cluster_mut("other").unwrap().connect_task.take() {
+        task.abort();
+    }
+    manager.cluster_mut("other").unwrap().state = ConnectionState::Disconnected;
+    let state = |manager: &ClusterManager| manager.members["other"].state().clone();
+    assert!(matches!(state(&manager), MemberState::Failed { .. }));
+
+    manager.retry_member(other).expect("it can be retried");
+
+    assert_eq!(state(&manager), MemberState::Connecting);
+    let slot = manager.cluster("other").unwrap();
+    assert!(slot.member_attempt.is_some(), "started, not only queued");
+    assert_eq!(manager.active.as_deref(), Some("third"), "nothing selected");
+    assert!(manager.members.contains_key("dev"), "the set goes on");
+}
+
+// A retry is no consent: a member whose sign-in runs a program runs none, whether it waits for
+// its sign-in or its connection failed.
+#[tokio::test]
+async fn a_retry_runs_no_sign_in() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let (mut manager, _, members) = signed_out_members(&plugin, config.path().to_owned());
+    manager.retry_member(&members[0]).expect("nothing to do");
+    assert!(matches!(
+        dev_state(&manager),
+        MemberState::SignInNeeded { .. }
+    ));
+
+    let now = Instant::now();
+    manager.apply_member("dev", MemberEvent::ConnectionLost, now);
+    let reason = crate::SafeErrorText::reduced("refused");
+    manager.apply_member("dev", MemberEvent::Canceled { reason }, now);
+    assert!(matches!(dev_state(&manager), MemberState::Failed { .. }));
+    manager
+        .retry_member(&members[0])
+        .expect("it can be retried");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(plugin.starts().is_empty());
+
+    // Another server at that context is not the member the button was drawn for.
+    let mut moved = members[0].clone();
+    moved.pin = ClusterPin::new("dev", "http://127.0.0.1:2");
+    assert!(manager.retry_member(&moved).is_err());
+}
+
 // The sign-in window runs from the click: the sign-in held for the member's attempt counts from
 // the click's instant, and a click already older than the window is refused and holds nothing.
 #[tokio::test]

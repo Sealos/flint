@@ -62,6 +62,7 @@ fn card_with(cluster: &str, state: CardState, failing: Option<u32>, feed: &str) 
         cpu: None,
         memory: None,
         metrics_notice: None,
+        held: Default::default(),
         version: None,
         short_kinds: vec!["deployments"],
         feed: counting.then(|| FeedId::for_test(feed)),

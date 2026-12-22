@@ -19,8 +19,8 @@ use super::{
 };
 use crate::alerts::AlertKey;
 use crate::dashboard::{ProblemCategory, ProblemSnapshot, ProblemSummariser};
-use crate::held::{self, HeldKind, HeldObjects};
 use crate::external_secrets::{EsKind, health::needs_target_check};
+use crate::held::{self, HeldKind, HeldObjects};
 use crate::problems::{
     Classifier, HelmIssue, Problem, ProblemKind, ProblemWaits, ReplicaSetIndex, ReplicaSetRead,
     Scaler, ScalerHistory, ScalingIssue,

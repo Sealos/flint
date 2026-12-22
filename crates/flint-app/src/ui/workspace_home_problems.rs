@@ -345,7 +345,11 @@ impl Workspace {
     ) -> Result<(ReadPin, SlotBinding, Destination), ActionError> {
         let refused =
             || ActionError::rejected::<OpenHomeProblemList>("this count is no longer on Home");
-        let category = category_named(&action.category).ok_or_else(refused)?;
+        let held = action.category == held::HELD;
+        let category = category_named(&action.category);
+        if !held && category.is_none() {
+            return Err(refused());
+        }
         let summary = self
             .cluster_summary(&action.cluster, cx)
             .ok_or_else(refused)?;
@@ -380,8 +384,19 @@ impl Workspace {
                 .as_ref()
                 .is_some_and(|server| server != &card.server || action.feed != card.feed)
             || !card.state.counts()
-            || card.counts.get(category).unwrap_or_default() == 0
         {
+            return Err(refused());
+        }
+        let Some(category) = category else {
+            let kind = action.kind.as_deref().ok_or_else(refused)?;
+            let list = held::list(&card.held, kind).ok_or_else(refused)?;
+            return Ok((
+                summary.read_pin(),
+                summary.slot_binding(),
+                Destination::List(list),
+            ));
+        };
+        if card.counts.get(category).unwrap_or_default() == 0 {
             return Err(refused());
         }
         let destination = match (category, action.kind.as_deref()) {

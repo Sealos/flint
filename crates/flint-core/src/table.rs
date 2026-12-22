@@ -20,6 +20,7 @@ use serde_json::Value;
 
 use crate::api_error::{ApiError, ApiErrorKind};
 use crate::api_path::{self, PathError};
+use crate::autoscaler_hold::{self, RowHold};
 use crate::cluster::{self, ClusterError};
 use crate::gitops;
 use crate::karpenter_protect;

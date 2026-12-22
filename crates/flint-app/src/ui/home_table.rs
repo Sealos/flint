@@ -159,6 +159,8 @@ pub(super) struct HomeFilter {
     pub severity: SeverityFilter,
     pub coverage: CoverageFilter,
     pub version: VersionFilter,
+    /// Only clusters with something paused, held or protected.
+    pub held: bool,
 }
 
 impl HomeFilter {
@@ -193,6 +195,7 @@ impl HomeFilter {
         self.severity != SeverityFilter::All
             || self.coverage != CoverageFilter::All
             || self.version != VersionFilter::All
+            || self.held
     }
 }
 
@@ -259,14 +262,15 @@ pub(super) fn is_healthy_checked(watched: &WatchedCard<'_>) -> bool {
 
 /// Whether healthy, fully checked clusters should fold into the summary line.
 ///
-/// Expanding manually, filtering for healthy clusters, by coverage or by version, or searching by
-/// name shows matching healthy clusters directly rather than hiding them behind the fold.
+/// Expanding manually, filtering for healthy clusters, by coverage, by version or for holds, or
+/// searching by name shows matching healthy clusters directly rather than hiding them behind the fold.
 pub(super) fn should_fold_healthy(filter: &HomeFilter, healthy_expanded: bool) -> bool {
     !healthy_expanded
         && filter.query.trim().is_empty()
         && filter.severity != SeverityFilter::Healthy
         && filter.coverage == CoverageFilter::All
         && filter.version == VersionFilter::All
+        && !filter.held
 }
 
 /// Splits `watched` indices into `(attention, healthy)`, preserving their order.
@@ -355,7 +359,18 @@ pub(super) fn matches_filter(
     if !severity_ok {
         return false;
     }
-    filter.coverage.keeps(watched.standing()) && filter.version.matches(watched.version())
+    filter.coverage.keeps(watched.standing())
+        && filter.version.matches(watched.version())
+        && (!filter.held || has_held(watched))
+}
+
+/// Whether the card of `watched` counts something paused, held or protected.
+pub(super) fn has_held(watched: &WatchedCard<'_>) -> bool {
+    watched.card.is_some_and(|home| {
+        super::dashboard::held::counts(&home.card.held)
+            .next()
+            .is_some()
+    })
 }
 
 /// Whether an unwatched row matches `filter`. Unwatched clusters match only when no severity,
