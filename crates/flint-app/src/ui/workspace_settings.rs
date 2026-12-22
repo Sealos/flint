@@ -220,7 +220,7 @@ impl Workspace {
     /// Closes Settings: at once without unsaved edits, otherwise after asking Discard / Keep
     /// editing. A Save under way closes it once written. Only while Settings is the newest
     /// dialog: a confirmation over it is answered first.
-    fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.settings_page.open || confirm::any_open(window, cx) {
             return;
         }

@@ -973,7 +973,7 @@ enum Next {
 
 /// The screen for one cluster.
 pub struct ExternalSecretsView {
-    /// `None` reads nothing (tests hand it what was read: [`Self::apply`]).
+    /// `None` reads nothing (tests hand it what was read: `apply`).
     reads: Option<Rc<dyn Reads>>,
     scope: OpenScope,
     /// What every read is pinned to, and a refresh from the screen reviewed on. `None` reads
@@ -1208,7 +1208,7 @@ impl ExternalSecretsView {
         self.hold_open();
     }
 
-    /// [`Self::apply`], before the groups it shows open are held.
+    /// `apply`, before the groups it shows open are held.
     fn land(
         &mut self,
         result: Result<Inventory, PinnedReadError>,
