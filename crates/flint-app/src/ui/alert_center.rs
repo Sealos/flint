@@ -917,7 +917,7 @@ impl AlertTracker {
         let before = (self.recent.len(), self.waiting.len());
         // One still hidden is kept, or it could not be told once it shows.
         self.recent.retain(|r| keep(r.at) || r.suppressed);
-        self.waiting.retain(|i| keep(i.at));
+        self.waiting.retain(|i| keep(i.at) || i.suppressed);
         let mut resumed = before != (self.recent.len(), self.waiting.len());
         for incident in std::mem::take(&mut self.waiting) {
             let context = present(&incident.cluster);

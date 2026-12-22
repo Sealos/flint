@@ -887,7 +887,7 @@ impl RateWindow {
 #[derive(Clone, Debug)]
 struct ClusterState {
     tracked: HashMap<Arc<AlertKey>, Tracked>,
-    /// Of each group that shows while part of it is hidden: what shows, by [`hidden::mark`], as
+    /// Of each group that shows while part of it is hidden: what shows, each problem as a hash of its id, as
     /// last seen. So a problem that recovers beside a hidden one is told from one now hidden too.
     beside: HashMap<AlertKey, HashSet<u64>>,
     /// What happened to hidden groups and was not taken yet.
@@ -1838,6 +1838,7 @@ fn update_tracked(
         let group = seen.get(&key.borrowed())?;
         // What showed of it is gone, and what is left was hidden before: its cooldown runs.
         if !group.visible && !entry.hidden && beside.contains_key(key) {
+            group.known.set(true);
             return None;
         }
         if let hidden::Met::Raise = hidden::meet(cluster, key, entry, group, changes) {

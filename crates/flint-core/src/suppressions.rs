@@ -417,8 +417,9 @@ mod tests {
         let rules = vec![ended.clone(), added.clone(), ended.clone()];
         std::fs::write(&path, toml::to_string(&Rules { rules }).unwrap()).unwrap();
         assert!(store.remove(dir.path(), &ended.id()).unwrap());
-        assert_eq!(store.active(now), [added.clone()]);
-        assert_eq!(Store::load(dir.path()).active(now), [added]);
+        let added = [added];
+        assert_eq!(store.active(now), added);
+        assert_eq!(Store::load(dir.path()).active(now), added);
     }
 
     #[test]

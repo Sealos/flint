@@ -21,6 +21,8 @@ struct Run {
     n1: Problem,
     /// Each pass is dropped once and read again.
     repeated: bool,
+    /// When the suppressions expire.
+    expiry: i64,
 }
 
 /// What a check finds of `n1`.
@@ -60,6 +62,7 @@ impl Run {
             prod,
             n1,
             repeated,
+            expiry: 1_000_000,
         }
     }
 
@@ -71,7 +74,7 @@ impl Run {
             scope: Scope::Object(self.n1.id.subject.clone()),
             reason: "planned".into(),
             who: "operator".into(),
-            expires_at: at(1_000_000),
+            expires_at: at(self.expiry),
         }
     }
 
@@ -405,12 +408,14 @@ fn a_suppressed_entry_is_kept_past_the_bounds_of_the_inbox() {
     const LATER: i64 = 600 + 40 * 86_400;
     for restart in WAYS {
         let mut run = Run::told(false);
+        run.expiry = LATER + 10;
         run.check(N1::Hidden, 620);
-        run.check(N1::Hidden, LATER);
+        assert_eq!(run.check(N1::Hidden, LATER), 0);
         if restart {
-            run.tracker.inbox.restore(run.tracker.incidents());
-            run.tracker.inbox.recent.clear();
+            run.restart();
+            assert_eq!(run.check(N1::Hidden, LATER + 5), 0);
         }
+        assert_eq!(run.tracker.recent().filter(|r| r.suppressed).count(), 1);
         assert_eq!((run.check(N1::Shown, LATER + 20), run.open()), (1, 1));
     }
     // Nor does a full inbox drop it.
