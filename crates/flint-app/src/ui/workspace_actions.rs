@@ -84,7 +84,7 @@ use super::super::registry::{
 use super::super::registry::{
     ClearHomeFilters, CycleHomeCoverageFilter, CycleHomeSetFilter, CycleHomeSeverityFilter,
     FilterHomeCoverage, FilterHomeVersion, FocusHomeCluster, ShowHomeProblems, SortHomeTable,
-    StopHomeSignIns,
+    StopHomeSignIns, ToggleHomeHeldFilter,
 };
 use super::super::registry::{
     CollapseCompareRow, CompareObject, CopyComparePath, CopyCompareValue, OpenCompare,
@@ -104,6 +104,7 @@ use super::super::registry::{
     StopAllPortForwards, StopPortForward,
 };
 use super::super::registry::{NextProblem, PreviousProblem, SelectProblem, ToggleProblemSwitcher};
+use super::super::registry::{ShowMoreExternalSecrets, ToggleExternalSecretsGroup};
 use super::super::resource_actions::{self, ResourceAction};
 use super::super::shell_dialog;
 use super::super::terminal_view::TerminalView;
@@ -171,6 +172,10 @@ impl Workspace {
         .bind::<OpenObject>(Self::open_object)
         .bind::<RefreshExternalSecret>(Self::refresh_external_secret)
         .bind::<RefreshExternalSecretsBehindStore>(Self::refresh_behind_store)
+        .bind::<ToggleExternalSecretsGroup>(|ws, a, _, cx| ws.toggle_external_secrets(&a.row, cx))
+        .bind::<ShowMoreExternalSecrets>(|ws, a, _, cx| {
+            ws.show_more_external_secrets(&a.list, cx);
+        })
         .bind::<OpenHomeProblemList>(Self::open_home_problem_list)
         .bind::<OpenCrossClusterProblem>(Self::open_cross_cluster_problem)
         .bind::<FleetFromHomeProblem>(|this, action, window, cx| {
@@ -190,6 +195,7 @@ impl Workspace {
         .bind::<CycleHomeSeverityFilter>(|ws, _, _, cx| ws.cycle_home_severity_filter(cx))
         .bind::<CycleHomeCoverageFilter>(|ws, _, _, cx| ws.cycle_home_coverage_filter(cx))
         .bind::<CycleHomeSetFilter>(|ws, _, _, cx| ws.cycle_home_set_filter(cx))
+        .bind::<ToggleHomeHeldFilter>(|ws, _, _, cx| ws.toggle_home_held_filter(cx))
         .bind::<ClearHomeFilters>(|ws, _, _, cx| ws.clear_home_filters(cx))
         .bind::<StopHomeSignIns>(|ws, _, _, cx| ws.model.update(cx, |m, _| m.stop_sign_ins()))
         .bind::<SortHomeTable>(|ws, a, _, cx| ws.sort_home_table(&a.column, cx))

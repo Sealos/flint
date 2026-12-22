@@ -107,6 +107,24 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Shows or hides what is behind the root cause `row` on the open screen.
+    pub(in crate::ui) fn toggle_external_secrets(&mut self, row: &str, cx: &mut Context<Self>) {
+        if let Some(view) = self.set_external_secrets() {
+            view.update(cx, |view, cx| view.toggle_group(row, cx));
+        } else if let Some(view) = &self.external_secrets {
+            view.update(cx, |view, cx| view.toggle_group(row, cx));
+        }
+    }
+
+    /// Draws more of `list` on the open screen.
+    pub(in crate::ui) fn show_more_external_secrets(&mut self, list: &str, cx: &mut Context<Self>) {
+        if let Some(view) = self.set_external_secrets() {
+            view.update(cx, |view, cx| view.show_more(list, cx));
+        } else if let Some(view) = &self.external_secrets {
+            view.update(cx, |view, cx| view.show_more(list, cx));
+        }
+    }
+
     /// Closes the screen, when it is open.
     pub(in crate::ui) fn close_external_secrets(&mut self, cx: &mut Context<Self>) {
         if self.external_secrets.take().is_some() {

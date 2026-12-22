@@ -875,7 +875,7 @@ fn auto_record_edit(
 }
 
 // covers #110: Record trouble turned on waits in the draft pinned to the context's grant server,
-// shows On, and Save writes it; turned off, the draft holds no server and Save removes it.
+// shows On but waiting (it is not kept watching), and Save writes it; turned off, the draft holds no server and Save removes it.
 #[gpui_kit::test]
 async fn record_trouble_is_edited_in_the_draft_and_saved(cx: &mut TestAppContext) {
     use flint_core::settings::SettingsWrite;
@@ -901,7 +901,7 @@ async fn record_trouble_is_edited_in_the_draft_and_saved(cx: &mut TestAppContext
     );
     assert_eq!(
         t.label(cx, "settings-override-0-record-trouble").as_deref(),
-        Some("Record trouble kind-alpha: On")
+        Some("Record trouble kind-alpha: On, waiting: records once Keep watching is on")
     );
     assert!(t.settings_toml().is_empty(), "nothing written before Save");
     t.click(cx, "settings-save");
@@ -911,7 +911,7 @@ async fn record_trouble_is_edited_in_the_draft_and_saved(cx: &mut TestAppContext
     assert_eq!(auto_record_edit(cx, &t, "kind-alpha"), None);
     assert_eq!(
         t.label(cx, "settings-override-0-record-trouble").as_deref(),
-        Some("Record trouble kind-alpha: On")
+        Some("Record trouble kind-alpha: On, waiting: records once Keep watching is on")
     );
 
     // Its control turns it off.

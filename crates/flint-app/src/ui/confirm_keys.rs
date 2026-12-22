@@ -9,8 +9,7 @@
 //! active its dialogs count as drawn anew: a key held since before repeats within the wait, as a
 //! plain press where the platform marks no repeats (X11), and stays that press. A release that is
 //! missed (let go in another application, while nothing in the window has focus, or on macOS under
-//! Cmd) leaves the key held here, so its
-//! next press confirms nothing and the one after does.
+//! Cmd) leaves the key held here, so its next press confirms nothing and the one after does.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};

@@ -45,9 +45,11 @@ mod history;
 mod keep_watching;
 mod keep_watching_lists;
 mod keep_watching_set;
+mod member_retry;
 mod member_sign_in;
 mod presence;
 mod proxy_change;
+mod recording_culprits;
 mod recordings;
 #[cfg(test)]
 mod recordings_tests;
@@ -1178,6 +1180,13 @@ impl ClusterManager {
                 target,
                 reply,
             } => self.start_recording(cluster, read, namespace, target, reply),
+            Request::RecordUnrecorded {
+                cluster,
+                definition,
+                namespace,
+                target,
+                reply,
+            } => self.record_unrecorded(cluster, definition, namespace, target, reply),
             Request::StopRecording { id, reply } => self.stop_recording(id, reply),
             Request::StarRecording { id, starred, reply } => {
                 self.star_recording(id, starred, reply)
@@ -1276,6 +1285,13 @@ impl ClusterManager {
                     revoked,
                     reply,
                 });
+            }
+            Request::RetryMember {
+                member,
+                definition,
+                reply,
+            } => {
+                let _ = reply.send(self.retry_member(&member, definition));
             }
             Request::SignInMember {
                 member,

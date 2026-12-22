@@ -123,6 +123,8 @@ pub struct ExternalSecretsRowState {
     pub failure: String,
     pub message: String,
     pub last_synced: String,
+    /// Rows behind this root cause that are not drawn: a closed group, or one past its limit.
+    pub hidden_behind: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -420,6 +422,8 @@ pub struct ExternalSecretsSetRowState {
     pub namespace: Option<String>,
     pub failure: String,
     pub message: String,
+    /// As [`ExternalSecretsRowState::hidden_behind`].
+    pub hidden_behind: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -782,6 +786,11 @@ pub enum Main {
         visible_lines: Vec<String>,
         /// The recording the screen's actions act on.
         selected: Option<i64>,
+        /// What the open timeline says it has no data for: its empty tracks and the notes
+        /// under them.
+        notes: Vec<String>,
+        /// The failing workloads the list says are not recorded, and why.
+        not_recorded: Vec<String>,
     },
     /// The Action Log screen, over everything else in the main area.
     ActionLog {
@@ -802,6 +811,10 @@ pub struct RecordingState {
     pub target: String,
     pub running: bool,
     pub starred: bool,
+    /// Its state as its row says it: "Live", "Full: no longer recording".
+    pub state: Option<&'static str>,
+    /// What its row says is missing: "Capture incomplete: 12 rows lost".
+    pub incomplete: Option<String>,
 }
 
 /// The home screen's sign-ins of several watched clusters at once.

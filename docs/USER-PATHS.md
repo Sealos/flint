@@ -130,7 +130,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   deleting, a pod going from Pending to Running. Age keeps counting.
 - In a 1280 px window with both sidebars open, every default column of Pods and Deployments is in view, CPU and Memory
   included: the namespace, the usage bars and then the name narrow first, and a cut name is whole in its tooltip.
-  Columns that still do not fit are reached by scrolling sideways, and the name stays in view.
+  Columns that still do not fit are reached by scrolling sideways, and the name stays in view while the pane has room
+  for it beside the widest other column.
 - Tests: cluster, ui.
 
 ### UP-21 Find what I'm looking for
@@ -877,7 +878,7 @@ M5.5 was added after M5 and M6 were numbered, so it shares the 7x block with M5 
   cluster, as on a single cluster's list; an action that needs that cluster open (Show Pods) is disabled with the
   reason, and once the row's cluster changes or leaves the set, the menu closes and its actions are refused. The
   columns fit by the rules of a single cluster's list (UP-20), and the cluster and the name both stay in view when the
-  table is scrolled sideways.
+  table is scrolled sideways, or the name alone in a narrow pane. Cut cluster names always stay different.
 - From the keyboard, once I am choosing (after a Cmd-click, or Choose Several Clusters), Space on the sidebar adds the
   cluster under the cursor to the choice or takes it out, as a click does, and Enter does not connect. Open Together
   takes at most five. A 33rd cluster is refused with a notice, whether the sidebar is open or collapsed. Space on a
@@ -906,7 +907,9 @@ M5.5 was added after M5 and M6 were numbered, so it shares the 7x block with M5 
 - **When** a set's clusters run different Kubernetes versions, or a CRD exists on only some of them.
 - **Then** the resource tree lists the CRD with a `2/3` badge, its combined list names the cluster that lacks it, and
   columns that only some clusters return are shown with blank cells for the others. One unreachable member shows a
-  note and doesn't block the others' rows.
+  note and doesn't block the others' rows. Its chip has a Retry that connects it again at once, in the open set and
+  without selecting it; a refused permission has none. A Retry never runs a sign-in command I have not let run in the
+  background: such a member has its Sign In instead. One whose connection was ended until I select it has Select.
 - While the set is open, Cmd-P lists the kinds any member serves and the objects in every member's memory, each
   object naming its cluster, and Enter on one shows it selected in the set's list of its kind (with Show All to see
   the rest). Open Kind… offers the same kinds, with the `2/3` count where not all serve one. A member that was
@@ -923,7 +926,9 @@ M5.5 was added after M5 and M6 were numbered, so it shares the 7x block with M5 
   sets, ranked the same way by what its cards of the members kept watching show; a member without such a card counts
   as not fully checked, never as healthy, and a set's name opens it. Every card, a member's in the set dashboard, a
   cluster's on Home and a saved set's on Home, has a red border for a critical problem and an amber one for a warning
-  (or a CPU or memory threshold reached). Clicking a count opens the combined list filtered to it. The set bar shows each member's
+  (or a CPU or memory threshold reached). Clicking a count opens the combined list filtered to it. The card of a
+  member whose connection failed says why and has the Retry, Sign In or Select of its chip in the list (UP-84), also
+  while its background watch still fills the card; that of a signed-out one has the same one-time Sign In. The set bar shows each member's
   watch state, and for a watched member its background sign-in and alert state ("watching · alerts on"); a member
   that changed since the set opened shows that instead. Watch Set saves Keep Watching (UP-123) on for every member
   it can, each with its own entry and at the exact definition and route the set opened it on: a member whose
@@ -1166,6 +1171,13 @@ Deferred until cluster sets are scheduled (#199).
 - A resource is failing when a sync failed, a store is not ready, a `ClusterExternalSecret` has failing namespaces,
   or its target Secret is missing. A periodically refreshed `ExternalSecret` is also failing when it is stale: two
   refresh intervals missed and at least 5 minutes late. Create-once and on-change resources are never stale.
+- Needs attention lists stores first, then `ClusterExternalSecret`s, then `ExternalSecret`s, with what fails behind
+  a root cause under it (closed when more than five; one that was open stays open). The stores table lists not ready stores first. Past 100 rows
+  the screen says how many more there are, on which clusters in a set, and draws them on request. A set never leaves
+  a cluster's failures out entirely for another's.
+- "Nothing needs attention" is said only when every served kind was listed, every target checked and the rows are
+  current. Otherwise the section says no failures were found in what could be checked and names the gap. A set
+  member that could not list a kind shows as partly read, naming the kind and why.
 - No Secret value is read or shown.
 - Tests: unit (rules), ui, e2e.
 
@@ -1174,7 +1186,7 @@ Deferred until cluster sets are scheduled (#199).
 - **When** a store breaks, or an `ExternalSecret` fails or goes stale, it appears in dashboard problems, list badges
   and notifications.
 - Everything behind one broken store is one problem and one alert for the store, with the affected count. The
-  screen still lists each affected resource. Alerts never contain Secret values.
+  screen still lists each affected resource, under the store. Alerts never contain Secret values.
 - Tests: unit, ui, e2e.
 
 ### UP-131 Refresh an External Secret
@@ -1462,8 +1474,16 @@ Deferred until cluster sets are scheduled (#199).
   only for the value `"true"`: a node with another value offers Protect, which replaces it.
 - **Shown.** A protected node's detail header says "Protected from Karpenter disruption" without opening the menu,
   and its row in the Nodes list carries a **Hold** marker, read from the list's own metadata. A paused or held
-  ScaledObject or HPA says so in its header the same way. The Nodes list has a **NodePool** column, from Karpenter's
-  `karpenter.sh/nodepool` label, drawn only while some node has one; it is text and does not open the NodePool.
+  ScaledObject or HPA says so in its header and its row the same way. A cluster set's list draws the marker too, and a
+  row that a GitOps tool manages shows both markers.
+- **Counted.** A cluster's card, on Home and in a set, and its overview count paused or held ScaledObjects, held HPAs
+  and protected nodes, each hidden at zero, in the text's own colour. Clicking a count opens its kind's list filtered
+  to those objects, and a **Held** filter on Home shows only the clusters with one and those not checked for one.
+  Home's compact table and its line of folded healthy clusters name the holds too. A hold is never a problem: it
+  changes no problem count, order or alert. A kind Flint cannot read is named as not checked. An autoscaler is held by
+  its annotations, in the count as on its row.
+- **NodePool.** The Nodes list has a **NodePool** column, from Karpenter's `karpenter.sh/nodepool` label,
+  drawn only while some node has one; it is text and does not open the NodePool.
 - The actions are for one node on one cluster: none runs across a cluster set.
 - Tests: unit (`crates/flint-core/src/karpenter_protect.rs`, `crates/flint-core/src/write_actions.rs`,
   `crates/flint-app/src/ui/write_confirm.rs`), ui (`crates/flint-app/src/ui/resource_actions.rs`,
@@ -1743,13 +1763,22 @@ Deferred until cluster sets are scheduled (#199).
 - **Then** a recording of its workload starts by itself (at most 10 pods), I get a notification, and it stops 30 minutes
   after the workload is healthy. On clusters where it is off, nothing records. It is turned on per cluster in Settings'
   Cluster overrides (Record trouble), records only while the cluster is kept watching, on the connection it is watched
-  on, and ends when that connection's definition changes or it is turned off. At most 4 such recordings run at once.
+  on, and ends when that connection's definition changes or it is turned off; with Keep watching off its cell says
+  "On, waiting". At most 4 such recordings run at once over all clusters, 2 of them of failed Jobs, each for at most 4
+  hours. A workload that fails now and is not recorded, because of a limit or a start that failed, is named above the
+  list on the Recordings screen with its cluster, why, and Record. That Record starts a recording by hand: with the
+  logs that led up to the failure, with no pod limit, until I stop it. As an automatic start it is bound to the object
+  found under the name when it starts, and it is refused when that object can't be read, once the workload is no longer
+  left out, or when its cluster's definition changed. It reads the logs of up to 100 failed instances and an automatic
+  recording up to 10, and only of pods told to be that object's own; the timeline says how many more there were. A recording that left pods out at its limit says how many.
   The notification follows the cluster's alert choice; with alerts off, the recording is still made and listed. It
   shows at once on the Recordings screen, the detail pane and the row menu.
 - Tests: unit (`recordings/trigger.rs`, `logs/workload.rs` pod cap, `recordings/capture_tests.rs`, `settings.rs`
   round trip, `notifications.rs`, `manager/recordings_tests.rs` published starts and ends), e2e
-  (`tests/recordings.rs`: an automatic start is published), app e2e
-  (`tests/app/recordings.rs`: an automatic recording shows on the open Recordings screen).
+  (`tests/recordings.rs`: an automatic start is published; one workload past the limit is told and recorded by hand),
+  view (`ui/recordings_tests.rs` a workload left out, `settings_thresholds_tests.rs` a waiting row), app e2e
+  (`tests/app/recordings.rs`: an automatic recording shows on the open Recordings screen; a workload past the limit is
+  named and recorded).
 
 ### UP-112 Replay what happened
 - **When** I open Recordings (the sidebar's entry under Home, or Show Recordings in the palette), pick a recording from
@@ -1768,16 +1797,24 @@ Deferred until cluster sets are scheduled (#199).
   ends or changes it. Its timeline ends at the last it stored or paused, not now; once another Flint writes to the
   store it is ended there, and still lists as Interrupted. So does one whose end this Flint could not store (a
   full disk); Stop ends it there. With no recording yet, the screen says how to record one and offers Home's problems and the
-  automatic recording settings.
-- Tests: unit (`recordings_model` an interrupted axis, `recordings/read.rs`, `recordings/store_tests.rs` gone writers,
+  automatic recording settings. "No events" shows only when Flint read the events over the whole stretch shown (but for
+  the last check still due) and none matched. After a pause, a missed or skipped check, pods that could not be listed
+  or were left out, or events removed for room, it says "No events recorded", as for a recording an older Flint made.
+  A recording that could never read its events or usage says so in their place, naming what failed: the events, its
+  pods, the workload or a missing metrics-server. When only some checks failed, a note under the tracks says how many.
+- Tests: unit (`recordings_model` an interrupted axis, `recordings_uncaptured.rs`, `recordings/uncaptured.rs`, `recordings/read.rs`, `recordings/store_tests.rs` gone writers,
   `manager/recordings_tests.rs`), ui (`ui/recordings_tests.rs`, leaks too), e2e (`tests/recordings.rs`: a recording a
-  gone Flint left), app e2e (`tests/app/recordings.rs`: open a seeded recording and click an OOMKilled event
-  to bring the log lines before and after it into view).
+  gone Flint left, one made where events are forbidden), app e2e (`tests/app/recordings.rs`: open a seeded recording and
+  click an OOMKilled event to bring the log lines before and after it into view; events forbidden).
 
 ### UP-113 Recordings stay within their limits
 - **When** recordings reach their age or size limits.
-- **Then** the oldest data is removed first, starred recordings are kept, and the file is owner-only.
-- Tests: unit.
+- **Then** the oldest data is removed first, starred recordings are kept, and the file is owner-only. A starred
+  recording that reaches its own size limit while it runs stores nothing more: it shows "Full: no longer recording",
+  never Live, and since when, on the open list as soon as it fills. The log ends with a line saying that nothing more
+  is kept from any container. Unstarring it lets the same log streams record again in place of its oldest data, each
+  after a marker with what it missed. Whenever rows were lost, the list and the timeline say "Capture incomplete" with how many.
+- Tests: unit (`recordings/store_tests.rs`, `recordings/uncaptured.rs`), view (`ui/recordings_tests.rs`).
 
 ### UP-114 Credentials expire while recording
 - **When** a recorded cluster's token expires and its exec plugin would need to run.

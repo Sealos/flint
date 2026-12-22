@@ -140,9 +140,11 @@ actions!(
         CycleHomeSeverityFilter,
         /// Cycle the home screen's coverage filter.
         CycleHomeCoverageFilter,
+        /// Show only the clusters with something held on the home screen, or all of them.
+        ToggleHomeHeldFilter,
         /// Cycle the home screen's cluster set filter.
         CycleHomeSetFilter,
-        /// Clear the home screen's severity, coverage, version and set filters.
+        /// Clear the home screen's severity, coverage, held, version and set filters.
         ClearHomeFilters,
         /// Collapse the cluster sidebar to its status markers or expand it.
         ToggleClusterSidebar,
@@ -764,6 +766,22 @@ pub struct RecordObject {
     pub name: String,
 }
 
+/// Record a failing workload that automatic recording left out, as the Recordings screen lists
+/// it: by hand, with the logs that led up to its failure. Reads only. Bound to the whole
+/// connection `definition` it was found failing on, and to the object found under the name when
+/// it starts, as an automatic recording is; refused once it is no longer left out.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Action)]
+#[action(namespace = recordings, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct RecordUnrecorded {
+    pub cluster: String,
+    pub definition: u64,
+    /// The Kubernetes kind: `Pod`, or a workload kind such as `Deployment`.
+    pub kind: String,
+    pub namespace: String,
+    pub name: String,
+}
+
 /// End one running recording; what was recorded stays.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Action)]
 #[action(namespace = recordings, no_json)]
@@ -1032,6 +1050,23 @@ pub struct RefreshExternalSecretsBehindStore {
     pub server: Option<String>,
 }
 
+/// Show or hide what fails behind a root cause on the External Secrets screen.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct ToggleExternalSecretsGroup {
+    pub row: String,
+}
+
+/// Draw more rows of a list on the External Secrets screen.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct ShowMoreExternalSecrets {
+    /// `attention`, `stores`, or a root cause's element id.
+    pub list: String,
+}
+
 /// Open a count on a watched Home card.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
 #[action(namespace = workspace, no_json)]
@@ -1298,6 +1333,18 @@ pub struct OpenClusterSet {
 #[serde(deny_unknown_fields)]
 pub struct EditClusterSet {
     pub name: String,
+}
+
+/// Connect a member of the open set again now, after its connection failed. It stays in the set.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = cluster_sets, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct RetrySetMember {
+    pub cluster: String,
+    /// The definition of its context the button was drawn with, which the core holds it to. By
+    /// name alone, the one shown now.
+    #[serde(skip)]
+    pub(in crate::ui) definition: Option<u64>,
 }
 
 /// Ask for a new name for a saved set.
@@ -3178,6 +3225,13 @@ const HOME_FLEET: &[Arg] = &[
         ArgKind::List,
     ),
 ];
+const EXTERNAL_SECRETS_ROW: &[Arg] =
+    &[arg("row", "the root cause row's element id", ArgKind::Text)];
+const EXTERNAL_SECRETS_LIST: &[Arg] = &[arg(
+    "list",
+    "`attention`, `stores` or a root cause row's element id",
+    ArgKind::Text,
+)];
 const PROBLEM_ROW_ARG: &[Arg] = &[arg("row", "the problem row's element id", ArgKind::Text)];
 const PROBLEM_LOGS: &[Arg] = &[
     arg("row", "the problem row's element id", ArgKind::Text),
@@ -3201,21 +3255,21 @@ const HOME_PROBLEM: &[Arg] = &[
     arg("cluster", "kubeconfig context name", ArgKind::Cluster),
     arg(
         "category",
-        "which problem count",
-        ArgKind::Choice(&super::dashboard::CATEGORY_NAMES),
+        "which count",
+        ArgKind::Choice(&super::dashboard::held::COUNT_NAMES),
     ),
     Arg {
         name: "kind",
-        description: "which kind of short workload",
+        description: "which kind of short workload or held object",
         required: false,
-        kind: ArgKind::Choice(&super::dashboard::SHORT_WORKLOAD_KINDS),
+        kind: ArgKind::Choice(&super::dashboard::held::COUNT_KINDS),
     },
 ];
 const SET_PROBLEM: &[Arg] = &[
     arg(
         "category",
-        "which problem count",
-        ArgKind::Choice(&super::dashboard::CATEGORY_NAMES),
+        "which count",
+        ArgKind::Choice(&super::dashboard::held::COUNT_NAMES),
     ),
     Arg {
         name: "cluster",
@@ -3225,9 +3279,9 @@ const SET_PROBLEM: &[Arg] = &[
     },
     Arg {
         name: "kind",
-        description: "which kind of short workload",
+        description: "which kind of short workload or held object",
         required: false,
-        kind: ArgKind::Choice(&super::dashboard::SHORT_WORKLOAD_KINDS),
+        kind: ArgKind::Choice(&super::dashboard::held::COUNT_KINDS),
     },
 ];
 const COMBINED_ROW: &[Arg] = &[
@@ -3265,6 +3319,11 @@ const PROBLEM_CATEGORY: &[Arg] = &[arg(
     "category",
     "which problem tile",
     ArgKind::Choice(&super::dashboard::CATEGORY_NAMES),
+)];
+const HELD_KIND: &[Arg] = &[arg(
+    "kind",
+    "which kind of held object",
+    ArgKind::Choice(&super::dashboard::held::HELD_KINDS),
 )];
 const HISTORY_RANGE: &[Arg] = &[arg(
     "range",
@@ -3360,6 +3419,21 @@ const RECORD_OBJECT: &[Arg] = &[
     arg(
         "definition",
         "the cluster's confirmed definition when the row was read, or 0",
+        ArgKind::Number,
+    ),
+    arg(
+        "kind",
+        "Pod, or a workload kind such as Deployment",
+        ArgKind::Text,
+    ),
+    arg("namespace", "namespace name", ArgKind::Namespace),
+    arg("name", "the workload's or pod's name", ArgKind::Text),
+];
+const RECORD_UNRECORDED: &[Arg] = &[
+    arg("cluster", "kubeconfig context name", ArgKind::Cluster),
+    arg(
+        "definition",
+        "the connection definition it was found failing on",
         ArgKind::Number,
     ),
     arg(
@@ -4137,6 +4211,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Cycle the home screen's coverage filter.",
         )
         .of(C::Cluster, S::Workspace),
+        Spec::unit::<ToggleHomeHeldFilter>(
+            "Toggle Home Held Filter",
+            "Show only the clusters with something paused, held or protected on the home screen, \
+             or all of them.",
+        )
+        .of(C::Cluster, S::Workspace),
         Spec::unit::<CycleHomeSetFilter>(
             "Cycle Home Set Filter",
             "Cycle the home screen's cluster set filter.",
@@ -4362,6 +4442,14 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             RECORD_OBJECT,
         )
         .of(C::Detail, S::Workspace)
+        .hidden(),
+        Spec::with_args::<RecordUnrecorded>(
+            "Record Failing Workload…",
+            "Record a failing workload that automatic recording left out, with the logs that \
+             led up to its failure. Reads only.",
+            RECORD_UNRECORDED,
+        )
+        .of(C::View, S::Workspace)
         .hidden(),
         Spec::unit::<StopSelectedRecording>(
             "Stop Recording",
@@ -4595,6 +4683,20 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::Detail, S::Workspace)
         .hidden(),
+        Spec::with_args::<ToggleExternalSecretsGroup>(
+            "Toggle External Secrets Group…",
+            "Show or hide what fails behind a root cause on the External Secrets screen.",
+            EXTERNAL_SECRETS_ROW,
+        )
+        .of(C::View, S::Workspace)
+        .hidden(),
+        Spec::with_args::<ShowMoreExternalSecrets>(
+            "Show More External Secrets Rows…",
+            "Draw more rows of a list on the External Secrets screen.",
+            EXTERNAL_SECRETS_LIST,
+        )
+        .of(C::View, S::Workspace)
+        .hidden(),
         Spec::with_args::<super::dashboard::OpenProblemList>(
             "Open Problem List…",
             "Open the objects behind a problem tile of the cluster overview.",
@@ -4606,6 +4708,13 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Open Short Workloads…",
             "Open one kind of the workloads the cluster overview counts as short.",
             SHORT_WORKLOAD_KIND,
+        )
+        .of(C::View, S::Dashboard)
+        .hidden(),
+        Spec::with_args::<super::dashboard::held::OpenHeldObjects>(
+            "Open Held Objects…",
+            "Open the paused, held or protected objects of one kind the cluster overview counts.",
+            HELD_KIND,
         )
         .of(C::View, S::Dashboard)
         .hidden(),
@@ -5081,6 +5190,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::Cluster, S::ClusterSets)
         .hidden(),
+        Spec::with_args::<RetrySetMember>(
+            "Retry Set Member…",
+            "Connect a member of the open set again now, after its connection failed.",
+            CLUSTER,
+        )
+        .of(C::Cluster, S::ClusterSets),
         Spec::with_args::<OpenSetProblem>(
             "Open Set Problem…",
             "Open the combined list filtered to what a dashboard count counted.",

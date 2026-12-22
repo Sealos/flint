@@ -87,6 +87,23 @@ pub fn state(object: &Value) -> Protection {
     }
 }
 
+/// Whether Karpenter leaves a node alone, from the parts of its metadata that say so: its
+/// NodePool label `pool`, its `do-not-disrupt` `annotation` and its owners' kinds and API
+/// versions. The same answer as [`state`] being [`Protection::Protected`].
+pub(crate) fn protects<'a>(
+    pool: Option<&str>,
+    annotation: Option<&str>,
+    owners: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> bool {
+    let labelled = pool.is_some_and(|pool| !pool.is_empty());
+    let owned = || {
+        owners
+            .into_iter()
+            .any(|(kind, version)| kind == "NodeClaim" && version.starts_with("karpenter.sh/"))
+    };
+    annotation == Some("true") && (labelled || owned())
+}
+
 /// Whether Karpenter v1 manages the node `object`: it has Karpenter's NodePool label, or a
 /// Karpenter NodeClaim owns it.
 pub fn is_managed(object: &Value) -> bool {
