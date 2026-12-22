@@ -481,7 +481,7 @@ async fn up_129_a_repointed_context_refuses_the_pinned_reads() {
             .requests()
             .iter()
             .filter(|r| {
-                (r.verb == Verb::List && r.path.contains(GROUP)) || r.path.ends_with(ONLY_PINNED)
+                (r.verb == Verb::List && r.path.contains(GROUP)) || r.query.contains(ONLY_PINNED)
             })
             .count()
     };
