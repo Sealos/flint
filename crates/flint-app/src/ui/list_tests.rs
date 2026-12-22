@@ -2546,40 +2546,50 @@ async fn only_a_problem_counts_list_says_why(cx: &mut TestAppContext) {
     let mut objects = CountedObjects::default();
     objects.insert(Some("default"), "web", Some("uid-web"));
     let objects = Arc::new(objects);
-    let mut said = |found_by: FoundBy, healthy: bool| {
+    let web = FoundBy::Workload("web".into());
+    let mut tall = None;
+    for (found_by, healthy) in [
+        (FoundBy::Overview, false),
+        (FoundBy::Overview, true),
+        (FoundBy::Held, false),
+        (web, false),
+    ] {
         let problems = if healthy {
             super::problems_tests::healthy(&["uid-web"])
         } else {
             super::problems_tests::checked_with_pod("web", "uid-web", &[])
         };
+        let counted = ObjectFilter {
+            label: "pods".into(),
+            found_by: found_by.clone(),
+            objects: objects.clone(),
+        };
         cx.update_window(window, |_, window, cx| {
             list.update(cx, |list, cx| {
                 list.set_problems([("test".to_owned(), problems)].into(), cx);
-                let counted = ObjectFilter {
-                    label: "pods".into(),
-                    found_by,
-                    objects: objects.clone(),
-                };
                 list.show_counted(counted, window, cx);
             })
         })
         .unwrap();
-        cx.run_until_parked();
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            let height = f32::from(window.find("row-uid-web").bounds().size.height);
-            let reason = window.try_find("reason-uid-web");
-            (reason.is_some(), height)
+        // The rows are filtered on the core's own thread.
+        cx.wait_for(window, WAIT, |window, _| {
+            window.try_find("row-uid-web").is_some()
         })
-        .unwrap()
-    };
-    let (failing, tall) = said(FoundBy::Overview, false);
-    assert!(failing);
-    assert_eq!(said(FoundBy::Overview, true), (true, tall));
-    for by in [FoundBy::Held, FoundBy::Workload("web".into())] {
-        let (says, height) = said(by.clone(), false);
-        assert!(!says, "{by:?}");
-        assert!(height < tall, "{by:?}");
+        .await;
+        let (says, height) = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let height = f32::from(window.find("row-uid-web").bounds().size.height);
+                (window.try_find("reason-uid-web").is_some(), height)
+            })
+            .unwrap();
+        if found_by == FoundBy::Overview {
+            assert!(says, "healthy: {healthy}");
+            assert_eq!(*tall.get_or_insert(height), height, "healthy: {healthy}");
+        } else {
+            assert!(!says, "{found_by:?}");
+            assert!(height < tall.unwrap(), "{found_by:?}");
+        }
     }
 }
 
