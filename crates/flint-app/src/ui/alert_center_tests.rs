@@ -2380,6 +2380,7 @@ async fn a_stale_alert_click_does_not_override_a_later_navigation(cx: &mut TestA
             highest: Some(ProblemSeverity::Critical),
         });
         let input = TrackerInput {
+            presence: None,
             left: false,
             turned_off: 0,
             rules: Vec::new(),
@@ -2494,6 +2495,7 @@ async fn a_cancelled_alert_click_does_not_close_the_open_set(cx: &mut TestAppCon
             highest: Some(ProblemSeverity::Critical),
         });
         let input = TrackerInput {
+            presence: None,
             left: false,
             turned_off: 0,
             rules: Vec::new(),
