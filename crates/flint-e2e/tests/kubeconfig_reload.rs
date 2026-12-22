@@ -21,6 +21,8 @@ struct Seen {
     /// Every cluster list, as its context names and how many files failed to load.
     lists: Vec<(Vec<String>, usize)>,
     active_cleared: bool,
+    /// The contexts told as removed while active.
+    removed: Vec<String>,
     notices: Vec<String>,
 }
 
@@ -38,6 +40,7 @@ impl Seen {
                 return Some(list);
             }
             Event::ActiveChanged(None) => self.active_cleared = true,
+            Event::ActiveRemoved(context) => self.removed.push(context),
             Event::Error(notice) => self.notices.push(notice),
             Event::ConnectionChanged {
                 state: ConnectionState::Failed(e),
@@ -107,13 +110,6 @@ async fn until_list(
     .unwrap_or_else(|_| panic!("{what}: never reached"));
 }
 
-/// Whether a notice names the context and says it was removed.
-fn removal_noticed(notices: &[String]) -> bool {
-    notices
-        .iter()
-        .any(|n| n.contains(CONTEXT) && n.contains("was removed"))
-}
-
 // covers UP-06
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn removing_the_active_context_deselects_it_and_stops_its_watches() {
@@ -161,7 +157,7 @@ async fn removing_the_active_context_deselects_it_and_stops_its_watches() {
     server.wait_for_watches(&gvr, 1, WAIT).await.unwrap();
 
     assert_eq!(server.open_watches(&gvr), 1);
-    assert!(!seen.active_cleared && seen.notices.is_empty());
+    assert!(!seen.active_cleared && seen.removed.is_empty() && seen.notices.is_empty());
 
     // Removing the active context deselects it with a notice and stops its watches.
     // The replacement is renamed over the watched file, so a reload never sees it half written.
@@ -173,18 +169,14 @@ async fn removing_the_active_context_deselects_it_and_stops_its_watches() {
     })
     .await;
     tokio::time::timeout(WAIT, async {
-        while !(seen.active_cleared && removal_noticed(&seen.notices)) {
+        while !(seen.active_cleared && seen.removed == [CONTEXT]) {
             let event = events.recv().await.expect("core running");
             seen.record(event);
         }
     })
     .await
     .expect("deselected with a notice");
-    assert!(
-        removal_noticed(&seen.notices),
-        "notices: {:?}",
-        seen.notices
-    );
+    assert!(seen.removed == [CONTEXT], "notices: {:?}", seen.notices);
     tokio::time::timeout(WAIT, async {
         while server.open_watches(&gvr) > 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -291,6 +283,7 @@ async fn a_half_written_kubeconfig_keeps_clusters_and_watches() {
     }
     assert!(seen.lists.len() > halves);
     assert!(!seen.active_cleared, "the active context was deselected");
+    assert!(seen.removed.is_empty(), "removed: {:?}", seen.removed);
     assert!(seen.notices.is_empty(), "notices: {:?}", seen.notices);
     assert_eq!(sub.latest().state, SyncState::Synced);
     assert_eq!(server.open_watches(&gvr), 1, "the list kept its watch");
@@ -309,7 +302,7 @@ async fn a_half_written_kubeconfig_keeps_clusters_and_watches() {
     })
     .await;
     tokio::time::timeout(WAIT, async {
-        while !(seen.active_cleared && removal_noticed(&seen.notices)) {
+        while !(seen.active_cleared && seen.removed == [CONTEXT]) {
             let event = events.recv().await.expect("core running");
             seen.record(event);
         }

@@ -21,6 +21,7 @@
 //!   ever kept.
 //! - **A panic is a failed pass.** It is shown in the Alerts view until a pass works. What it read is
 //!   let go of, as reading it again could fail again.
+//! - **An outage lives in the inbox.** Each pass is handed the ones open there ([`super::outage`]).
 //! - **Timed by its start.** Hold-downs, cooldowns and an incident's time count from when the pass
 //!   read the feeds, however late its answer is.
 
@@ -33,7 +34,7 @@ use std::sync::Arc;
 
 use flint_core::alerts::{
     AlertConfig, AlertEngine, AlertEvent, AlertKey, ClusterLimitReached, ClusterSnapshot,
-    CoverageLoss, HiddenChange,
+    CoverageLoss, HiddenChange, OutageChange,
 };
 use flint_core::discovery::ClusterDiscovery;
 use flint_core::problems::{Problem, ProblemKind};
@@ -43,6 +44,7 @@ use flint_core::thresholds::Thresholds;
 use gpui_kit::Task;
 use jiff::{SignedDuration, Timestamp};
 
+use super::outage::OpenOutages;
 use super::{
     ALL_KINDS, AlertOrigin, AlertTracker, Reading, UNWATCHED_GRACE, coverage_loss,
     out_of_scope_kinds,
@@ -56,6 +58,14 @@ pub(super) struct Standing {
     pub(super) origin: AlertOrigin,
     /// What a notification calls it ([`flint_core::display::ClusterNames::with_real`]).
     pub(super) label: String,
+    /// It is not known now whether it is kept watching or where it is: a file that says so can't be
+    /// read, or the core has not said it yet. An outage told of it stays as it is.
+    pub(super) unsure: bool,
+    /// Whether to notify about it is not known: `settings.toml` can't be read. An outage is told
+    /// once it reads again, if it still lasts.
+    pub(super) untold: bool,
+    /// The server it shows may not be its own: a kubeconfig file can't be read.
+    pub(super) provisional: bool,
     /// It was paused or disconnected, and nothing of it is told until it is back. A feed that only
     /// restarts does not count.
     pub(super) left: bool,
@@ -99,6 +109,8 @@ pub(super) enum Held {
         coverage: KeptCoverage,
     },
     SignIn,
+    Moved,
+    Missing,
     Lost,
     NotWatched,
 }
@@ -120,6 +132,8 @@ impl Held {
                 coverage,
             },
             (Reading::SignIn, _) => Self::SignIn,
+            (Reading::Missing, _) => Self::Missing,
+            (Reading::Moved, _) => Self::Moved,
             (Reading::Lost, _) => Self::Lost,
             // A feed always comes with its snapshot.
             (Reading::NotWatched | Reading::Feed { .. } | Reading::Kept { .. }, _) => {
@@ -155,6 +169,8 @@ impl Held {
                 coverage: *coverage,
             },
             Self::SignIn => Reading::SignIn,
+            Self::Missing => Reading::Missing,
+            Self::Moved => Reading::Moved,
             Self::Lost => Reading::Lost,
             Self::NotWatched => Reading::NotWatched,
         }
@@ -187,6 +203,7 @@ pub(super) struct PassInput {
     earlier: Vec<Seen>,
     seen: Seen,
     suppressed: SuppressedEntries,
+    outages: OpenOutages,
 }
 
 impl PassInput {
@@ -200,10 +217,12 @@ impl PassInput {
         now: Timestamp,
     ) -> Self {
         let suppressed = inbox.begin(&view, now);
+        let outages = inbox.begin_outages(&view, now);
         Self {
             earlier,
             seen: Seen { view, held, now },
             suppressed,
+            outages,
         }
     }
 
@@ -217,7 +236,7 @@ impl PassInput {
             judge.set_coverage_loss_after(view.grace);
             let mut found = Found::default();
             for seen in self.earlier.iter().chain([&self.seen]) {
-                judge.observe(view, seen, &self.suppressed, &mut found);
+                judge.observe(view, seen, &self.suppressed, &self.outages, &mut found);
             }
             Judged {
                 judge: Arc::new(judge),
@@ -265,6 +284,8 @@ impl Judged {
 enum Change {
     /// To enter and send.
     Tell(AlertEvent),
+    /// Of an outage already told: the inbox follows it, and nothing is sent.
+    Outage(OutageChange),
     /// Of a group a suppression hides or hid: the inbox follows it, and nothing is raised for it.
     Hidden(HiddenChange),
 }
@@ -280,6 +301,8 @@ struct Found {
     /// The clusters whose engine was handed what the inbox lists as suppressed. Once for each
     /// pass: from then on the engine is ahead of the inbox.
     recalled: HashSet<Arc<str>>,
+    /// The same for the outage the inbox holds open, or not.
+    recalled_outages: HashSet<Arc<str>>,
 }
 
 /// A pass under way.
@@ -374,6 +397,7 @@ impl AlertJudge {
         view: &View,
         seen: &Seen,
         suppressed: &SuppressedEntries,
+        outages: &OpenOutages,
         found: &mut Found,
     ) {
         let (clusters, now) = (&view.clusters, seen.now);
@@ -404,17 +428,33 @@ impl AlertJudge {
             let reading = held.reading();
             let mut input = Cow::Borrowed(input);
             if input.watching && !then.watching {
-                input.to_mut().watching = false;
+                // Not stopped since: only what was seen then says nothing of its watch.
+                let input = input.to_mut();
+                (input.watching, input.unsure) = (false, true);
             }
             let input = &*input;
-            // A context that now means another cluster shares no history with the old one.
-            if self
-                .origins
-                .get(&input.cluster)
-                .is_some_and(|origin| *origin != input.origin)
+            // A context that now means another cluster shares no history with the old one. On the
+            // same server only its outage goes on: it was not checked meanwhile.
+            if let Some(origin) = self.origins.get(&input.cluster)
+                && *origin != input.origin
             {
-                self.forget(&input.cluster);
+                let same = origin.same_server(input.origin.pin.server.as_deref());
+                if !same && input.provisional {
+                    // Another server behind a file that can't be read is no move: what is known of
+                    // its own stays as it was.
+                    self.note_unwatched(&input.cluster, true, now);
+                    continue;
+                }
+                if same {
+                    self.engine_of(&input.cluster).restart(&input.cluster, now);
+                    self.unwatched_since.remove(&input.cluster);
+                    let origin = input.origin.clone();
+                    self.origins.insert(Arc::clone(&input.cluster), origin);
+                } else {
+                    self.forget(&input.cluster);
+                }
             }
+            self.recall_outage(input, outages, found);
             // Turning notifications on or off for a cluster carries its state to the engine of
             // its new kind. Its alerts stay listed. Off and on again since the last pass, it goes
             // through the same step, which drops what was counted for a summary.
@@ -426,10 +466,18 @@ impl AlertJudge {
             }
             let events = match reading {
                 Reading::NotWatched if !input.watching => {
-                    self.note_unwatched(&input.cluster, now);
+                    if !input.unsure {
+                        self.engine_of(&input.cluster).end_outage(&input.cluster);
+                        self.take_outage_changes(&input.cluster, now, found);
+                    }
+                    self.note_unwatched(&input.cluster, input.unsure, now);
                     continue;
                 }
-                Reading::Lost | Reading::NotWatched | Reading::SignIn => {
+                Reading::Lost
+                | Reading::NotWatched
+                | Reading::SignIn
+                | Reading::Missing
+                | Reading::Moved => {
                     self.unwatched_since.remove(&input.cluster);
                     self.unavailable(input, reading, now)
                 }
@@ -475,6 +523,7 @@ impl AlertJudge {
                 // Its expected outage ended unreported, or it was never admitted.
                 self.origins.remove(&input.cluster);
             }
+            self.take_outage_changes(&input.cluster, now, found);
             let hidden = self
                 .engine_of(&input.cluster)
                 .take_hidden_changes(&input.cluster);
@@ -543,13 +592,46 @@ impl AlertJudge {
             partial: &partial,
             hidden: &shown.hidden,
         };
-        if !input.watching {
+        if input.unsure {
+            engine.observe_unsure(&input.cluster, now, pass)
+        } else if !input.watching {
             engine.observe(&input.cluster, now, pass)
         } else if full {
             engine.observe_full_check(&input.cluster, now, pass)
+        } else if input.untold {
+            engine.observe_untold_loss(&input.cluster, now, pass, coverage_loss(snapshot))
         } else {
             engine.observe_coverage_loss(&input.cluster, now, pass, coverage_loss(snapshot))
         }
+    }
+
+    /// Brings the engine in line with the inbox about the outage of `input`'s cluster, once for each
+    /// pass: from then on the engine is ahead of the inbox. One that the inbox holds open goes on,
+    /// and one it does not is over, whatever the engine still knows from a pass that was dropped.
+    fn recall_outage(&mut self, input: &Standing, outages: &OpenOutages, found: &mut Found) {
+        let cluster = &input.cluster;
+        if !found.recalled_outages.insert(Arc::clone(cluster)) {
+            return;
+        }
+        let open = outages.get(cluster);
+        let Some(open) = open.filter(|open| input.origin.same_server(open.server.as_deref()))
+        else {
+            self.engine_of(cluster).let_go_of_outage(cluster);
+            return;
+        };
+        // The engine it goes to is the one that follows the cluster from here on.
+        self.engine_of(cluster)
+            .recall_outage(cluster, open.since, open.reason);
+        if self.engine_of(cluster).tracks(cluster) {
+            let origin = self.origins.entry(Arc::clone(cluster));
+            origin.or_insert_with(|| input.origin.clone());
+        }
+    }
+
+    fn take_outage_changes(&mut self, cluster: &Arc<str>, now: Timestamp, found: &mut Found) {
+        let changes = self.engine_of(cluster).take_outage_changes(cluster);
+        let changes = changes.into_iter().map(Change::Outage);
+        (found.changes).extend(changes.map(|change| (Arc::clone(cluster), change, now)));
     }
 
     /// The engine that follows `cluster`: the quiet one while its notifications are off.
@@ -572,30 +654,43 @@ impl AlertJudge {
         if input.watching {
             let reason = match reading {
                 Reading::SignIn => CoverageLoss::SignIn,
+                Reading::Missing => CoverageLoss::NotInKubeconfig,
+                Reading::Moved => CoverageLoss::Moved,
                 Reading::Feed { snapshot, .. } | Reading::Kept { snapshot, .. } => {
                     coverage_loss(snapshot)
                 }
                 _ => CoverageLoss::Unreachable,
             };
-            self.engine_of(&input.cluster).observe_coverage_loss(
-                &input.cluster,
-                now,
-                ClusterSnapshot::Unavailable,
-                reason,
-            )
+            let (engine, unread) = (self.engine_of(&input.cluster), ClusterSnapshot::Unavailable);
+            if input.untold {
+                engine.observe_untold_loss(&input.cluster, now, unread, reason)
+            } else {
+                engine.observe_coverage_loss(&input.cluster, now, unread, reason)
+            }
         } else {
-            self.engine_of(&input.cluster).observe(
-                &input.cluster,
-                now,
-                ClusterSnapshot::Unavailable,
-            )
+            let (engine, unread) = (self.engine_of(&input.cluster), ClusterSnapshot::Unavailable);
+            if input.unsure {
+                engine.observe_unsure(&input.cluster, now, unread)
+            } else {
+                engine.observe(&input.cluster, now, unread)
+            }
         }
     }
 
     /// A cluster with no feed is unreadable at once, so its groups are unknown and no cooldown
-    /// runs. Its history is dropped once that has lasted [`UNWATCHED_GRACE`].
-    fn note_unwatched(&mut self, cluster: &Arc<str>, now: Timestamp) {
+    /// runs. Its history is dropped once that has lasted [`UNWATCHED_GRACE`]. While it is `unsure`
+    /// whether it is watched, an outage is no part of that: it stays, told or not.
+    fn note_unwatched(&mut self, cluster: &Arc<str>, unsure: bool, now: Timestamp) {
         if !self.origins.contains_key(cluster) {
+            return;
+        }
+        let stays = unsure && self.engine_of(cluster).has_outage(cluster);
+        if stays {
+            self.engine_of(cluster).pause(cluster, now);
+            let since = *(self.unwatched_since.entry(Arc::clone(cluster))).or_insert(now);
+            if now.duration_since(since) >= UNWATCHED_GRACE {
+                self.engine_of(cluster).restart(cluster, now);
+            }
             return;
         }
         // An outage only expected has no history to keep: a later one starts its own timer.
@@ -684,9 +779,11 @@ impl AlertTracker {
             };
             match change {
                 Change::Tell(event) => {
+                    self.close_recovered(&event, &of.origin, now);
                     let notification = self.enter(event, &of.origin, &of.label, of.deliver, now);
                     sent.extend(of.deliver.then_some(notification));
                 }
+                Change::Outage(change) => self.follow_outage(change, &cluster, of, now),
                 Change::Hidden(change) => {
                     self.follow_hidden(change, &cluster, of, now);
                 }

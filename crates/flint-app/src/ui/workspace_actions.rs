@@ -77,9 +77,9 @@ use super::super::registry::{
     RestartAcrossSet, ScaleAcrossSet, ShowFleetRun, StopFleetRun,
 };
 use super::super::registry::{
-    BackToList, CancelSignIn, DisconnectCluster, Handler, KeepWatchingCluster,
-    KeepWatchingForSession, ShowHelmReleases, StopWatchingCluster, StopWatchingForSession,
-    ToggleKeepWatching, UseSavedKeepWatching,
+    BackToList, CancelSignIn, DisconnectCluster, DismissKubeconfigNotice, DismissRemovedCluster,
+    Handler, KeepWatchingCluster, KeepWatchingForSession, ShowHelmReleases, StopWatchingCluster,
+    StopWatchingForSession, StopWatchingMissingCluster, ToggleKeepWatching, UseSavedKeepWatching,
 };
 use super::super::registry::{
     ClearClusterTag, LockCluster, RenameCluster, SetClusterPinned, SetClusterTag, TrustCluster,
@@ -238,6 +238,9 @@ impl Workspace {
         .bind::<StopWatchingCluster>(|ws, a, window, cx| {
             ws.set_saved_watch(&a.cluster, false, None, window, cx);
         })
+        .bind::<StopWatchingMissingCluster>(|ws, a, _, cx| ws.stop_missing_watch(&a.cluster, cx))
+        .bind::<DismissKubeconfigNotice>(|ws, _, _, cx| ws.dismiss_kubeconfig_notice(cx))
+        .bind::<DismissRemovedCluster>(|ws, _, _, cx| ws.dismiss_removed_cluster(cx))
         .bind::<KeepWatchingForSession>(|ws, a, _, cx| {
             ws.keep_watching_for_session(&a.cluster, cx);
         })
@@ -530,6 +533,14 @@ impl Workspace {
                 |_, _| true,
                 |ws, a, cx| ws.check_cluster::<SelectCluster>(&a.cluster, cx),
             )
+            .add::<StopWatchingMissingCluster>(
+                |_, _| true,
+                |ws, a, cx| ws.check_missing_watch(&a.cluster, cx),
+            )
+            .when::<DismissKubeconfigNotice>(|ws, cx| {
+                !ws.model.read(cx).unread_files_to_show().is_empty()
+            })
+            .when::<DismissRemovedCluster>(|ws, cx| ws.model.read(cx).removed_active().is_some())
             .add::<ToggleKeepWatching>(Self::settings_ok, |ws, a, cx| {
                 ws.check_cluster::<ToggleKeepWatching>(&a.cluster, cx)
             })
@@ -1548,10 +1559,8 @@ impl Workspace {
         action: &TrustCluster,
         cx: &App,
     ) -> Result<(String, Option<String>), ActionError> {
-        if !self.settings_ok(cx) {
-            return Err(ActionError::rejected::<TrustCluster>(
-                "settings.toml is invalid",
-            ));
+        if let Some(problem) = self.model.read(cx).settings_problem() {
+            return Err(ActionError::rejected::<TrustCluster>(problem.refusal()));
         }
         let server = self.pinnable::<TrustCluster>(&action.cluster, cx)?;
         let model = self.model.read(cx);
@@ -1574,10 +1583,8 @@ impl Workspace {
 
     /// [`UntrustCluster`]: a trusted context (or a stale trust).
     fn check_untrust(&self, action: &UntrustCluster, cx: &App) -> Result<(), ActionError> {
-        if !self.settings_ok(cx) {
-            return Err(ActionError::rejected::<UntrustCluster>(
-                "settings.toml is invalid",
-            ));
+        if let Some(problem) = self.model.read(cx).settings_problem() {
+            return Err(ActionError::rejected::<UntrustCluster>(problem.refusal()));
         }
         self.check_cluster::<UntrustCluster>(&action.cluster, cx)?;
         let summary = self.cluster_summary(&action.cluster, cx).expect("checked");
@@ -2704,8 +2711,8 @@ impl Workspace {
     /// The watch-mode menu: the active cluster's own mode (`None`: follow the default), or the
     /// default for all clusters.
     fn set_watch_mode(&mut self, own: bool, mode: Option<WatchMode>, cx: &mut Context<Self>) {
-        if !self.settings_ok(cx) {
-            tracing::warn!("watch mode: settings.toml is invalid");
+        if let Some(problem) = self.model.read(cx).settings_problem() {
+            tracing::warn!("watch mode: {}", problem.refusal());
             return;
         }
         let Some((target, mode)) = watch_mode_change(own, mode, self.cluster.as_deref()) else {

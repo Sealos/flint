@@ -39,6 +39,7 @@ enum Phase {
 enum Key {
     Clusters,
     Active,
+    ActiveRemoved,
     /// A cluster's connection, in two phases: an attempt starting, and where it settled. Kept
     /// apart, so a front end sees each attempt start even when it fails before being read (a
     /// refused server); the last of the two is still the current state.
@@ -61,6 +62,7 @@ fn key(event: &Event, next_error: &mut u64) -> Key {
     match event {
         Event::ClustersChanged(_) => Key::Clusters,
         Event::ActiveChanged(_) => Key::Active,
+        Event::ActiveRemoved(_) => Key::ActiveRemoved,
         Event::ConnectionChanged { cluster, state } => {
             let phase = match state {
                 ConnectionState::Connecting => Phase::Connecting,

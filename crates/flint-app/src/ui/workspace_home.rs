@@ -640,7 +640,8 @@ impl Workspace {
 
     /// Switches Home between compact table and cards, saving the choice in `state.toml`.
     pub(super) fn toggle_home_layout(&mut self, cx: &mut Context<Self>) {
-        let watched_count = self.home_plan(cx).watched.len();
+        let missing = self.model.read(cx).missing_watches().len();
+        let watched_count = self.home_plan(cx).watched.len() + missing;
         let current = home_table::resolve_layout(self.ui_state.home_layout(), watched_count);
         let next = match current {
             HomeLayout::Cards => HomeLayout::Compact,
@@ -810,14 +811,13 @@ impl Workspace {
         if self.home.alerts.is_some() {
             return true;
         }
-        // With no context at all, the main area keeps saying where Flint looked.
-        if self.local_screen_open() || !model.loaded || model.clusters.is_empty() {
+        // With no context at all, the main area keeps saying where Flint looked, unless a saved
+        // watch is missing: Home says which.
+        if self.local_screen_open() || !model.loaded || model.nothing_listed() {
             return false;
         }
         self.home.open
-            || (model.loaded
-                && !model.clusters.is_empty()
-                && model.active_cluster().is_none()
+            || (model.active_cluster().is_none()
                 && !self.sets.is_open()
                 && self.edit_shown_alone(cx).is_none())
     }
@@ -1108,7 +1108,7 @@ impl Workspace {
         let plan = self.home_plan(cx);
         let model = self.model.read(cx);
         let names = model.names();
-        let settings_ok = model.settings_error.is_none();
+        let settings = model.settings_problem();
         let mut watched: Vec<_> = plan
             .watched
             .into_iter()
@@ -1125,8 +1125,7 @@ impl Workspace {
                     summary.and_then(|summary| model.waiting_phrase(summary, &coverage));
                 let unreachable = home::unreachable_text(&coverage, std::time::Instant::now());
                 // Read only as the selected cluster: it may be kept watching from here.
-                let keep =
-                    (status == KeepWatching::Off).then(|| home::keep_button(view, settings_ok));
+                let keep = (status == KeepWatching::Off).then(|| home::keep_button(view, settings));
                 // The button can change before the background card read catches up.
                 let blocked = home::blocked_text(&coverage, view, sign_in.as_ref());
                 // With no feed to read, it has no values to show: why stands in their place.
@@ -1145,17 +1144,21 @@ impl Workspace {
                     } else {
                         unreachable
                     },
+                    missing: None,
                     shown: names.exact(&cluster),
                     cancel: waiting_for.is_some() && !connected,
                     waiting_for,
                     cluster,
                     session: view.and_then(|view| view.session),
                     kept: super::super::clusters::kept_watching(view),
+                    moved: super::super::clusters::moved_word(&coverage, view),
                     session_tip: view.and_then(keep_watching::session_tip),
                     sign_in,
                 }
             })
             .collect();
+        let missing = model.missing_watches();
+        watched.extend(self.missing_cards(&missing, &names));
         if !self.home.sidebar_order {
             home::order_worst_first(&mut watched);
         }
@@ -1184,15 +1187,23 @@ impl Workspace {
                     .find(|set| set.name == name)
                     .map(|set| set.members.as_slice())
             });
+        let server_of = |cluster: &str| {
+            self.cluster_summary(cluster, cx).map_or_else(
+                || {
+                    (missing.iter())
+                        .find(|missing| missing.cluster == cluster)
+                        .map(|missing| missing.server.as_str())
+                },
+                |summary| summary.info.server.as_deref(),
+            )
+        };
         // A large set opens here instead of a combined list. Keep its comparisons and
         // fleet offers on the same pins, before applying the other row filters.
         let counts_set = self.home.alerts.is_none()
             && set_members.is_some_and(|pins| pins.len() > MAX_OPEN_TOGETHER_MEMBERS);
         if counts_set {
             watched.retain(|item| {
-                let server = self
-                    .cluster_summary(&item.cluster, cx)
-                    .and_then(|summary| summary.info.server.as_deref());
+                let server = server_of(&item.cluster);
                 home_table::matches_filter(item, server, &HomeFilter::default(), set_members)
             });
         }
@@ -1215,9 +1226,7 @@ impl Workspace {
         let fleet = super::super::fleet_view::home::offers(self, problems.workload_groups(), cx);
         if filter.is_active() {
             watched.retain(|item| {
-                let server = self
-                    .cluster_summary(&item.cluster, cx)
-                    .and_then(|summary| summary.info.server.as_deref());
+                let server = server_of(&item.cluster);
                 home_table::matches_filter(item, server, &filter, set_members)
             });
         }
@@ -1254,7 +1263,7 @@ impl Workspace {
                 Some(HomeRow {
                     label,
                     tag: model.cluster_tag(summary),
-                    keep: home::keep_button(view, settings_ok),
+                    keep: home::keep_button(view, settings),
                     state,
                     state_tip,
                     cluster,
@@ -1280,6 +1289,10 @@ impl Workspace {
             held_clusters,
             since_last_looked,
             error: self.home.sign_in_error.clone(),
+            paused: settings.map(|problem| match model.still_watched_note() {
+                Some(still) => format!("{}. {still}", problem.paused()),
+                None => problem.paused().to_owned(),
+            }),
             sign_ins,
             unwatched,
         }
@@ -1602,6 +1615,7 @@ impl Workspace {
                 })
                 .collect(),
             coverage: view.coverage.line(),
+            paused: view.paused,
             worst_first: view.worst_first,
             compact: view.layout == HomeLayout::Compact,
             healthy_expanded: view.healthy_expanded,
@@ -1630,11 +1644,16 @@ impl Workspace {
                 .iter()
                 .map(|watched| HomeCardState {
                     cluster: watched.cluster.clone(),
-                    status: super::super::clusters::state_words(
-                        &watched.coverage,
-                        watched.kept,
-                        None,
-                        watched.read_phase().word(),
+                    status: watched.missing.map_or_else(
+                        || {
+                            super::super::clusters::state_words(
+                                &watched.coverage,
+                                watched.kept,
+                                None,
+                                watched.read_phase().word().or(watched.moved),
+                            )
+                        },
+                        str::to_owned,
                     ),
                     sign_in_wait: watched.waiting_for.clone(),
                     note: watched.unreachable.clone(),

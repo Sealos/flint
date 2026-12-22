@@ -14,7 +14,7 @@ use flint_core::handle::AdmittedMember;
 use flint_core::keep_watching::{BackgroundSignIn, SetWatchOutcome};
 use gpui_kit::*;
 
-use super::super::super::clusters::kept_watching;
+use super::super::super::clusters::{kept_watching, moved_word};
 use super::super::super::registry::{Bind, WatchClusterSet};
 use super::super::super::set_watch::{self, Standing, WatchNote, WatchPlan};
 use super::{RunningSet, Workspace};
@@ -224,7 +224,9 @@ impl Workspace {
         let cause = (!kept)
             .then(|| self.set_member_cause(run, cluster, cx))
             .flatten();
-        let unread = set_watch::unread_word(cause).or(unread);
+        let unread = set_watch::unread_word(cause)
+            .or(unread)
+            .or_else(|| moved_word(&model.coverage_of(cluster), view));
         set_watch::member_state(
             &model.coverage_of(cluster),
             view.and_then(|view| view.session),

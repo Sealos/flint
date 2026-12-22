@@ -418,6 +418,7 @@ async fn a_renamed_added_or_removed_cluster_shows_at_once(cx: &mut TestAppContex
         Event::SettingsChanged {
             settings: Arc::new(settings),
             error: None,
+            restart_needed: false,
             trust_settled: 0,
         },
     );

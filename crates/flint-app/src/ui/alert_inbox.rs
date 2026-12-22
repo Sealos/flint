@@ -190,10 +190,16 @@ impl Row {
             acknowledged: alert.acknowledged,
             suppressed: alert.suppressed,
             snoozed: alert.snoozed_until.is_some(),
-            when: if alert.earlier_run {
-                earlier_run_label(alert.at, now, zone)
-            } else {
-                raised_label(alert.at, now, zone)
+            when: {
+                let raised = if alert.earlier_run {
+                    earlier_run_label(alert.at, now, zone)
+                } else {
+                    raised_label(alert.at, now, zone)
+                };
+                match alert.outage_note(now, zone) {
+                    Some(note) => format!("{raised} · {note}"),
+                    None => raised,
+                }
             },
             unsent: matches!(
                 alert.delivery,
@@ -240,7 +246,11 @@ pub(super) fn raised_label(at: Timestamp, now: Timestamp, zone: &jiff::tz::TimeZ
 }
 
 /// The time today, the day too before today.
-pub(super) fn short_time(at: Timestamp, now: Timestamp, zone: &jiff::tz::TimeZone) -> String {
+pub(in crate::ui) fn short_time(
+    at: Timestamp,
+    now: Timestamp,
+    zone: &jiff::tz::TimeZone,
+) -> String {
     let (at, now) = (at.to_zoned(zone.clone()), now.to_zoned(zone.clone()));
     let format = if at.date() == now.date() {
         "%H:%M"

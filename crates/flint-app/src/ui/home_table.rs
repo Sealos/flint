@@ -1330,12 +1330,14 @@ mod tests {
             keep: None,
             session: None,
             kept: true,
+            moved: None,
             session_tip: None,
             card,
             sign_in: None,
             waiting_for: None,
             cancel: false,
             unreachable: None,
+            missing: None,
         }
     }
 

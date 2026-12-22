@@ -108,6 +108,59 @@ impl Late {
     }
 }
 
+/// The outages the inbox holds that nobody closed, and how many it was ever told of.
+fn outages(tracker: &AlertTracker) -> (Vec<flint_core::alerts::CoverageLoss>, usize) {
+    let mut open = Vec::new();
+    let mut told = 0;
+    for recent in tracker.recent() {
+        if let AlertEvent::ClusterUnavailable { reason, .. } = &recent.event {
+            told += 1;
+            open.extend(reason.filter(|_| recent.is_open_outage()));
+        }
+    }
+    (open, told)
+}
+
+// covers UP-124: a context back halfway through the grace, which then needs a sign-in, is one outage
+// from the first check it missed, told once for what keeps it going.
+#[test]
+fn a_context_back_within_the_grace_is_told_once() {
+    use flint_core::alerts::CoverageLoss::SignIn;
+    let prod = connected(PROD);
+    let mut back = prod.clone();
+    back.generation += 1;
+    let mut tracker = tracker();
+    let grace = tracker.grace.as_secs();
+    tracker.observe(&[kept(&prod, Reading::Missing)], at(0));
+    let mut sent = 0;
+    for second in [grace / 2, grace, grace + 1, 2 * grace, 3 * grace] {
+        let told = tracker.observe(&[kept(&back, Reading::SignIn)], at(second));
+        sent += told.len();
+        assert_eq!(sent, usize::from(second >= grace), "at {second}");
+    }
+    assert_eq!(outages(&tracker), (vec![SignIn], 1));
+}
+
+// covers UP-124: a context that came back while Flint was closed, and needs a sign-in now, is the
+// same outage: its alert says so, and there is no second one.
+#[test]
+fn a_context_back_while_flint_was_closed_is_the_same_outage() {
+    use flint_core::alerts::CoverageLoss::SignIn;
+    let prod = connected(PROD);
+    let mut before = tracker();
+    let grace = before.grace.as_secs();
+    for second in [0, grace] {
+        before.observe(&[kept(&prod, Reading::Missing)], at(second));
+    }
+    let mut after = tracker();
+    after.restore(before.incidents());
+    for second in [2 * grace, 3 * grace, 4 * grace] {
+        let sent = after.observe(&[kept(&prod, Reading::SignIn)], at(second));
+        assert!(sent.is_empty(), "{sent:?}");
+    }
+    assert_eq!(outages(&after), (vec![SignIn], 1));
+}
+
 /// How many entries the inbox lists raise a problem.
 fn raises(tracker: &AlertTracker) -> usize {
     tracker
