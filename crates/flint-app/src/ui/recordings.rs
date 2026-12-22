@@ -973,6 +973,7 @@ impl RecordingsView {
                             .id(("recording-row", ix))
                             .role(gpui_kit::accesskit::Role::Button)
                             .aria_label(row_label(recording, &self.names, today, &zone))
+                            .w_full()
                             .h(crate::ui::text_size::at_base(ROW_HEIGHT))
                             .px_3()
                             .gap_2()
