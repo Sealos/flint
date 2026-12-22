@@ -1,6 +1,6 @@
 //! Namespace totals from the list watches, the pod requests watch and the pod metrics poll.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::dashboard::namespace_problems;
@@ -13,12 +13,17 @@ use tokio::sync::watch;
 
 pub use crate::namespace_problem_watch::NamespaceProblemCounts;
 
-/// Published requests. Each lane publishes only its total, and the presence of a namespace
+/// The names of a namespace's pods in the `Running` phase.
+pub(crate) type RunningPods = HashMap<Arc<str>, Arc<HashSet<Box<str>>>>;
+
+/// Published requests. Each lane publishes only its total and its running pods' names, and the presence of a namespace
 /// certifies it was listed (including empty namespaces in a limited watch).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NamespaceRequests {
     pub(crate) all: bool,
     pub(crate) totals: HashMap<Arc<str>, Usage>,
+    /// Which pods a usage sum must cover to be complete.
+    pub(crate) running: RunningPods,
 }
 
 impl NamespaceRequests {
@@ -30,7 +35,15 @@ impl NamespaceRequests {
                 .into_iter()
                 .map(|(ns, usage)| (Arc::from(ns), usage))
                 .collect(),
+            running: HashMap::new(),
         }
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn with_running(mut self, namespace: &'static str, pods: &[&str]) -> Self {
+        let names = pods.iter().map(|&name| name.into()).collect();
+        self.running.insert(Arc::from(namespace), Arc::new(names));
+        self
     }
 
     pub(crate) fn get(&self, namespace: &str) -> Option<Usage> {
@@ -46,6 +59,12 @@ pub enum NamespaceUsage {
     #[default]
     Unknown,
     Current(Usage),
+    /// The sum of the samples there are, while some running pods have none.
+    Partial {
+        used: Usage,
+        sampled: u64,
+        running: u64,
+    },
     NotInstalled,
     Forbidden,
 }
@@ -100,6 +119,8 @@ pub struct NamespaceSummary {
     limited_problems: Arc<NamespaceProblemCounts>,
     requests: Arc<NamespaceRequests>,
     usage: HashMap<Arc<str>, Usage>,
+    /// How many of each namespace's running pods have a sample.
+    sampled: HashMap<Arc<str>, u64>,
     metrics: NamespaceUsage,
 }
 
@@ -118,6 +139,7 @@ impl NamespaceSummary {
         summary.read_pods(pods);
         summary.read_problems(problems);
         summary.read_metrics(metrics);
+        summary.count_sampled(metrics);
         summary
     }
 
@@ -157,6 +179,48 @@ impl NamespaceSummary {
         };
     }
 
+    fn count_sampled(&mut self, metrics: &UsageRead<PodKey, PodSample>) {
+        self.sampled.clear();
+        let UsageRead::Current(samples) = metrics else {
+            return;
+        };
+        for (namespace, pod) in samples.keys() {
+            let Some((namespace, running)) =
+                self.requests.running.get_key_value(namespace.as_str())
+            else {
+                continue;
+            };
+            if running.contains(pod.as_str()) {
+                *self.sampled.entry(namespace.clone()).or_default() += 1;
+            }
+        }
+    }
+
+    /// Whether pod metrics are read for the cluster, so that a namespace without usage is one
+    /// that has not been measured rather than one of a cluster that cannot be.
+    pub fn metrics_current(&self) -> bool {
+        matches!(self.metrics, NamespaceUsage::Current(_))
+    }
+
+    /// `used`, marked as partial if some of the namespace's running pods have no sample.
+    fn measured(&self, namespace: &str, used: Usage) -> NamespaceUsage {
+        let running = self
+            .requests
+            .running
+            .get(namespace)
+            .map_or(0, |pods| pods.len() as u64);
+        let sampled = self.sampled.get(namespace).copied().unwrap_or_default();
+        if sampled < running {
+            NamespaceUsage::Partial {
+                used,
+                sampled,
+                running,
+            }
+        } else {
+            NamespaceUsage::Current(used)
+        }
+    }
+
     pub fn row(&self, namespace: &str) -> NamespaceRow {
         let pods = self
             .pod_coverage
@@ -176,7 +240,9 @@ impl NamespaceSummary {
                     .get(namespace)
                     .copied()
                     .or_else(|| (pods == Some(0)).then_some(Usage::default()))
-                    .map_or(NamespaceUsage::Unknown, NamespaceUsage::Current),
+                    .map_or(NamespaceUsage::Unknown, |used| {
+                        self.measured(namespace, used)
+                    }),
                 state => state,
             },
         }
@@ -353,10 +419,15 @@ impl NamespaceInputs {
             summary.read_problems(&self.problems);
             summary.limited_problems = self.limited_problems.clone();
         }
-        if !self.same_metrics(inputs) {
+        let new_metrics = !self.same_metrics(inputs);
+        if new_metrics {
             summary.read_metrics(&self.metrics);
         }
+        let new_requests = !Arc::ptr_eq(&summary.requests, &self.requests);
         summary.requests = self.requests.clone();
+        if new_metrics || new_requests {
+            summary.count_sampled(&self.metrics);
+        }
         summary
     }
 }

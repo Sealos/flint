@@ -265,3 +265,47 @@ fn limited_problems_fill_in_only_when_telemetry_is_unavailable() {
     let cleared = inputs.summarise(Some((&fallback, &limited)));
     assert_eq!(cleared.row("dev").problems, None);
 }
+
+#[test]
+fn usage_is_partial_until_every_running_pod_has_a_sample() {
+    let requests = Arc::new(
+        NamespaceRequests::for_tests(true, [])
+            .with_running("dev", &["one", "two"])
+            .with_running("idle", &["quiet"]),
+    );
+    let read = |samples: &[(&str, &str)]| {
+        let samples = samples
+            .iter()
+            .map(|&(namespace, name)| metrics(namespace, name, usage("10m", "1Mi")))
+            .collect();
+        UsageRead::Current(Arc::new(samples))
+    };
+    let summarise = |metrics: &UsageRead<PodKey, PodSample>| {
+        NamespaceSummary::of(
+            &pods(&[("dev", "one"), ("dev", "two"), ("idle", "quiet")]),
+            &ProblemRead::default(),
+            requests.clone(),
+            metrics,
+        )
+    };
+
+    // A finished pod's sample adds to the sum but covers no running pod.
+    let summary = summarise(&read(&[("dev", "one"), ("dev", "finished")]));
+    assert_eq!(
+        summary.row("dev").usage,
+        NamespaceUsage::Partial {
+            used: usage("20m", "2Mi"),
+            sampled: 1,
+            running: 2,
+        }
+    );
+    assert_eq!(summary.row("idle").usage, NamespaceUsage::Unknown);
+    assert!(summary.metrics_current());
+
+    let summary = summarise(&read(&[("dev", "one"), ("dev", "two")]));
+    assert_eq!(
+        summary.row("dev").usage,
+        NamespaceUsage::Current(usage("20m", "2Mi"))
+    );
+    assert!(!summarise(&UsageRead::Waiting).metrics_current());
+}

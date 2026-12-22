@@ -11,6 +11,7 @@ use flint_core::{
 use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 
+use super::list_model::{CellStyle, RowFlags, Tone};
 use super::tests::{WAIT, core, hover_cell, open_kind_remembered};
 use super::{Remembered, ResourceList};
 
@@ -263,4 +264,130 @@ async fn namespace_cells_show_values_missing_metrics_and_coverage(cx: &mut TestA
                 .any(|row| row.name == "active" && row.selected)
         );
     });
+}
+
+#[gpui_kit::test]
+async fn partial_usage_is_marked_and_unmeasured_namespaces_sort_after_measured(
+    cx: &mut TestAppContext,
+) {
+    let (core, _directory) = core();
+    let (window, list) = open_kind_remembered(
+        cx,
+        core,
+        ("", "namespaces", "Namespace"),
+        "Namespaces",
+        1100.,
+        Remembered::default(),
+    );
+    let namespaces = ["measured", "partial", "unmeasured", "unread"];
+    let pods = Arc::new(KindSnapshot {
+        rows: namespaces.map(|ns| row("pod", Some(ns), Vec::new())).into(),
+        limited_to: Some(Arc::new(NamespaceLimit {
+            listed: namespaces.map(str::to_owned).into(),
+            revisions: vec![1; 4],
+            current: vec![true; 4],
+            ..Default::default()
+        })),
+        state: SyncState::Synced,
+        ..Default::default()
+    });
+    // "unread" has no requests: its pods' specs could not be listed.
+    let requests = NamespaceRequests::for_tests(
+        false,
+        [
+            ("measured", usage("500m", "128Mi")),
+            ("partial", usage("500m", "128Mi")),
+            ("unmeasured", usage("5", "8Gi")),
+        ],
+    )
+    .with_running("measured", &["pod"])
+    .with_running("partial", &["pod", "silent"])
+    .with_running("unmeasured", &["pod"]);
+    let samples = [
+        metrics("measured", usage("120m", "40Mi")),
+        metrics("partial", usage("20m", "4Mi")),
+        metrics("unread", usage("300m", "4Mi")),
+    ];
+    let summary = NamespaceSummary::of(
+        &pods,
+        &ProblemRead::for_tests(Vec::new(), Vec::new(), Vec::new()),
+        Arc::new(requests),
+        &UsageRead::Current(Arc::new(samples.into())),
+    );
+    let columns = [Column::synthetic(
+        "Name",
+        ColumnType::String,
+        ColumnRole::Name,
+    )]
+    .into_iter()
+    .chain(namespace_columns())
+    .collect();
+    let snapshot = Arc::new(KindSnapshot {
+        kind: KindId::namespaces(),
+        columns,
+        rows: namespaces
+            .map(|name| {
+                row(
+                    name,
+                    None,
+                    vec![Cell::Name, Cell::Null, Cell::Null, Cell::Null, Cell::Null],
+                )
+            })
+            .into(),
+        version: 1,
+        state: SyncState::Synced,
+        ..Default::default()
+    });
+    list.update(cx, |list, cx| {
+        list.set_snapshot(snapshot, cx);
+        list.set_namespace_summary(summary, cx);
+    });
+    wait_for_cell(cx, window, &list, "partial", "CPU", "≥ 20m / 500m").await;
+    assert_eq!(
+        hover_cell(cx, window, "partial", "CPU"),
+        ["usage from 1 of 2 running pods"]
+    );
+    wait_for_cell(cx, window, &list, "unread", "CPU", "300m / unavailable").await;
+    assert_eq!(
+        hover_cell(cx, window, "unread", "CPU"),
+        ["pod requests are loading or could not be read\nusage may not cover every running pod"]
+    );
+
+    // Ascending, then descending: "unmeasured" requests the most and stays last in both.
+    for order in [
+        ["partial", "measured", "unread", "unmeasured"],
+        ["unread", "measured", "partial", "unmeasured"],
+    ] {
+        cx.update_window(window, |_, window, cx| window.click("sort-CPU", cx))
+            .unwrap();
+        cx.wait_for(window, WAIT, |_, cx| {
+            list.read(cx)
+                .view_state()
+                .rows
+                .iter()
+                .map(|row| row.name.as_str())
+                .eq(order)
+        })
+        .await;
+    }
+}
+
+#[test]
+fn a_problem_count_stands_out_and_an_unknown_value_recedes() {
+    let tone = |name: &str, text: &str| {
+        let column = namespace_columns()
+            .into_iter()
+            .find(|column| column.name == name)
+            .unwrap();
+        let flags = RowFlags {
+            health: true,
+            ..Default::default()
+        };
+        CellStyle::<String>::of(&column, || text.to_owned(), 200., flags).tone
+    };
+    assert_eq!(tone("Problems", "5"), Tone::Warning);
+    assert_eq!(tone("Problems", "0"), Tone::Normal);
+    assert_eq!(tone("Problems", "unavailable"), Tone::Muted);
+    assert_eq!(tone("CPU", "unavailable"), Tone::Muted);
+    assert_eq!(tone("Pods", "5"), Tone::Normal);
 }

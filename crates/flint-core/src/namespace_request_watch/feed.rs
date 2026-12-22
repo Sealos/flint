@@ -2,7 +2,7 @@
 
 // module-tests: pods_tests.rs (the tally it feeds) and ../namespace_request_watch_tests.rs
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,6 +19,9 @@ use crate::metrics::Usage;
 use crate::namespace_summary::NamespaceRequests;
 use crate::table::{EventType, FetchError, Include, as_table_request};
 use crate::telemetry::RequestGate;
+
+/// One namespace lane's requested total and running pods.
+type LaneRead = (Usage, Arc<HashSet<Box<str>>>);
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 const WATCH_TIMEOUT: u32 = 290;
@@ -41,6 +44,7 @@ impl Source {
                     NamespaceRequests {
                         all: true,
                         totals: tally.totals(),
+                        running: tally.running(),
                     }
                 }));
             })
@@ -55,7 +59,7 @@ impl Source {
     async fn limited(&self, scope: &mut watch::Receiver<Arc<[String]>>, totals: &Reports) {
         let mut tasks = JoinSet::new();
         let changed = Arc::new(Notify::new());
-        let mut lanes = HashMap::<String, (AbortHandle, watch::Receiver<Option<Usage>>)>::new();
+        let mut lanes = HashMap::<String, (AbortHandle, watch::Receiver<Option<LaneRead>>)>::new();
         loop {
             let wanted = crate::watch::lane_scope(&scope.borrow_and_update()).0;
             lanes.retain(|namespace, (task, _)| {
@@ -73,7 +77,9 @@ impl Source {
                     let task = tasks.spawn(async move {
                         source
                             .lane(Some(&namespace), |tally| {
-                                let next = tally.map(|tally| tally.total(&namespace));
+                                let next = tally.map(|tally| {
+                                    (tally.total(&namespace), tally.running_in(&namespace))
+                                });
                                 if tx.send_if_modified(|current| {
                                     let changed = *current != next;
                                     *current = next;
@@ -87,15 +93,15 @@ impl Source {
                     (task, rx)
                 });
             }
-            totals.send(NamespaceRequests {
-                all: false,
-                totals: lanes
-                    .iter()
-                    .filter_map(|(namespace, (_, rx))| {
-                        Some((Arc::from(namespace.as_str()), (*rx.borrow())?))
-                    })
-                    .collect(),
-            });
+            let mut next = NamespaceRequests::default();
+            for (namespace, (_, rx)) in &lanes {
+                if let Some((total, running)) = rx.borrow().clone() {
+                    let namespace: Arc<str> = Arc::from(namespace.as_str());
+                    next.totals.insert(namespace.clone(), total);
+                    next.running.insert(namespace, running);
+                }
+            }
+            totals.send(next);
             tokio::select! {
                 () = changed.notified() => {}
                 result = scope.changed() => if result.is_err() { return },

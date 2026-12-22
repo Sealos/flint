@@ -65,3 +65,28 @@ fn a_table_with_only_pod_metadata_does_not_claim_to_know_requests() {
     assert!(tally.apply(wire.pods().unwrap().remove(0), false).is_err());
     assert!(tally.totals().is_empty());
 }
+
+#[test]
+fn tally_lists_the_running_pods_whether_or_not_they_request_anything() {
+    let named = |uid: &str, phase: &str| {
+        let mut pod = pod(uid, phase, "0");
+        pod.metadata.name = Some(format!("web-{uid}"));
+        pod
+    };
+    let names = |tally: &Tally| {
+        let mut names: Vec<_> = tally.running_in("dev").iter().cloned().collect();
+        names.sort();
+        names
+    };
+    let mut tally = Tally::default();
+    assert!(tally.apply(named("one", "Running"), false).unwrap());
+    assert!(!tally.apply(named("one", "Running"), false).unwrap());
+    assert!(!tally.apply(named("two", "Pending"), false).unwrap());
+    assert_eq!(names(&tally), ["web-one".into()]);
+
+    assert!(tally.apply(named("two", "Running"), false).unwrap());
+    assert!(tally.apply(named("one", "Succeeded"), false).unwrap());
+    assert_eq!(names(&tally), ["web-two".into()]);
+    assert!(tally.apply(named("two", "Running"), true).unwrap());
+    assert!(tally.running().is_empty());
+}
