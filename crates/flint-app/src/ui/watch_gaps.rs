@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use flint_core::ClusterId;
 use flint_core::display::{file_name, single_line};
 use flint_core::handle::ClusterSummary;
-use flint_core::keep_watching::{KeepWatching, WatchedCluster};
+use flint_core::keep_watching::{KeepWatchView, KeepWatching, WatchedCluster};
 use flint_core::problem_objects::SeverityCounts;
 use flint_core::settings::server_identity;
 use jiff::Timestamp;
@@ -59,8 +59,15 @@ struct Departed {
     at: Timestamp,
     summary: ClusterSummary,
     counts: Option<SeverityCounts>,
-    /// Its choice for the session then, which ended with the context.
+    /// [`choice_against_saved`] then.
     session: Option<bool>,
+}
+
+/// What the core goes by for a cluster instead of its saved watch: its choice for the session, or
+/// that it was stopped though its entry could not be removed.
+pub(super) fn choice_against_saved(view: &KeepWatchView) -> Option<bool> {
+    let stopped = view.saved && view.status == KeepWatching::Off;
+    view.session.or(stopped.then_some(false))
 }
 
 /// What the model remembers to say what stopped.
@@ -290,7 +297,7 @@ impl ClustersModel {
     }
 
     /// The saved watches in force, in their saved order: those the core watches, without the ones
-    /// stopped for this session.
+    /// stopped.
     fn saved_in_force(&self) -> Vec<&WatchedCluster> {
         let settings = &self.settings;
         // The entry the core goes by, if it is among those that may run.
@@ -303,10 +310,10 @@ impl ClustersModel {
             .collect()
     }
 
-    /// `cluster`'s choice for this session, or the one it had when it left kubeconfig.
+    /// [`choice_against_saved`] of `cluster` now, or when it left kubeconfig.
     fn session_choice(&self, cluster: &str) -> Option<bool> {
         match self.keep_watching(cluster) {
-            Some(view) => view.session,
+            Some(view) => choice_against_saved(view),
             None => self.gaps.departed.get(cluster)?.session,
         }
     }

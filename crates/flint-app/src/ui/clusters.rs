@@ -27,6 +27,7 @@ use gpui_kit::*;
 use super::cluster_tag;
 use super::nav::NavPanel;
 use super::tooltip_text::{cap_width, shorten_path};
+use super::watch_gaps::choice_against_saved;
 use super::workspace::{WRITES_PAUSED_TIP, protection_text, server_text};
 
 /// The most automatic recording starts the model keeps for the alert center to announce.
@@ -304,7 +305,7 @@ impl ClustersModel {
                     &snapshot.clusters,
                     |name| {
                         let counts = counted.get(name).and_then(|(_, counts)| *counts);
-                        (counts, keep.get(name).and_then(|view| view.session))
+                        (counts, keep.get(name).and_then(choice_against_saved))
                     },
                     jiff::Timestamp::now(),
                 );

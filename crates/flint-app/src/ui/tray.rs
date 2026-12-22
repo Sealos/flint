@@ -67,8 +67,8 @@ struct Stopped {
     /// Why no saved watch is in force, if `settings.toml` is not and there were some, or nobody
     /// knows.
     settings: Option<SettingsProblem>,
-    /// [`Self::settings`] stopped watches for certain.
-    settings_known: bool,
+    /// How many watches [`Self::settings`] stopped, if that is known.
+    by_settings: Option<usize>,
 }
 
 /// What `settings.toml` does to the watches, in a few words.
@@ -90,7 +90,7 @@ fn clusters(count: usize) -> String {
 fn blocked(sign_in: Vec<SignInRow>, stopped: Stopped) -> Option<State> {
     let waits = stopped.missing + stopped.unlisted + sign_in.len();
     if waits == 0
-        && !stopped.settings_known
+        && stopped.by_settings.is_none()
         && let Some(problem) = stopped.settings
     {
         // Whether anything was meant to be watched is in the file that can't be read.
@@ -138,8 +138,10 @@ fn state(
     if watching == 0 {
         return blocked(sign_in, stopped);
     }
-    // One that waits for a sign-in, or is not listed, is checked by nothing either.
-    let watching = watching + sign_in.len() + stopped.missing + stopped.unlisted;
+    // One that waits for a sign-in, is not listed, or was stopped by settings.toml is checked by
+    // nothing either.
+    let by_settings = stopped.by_settings.unwrap_or(0);
+    let watching = watching + sign_in.len() + stopped.missing + stopped.unlisted + by_settings;
     let mut total = ProblemBadge::default();
     let mut read = 0;
     for counts in checked {
@@ -227,7 +229,7 @@ fn snapshot(model: &ClustersModel) -> Option<State> {
         missing: missing.len() - unlisted,
         unlisted,
         settings: (model.settings_problem()).filter(|_| by_settings != Some(0)),
-        settings_known: by_settings.is_some(),
+        by_settings,
     };
     state(watching, checked, sign_in, stopped)
 }

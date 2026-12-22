@@ -66,7 +66,7 @@ fn blocked_watches_keep_the_item_and_say_why() {
     );
     let settings = |problem| Stopped {
         settings: Some(problem),
-        settings_known: true,
+        by_settings: Some(1),
         ..Stopped::default()
     };
     assert_eq!(

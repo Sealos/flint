@@ -951,9 +951,11 @@ impl AlertTracker {
         while self.recent.len() > MAX_INCIDENTS {
             // Replay needs each resolution until the raises it closes have aged out,
             // even when the resolution itself was acknowledged.
-            // One still marked is needed once its suppression ends.
+            // One still marked is needed once its suppression ends, and an open outage until it is
+            // over, or it would be told again.
             let first = |wanted: fn(&RecentAlert) -> bool| {
-                self.recent.iter().position(|r| !r.suppressed && wanted(r))
+                let kept = |r: &RecentAlert| r.suppressed || r.is_kept_outage();
+                self.recent.iter().position(|r| !kept(r) && wanted(r))
             };
             let oldest = first(|r| r.acknowledged && !matches!(r.event, AlertEvent::Resolved(_)))
                 .or_else(|| {
@@ -1888,7 +1890,7 @@ impl AlertCenter {
                     cluster: Arc::from(id),
                     origin: AlertOrigin::of(summary),
                     label,
-                    unsure: !watching && (summary.paused || watch_unsure(model, id)),
+                    unsure: !watching && watch_unsure(model, id),
                     untold,
                     provisional,
                     left: !watching
