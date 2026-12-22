@@ -12,6 +12,7 @@ use gpui_kit::component::{Sizable as _, Theme, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::alert_center::inbox::suppressions::ShowSuppressed;
 use super::dashboard::cross_cluster::CrossClusterProblems;
 use super::home::FleetCoverage;
 use super::home_table::{CoverageFilter, HomeFilter};
@@ -26,6 +27,8 @@ use super::version_skew::{Skew, VersionFilter};
 enum Target {
     Problems(ProblemSeverity),
     Clusters(CoverageFilter),
+    /// Problems suppressions hide.
+    Suppressed,
 }
 
 impl Target {
@@ -35,6 +38,7 @@ impl Target {
         let what = match self {
             Self::Problems(severity) => severity_word(severity),
             Self::Clusters(filter) => filter.id(),
+            Self::Suppressed => "suppressed",
         };
         format!("{line}-{what}").into()
     }
@@ -106,6 +110,7 @@ pub(super) fn none_watched(members: usize) -> String {
 /// "1 critical · 2 warnings · 2 not checked".
 pub(super) fn health(coverage: &FleetCoverage, problems: &CrossClusterProblems) -> Vec<Segment> {
     let (critical, warnings) = problems.problem_counts();
+    let suppressed = problems.suppressed();
     let problems = |count, label, severity| {
         Segment::new(count, label, Target::Problems(severity), Some(severity))
     };
@@ -117,6 +122,14 @@ pub(super) fn health(coverage: &FleetCoverage, problems: &CrossClusterProblems) 
             ProblemSeverity::Warning,
         ),
     ];
+    if suppressed > 0 {
+        segments.push(Segment::new(
+            suppressed,
+            "suppressed",
+            Target::Suppressed,
+            None,
+        ));
+    }
     if coverage.count(CoverageFilter::Unchecked) > 0 {
         segments.push(Segment::clusters(coverage, CoverageFilter::Unchecked));
     }
@@ -227,6 +240,13 @@ pub(super) fn render_counts(
                 ShowHomeProblems {
                     severity: severity_word(severity).to_owned(),
                 },
+            ),
+            Some(target @ Target::Suppressed) => link(
+                target.link_id(id),
+                text,
+                "Show what is suppressed in Alerts.".to_owned(),
+                None,
+                ShowSuppressed,
             ),
             Some(target @ Target::Clusters(CoverageFilter::All)) => link(
                 target.link_id(id),

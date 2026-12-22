@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use flint_core::alerts::{Alert, AlertKey};
+use flint_core::alerts::Alert;
 use flint_core::display::ClusterNames;
 use flint_core::problem_list::{self, ClusterInput, MAX_PROBLEM_ROWS, ProblemEntry};
 use flint_core::problems::{
@@ -28,7 +28,8 @@ use super::super::registry::{
 use super::FeedId;
 use super::cleaned;
 use super::cluster_card::{CardState, ClusterCard, ReadPhase};
-use super::overview::{OpenScope, object_label, subject_label, subject_parts};
+use super::overview::{OpenScope, object_label, subject_label, subject_parts, with_suppressed};
+use crate::ui::alert_center::inbox::suppressions::show_button;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(in crate::ui) struct CrossClusterProblems {
@@ -37,6 +38,8 @@ pub(in crate::ui) struct CrossClusterProblems {
     /// Individual problems before grouping by controller or limiting the visible rows.
     critical: usize,
     warnings: usize,
+    /// Current problems of the covered clusters that suppressions hide from all of the above.
+    suppressed: usize,
     covered: usize,
     home_coverage: Option<crate::ui::home::FleetCoverage>,
     not_covered: CoverageNote,
@@ -50,6 +53,8 @@ pub(in crate::ui) struct CrossClusterProblems {
     expanded: bool,
     /// The focus of the button that shows every row, kept as the rows' are.
     view_all_handle: Option<FocusHandle>,
+    /// The focus of the button that shows what is suppressed.
+    suppressed_handle: Option<FocusHandle>,
     /// [`Self::workload_groups`], worked out once from `rows` when the list is built.
     groups: Arc<[WorkloadGroup]>,
 }
@@ -500,7 +505,7 @@ impl Row {
         let logs = logs_of(&row);
         let alert = Alert {
             cluster: Arc::from(row.cluster.as_str()),
-            key: AlertKey::of(row.kind, &row.subject, row.owner.as_ref()),
+            key: row.alert.clone(),
             affected: u32::try_from(row.count).unwrap_or(u32::MAX),
             summary: row.summary,
         };
@@ -746,6 +751,8 @@ impl CrossClusterProblems {
             expandable: false,
             expanded: false,
             view_all_handle: None,
+            suppressed_handle: None,
+            suppressed: cards.values().flatten().map(|card| card.suppressed).sum(),
             groups: workload_groups(&rows).into(),
             entries: entries
                 .into_iter()
@@ -785,6 +792,11 @@ impl CrossClusterProblems {
 
     pub fn problem_counts(&self) -> (usize, usize) {
         (self.critical, self.warnings)
+    }
+
+    /// How many current problems suppressions hide from the rows and [`Self::problem_counts`].
+    pub fn suppressed(&self) -> usize {
+        self.suppressed
     }
 
     /// The first row of `severity` drawn, if any is, with its focus handle.
@@ -850,6 +862,8 @@ impl CrossClusterProblems {
         if self.view_all_handle.is_none() {
             self.view_all_handle = Some(cx.focus_handle());
         }
+        self.suppressed_handle
+            .get_or_insert_with(|| cx.focus_handle());
         for header in self.entries.iter_mut().filter_map(Entry::header_mut) {
             header.handle.get_or_insert_with(|| cx.focus_handle());
         }
@@ -866,6 +880,9 @@ impl CrossClusterProblems {
         self.view_all_handle = self
             .view_all_handle
             .or_else(|| previous.view_all_handle.clone());
+        self.suppressed_handle = self
+            .suppressed_handle
+            .or_else(|| previous.suppressed_handle.clone());
         let headers: HashMap<_, _> = previous
             .entries
             .iter()
@@ -1019,7 +1036,7 @@ impl CrossClusterProblems {
     }
 
     fn status(&self) -> String {
-        let status = self.list_status();
+        let status = with_suppressed(&self.list_status(), self.suppressed);
         match self.home_coverage.as_ref().map_or(0, |c| c.not_watched) {
             0 => status,
             1 => format!("{status} 1 cluster in this set is not watched."),
@@ -1031,7 +1048,7 @@ impl CrossClusterProblems {
     fn list_status(&self) -> String {
         let shown = self.shown().len();
         if shown < self.entries.len() {
-            format!("Showing {shown} of {} problem rows.", self.entries.len())
+            showing(shown, self.entries.len())
         } else if !self.entries.is_empty() {
             format!(
                 "{} problem {}.",
@@ -1058,11 +1075,7 @@ impl CrossClusterProblems {
         if !self.expandable || self.entries.len() <= MAX_PROBLEM_ROWS {
             return None;
         }
-        let label = if self.expanded {
-            format!("Show only the top {MAX_PROBLEM_ROWS}")
-        } else {
-            format!("View all {} problem rows", self.entries.len())
-        };
+        let label = view_all_label(self.expanded, self.entries.len());
         Some(
             div().text_xs().text_color(theme.muted_foreground).child(
                 Button::new("cross-cluster-problems-view-all")
@@ -1143,6 +1156,21 @@ impl CrossClusterProblems {
                 .anchor_scroll(Some(anchor))
                 .child(button)
         });
+        let suppressed = (self.suppressed > 0).then(|| {
+            let anchor = ScrollAnchor::for_handle(scroll.clone());
+            reveal.extend(
+                self.suppressed_handle
+                    .clone()
+                    .map(|handle| (handle, anchor.clone())),
+            );
+            h_flex()
+                .id("cross-cluster-problems-suppressed-block")
+                .when_some(self.suppressed_handle.as_ref(), |el, handle| {
+                    el.track_focus(handle)
+                })
+                .anchor_scroll(Some(anchor))
+                .child(show_button("cross-cluster-problems-suppressed"))
+        });
         let reveal: AfterMove = Rc::new(move |window, cx| {
             for (handle, anchor) in &reveal {
                 if handle.contains_focused(window, cx) {
@@ -1167,6 +1195,7 @@ impl CrossClusterProblems {
                 self.status(),
                 theme.muted_foreground,
             ))
+            .children(suppressed)
             .when_some(self.not_covered.text.clone(), |el, coverage| {
                 el.child(note(
                     "cross-cluster-problem-coverage",
@@ -1186,6 +1215,20 @@ impl CrossClusterProblems {
             .test_support()
             .into_any_element();
         (list, reveal)
+    }
+}
+
+/// "Showing 20 of 25 problem rows."
+pub(super) fn showing(shown: usize, total: usize) -> String {
+    format!("Showing {shown} of {total} problem rows.")
+}
+
+/// The label of the button between the top [`MAX_PROBLEM_ROWS`] rows and all `total` of them.
+pub(super) fn view_all_label(expanded: bool, total: usize) -> String {
+    if expanded {
+        format!("Show only the top {MAX_PROBLEM_ROWS}")
+    } else {
+        format!("View all {total} problem rows")
     }
 }
 

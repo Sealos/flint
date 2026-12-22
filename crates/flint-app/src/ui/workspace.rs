@@ -926,6 +926,66 @@ impl Workspace {
         self.open_logs_bound(request, member, server, focus, window, cx);
     }
 
+    /// As [`Self::open_logs_read`], of the pod with the uid `opened_on` names only.
+    pub(in crate::ui) fn open_pod_logs_read(
+        &mut self,
+        cluster: String,
+        target: flint_core::LogTarget,
+        member: Option<flint_core::handle::AdmittedMember>,
+        opened_on: (flint_core::handle::ReadOn, String),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use std::hash::{Hash, Hasher};
+        let core = self.session_core(member.as_ref(), cx);
+        let mut binding = std::collections::hash_map::DefaultHasher::new();
+        (read_binding(&opened_on.0), &opened_on.1).hash(&mut binding);
+        let request = LogRequest {
+            cluster,
+            subject: flint_core::LogSubject::Pod(target.clone()),
+            previous: false,
+        };
+        self.open_log_tab(
+            request,
+            member,
+            binding.finish().max(1),
+            |request, window, cx| {
+                LogView::read_on_pod(core, request, target, opened_on, window, cx)
+            },
+            true,
+            window,
+            cx,
+        );
+    }
+
+    /// What a shell of `request` opened now is on: its cluster's connection, and the uid of its
+    /// pod as its dialog or the detail pane it was asked for in has it. `None` when either is not
+    /// known.
+    fn shell_opens_on(
+        &self,
+        request: &ShellRequest,
+        cx: &App,
+    ) -> Option<(flint_core::handle::ReadOn, String)> {
+        let read_on = self.cluster_summary(&request.cluster, cx)?.read_on()?;
+        let shown = || {
+            let detail = self.detail.as_ref()?.read(cx);
+            let object = detail.object();
+            if object.cluster != request.cluster
+                || object.namespace.as_deref() != Some(request.namespace.as_str())
+            {
+                return None;
+            }
+            detail
+                .shell_pods()
+                .into_iter()
+                .chain(detail.shell_pod())
+                .find(|pod| pod.pod == request.pod)?
+                .uid
+        };
+        let uid = request.uid.clone().or_else(shown)?;
+        (!uid.is_empty()).then_some((read_on, uid))
+    }
+
     /// Opens (or shows) the log tab for `request`, its session bound to `member` (a set row's
     /// admitted definition) if any and pinned to `server`.
     pub(in crate::ui) fn open_logs_bound(
@@ -1227,12 +1287,17 @@ impl Workspace {
             Some(member) => Some(member.server().to_owned()),
             None => self.shown_server(&request.cluster, cx),
         };
+        let opened_on = self.shell_opens_on(&request, cx);
         let id = self.open_tab(
             key,
             cluster,
             |window, cx| {
                 let session = core.exec(request.exec_request(Default::default()).at(server));
-                DockTab::Shell(cx.new(|cx| TerminalView::new(session, request, window, cx)))
+                DockTab::Shell(cx.new(|cx| {
+                    let mut view = TerminalView::new(session, request, window, cx);
+                    view.set_opened_on(opened_on);
+                    view
+                }))
             },
             focus,
             window,

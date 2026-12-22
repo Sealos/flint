@@ -721,7 +721,8 @@ fn choices_name_their_values() {
         ArgInput::Text,
         ArgInput::Choices {
             items: vec![plain],
-            free: true
+            free: true,
+            covers: None,
         }
     );
 }
