@@ -153,7 +153,7 @@ mod tests {
     use flint_core::helm::HelmError;
     use flint_e2e::fake_api::{CONTEXT, FakeApiServer, Gvr, Options, helm_release_secret};
     use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
-    use gpui_kit::{Entity, TestAppContext};
+    use gpui_kit::{AppContext as _, Entity, TestAppContext};
     use serde_json::json;
 
     use super::{CONNECTING, HelmView, Link, Step};
