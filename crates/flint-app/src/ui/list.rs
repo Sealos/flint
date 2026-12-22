@@ -388,8 +388,11 @@ pub struct ResourceList {
     /// The open pane, checked before filtering out its old revision.
     revision_detail: Option<WeakEntity<DetailView>>,
     widths: ColumnWidths,
-    /// The most markers a row drew beside its name while these columns are shown.
-    name_markers: usize,
+    /// The most a row's markers took beside its name, in characters, while these columns are
+    /// shown.
+    marker_chars: usize,
+    /// What the drawn rows say of their problems, if they do ([`Self::find_why`]).
+    why: Option<problems::RowFilter>,
     /// The widths last saved or reported to be: the newest measurement, not the grown ones.
     saved_widths: SavedColumnWidths,
     selected: Option<Selected>,
@@ -603,7 +606,8 @@ impl ResourceList {
             kind,
             label: entry.label.clone(),
             namespaced: entry.namespaced,
-            name_markers: 0,
+            marker_chars: 0,
+            why: None,
             widths: ColumnWidths::seeded(widths.clone(), &shown_columns),
             shown_columns,
             node_pools: list_model::fills_node_pools(
@@ -761,8 +765,34 @@ impl ResourceList {
             rows.bounds(),
             rows.offset().y,
             ix,
-            px(ROW_HEIGHT * self.zoom),
+            px(self.row_height() * self.zoom),
         ))
+    }
+
+    /// What the rows say of their problems, each on a line of its own: with Problems on, or when
+    /// narrowed to objects a count found and something is wrong with one of them.
+    fn find_why(&self) -> Option<problems::RowFilter> {
+        if let Some(problems) = self.problems.row_filter(&self.kind, &self.cluster) {
+            return Some(problems).filter(|problems| problems.says_why());
+        }
+        self.query.only.as_ref()?;
+        let known = self.problems.known(&self.kind, &self.cluster)?;
+        self.rows
+            .iter()
+            .any(|&at| known.has_problem(&self.shown.rows[at as usize]))
+            .then_some(known)
+    }
+
+    fn row_height(&self) -> f32 {
+        problems::row_height(self.why.is_some())
+    }
+
+    /// Why the selected row is shown, in full, when the rows say it.
+    fn selected_reason(&self, theme: &Theme) -> Option<AnyElement> {
+        let why = self.why.as_ref()?;
+        let at = self.position_of(&self.selected.as_ref()?.uid)?;
+        let row = &self.shown.rows[self.rows[at] as usize];
+        Some(problems::reason_note(&row.name, &why.reason(row), theme))
     }
 
     pub(in crate::ui) fn has_open_row_menu(&self) -> bool {
@@ -1255,8 +1285,8 @@ impl ResourceList {
             let marks = job_snapshot
                 .rows
                 .iter()
-                .map(|r| list_model::markers(r, secrets));
-            let name_markers = marks.max().unwrap_or(0);
+                .map(|r| list_model::marker_chars(r, secrets));
+            let marker_chars = marks.max().unwrap_or(0);
             let scoped = list_model::rows_in_namespaces(&job_snapshot, &namespaces);
             let position = selected_uid.as_ref().and_then(|uid| {
                 rows.iter()
@@ -1264,7 +1294,7 @@ impl ResourceList {
             });
             (
                 (rows, old_revisions, filter_matches),
-                (widths, name_markers),
+                (widths, marker_chars),
                 scoped,
                 selected_uid,
                 position,
@@ -1287,7 +1317,7 @@ impl ResourceList {
                 namespace_summary,
             ) = job.await;
             let (rows, old_revisions, filter_matches) = rows;
-            let (widths, name_markers) = widths;
+            let (widths, marker_chars) = widths;
             let select_first = this.update(cx, |list, cx| {
                 list.computing = false;
                 #[cfg(test)]
@@ -1327,10 +1357,10 @@ impl ResourceList {
                 list.rows_namespaces = job_namespaces;
                 list.measured = Some(measured_now);
                 list.widths.update(&columns, &widths, restart);
-                list.name_markers = if restart {
-                    name_markers
+                list.marker_chars = if restart {
+                    marker_chars
                 } else {
-                    list.name_markers.max(name_markers)
+                    list.marker_chars.max(marker_chars)
                 };
                 for (i, column) in columns.iter().enumerate() {
                     if list_usage::is_usage(column.role) {
@@ -1849,7 +1879,7 @@ impl ResourceList {
                     self.widths.chars(i, column)
                 };
                 let width = if column.role == ColumnRole::Name {
-                    layout::name_width(column, chars, self.name_markers)
+                    layout::name_width(column, chars, self.marker_chars)
                 } else {
                     column_width(column, chars)
                 };
@@ -1868,7 +1898,7 @@ impl ResourceList {
                     one_namespace: self.rows_in_one_namespace,
                 },
                 usage: self.usage.widths(),
-                name_markers: self.name_markers,
+                marker_chars: self.marker_chars,
             }
             .apply(&mut drawn, |i| {
                 sort.is_some_and(|s| columns[i].key() == s.column)
@@ -1907,6 +1937,7 @@ impl ResourceList {
             .any(|&(col, _)| self.shown_columns[col].role == ColumnRole::Namespace);
         let pins = layout::pins(&self.drawn, &self.shown_columns, None, self.laid_out_width);
         let problems = self.problems.row_filter(&self.kind, &self.cluster);
+        let row_height = self.row_height();
         let mut elements = Vec::with_capacity(range.len());
         for ix in range {
             let Some(&row_ix) = self.rows.get(ix) else {
@@ -1924,7 +1955,7 @@ impl ResourceList {
             };
             let el = h_flex()
                 .id(SharedString::from(format!("row-{}", row.uid)))
-                .h(at_base(ROW_HEIGHT))
+                .h(at_base(row_height))
                 .w_full()
                 .relative()
                 .when(is_selected, |el| {
@@ -2083,10 +2114,17 @@ impl ResourceList {
                     .when_some(tooltip, |el, text| el.tooltip(list_tooltip(text)));
                 cells.push(cell.into_any_element());
             }
-            let el = el
-                .children(pinned::cells(cells, pins, &self.hscroll))
-                .child(div().flex_1())
-                .test_support();
+            let reason = self.why.as_ref().map(|why| {
+                problems::reason_line(
+                    &row.uid,
+                    why.reason(row),
+                    self.laid_out_width,
+                    &self.hscroll,
+                    theme,
+                )
+            });
+            let cells = pinned::cells(cells, pins, &self.hscroll);
+            let el = problems::row_lines(el, cells, reason).test_support();
             elements.push(match self.row_menus.has_builder() {
                 // A right-click selects the row (a mouse down, before the menu opens on it), so
                 // the menu acts on it.
@@ -3403,6 +3441,7 @@ impl Render for ResourceList {
         let available = self.width_probe.available(self.zoom);
         self.laid_out_width = available;
         self.drawn = self.layout(available);
+        self.why = self.find_why();
         let subject = UsageSubject::of(&self.kind)
             .filter(|subject| subject.need().is_some() && self.usage_fits(available));
         self.usage_interest.show(&self.core, &self.cluster, subject);
@@ -3466,6 +3505,7 @@ impl Render for ResourceList {
             .child(self.render_toolbar(theme, cx))
             .children(self.banners(theme))
             .child(body)
+            .children(self.selected_reason(theme))
             .when(focused, |el| {
                 el.child(
                     super::theme::pane_focus_ring(theme)

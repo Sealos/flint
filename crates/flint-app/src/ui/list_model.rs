@@ -271,7 +271,7 @@ pub const NAME_MIN_CHARS: usize = 16;
 /// into spare width as far as any name needs.
 const NAME_MAX_CHARS: usize = 253;
 const AGE_CHARS: usize = 6;
-/// What each of a row's markers takes from its name cell, in characters.
+/// What a row's marker takes from its name cell at least, in characters ([`word_chars`]).
 pub const MARKER_CHARS: usize = 5;
 /// Rows sampled per column when measuring. Enough to see the widths that matter without
 /// walking 10,000 rows on every update.
@@ -309,7 +309,7 @@ pub fn measure_columns(snapshot: &KindSnapshot, rows: &[u32], now: i64) -> Vec<u
                     .map(|&row| {
                         let row = &snapshot.rows[row as usize];
                         let extra = if column.role == ColumnRole::Name {
-                            markers(row, secret) * MARKER_CHARS
+                            marker_chars(row, secret)
                         } else if column.role == ColumnRole::Ready {
                             // Leave room for the health dot and the gap beside it on the cell,
                             // without widening a short column past its header.
@@ -369,19 +369,29 @@ pub fn measured_widths(
     (widths, kept)
 }
 
-/// How many markers `row` draws in its name cell: a GitOps manager's (`list_managed.rs`)
-/// and a hold's ([`super::held::marker`]). A Secret list draws none.
-pub fn markers(row: &flint_core::Row, secret_list: bool) -> usize {
+/// What the markers `row` draws take from its name cell, in characters: a GitOps manager's
+/// (`list_managed.rs`) and a hold's ([`super::held::marker`]). A Secret list draws none.
+pub fn marker_chars(row: &flint_core::Row, secret_list: bool) -> usize {
     if secret_list {
         return 0;
     }
-    usize::from(row.managed_by().is_some()) + usize::from(super::held::row_tip(row).is_some())
+    let managed = if row.managed_by().is_some() {
+        MARKER_CHARS
+    } else {
+        0
+    };
+    managed + super::held::marker_text(row).map_or(0, word_chars)
+}
+
+/// What a marker reading `word` takes, in characters: a short word's is [`MARKER_CHARS`].
+pub fn word_chars(word: &str) -> usize {
+    word.len().max(MARKER_CHARS)
 }
 
 /// The width left for the text of `row`'s cell in `column`, `width` wide, beside any marker.
 pub fn text_width(column: &Column, row: &flint_core::Row, secret_list: bool, width: f32) -> f32 {
     if column.role == ColumnRole::Name {
-        width - (markers(row, secret_list) * MARKER_CHARS) as f32 * CHAR_WIDTH
+        width - marker_chars(row, secret_list) as f32 * CHAR_WIDTH
     } else {
         width
     }
@@ -1010,7 +1020,7 @@ pub mod combined {
 
     use crate::ui::list_coverage::Gap;
 
-    use super::{MARKER_CHARS, listing_proves_gone, markers, next_sort_direction};
+    use super::{listing_proves_gone, marker_chars, next_sort_direction};
 
     /// What one member's rows cover, which the core keeps private to it.
     #[derive(Debug, Clone, Default)]
@@ -1044,8 +1054,8 @@ pub mod combined {
         pub widths: Arc<[usize]>,
         /// How many rows were measured.
         pub rows: usize,
-        /// The most markers one of them draws beside its name.
-        pub markers: usize,
+        /// The most that one of them draws beside its name, in characters.
+        pub marker_chars: usize,
     }
 
     /// What a combined list draws from: the merged list, plus what the core keeps private to
@@ -1249,7 +1259,7 @@ pub mod combined {
                         CombinedCell::Value(text) => {
                             let marker = if column.role == ColumnRole::Name {
                                 let snapshot = source.list.members()[at.member()].snapshot();
-                                markers(&snapshot.rows[at.row()], secrets) * MARKER_CHARS
+                                marker_chars(&snapshot.rows[at.row()], secrets)
                             } else {
                                 0
                             };
@@ -1379,15 +1389,15 @@ pub mod combined {
         let secrets = source.is_secret_list();
         let marks = |at: &RowRef| {
             let rows = &source.list.members()[at.member()].snapshot().rows;
-            markers(&rows[at.row()], secrets)
+            marker_chars(&rows[at.row()], secrets)
         };
-        let markers = sample.iter().map(marks).max().unwrap_or(0);
+        let marker_chars = sample.iter().map(marks).max().unwrap_or(0);
         MeasuredWidths {
             list: source.list.clone(),
             namespaces: query.namespaces.clone(),
             widths: widths.into(),
             rows,
-            markers,
+            marker_chars,
         }
     }
 

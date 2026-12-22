@@ -88,17 +88,30 @@ impl ProblemRow {
     /// The summary with its detail, cleaned for display, and the count of affected objects or of
     /// the problems grouped.
     pub fn description(&self) -> std::borrow::Cow<'static, str> {
-        let described = match describe(self.summary, self.detail.as_ref()) {
-            std::borrow::Cow::Owned(text) => cleaned(&text).into(),
-            summary => summary,
-        };
-        if self.affected > 0 {
-            format!("{described} ({} affected)", self.affected).into()
-        } else if self.problems > 1 {
+        let described = described(self.summary, self.detail.as_ref(), self.affected);
+        if self.affected == 0 && self.problems > 1 {
             format!("{described} ({} problems)", self.problems).into()
         } else {
             described
         }
+    }
+}
+
+/// A problem's summary with its detail, cleaned for display, and the count of the objects it
+/// affects: what the overview's rows and a list's say of it.
+pub(in crate::ui) fn described(
+    summary: &'static str,
+    detail: Option<&ProblemDetail>,
+    affected: usize,
+) -> std::borrow::Cow<'static, str> {
+    let described = match describe(summary, detail) {
+        std::borrow::Cow::Owned(text) => cleaned(&text).into(),
+        summary => summary,
+    };
+    if affected > 0 {
+        format!("{described} ({affected} affected)").into()
+    } else {
+        described
     }
 }
 

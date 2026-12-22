@@ -2722,7 +2722,7 @@ mod tests {
             (
                 &scaling,
                 hold(0),
-                "Can't hold it: it holds at least 1 replica",
+                "Can't hold it: it holds from 1 to 100000 replicas",
             ),
             (
                 &keda,

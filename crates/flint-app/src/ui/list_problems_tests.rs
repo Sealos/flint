@@ -6,10 +6,11 @@ use std::time::{Duration, Instant};
 
 use flint_core::dashboard::{ProblemSnapshot, ProblemSummariser};
 use flint_core::problems::{
-    Classifier, Problem, ProblemId, ProblemKind, ProblemSubject, ReplicaSetIndex,
+    Classifier, Problem, ProblemDetail, ProblemId, ProblemKind, ProblemSubject, ReplicaSetIndex,
 };
 use flint_core::telemetry::{
-    Availability, CheckedObjects, KindCheck, TelemetrySnapshot, WatchedKind,
+    Availability, CheckFailure, CheckedObjects, FailureCause, KindCheck, TelemetrySnapshot,
+    WatchedKind,
 };
 use flint_core::{Cell, ConnectionState, KindId, Row};
 use flint_e2e::fake_api::{CONTEXT, FakeApiServer, Options};
@@ -18,7 +19,8 @@ use gpui_kit::test::TestAppContextExt as _;
 use k8s_openapi::api::core::v1::Pod;
 use k8s_openapi::jiff::Timestamp;
 
-use super::problems::{ClusterProblems, ProblemBadge, ProblemFilter, nav_badges};
+use super::problems::{ClusterProblems, ProblemBadge, ProblemFilter, UNJUDGED, nav_badges};
+use crate::ui::dashboard::overview::described;
 use crate::ui::support_tests::open_workspace_with;
 use crate::ui::workspace::problems::{FeedIdentity, ProblemFeed};
 
@@ -1067,6 +1069,169 @@ fn scaled_objects_are_unchecked_while_hpas_cannot_be_read() {
         });
     let filter = filter_of("c", ClusterProblems::read(Some(&read)));
     assert!(filter.is_checked(&scaled_objects, "c"));
+}
+
+fn failed(cause: FailureCause, detail: &str) -> KindCheck {
+    KindCheck::Failed(CheckFailure {
+        cause,
+        detail: flint_core::SafeErrorText::reduced(detail),
+    })
+}
+
+// #1468: the note says which kind could not be read and why, so that it is known which permission
+// to ask for: a ScaledObject is judged with its HPA.
+#[test]
+fn the_unchecked_note_names_the_blocking_kind_and_its_cause() {
+    let scaled_objects = KindId::new("keda.sh", "scaledobjects");
+    let with = |kind: WatchedKind, check: KindCheck| {
+        let mut read = snapshot(Vec::new(), Availability::Partial, KindCheck::Current);
+        read.kinds[kind as usize].1 = check;
+        read
+    };
+    let note = |read: Option<&TelemetrySnapshot>| {
+        filter_of("c", ClusterProblems::read(read))
+            .unchecked_note(&scaled_objects, "ScaledObjects", [("c", "c")].into_iter())
+            .expect("a note")
+    };
+    let forbidden = || failed(FailureCause::Forbidden, "forbidden");
+    let hpas = WatchedKind::HorizontalPodAutoscalers;
+    assert_eq!(
+        note(Some(&with(hpas, forbidden()))),
+        "Problems in ScaledObjects cannot be checked right now (no permission to list and watch \
+         HorizontalPodAutoscalers), so every row is shown."
+    );
+    for (kind, check, why) in [
+        (
+            WatchedKind::ScaledObjects,
+            forbidden(),
+            "(no permission to list and watch ScaledObjects)",
+        ),
+        (
+            hpas,
+            KindCheck::Starting,
+            "(HorizontalPodAutoscalers are still loading)",
+        ),
+        (
+            hpas,
+            KindCheck::TooLarge,
+            "(too many HorizontalPodAutoscalers to check)",
+        ),
+        (
+            hpas,
+            failed(FailureCause::Failed, "timed out"),
+            "(HorizontalPodAutoscalers could not be read: timed out)",
+        ),
+    ] {
+        let note = note(Some(&with(kind, check)));
+        assert!(note.contains(why), "{note}");
+    }
+
+    // Kept from before the cluster was lost, each kind is still current: the cluster is why.
+    let mut lost = snapshot(Vec::new(), Availability::Checked, KindCheck::Current);
+    lost.availability = Availability::CannotBeChecked(Some(CheckFailure {
+        cause: FailureCause::LoginFailed,
+        detail: flint_core::SafeErrorText::reduced("expired"),
+    }));
+    assert!(note(Some(&lost)).contains("right now (login failed), so"));
+    // Nothing is known of why: nothing is made up.
+    assert!(note(None).contains("right now, so every row"));
+}
+
+// #1468: clusters that share a cause are named together, and several read as several.
+#[test]
+fn the_unchecked_note_groups_clusters_by_cause() {
+    let read =
+        |pods| ClusterProblems::read(Some(&snapshot(Vec::new(), Availability::Partial, pods)));
+    let forbidden = || read(failed(FailureCause::Forbidden, "forbidden"));
+    let mut filter = ProblemFilter::default();
+    filter.toggle();
+    filter.update(HashMap::from([
+        ("a".to_owned(), forbidden()),
+        ("b".to_owned(), read(KindCheck::Starting)),
+        ("c".to_owned(), forbidden()),
+        ("d".to_owned(), read(KindCheck::Current)),
+    ]));
+    let note = |ids: &[&'static str]| {
+        let clusters = ids.iter().map(|id| (*id, *id));
+        filter.unchecked_note(&KindId::pods(), "Pods", clusters)
+    };
+    assert_eq!(
+        note(&["a", "b", "c", "d"]).as_deref(),
+        Some(
+            "Problems in Pods cannot be checked on a, c (no permission to list and watch Pods); \
+             b (Pods are still loading), so all of their rows are shown."
+        )
+    );
+    assert_eq!(
+        note(&["b", "d"]).as_deref(),
+        Some(
+            "Problems in Pods cannot be checked on b (Pods are still loading), so all of its rows \
+             are shown."
+        )
+    );
+    assert_eq!(note(&["d"]), None);
+}
+
+// #1468: with the toggle on, a row says what the overview says of it: each of its problems once,
+// the worst first, with the limit or message the overview adds, and one not checked says that.
+#[test]
+fn a_row_says_why_it_is_shown() {
+    let of = |container: &str, kind: ProblemKind, detail: Option<ProblemDetail>| {
+        let mut problem = crash_loop("web", "uid-web");
+        problem.id.kind = kind;
+        if let ProblemSubject::Container { container: c, .. } = &mut problem.id.subject {
+            *c = container.to_owned();
+        }
+        problem.detail = detail;
+        problem
+    };
+    let message = flint_core::SafeErrorText::reduced("no such\u{7}image");
+    let pull = of(
+        "app",
+        ProblemKind::ImagePull,
+        Some(ProblemDetail::Message(message)),
+    );
+    let crash = of("app", ProblemKind::CrashLoop, None);
+    let same = of("sidecar", ProblemKind::CrashLoop, None);
+    let mut expected: Vec<_> = [&pull, &crash]
+        .map(|p| {
+            let said = described(p.summary(), p.detail.as_ref(), p.affected);
+            (std::cmp::Reverse(p.severity()), said.into_owned())
+        })
+        .into();
+    expected.sort_by_key(|(severity, _)| *severity);
+    let expected: Vec<_> = expected.into_iter().map(|(_, said)| said).collect();
+
+    let judged = vec!["uid-web".to_owned(), "uid-healthy".to_owned()];
+    let read = snapshot_judging(
+        vec![pull, crash, same],
+        Availability::Checked,
+        KindCheck::Current,
+        judged,
+    );
+    let filter = filter_of("c", ClusterProblems::read(Some(&read)));
+    let keep = filter.row_filter(&KindId::pods(), "c").unwrap();
+    assert!(keep.says_why());
+    let reason = |name: &str, uid: &str| keep.reason(&row(name, uid)).to_string();
+    let said = reason("web", "uid-web");
+    assert_eq!(said, expected.join("; "));
+    assert!(!said.contains('\u{7}'), "{said:?}");
+    assert_eq!(reason("web", "uid-new"), UNJUDGED);
+    assert_eq!(reason("healthy", "uid-healthy"), "No problem found now");
+
+    // One still in its hold-down is not counted, so it is no reason either.
+    let mut settling = read.clone();
+    settling.settling = vec![settling.problems[0].id.clone()];
+    settling.recount_problems();
+    let filter = filter_of("c", ClusterProblems::read(Some(&settling)));
+    let keep = filter.row_filter(&KindId::pods(), "c").unwrap();
+    let crash = settling.problems[1].summary();
+    assert_eq!(keep.reason(&row("web", "uid-web")).as_ref(), crash);
+
+    // Nothing was checked: the banner says so once, not every row.
+    let filter = filter_of("c", ClusterProblems::unchecked());
+    let keep = filter.row_filter(&KindId::pods(), "c").unwrap();
+    assert!(!keep.says_why());
 }
 
 /// A NodeClaim of the NodePool `general`, registered two hours ago, initialized as `initialized`

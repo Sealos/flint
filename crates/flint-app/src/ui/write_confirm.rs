@@ -28,7 +28,7 @@ use gpui_kit::*;
 use super::blast_text;
 use super::confirm::{self, DialogText, ObjectGuard};
 use super::notice::notice;
-use super::resource_actions::{hold_state_text, range_text};
+use super::resource_actions::{hold_now_text, range_text};
 use super::write_binding::ConnectionGuard;
 use super::write_follow;
 use super::write_notices::{self, Written};
@@ -166,7 +166,7 @@ pub(in crate::ui) fn change_lines(change: &ResourceChange) -> Vec<String> {
         } => {
             let mut lines = vec![
                 workload_line(workload),
-                format!("Now: {}.", hold_state_text(*from)),
+                format!("Now: {}.", hold_now_text(*from, workload)),
             ];
             match from {
                 HoldState::Range { now, saved } => {
@@ -884,11 +884,7 @@ fn change_done(change: &ResourceChange, name: &str) -> String {
         ResourceChange::Cordon => format!("Cordoned {name}."),
         ResourceChange::Uncordon => format!("Uncordoned {name}."),
         ResourceChange::Drain { .. } => format!("Drained {name}."),
-        ResourceChange::Autoscaler { change, .. } => match change {
-            HoldChange::Pause => format!("Paused {name}."),
-            HoldChange::Hold { replicas } => format!("Held {name} at {replicas} replicas."),
-            HoldChange::Resume => format!("Resumed {name}."),
-        },
+        ResourceChange::Autoscaler { change, from, .. } => hold_done(*change, *from, name),
         ResourceChange::Disruption { change, .. } => match change {
             ProtectChange::Protect => format!("Protected {name} from Karpenter disruption."),
             ProtectChange::Unprotect => format!("Allowed Karpenter disruption of {name}."),
@@ -906,6 +902,37 @@ fn change_done(change: &ResourceChange, name: &str) -> String {
             plan.to_revision()
         ),
         _ => format!("Changed {name}."),
+    }
+}
+
+/// What a pause, hold or resume of `name`, which was in `from`, wrote. The autoscaler acts on it
+/// later, if at all (a target at 0 stays there), so this never says that its replicas moved.
+fn hold_done(change: HoldChange, from: HoldState, name: &str) -> String {
+    match (change, from) {
+        (HoldChange::Pause, _) => format!("Set {name} to pause at its current replicas."),
+        (HoldChange::Hold { replicas }, _) => {
+            format!("Set {name} to hold at {replicas} replicas.")
+        }
+        (
+            HoldChange::Resume,
+            HoldState::Range {
+                now,
+                saved: Some(saved),
+            },
+        ) => {
+            if saved.restores(now) {
+                format!(
+                    "Set {name} back to its range of {}.",
+                    range_text(saved.range)
+                )
+            } else {
+                format!(
+                    "Removed the saved hold of {name}; kept its range of {}.",
+                    range_text(now)
+                )
+            }
+        }
+        (HoldChange::Resume, _) => format!("Removed the pause of {name}."),
     }
 }
 
@@ -1082,6 +1109,7 @@ mod tests {
                 name: name.to_owned(),
             }),
             replicas,
+            ..super::ScaledWorkload::default()
         }
     }
 
@@ -1552,7 +1580,7 @@ mod tests {
     // and the annotations it writes; none of them takes the button, and each says what it did.
     #[test]
     fn an_autoscalers_pause_is_worded_with_its_state_and_annotations() {
-        use flint_core::autoscaler_hold::{HoldChange, HoldState};
+        use flint_core::autoscaler_hold::{HoldChange, HoldState, ReplicaRange, SavedHold};
 
         use super::change_done;
         let change = |change, from| ResourceChange::Autoscaler {
@@ -1630,15 +1658,50 @@ mod tests {
         let say = |c| change_done(&c, "web");
         assert_eq!(
             say(change(HoldChange::Pause, HoldState::Scaling)),
-            "Paused web."
+            "Set web to pause at its current replicas."
         );
         assert_eq!(
             say(change(HoldChange::Hold { replicas: 2 }, HoldState::Scaling)),
-            "Held web at 2 replicas."
+            "Set web to hold at 2 replicas."
         );
         assert_eq!(
             say(change(HoldChange::Resume, HoldState::Paused)),
-            "Resumed web."
+            "Removed the pause of web."
+        );
+        // A resume of an HPA says which range it left: the saved one, or the one set since.
+        let range = |min, max| ReplicaRange { min, max };
+        let resumed = |now| {
+            say(change(
+                HoldChange::Resume,
+                HoldState::Range {
+                    now,
+                    saved: Some(SavedHold {
+                        range: range(2, 10),
+                        held: 3,
+                    }),
+                },
+            ))
+        };
+        assert_eq!(
+            resumed(range(3, 3)),
+            "Set web back to its range of 2 to 10 replicas."
+        );
+        assert_eq!(
+            resumed(range(1, 4)),
+            "Removed the saved hold of web; kept its range of 1 to 4 replicas."
+        );
+        // KEDA reports it paused: the confirmation does not say it scales.
+        let reported = change_lines(&ResourceChange::Autoscaler {
+            change: HoldChange::Hold { replicas: 2 },
+            from: HoldState::Scaling,
+            workload: super::ScaledWorkload {
+                reports_paused: true,
+                ..scales("Deployment", "checkout", None)
+            },
+        });
+        assert!(
+            reported[1].starts_with("Now: KEDA reports it paused, but"),
+            "{reported:?}"
         );
     }
 
@@ -2002,7 +2065,10 @@ mod tests {
         let name = "demo/web on prod";
         assert_eq!(
             stored_text(name, &Stored::Generation(2), change_done(&pause, name)),
-            ("Paused demo/web on prod.".to_owned(), false)
+            (
+                "Set demo/web on prod to pause at its current replicas.".to_owned(),
+                false
+            )
         );
         let altered =
             Stored::Altered("the cluster did not keep the pause annotations sent".to_owned());

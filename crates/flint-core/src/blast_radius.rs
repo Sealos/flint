@@ -148,6 +148,8 @@ pub struct Autoscaler {
     pub namespace: String,
     pub name: String,
     pub state: HoldState,
+    /// KEDA itself reports it paused, whatever its annotations say.
+    pub reports_paused: bool,
 }
 
 /// What a drain does with the node's pods, as listed for the review.
@@ -730,6 +732,7 @@ async fn autoscalers(
                     namespace: item.pointer("/metadata/namespace")?.as_str()?.to_owned(),
                     name: item.pointer("/metadata/name")?.as_str()?.to_owned(),
                     state: autoscaler_hold::state(&id, item)?,
+                    reports_paused: autoscaler_hold::workload(&id, item).reports_paused,
                 })
             })
             .collect())

@@ -96,7 +96,9 @@ stops it once it has been healthy for 30 minutes, with one notification when it 
 **Change things, carefully.** On an unlocked cluster: YAML editing with a server dry-run and diff, Secret editing
 (masked values are never written back), delete, scale, rollout restart, cordon and drain, **Undo Rollout…** on a
 Deployment (back to the previous revision, with a diff), and for a CronJob **Suspend…**, **Resume Schedule…** and
-**Trigger Now…**. Every write asks first. Actions your RBAC clearly
+**Trigger Now…**. On one cluster at a time: **Pause…** a KEDA ScaledObject, **Hold Replicas…** and **Resume…** for one
+or for an HPA, which gets its range back, and **Protect from Disruption…** for a Karpenter node. Every write asks
+first. Actions your RBAC clearly
 forbids are disabled and name the missing permission; the API server still decides every request. **Action Log** (in
 the sidebar) lists what Flint changed from this computer and how each change and fleet run ended, and exports it; it is
 local activity, not a team audit log.

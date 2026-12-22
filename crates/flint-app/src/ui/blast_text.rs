@@ -207,6 +207,11 @@ fn autoscaler_line(autoscaler: &Autoscaler, to: u32) -> String {
                 range_text(now)
             ),
         },
+        // No annotation pauses it, so it may scale again at any time: that it does is not said.
+        HoldState::Scaling if autoscaler.reports_paused => format!(
+            "{name} targets it. KEDA reports it paused, but it has no paused or paused-replicas \
+             annotation: it may override this count."
+        ),
         HoldState::ScaledByKeda | HoldState::Scaling if to == 0 => {
             let by = if autoscaler.state == HoldState::ScaledByKeda {
                 ", run by KEDA,"

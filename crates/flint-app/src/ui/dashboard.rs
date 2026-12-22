@@ -794,6 +794,31 @@ fn check_label(check: &KindCheck) -> Option<String> {
     }
 }
 
+/// Why `kind` could not be read, naming it, as part of a sentence: `None` when it is current.
+pub(in crate::ui) fn kind_unread(kind: WatchedKind, check: &KindCheck) -> Option<String> {
+    let label = kind_label(kind);
+    Some(match check {
+        KindCheck::Current => return None,
+        KindCheck::Starting => format!("{label} are still loading"),
+        KindCheck::TooLarge => format!("too many {label} to check"),
+        KindCheck::Failed(failure) if failure.cause == FailureCause::Forbidden => {
+            format!("no permission to list and watch {label}")
+        }
+        KindCheck::Failed(failure) => {
+            format!("{label} could not be read: {}", failure_label(failure))
+        }
+    })
+}
+
+/// Why nothing of a cluster could be read, as part of a sentence, where that is known.
+pub(in crate::ui) fn cluster_unread(availability: &Availability) -> Option<String> {
+    match availability {
+        Availability::Starting => Some("still loading".to_owned()),
+        Availability::CannotBeChecked(failure) => failure.as_ref().map(failure_label),
+        Availability::Checked | Availability::Partial => None,
+    }
+}
+
 fn kind_missing(check: &KindCheck) -> Option<Missing> {
     match check {
         KindCheck::Current => None,

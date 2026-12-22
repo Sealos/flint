@@ -560,8 +560,19 @@ fn pause_refusal(action: ResourceAction, detail: &DetailView) -> Option<String> 
     };
     match detail.hold_state() {
         Err(why) => Some(why),
-        Ok(Some(state)) => autoscaler_hold::refused(hold, state)
-            .map(|why| format!("{} {why}", detail.object().name)),
+        Ok(Some(state)) => {
+            let why = match autoscaler_hold::refused(hold, state)? {
+                // Not "not paused": KEDA says it is.
+                _ if hold == HoldAction::Resume
+                    && state == HoldState::Scaling
+                    && detail.scaled_workload().reports_paused =>
+                {
+                    autoscaler_hold::PAUSED_BY_STATUS
+                }
+                why => why,
+            };
+            Some(format!("{} {why}", detail.object().name))
+        }
         Ok(None) => None,
     }
 }
@@ -1285,6 +1296,25 @@ pub(in crate::ui) fn parse_replicas(typed: &str) -> Result<u32, String> {
     }
 }
 
+/// The count to hold an autoscaler of `kind` at, or why `typed` is not one: the counts its kind
+/// takes, as its review checks them.
+fn parse_held(kind: &KindId, typed: &str) -> Result<u32, String> {
+    let typed = typed.trim();
+    if typed.is_empty() || !typed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(match autoscaler_hold::held_counts(kind) {
+            Some(counts) => format!(
+                "Enter a whole number of replicas, {} to {}.",
+                counts.start(),
+                counts.end()
+            ),
+            None => "Enter a whole number of replicas.".to_owned(),
+        });
+    }
+    // All digits: one that does not fit is only too large.
+    let count = typed.parse().unwrap_or(u32::MAX);
+    autoscaler_hold::count_refused(kind, count).map_or(Ok(count), Err)
+}
+
 /// Which object a dialog before the review is about.
 fn object_lines(target: &WriteTarget) -> String {
     write_confirm::target_lines(target).join("\n")
@@ -1381,21 +1411,34 @@ pub(in crate::ui) fn hold_state_text(state: HoldState) -> String {
             saved.held,
             range_text(saved.range)
         ),
+        // The hold is no longer in force: the range now comes first.
         HoldState::Range {
             now,
             saved: Some(saved),
         } => format!(
-            "held at {} replicas, but its range was changed to {} during the hold; the range \
-             before the hold was {}",
-            saved.held,
+            "scaling from {}; its hold at {} was overridden. Resume only removes the saved hold",
             range_text(now),
-            range_text(saved.range)
+            saved.held
         ),
         HoldState::UnreadableRange => format!(
             "marked by a saved hold or a replica range that can't be read for certain \
              ({HPA_HELD})"
         ),
         HoldState::ScaledByKeda => "run by a KEDA ScaledObject".to_owned(),
+    }
+}
+
+/// [`hold_state_text`] of an autoscaler now, beside what KEDA itself reports: one it calls paused
+/// is not said to scale.
+pub(in crate::ui) fn hold_now_text(state: HoldState, workload: &ScaledWorkload) -> String {
+    match state {
+        HoldState::Scaling if workload.reports_paused => {
+            "KEDA reports it paused, but it has no paused or paused-replicas annotation".to_owned()
+        }
+        HoldState::Unreadable if workload.reports_paused => {
+            format!("{}; KEDA reports it paused", hold_state_text(state))
+        }
+        _ => hold_state_text(state),
     }
 }
 
@@ -1411,8 +1454,7 @@ fn hold_does(state: Option<HoldState>, workload: &ScaledWorkload) -> String {
             now,
             saved: Some(saved),
         }) if !saved.restores(now) => {
-            "Its range changed during the hold, so Resume would now only remove the saved hold. \
-             Holding again sets its minimum and maximum replicas to this count, and Resume then \
+            "Holding again sets its minimum and maximum replicas to this count, and Resume then \
              restores the range saved by the first hold."
         }
         Some(HoldState::Range { saved: Some(_), .. }) => {
@@ -1456,7 +1498,9 @@ fn hold_dialog(
     state: Option<HoldState>,
     workload: &ScaledWorkload,
 ) -> DialogText {
-    let now = state.map_or("not known yet".to_owned(), hold_state_text);
+    let now = state.map_or("not known yet".to_owned(), |state| {
+        hold_now_text(state, workload)
+    });
     let does = hold_does(state, workload);
     // Not fetched yet, nothing is known of it either: the review reads both.
     let scales = match state {
@@ -1504,7 +1548,8 @@ fn open_hold(
     let held = guard.clone();
     let on_ok = move |window: &mut Window, cx: &mut App| {
         let guard = held.clone();
-        let Some(replicas) = ValidatedField::checked(&field, cx, |typed, _| parse_replicas(typed))
+        let Some(replicas) =
+            ValidatedField::checked(&field, cx, |typed, _| parse_held(&target.kind, typed))
         else {
             return false;
         };
@@ -2062,17 +2107,20 @@ mod tests {
         };
         assert_eq!(
             hold_state_text(changed),
-            "held at 3 replicas, but its range was changed to 1 to 4 replicas during the hold; \
-             the range before the hold was 2 to 10 replicas"
+            "scaling from 1 to 4 replicas; its hold at 3 was overridden. Resume only removes the \
+             saved hold"
         );
         assert_eq!(
             hold_state_text(HoldState::ScaledByKeda),
             "run by a KEDA ScaledObject"
         );
-        // A Hold over a range changed during the hold says Resume would only remove the saved
-        // hold now, and that holding again makes it restore the first saved range.
+        // A Hold over a range changed during the hold says that Resume then restores the first
+        // saved range.
         let does = super::hold_does(Some(changed), &Default::default());
-        assert!(does.contains("Resume would now only remove"), "{does}");
+        assert!(
+            does.contains("restores the range saved by the first hold"),
+            "{does}"
+        );
         assert!(
             super::hold_does(Some(HoldState::Scaling), &Default::default())
                 .starts_with("KEDA scales")
@@ -2098,6 +2146,28 @@ mod tests {
                 "{large}"
             );
         }
+    }
+
+    // covers UP-134 and UP-135 (#1468): the hold's field takes the counts the review takes: 0 for
+    // a ScaledObject and not for an HPA, and says which.
+    #[test]
+    fn a_held_count_is_checked_against_its_kind() {
+        use super::parse_held;
+        let hpas = KindId::new("autoscaling", "horizontalpodautoscalers");
+        let scaled = KindId::new("keda.sh", "scaledobjects");
+        assert_eq!(parse_held(&scaled, "0"), Ok(0));
+        assert_eq!(parse_held(&scaled, "2147483647"), Ok(2_147_483_647));
+        assert!(parse_held(&scaled, "2147483648").is_err());
+        assert_eq!(parse_held(&hpas, " 1 "), Ok(1));
+        assert_eq!(parse_held(&hpas, "100000"), Ok(100_000));
+        for outside in ["0", "100001", "99999999999999999999"] {
+            let why = parse_held(&hpas, outside).unwrap_err();
+            assert!(why.contains("from 1 to 100000 replicas"), "{why}");
+        }
+        assert_eq!(
+            parse_held(&hpas, "two").as_deref(),
+            Err("Enter a whole number of replicas, 1 to 100000.")
+        );
     }
 
     // The first drain and scale dialogs pin the same target lines above their controls, at the
@@ -2173,6 +2243,7 @@ mod tests {
                 name: "checkout".to_owned(),
             }),
             replicas,
+            ..ScaledWorkload::default()
         };
         let web = flint_core::write::WriteTarget {
             cluster: "prod".into(),
@@ -2190,6 +2261,14 @@ mod tests {
         ] {
             assert!(text.contains(says), "{text}");
         }
+        // KEDA reports it paused: the dialog does not say it scales.
+        let reported = ScaledWorkload {
+            reports_paused: true,
+            ..workload(None)
+        };
+        let text = super::hold_dialog(&web, Some(HoldState::Scaling), &reported).text;
+        assert!(text.contains("Now: KEDA reports it paused, but"), "{text}");
+        assert!(!text.contains("scaling by its triggers"), "{text}");
         // Not fetched yet: nothing is said to be missing from it.
         let text = super::hold_dialog(&web, None, &ScaledWorkload::default()).text;
         assert!(text.starts_with("Replicas now: not known yet."), "{text}");

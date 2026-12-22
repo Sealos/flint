@@ -2506,6 +2506,24 @@ async fn a_row_not_judged_yet_is_marked_with_problems_on(cx: &mut TestAppContext
         .unwrap()
     };
     assert_eq!(marks(cx), [true, false]);
+    // #1468: each says so on a line of its own, and the selected one again under the list.
+    list.update(cx, |list, cx| {
+        list.select_when_listed(Some("default".into()), "web".into(), cx);
+    });
+    cx.run_until_parked();
+    let labels = cx
+        .update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            ["reason-uid-fresh", "reason-uid-web", "list-selected-reason"].map(|id| {
+                let found = window.try_find(id);
+                found.and_then(|found| found.label().map(|label| label.to_string()))
+            })
+        })
+        .unwrap();
+    let [fresh, web, selected] = labels.map(|label| label.unwrap());
+    assert_eq!(fresh, super::problems::UNJUDGED);
+    assert_eq!(web, "Container keeps crashing and restarting");
+    assert_eq!(selected, format!("web: {web}"));
     list.update(cx, |list, cx| {
         list.problems.toggle();
         cx.notify();

@@ -22,7 +22,7 @@ use k8s_openapi::api::autoscaling::v2::HorizontalPodAutoscaler;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
 use serde::{Deserialize, Serialize};
 
-use crate::autoscaler_hold::{HoldState, keda_state_of};
+use crate::autoscaler_hold::{HoldState, KEDA_PAUSED_CONDITION, keda_state_of};
 use crate::conditions::{ConditionHealth, condition_health};
 
 use super::{
@@ -43,8 +43,6 @@ pub(super) const RESOURCE: &str = "scaledobjects";
 const READY: &str = "Ready";
 /// The condition saying whether a failing trigger made it hold its fallback replicas.
 const FALLBACK: &str = "Fallback";
-/// The condition saying whether it is paused.
-const PAUSED: &str = "Paused";
 
 /// A KEDA ScaledObject, with only what problems read: its metadata and its conditions.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
@@ -119,7 +117,9 @@ impl ScaledObject {
         let annotations = self.metadata.annotations.as_ref();
         let held = keda_state_of(|name| annotations?.get(name).map(|value| Some(value.as_str())));
         matches!(held, HoldState::Paused | HoldState::Held(_))
-            || self.condition(PAUSED).is_some_and(|c| c.status == "True")
+            || self
+                .condition(KEDA_PAUSED_CONDITION)
+                .is_some_and(|c| c.status == "True")
     }
 
     /// Why it cannot scale now, if it cannot, and that condition's message: `Ready` False first,

@@ -1075,6 +1075,12 @@ Deferred until cluster sets are scheduled (#199).
 - A row too new to have been checked stays and carries a **New** marker ("Not checked for problems yet"). A combined
   list says both how many such rows it has and which clusters could not be checked. "No problems found" is said only of
   the clusters whose rows and problems were read; the others are named.
+- Under each row, a line says why it is shown, in the overview's words: each of its problems once, the worst first, or
+  that it was not checked. So does a list opened from a problem count. A line cut by the pane is whole in its tooltip
+  and, for the selected row, under the list, where the keyboard reaches it.
+- When a kind could not be checked, the note over the rows says why: no permission to list and watch it, still
+  loading, too many objects, or the error. It names the kind that is in the way: HorizontalPodAutoscalers for a list
+  of ScaledObjects. Clusters that share a cause are named together.
 - Tests: ui (`ui/list_problems_tests.rs`).
 
 ### UP-123 Keep a cluster watched in the background
@@ -1398,12 +1404,16 @@ Deferred until cluster sets are scheduled (#199).
   pointed at another workload (`scaleTargetRef`) since its review, or any change between that read and the write, is a
   conflict that opens a new review, and nothing is overwritten. A resume whose scaler was resumed another way says so
   and writes nothing. A cluster that does not keep both annotations as sent (a mutating webhook dropping one or putting
-  one back) shows a warning, not "Paused". A protected cluster, a kubeconfig that can't be read or a refused permission disables or refuses each
+  one back) shows a warning, not that it was set. A protected cluster, a kubeconfig that can't be read or a refused permission disables or refuses each
   action as for UP-53 and UP-54. All three wait for the scaler to load. Pause is disabled on a paused scaler and
   Resume on one that is not paused or held.
+- **Said as written.** The result says what was written ("Set web to hold at 3 replicas"), not that the workload is
+  there: KEDA acts on it later. While KEDA's `Paused` condition is true and the scaler has neither annotation, as when
+  KEDA has not acted on a resume yet, its header, both dialogs, a refused Resume and a scale of its workload say that
+  KEDA reports it paused, not that it scales.
 - **Unreadable pause.** KEDA up to 2.12 pauses on a `paused` annotation whatever its value; later versions pause unless
   it is a false. So any `paused` value but a false reads as paused, and a false, or a `paused-replicas` that is not a
-  count, reads as a pause whose effect is not known. On such a scaler Pause is disabled; Hold replaces it and Resume
+  count, reads as a pause whose effect is not known, which its header says as a warning. On such a scaler Pause is disabled; Hold replaces it and Resume
   removes it.
 - The actions are for one object on one cluster: none runs across a cluster set.
 - Tests: unit (`crates/flint-core/src/autoscaler_hold.rs`, `crates/flint-core/src/write_actions.rs`,
@@ -1412,7 +1422,7 @@ Deferred until cluster sets are scheduled (#199).
 
 ### UP-135 Hold an HPA's replicas and resume it
 - **When** I select a HorizontalPodAutoscaler and choose Hold Replicas… or Resume… from its row menu.
-- **Then** Hold Replicas… asks for a count of 1 or more first. A confirmation names the cluster, server, namespace and
+- **Then** Hold Replicas… asks for a count of 1 to 100000 first, and refuses any other before its review. A confirmation names the cluster, server, namespace and
   object, after any GitOps warning, and says which workload the HPA scales, by kind and name, that workload's replicas
   now as the HPA's status reports them, or that it does not, and its range now. The count starts from those replicas, or from the count held if they are not
   reported.
@@ -1424,14 +1434,17 @@ Deferred until cluster sets are scheduled (#199).
   at review, and the write is one merge patch bound to the object's uid and to the version read just before it: a range,
   saved hold or `scaleTargetRef` other than the reviewed one (a saved hold removed since included), or any change
   between that read and the write, is a conflict that opens a new review, and nothing is overwritten or retried. A
-  cluster that does not keep the range or the saved hold as sent shows a warning, not "Held". The confirmation says the
+  cluster that does not keep the range or the saved hold as sent shows a warning, not that it was set. The result says what was written: the count
+  to hold at, the range put back, or that only the saved hold was removed and which range was kept. The confirmation says the
   target moves to the count when the autoscaler next acts, and that a target scaled to 0 stays at 0, as Kubernetes keeps
   the autoscaler off then. A protected cluster, a kubeconfig that can't be read or a refused permission disables or
   refuses each action as for UP-53 and UP-54. Both wait for the HPA to load; Resume is disabled on an HPA that is not
   held. An HPA has no Pause.
 - **Saved hold.** The annotation is read strictly, as server data: exactly a minimum, a maximum and the held count, each
   a count of 0 to 100000, the maximum and the held count 1 or more, and the minimum no larger than the maximum. On an
-  HPA whose annotation or range can't be read this way, neither action is offered: correct or remove it in its YAML. A
+  HPA whose annotation or range can't be read this way, neither action is offered and its header says so as a warning:
+  correct or remove it in its YAML. When the range was changed during the hold, the header, the dialog and the
+  confirmation lead with the range it scales in now and say that its hold was overridden. A
   hold above 100000 replicas, or of an HPA whose maximum is above it, is refused.
 - **KEDA.** An HPA a KEDA ScaledObject owns (by owner reference; labels are not read) offers neither action: KEDA
   writes its range back, so hold the ScaledObject instead (UP-134).
@@ -1636,8 +1649,11 @@ Deferred until cluster sets are scheduled (#199).
   and carries Karpenter's `karpenter.sh/nodepool` label or is owned by a Karpenter NodeClaim. Karpenter protects a node
   only for the value `"true"`: a node with another value offers Protect, which replaces it.
 - **Shown.** A protected node's detail header says "Protected from Karpenter disruption" without opening the menu,
-  and its row in the Nodes list carries a **Hold** marker, read from the list's own metadata. A paused or held
-  ScaledObject or HPA says so in its header and its row the same way. A cluster set's list draws the marker too, and a
+  and its row in the Nodes list carries a **Protected** marker, read from the list's own metadata. A paused or held
+  ScaledObject or HPA says so in its header, and its row carries a **Paused** or **Held** marker. A list does not read
+  an HPA's range, so its marker's tooltip says that a hold is saved, not that it is in force. As a warning, the header
+  also says when the annotation holds another value, which does not protect the node, and when Karpenter has already
+  chosen the node for disruption, protected or not. A cluster set's list draws the marker too, and a
   row that a GitOps tool manages shows both markers.
 - **Counted.** A cluster's card, on Home and in a set, and its overview count paused or held ScaledObjects, held HPAs
   and protected nodes, each hidden at zero, in the text's own colour. Clicking a count opens its kind's list filtered

@@ -165,6 +165,7 @@ async fn review_and_run(
                     name: "checkout".to_owned(),
                 }),
                 replicas: Some(4),
+                ..ScaledWorkload::default()
             },
         }
     );

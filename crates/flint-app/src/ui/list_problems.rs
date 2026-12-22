@@ -12,25 +12,30 @@
 
 // module-tests: list_problems_tests.rs
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use flint_core::external_secrets::EsKind;
-use flint_core::problem_objects::{KindTally, ObjectKind};
+use flint_core::problem_objects::{KindTally, ObjectKind, ProblemObject};
 use flint_core::problems::{ProblemSeverity, Scaler};
 use flint_core::telemetry::{
     Availability, CheckedObjects, KindCheck, TelemetrySnapshot, WatchedKind,
 };
 use flint_core::{ClusterId, ColumnRole, KindId, Row};
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Theme;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{IconName, Selectable as _, Sizable as _};
+use gpui_kit::component::{IconName, Selectable as _, Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::{AnyElement, SharedString};
+use gpui_kit::*;
 
 use super::CountedObjects;
+use crate::ui::dashboard::overview::described;
+use crate::ui::dashboard::{cluster_unread, kind_unread};
 use crate::ui::list_model::{CHAR_WIDTH, MARKER_CHARS};
+use crate::ui::text_size::at_base;
 
 /// The element id of the banner saying a kind could not be checked.
 pub const UNCHECKED_BANNER: &str = "list-problems-unchecked";
@@ -52,6 +57,76 @@ pub(super) fn unjudged_room(unjudged: bool, role: ColumnRole) -> f32 {
     } else {
         0.
     }
+}
+
+/// What a row says whose kind was not checked on its cluster, among others that were.
+pub(super) const NOT_CHECKED: &str = "Not checked for problems";
+
+/// What a row says that was listed for a problem it no longer has.
+const NO_LONGER: &str = "No problem found now";
+
+/// What a row says that fails only because of the External Secrets problem it is grouped under.
+const GROUPED: &str = "Fails because of a problem with its store or its ClusterExternalSecret";
+
+/// How tall the line under a row is that says why it is shown.
+const REASON_HEIGHT: f32 = 18.;
+
+/// How tall a list's rows are, with or without a line under each that says why it is shown.
+pub(super) fn row_height(says_why: bool) -> f32 {
+    super::ROW_HEIGHT + if says_why { REASON_HEIGHT } else { 0. }
+}
+
+/// A row, `el`, of its `cells`, with `reason` on a line of its own under them.
+pub(super) fn row_lines(
+    el: Stateful<Div>,
+    cells: [AnyElement; 3],
+    reason: Option<AnyElement>,
+) -> Stateful<Div> {
+    let Some(reason) = reason else {
+        return el.children(cells).child(div().flex_1());
+    };
+    let line = h_flex()
+        .w_full()
+        .h(at_base(super::ROW_HEIGHT))
+        .flex_none()
+        .children(cells)
+        .child(div().flex_1());
+    el.flex_col().items_start().child(line).child(reason)
+}
+
+/// The line under a row that says why it is shown, kept in view while `scroll` moves the cells.
+/// `width` is the pane's: what does not fit is cut, and whole in its tooltip and, for the
+/// selected row, under the list ([`reason_note`]).
+pub(super) fn reason_line(
+    id: &str,
+    reason: SharedString,
+    width: Option<f32>,
+    scroll: &ScrollHandle,
+    theme: &Theme,
+) -> AnyElement {
+    let line = div()
+        .id(SharedString::from(format!("reason-{id}")))
+        .h(at_base(REASON_HEIGHT))
+        .when_some(width, |el, width| el.w(at_base(width)))
+        .flex_none()
+        .px_2()
+        .text_xs()
+        .text_color(theme.muted_foreground)
+        .truncate()
+        .aria_label(reason.clone())
+        .child(reason.clone())
+        .tooltip(super::list_tooltip(reason));
+    super::pinned::keep(line.test_support(), scroll, false).into_any_element()
+}
+
+/// Under the rows: why the selected one, `name`, is shown, in full, so that a cut line can be
+/// read from the keyboard.
+pub(super) fn reason_note(name: &str, reason: &str, theme: &Theme) -> AnyElement {
+    let text = SharedString::from(format!("{name}: {reason}"));
+    super::notice("list-selected-reason", text.clone(), theme.info)
+        .aria_label(text)
+        .test_support()
+        .into_any_element()
 }
 
 /// The notes that apply, as one.
@@ -231,6 +306,29 @@ impl ProblemListKind {
             || *snapshot.kind(WatchedKind::HorizontalPodAutoscalers) == KindCheck::Current
     }
 
+    /// Why [`Self::read_in`] is false, naming the kind that could not be read: itself, or the HPAs
+    /// a ScaledObject is judged with.
+    fn unread_in(self, snapshot: &TelemetrySnapshot) -> Option<String> {
+        let cause = |kind: WatchedKind| {
+            let check = snapshot.kind(kind);
+            if check.known(kind) {
+                None
+            } else {
+                kind_unread(kind, check)
+            }
+        };
+        cause(self.watched())
+            .or_else(|| {
+                (self == Self::ScaledObjects
+                    && *snapshot.kind(self.watched()) == KindCheck::Current)
+                    .then(|| cause(WatchedKind::HorizontalPodAutoscalers))
+                    .flatten()
+            })
+            // Its last values are kept while the cluster cannot be reached.
+            .or_else(|| cluster_unread(&snapshot.availability))
+            .map(|why| why.trim_end_matches('.').to_owned())
+    }
+
     /// Whether its objects live in namespaces, so a namespace choice narrows its count.
     const fn namespaced(self) -> bool {
         !matches!(
@@ -277,6 +375,55 @@ struct Findings {
     /// keeps its own row, and the rows judged healthy are still hidden.
     tally: Option<KindTally>,
     judged: Arc<CheckedObjects>,
+    /// Why each of `objects` is one, as the overview says it, by [`object_key`].
+    reasons: HashMap<String, SharedString>,
+}
+
+/// An object's UID, or its namespace and name where it reported none, as [`CountedObjects`]
+/// matches it. A UID holds no `/`; a cluster-scoped name could only be one if it were its UID.
+fn object_key(namespace: Option<&str>, name: &str, uid: Option<&str>) -> String {
+    match uid.filter(|uid| !uid.is_empty()) {
+        Some(uid) => uid.to_owned(),
+        None => CountedObjects::key(namespace, name),
+    }
+}
+
+/// Why each object with a counted problem in `snapshot` has one, by kind: its problems, the worst
+/// first, each once.
+fn reasons(snapshot: &TelemetrySnapshot) -> HashMap<ObjectKind, HashMap<String, SharedString>> {
+    let key = |object: &ProblemObject| {
+        object_key(
+            object.namespace.as_deref(),
+            &object.name,
+            object.uid.as_deref(),
+        )
+    };
+    let mut said: HashMap<(ObjectKind, String), Vec<(ProblemSeverity, Cow<'static, str>)>> =
+        HashMap::new();
+    for problem in snapshot.counted_problems() {
+        let severity = problem.severity();
+        let object = ProblemObject::of_subject(&problem.id.subject, severity);
+        let text = described(problem.summary(), problem.detail.as_ref(), problem.affected);
+        let texts = said.entry((object.kind, key(&object))).or_default();
+        if texts.iter().all(|(_, known)| *known != text) {
+            texts.push((severity, text));
+        }
+    }
+    let mut reasons: HashMap<ObjectKind, HashMap<String, SharedString>> = HashMap::new();
+    for ((kind, key), mut texts) in said {
+        texts.sort_by_key(|(severity, _)| Reverse(*severity));
+        let texts: Vec<Cow<'static, str>> = texts.into_iter().map(|(_, text)| text).collect();
+        let reason = texts.join("; ").into();
+        reasons.entry(kind).or_default().insert(key, reason);
+    }
+    for object in snapshot.objects.objects().iter().filter(|o| o.grouped) {
+        reasons
+            .entry(object.kind)
+            .or_default()
+            .entry(key(object))
+            .or_insert(SharedString::new_static(GROUPED));
+    }
+    reasons
 }
 
 /// What one cluster's feed says about one kind.
@@ -290,6 +437,8 @@ enum KindProblems {
 #[derive(Clone, Debug)]
 pub struct ClusterProblems {
     by_kind: [KindProblems; ProblemListKind::ALL.len()],
+    /// Why each kind was not checked, where that is known.
+    unread: [Option<Arc<str>>; ProblemListKind::ALL.len()],
 }
 
 impl Default for ClusterProblems {
@@ -303,6 +452,7 @@ impl ClusterProblems {
     pub fn unchecked() -> Self {
         Self {
             by_kind: ProblemListKind::ALL.map(|_| KindProblems::Unchecked),
+            unread: Default::default(),
         }
     }
 
@@ -310,14 +460,20 @@ impl ClusterProblems {
     /// ([`TelemetrySnapshot::kind_problems`]), with the hold-down the dashboard's tiles use. Last
     /// values kept from an unreachable cluster are not a check.
     pub fn read(snapshot: Option<&TelemetrySnapshot>) -> Self {
-        let Some(snapshot) = snapshot.filter(|snapshot| {
-            matches!(
-                snapshot.availability,
-                Availability::Checked | Availability::Partial
-            )
-        }) else {
+        let Some(snapshot) = snapshot else {
             return Self::unchecked();
         };
+        let unread = ProblemListKind::ALL.map(|kind| kind.unread_in(snapshot).map(Arc::from));
+        if !matches!(
+            snapshot.availability,
+            Availability::Checked | Availability::Partial
+        ) {
+            return Self {
+                unread,
+                ..Self::unchecked()
+            };
+        }
+        let mut reasons = reasons(snapshot);
         let by_kind = ProblemListKind::ALL.map(|kind| {
             let object_kind = kind.object_kind();
             if !kind.read_in(snapshot) {
@@ -337,9 +493,10 @@ impl ClusterProblems {
                 objects,
                 tally: snapshot.kind_problems(object_kind).cloned(),
                 judged: Arc::clone(&snapshot.checked),
+                reasons: reasons.remove(&object_kind).unwrap_or_default(),
             }))
         });
-        Self { by_kind }
+        Self { by_kind, unread }
     }
 
     fn of(&self, kind: ProblemListKind) -> &KindProblems {
@@ -377,16 +534,46 @@ impl ClusterProblems {
         }
     }
 
+    /// The problems of `row` as the overview says them, if it has any.
+    fn problem_of(&self, kind: ProblemListKind, row: &Row) -> Option<&SharedString> {
+        let KindProblems::Checked(found) = self.of(kind) else {
+            return None;
+        };
+        found.reasons.get(&*row.uid).or_else(|| {
+            let by_name = CountedObjects::key(row.namespace.as_deref(), &row.name);
+            found.reasons.get(&by_name)
+        })
+    }
+
+    /// Why `row` is listed among problems: what is wrong with it, or that it was not checked, or
+    /// that nothing is wrong any more.
+    fn reason(&self, kind: ProblemListKind, row: &Row) -> SharedString {
+        if let Some(problem) = self.problem_of(kind, row) {
+            return problem.clone();
+        }
+        SharedString::new_static(if !self.checked(kind) {
+            NOT_CHECKED
+        } else if self.awaits_check(kind, row) {
+            UNJUDGED
+        } else {
+            NO_LONGER
+        })
+    }
+
     /// Whether both hold the same values, compared by identity so that a pass is O(kinds).
     fn same(&self, other: &Self) -> bool {
-        self.by_kind
-            .iter()
-            .zip(&other.by_kind)
-            .all(|pair| match pair {
-                (KindProblems::Unchecked, KindProblems::Unchecked) => true,
-                (KindProblems::Checked(a), KindProblems::Checked(b)) => Arc::ptr_eq(a, b) || a == b,
-                _ => false,
-            })
+        self.unread == other.unread
+            && self
+                .by_kind
+                .iter()
+                .zip(&other.by_kind)
+                .all(|pair| match pair {
+                    (KindProblems::Unchecked, KindProblems::Unchecked) => true,
+                    (KindProblems::Checked(a), KindProblems::Checked(b)) => {
+                        Arc::ptr_eq(a, b) || a == b
+                    }
+                    _ => false,
+                })
     }
 }
 
@@ -583,9 +770,13 @@ impl ProblemFilter {
 
     /// What a single-cluster job filters by. `None` with the toggle off or for another kind.
     pub fn row_filter(&self, kind: &KindId, cluster: &str) -> Option<RowFilter> {
-        let kind = ProblemListKind::of(kind).filter(|_| self.on)?;
+        self.on.then(|| self.known(kind, cluster))?
+    }
+
+    /// What is known of the rows of `kind` on `cluster`, whether the toggle is on or not.
+    pub(super) fn known(&self, kind: &KindId, cluster: &str) -> Option<RowFilter> {
         Some(RowFilter {
-            kind,
+            kind: ProblemListKind::of(kind)?,
             problems: self.cluster(cluster),
         })
     }
@@ -596,9 +787,17 @@ impl ProblemFilter {
         kind: Option<&KindId>,
         members: impl Iterator<Item = &'a str>,
     ) -> Option<MemberFilter> {
-        let kind = kind.and_then(ProblemListKind::of).filter(|_| self.on)?;
+        self.on.then(|| self.members_known(kind, members))?
+    }
+
+    /// What is known of the rows of `kind` on each member, whether the toggle is on or not.
+    pub(super) fn members_known<'a>(
+        &self,
+        kind: Option<&KindId>,
+        members: impl Iterator<Item = &'a str>,
+    ) -> Option<MemberFilter> {
         Some(MemberFilter {
-            kind,
+            kind: kind.and_then(ProblemListKind::of)?,
             members: members.map(|cluster| self.cluster(cluster)).collect(),
         })
     }
@@ -651,21 +850,44 @@ impl ProblemFilter {
     ) -> Option<String> {
         let list_kind = ProblemListKind::of(kind).filter(|_| self.on)?;
         let clusters: Vec<(&str, &str)> = clusters.collect();
-        let missing: Vec<&str> = clusters
-            .iter()
-            .filter(|(id, _)| !self.cluster(id).checked(list_kind))
-            .map(|&(_, shown)| shown)
-            .collect();
-        match missing.as_slice() {
-            [] => None,
-            _ if clusters.len() == 1 => Some(format!(
-                "Problems in {label} cannot be checked right now, so every row is shown."
-            )),
-            names => Some(format!(
-                "Problems in {label} cannot be checked on {}, so all of its rows are shown.",
-                names.join(", ")
-            )),
+        // The clusters that share a cause are named together, in the order they are listed.
+        let mut missing: Vec<(Option<Arc<str>>, Vec<&str>)> = Vec::new();
+        for &(id, shown) in &clusters {
+            let problems = self.cluster(id);
+            if problems.checked(list_kind) {
+                continue;
+            }
+            let why = problems.unread[list_kind as usize].clone();
+            match missing.iter_mut().find(|(known, _)| *known == why) {
+                Some((_, names)) => names.push(shown),
+                None => missing.push((why, vec![shown])),
+            }
         }
+        let because = |why: &Option<Arc<str>>| {
+            why.as_ref()
+                .map_or(String::new(), |why| format!(" ({why})"))
+        };
+        let (first, _) = missing.first()?;
+        if clusters.len() == 1 {
+            return Some(format!(
+                "Problems in {label} cannot be checked right now{}, so every row is shown.",
+                because(first)
+            ));
+        }
+        let unchecked: usize = missing.iter().map(|(_, names)| names.len()).sum();
+        let rows = if unchecked == 1 {
+            "all of its rows are shown"
+        } else {
+            "all of their rows are shown"
+        };
+        let named: Vec<String> = missing
+            .iter()
+            .map(|(why, names)| format!("{}{}", names.join(", "), because(why)))
+            .collect();
+        Some(format!(
+            "Problems in {label} cannot be checked on {}, so {rows}.",
+            named.join("; ")
+        ))
     }
 }
 
@@ -684,6 +906,21 @@ impl RowFilter {
     /// Whether `row` is kept only because the feed has not judged it yet.
     pub fn awaits_check(&self, row: &Row) -> bool {
         self.problems.awaits_check(self.kind, row)
+    }
+
+    /// Whether the rows say why each is shown: not when none was checked, which the banner says.
+    pub(super) fn says_why(&self) -> bool {
+        self.problems.checked(self.kind)
+    }
+
+    /// Why `row` is shown.
+    pub(super) fn reason(&self, row: &Row) -> SharedString {
+        self.problems.reason(self.kind, row)
+    }
+
+    /// Whether something is known to be wrong with `row`.
+    pub(super) fn has_problem(&self, row: &Row) -> bool {
+        self.problems.problem_of(self.kind, row).is_some()
     }
 }
 
@@ -713,5 +950,27 @@ impl MemberFilter {
         self.members
             .get(member)
             .is_some_and(|problems| problems.awaits_check(self.kind, row))
+    }
+
+    /// Whether the rows say why each is shown: not when no member was checked, which the banner
+    /// says.
+    pub(super) fn says_why(&self) -> bool {
+        self.members.iter().any(|m| m.checked(self.kind))
+    }
+
+    /// Why `row` of `member` is shown.
+    pub(super) fn reason(&self, member: usize, row: &Row) -> SharedString {
+        self.members
+            .get(member)
+            .map_or(SharedString::new_static(NOT_CHECKED), |problems| {
+                problems.reason(self.kind, row)
+            })
+    }
+
+    /// Whether something is known to be wrong with `row` of `member`.
+    pub(super) fn has_problem(&self, member: usize, row: &Row) -> bool {
+        self.members
+            .get(member)
+            .is_some_and(|problems| problems.problem_of(self.kind, row).is_some())
     }
 }

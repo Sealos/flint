@@ -22,6 +22,8 @@
 //! can't read, or one a KEDA ScaledObject owns (hold the scaler instead), is refused every
 //! action. A held HPA's minimum equals its maximum, so it is never reported as at its maximum.
 
+use std::ops::RangeInclusive;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -32,6 +34,9 @@ pub const KEDA_PAUSED: &str = "autoscaling.keda.sh/paused";
 
 /// KEDA's annotation that scales a ScaledObject's workload to a count and stops there.
 pub const KEDA_PAUSED_REPLICAS: &str = "autoscaling.keda.sh/paused-replicas";
+
+/// The condition in which KEDA says a ScaledObject is paused.
+pub(crate) const KEDA_PAUSED_CONDITION: &str = "Paused";
 
 /// Flint's annotation on a held HorizontalPodAutoscaler: the range Resume restores and the count
 /// held, as JSON (`{"minReplicas":2,"maxReplicas":10,"heldReplicas":3}`).
@@ -151,6 +156,9 @@ pub struct ScaledWorkload {
     /// The replicas its status reports now. A KEDA ScaledObject's reports none, and Kubernetes
     /// leaves a count of 0 out of an HPA's.
     pub replicas: Option<u32>,
+    /// KEDA's `Paused` condition is true. Its problems are not reported then, whatever its pause
+    /// annotations say; the two differ while KEDA has not acted on a change of them yet.
+    pub reports_paused: bool,
 }
 
 impl HoldState {
@@ -250,6 +258,8 @@ struct Definition {
     target_kind: Option<&'static str>,
     /// Where its status reports the target's replicas now, if it does.
     replicas: Option<&'static str>,
+    /// Whether its status says it is paused ([`KEDA_PAUSED_CONDITION`]).
+    reports_pause: bool,
     /// Its state, as an object of this kind says it.
     state: fn(&Value) -> HoldState,
     /// The JSON Merge Patch of `change` to an object in `from`, without the uid it is bound to:
@@ -269,6 +279,7 @@ const KEDA_SCALED_OBJECT: Definition = Definition {
     spec: &[],
     target_kind: Some("Deployment"),
     replicas: None,
+    reports_pause: true,
     state: keda_state,
     patch: keda_patch,
     after: keda_after,
@@ -284,6 +295,7 @@ const HORIZONTAL_POD_AUTOSCALER: Definition = Definition {
     spec: &["minReplicas", "maxReplicas"],
     target_kind: None,
     replicas: Some("/status/currentReplicas"),
+    reports_pause: false,
     state: hpa_state,
     patch: hpa_patch,
     after: hpa_after,
@@ -328,7 +340,50 @@ pub fn workload(kind: &KindId, object: &Value) -> ScaledWorkload {
         .replicas
         .and_then(|at| object.pointer(at)?.as_i64())
         .and_then(count);
-    ScaledWorkload { target, replicas }
+    ScaledWorkload {
+        target,
+        replicas,
+        reports_paused: definition.reports_pause && reports_paused(object),
+    }
+}
+
+/// Whether the `Paused` condition of `object`, a KEDA ScaledObject, is true.
+pub(crate) fn reports_paused(object: &Value) -> bool {
+    object
+        .pointer("/status/conditions")
+        .and_then(Value::as_array)
+        .is_some_and(|conditions| {
+            conditions.iter().any(|condition| {
+                let is = |field: &str, value| {
+                    condition.get(field).and_then(Value::as_str) == Some(value)
+                };
+                is("type", KEDA_PAUSED_CONDITION) && is("status", "True")
+            })
+        })
+}
+
+/// The counts objects of `kind` can be held at: what a dialog asking for one says.
+pub fn held_counts(kind: &KindId) -> Option<RangeInclusive<u32>> {
+    definition(kind).map(|d| d.least_held..=d.most_held)
+}
+
+/// Why an object of `kind` can't be held at `replicas`, if it can't, whatever its state: the
+/// whole message, which the count's dialog and the review both say.
+pub fn count_refused(kind: &KindId, replicas: u32) -> Option<String> {
+    let counts = held_counts(kind)?;
+    if counts.contains(&replicas) {
+        return None;
+    }
+    let instead = if replicas < *counts.start() {
+        ", so scale its workload to go lower"
+    } else {
+        ""
+    };
+    Some(format!(
+        "Can't hold it: it holds from {} to {} replicas{instead}.",
+        counts.start(),
+        counts.end()
+    ))
 }
 
 /// Why a pause over a pause annotation whose effect is not known is refused: it would hide
@@ -341,6 +396,10 @@ pub const UNREADABLE_RANGE: &str = "has a replica range or a saved hold (flint.d
 /// Why nothing is offered on an HPA a KEDA ScaledObject runs.
 pub const SCALED_BY_KEDA: &str =
     "is run by a KEDA ScaledObject, which writes its range back: hold the ScaledObject instead";
+
+/// Why Resume is not offered on a ScaledObject KEDA reports paused with no pause annotation on it.
+pub const PAUSED_BY_STATUS: &str =
+    "has no pause annotation for Resume to remove, though KEDA reports it paused";
 
 /// Why `action` is not offered on an object in `state`, before any count is asked for, after
 /// the object's name: it would change nothing, it is a pause over [`HoldState::Unreadable`], or
@@ -385,15 +444,13 @@ pub(crate) fn no_change(change: HoldChange, state: HoldState) -> Option<String> 
 /// Why `change` to an object of `kind` in `from` is refused, if it is, as the whole message: a
 /// count this kind can't hold at, or what [`refused`] says.
 pub(crate) fn invalid(kind: &KindId, change: HoldChange, from: HoldState) -> Option<String> {
-    let definition = definition(kind)?;
+    definition(kind)?;
+    if let HoldChange::Hold { replicas } = change
+        && let Some(why) = count_refused(kind, replicas)
+    {
+        return Some(why);
+    }
     let why = match (change, from) {
-        (HoldChange::Hold { replicas }, _) if replicas > definition.most_held => {
-            format!("it holds at most {} replicas", definition.most_held)
-        }
-        (HoldChange::Hold { replicas }, _) if replicas < definition.least_held => format!(
-            "it holds at least {} replica: scale its workload instead",
-            definition.least_held
-        ),
         // The range a first hold saves must be one a saved hold keeps.
         (HoldChange::Hold { .. }, HoldState::Range { now, saved: None })
             if now.max > MOST_SAVED =>
@@ -710,9 +767,18 @@ mod tests {
             workload(&scaled_objects(), &keda),
             ScaledWorkload {
                 target: target("Deployment", "checkout"),
-                replicas: None,
+                ..ScaledWorkload::default()
             }
         );
+        let condition = |type_: &str, status: &str| {
+            json!({"status": {"conditions": [{"type": "Ready", "status": "True"},
+                                             {"type": type_, "status": status}]}})
+        };
+        let paused = |object: &Value| workload(&scaled_objects(), object).reports_paused;
+        assert!(paused(&condition("Paused", "True")));
+        assert!(!paused(&condition("Paused", "False")));
+        assert!(!paused(&condition("Fallback", "True")));
+        assert!(!workload(&hpas(), &condition("Paused", "True")).reports_paused);
         let hpa = |status: Value| {
             json!({"spec": {"scaleTargetRef": {"kind": "StatefulSet", "name": "db"}},
                    "status": status})
@@ -728,6 +794,7 @@ mod tests {
                 ScaledWorkload {
                     target: target("StatefulSet", "db"),
                     replicas,
+                    ..ScaledWorkload::default()
                 }
             );
         }
@@ -1140,7 +1207,10 @@ mod tests {
         assert!(refused(HoldAction::Pause, fixed).is_some());
         assert_eq!(
             invalid(&kind, HoldChange::Hold { replicas: 0 }, fixed).as_deref(),
-            Some("Can't hold it: it holds at least 1 replica: scale its workload instead.")
+            Some(
+                "Can't hold it: it holds from 1 to 100000 replicas, so scale its workload to go \
+                 lower."
+            )
         );
         assert_eq!(
             invalid(&kind, HoldChange::Hold { replicas: 1 }, fixed),
@@ -1152,7 +1222,21 @@ mod tests {
         let over = HoldChange::Hold {
             replicas: MOST_SAVED + 1,
         };
-        assert!(invalid(&kind, over, fixed).is_some());
+        assert_eq!(
+            invalid(&kind, over, fixed).as_deref(),
+            Some("Can't hold it: it holds from 1 to 100000 replicas.")
+        );
+        // The count's dialog refuses the same counts, in the same words.
+        assert_eq!(held_counts(&kind), Some(1..=MOST_SAVED));
+        assert_eq!(count_refused(&kind, 1), None);
+        assert_eq!(count_refused(&kind, MOST_SAVED), None);
+        for replicas in [0, MOST_SAVED + 1] {
+            assert_eq!(
+                count_refused(&kind, replicas),
+                invalid(&kind, HoldChange::Hold { replicas }, fixed)
+            );
+        }
+        assert_eq!(count_refused(&scaled_objects(), 0), None);
         let huge = HoldState::Range {
             now: range(1, MOST_SAVED + 1),
             saved: None,

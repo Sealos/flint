@@ -139,6 +139,26 @@ fn autoscaler(kind: AutoscalerKind, state: HoldState) -> Autoscaler {
         namespace: "shop".into(),
         name: "web".into(),
         state,
+        reports_paused: false,
+    }
+}
+
+// #1468: a scaler KEDA reports paused with no annotation on it is not said to scale.
+#[test]
+fn a_scale_says_a_scaler_is_reported_paused() {
+    for to in [0, 5] {
+        let scaler = Autoscaler {
+            reports_paused: true,
+            ..autoscaler(AutoscalerKind::ScaledObject, HoldState::Scaling)
+        };
+        let said = lines(&BlastRadius::Scale {
+            to,
+            autoscalers: Ok(vec![]),
+            scaled_objects: Some(Ok(vec![scaler])),
+        })
+        .join("\n");
+        assert!(said.contains("KEDA reports it paused, but"), "{said}");
+        assert!(!said.contains("scales it"), "{said}");
     }
 }
 

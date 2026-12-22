@@ -235,6 +235,79 @@ async fn unjudged_rows_are_marked_and_counted_beside_an_unchecked_member(cx: &mu
     }
 }
 
+// #1468: with Problems on, each row of a set says why it is shown under its cells, and the
+// selected one says it in full under the list, where the keyboard reaches it.
+#[gpui_kit::test]
+async fn each_row_says_why_it_is_shown_with_problems_on(cx: &mut TestAppContext) {
+    let (window, list) = open(cx, fixture());
+    let height = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            f32::from(window.find("row-ctx-prod/uid-web").bounds().size.height)
+        })
+        .unwrap()
+    };
+    let plain = height(cx);
+    assert_eq!(label(cx, window, "reason-ctx-prod/uid-web"), None);
+    set_problems(
+        cx,
+        &list,
+        true,
+        vec![("ctx-prod", checked_with_pod("web", "uid-web", &[]))],
+    );
+    let reason = label(cx, window, "reason-ctx-prod/uid-web").unwrap();
+    assert_eq!(reason, "Container keeps crashing and restarting");
+    assert!(height(cx) > plain, "the reason has a line of its own");
+    for (id, says) in [
+        ("reason-ctx-prod/uid-api", "Not checked for problems yet"),
+        ("reason-ctx-staging/uid-api", "Not checked for problems"),
+    ] {
+        assert_eq!(label(cx, window, id).as_deref(), Some(says), "{id}");
+    }
+
+    assert_eq!(label(cx, window, "list-selected-reason"), None);
+    let select = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            list.update(cx, |list, cx| {
+                let row = SelectCombinedRow {
+                    cluster: "ctx-prod".into(),
+                    uid: "uid-web".into(),
+                };
+                list.on_select_row(&row, window, cx);
+            })
+        })
+        .unwrap();
+    };
+    select(cx);
+    let full = label(cx, window, "list-selected-reason").unwrap();
+    assert_eq!(full, format!("web on prod: {reason}"));
+
+    set_problems(cx, &list, true, vec![]);
+    assert_eq!(label(cx, window, "reason-ctx-prod/uid-web"), None);
+    assert_eq!(label(cx, window, "list-selected-reason"), None);
+    assert_eq!(height(cx), plain);
+
+    // Opened from a count, the list is narrowed to its objects without the toggle.
+    let narrow = |cx: &mut TestAppContext, uid: &str| {
+        let mut objects = flint_core::combined::CombinedObjects::default();
+        objects.extend("ctx-prod", [uid.to_owned()], []);
+        list.update(cx, |list, cx| {
+            list.show_objects("failing pods".into(), Arc::new(objects), cx)
+        });
+    };
+    narrow(cx, "uid-web");
+    let narrowed = label(cx, window, "reason-ctx-prod/uid-web");
+    assert_eq!(narrowed, None, "nothing is known of it");
+    let web = || checked_with_pod("web", "uid-web", &["uid-api"]);
+    set_problems(cx, &list, false, vec![("ctx-prod", web())]);
+    let narrowed = label(cx, window, "reason-ctx-prod/uid-web");
+    assert_eq!(narrowed.as_deref(), Some(reason.as_str()));
+    // Held objects, say: none has a problem, so no row has a line about them.
+    narrow(cx, "uid-api");
+    assert_eq!(label(cx, window, "reason-ctx-prod/uid-api"), None);
+}
+
 // #1454: a set's rows say what manages them, each on its own cluster, with room for it.
 #[gpui_kit::test]
 async fn managed_rows_carry_their_marker_in_a_set_list(cx: &mut TestAppContext) {
@@ -257,7 +330,10 @@ async fn managed_rows_carry_their_marker_in_a_set_list(cx: &mut TestAppContext) 
     assert!(label(cx, window, "managed-ctx-a/uid-api").is_some());
     assert!(label(cx, window, "managed-ctx-b/uid-api").is_some());
     assert_eq!(label(cx, window, "managed-ctx-c/uid-api"), None);
-    assert_eq!(list.read_with(cx, |list, _| list.name_markers), 1);
+    assert_eq!(
+        list.read_with(cx, |list, _| list.marker_chars),
+        crate::ui::list_model::MARKER_CHARS
+    );
 }
 
 // #1454: metrics that could not be read name their members per reason, on the list and the cell.
