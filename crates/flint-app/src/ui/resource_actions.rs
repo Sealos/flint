@@ -467,13 +467,20 @@ impl From<String> for Refusal {
 }
 
 /// [`available`], saying whether protection is the reason.
-pub(in crate::ui) fn check(
+fn check(ws: &Workspace, action: ResourceAction, cx: &App) -> Result<(), Refusal> {
+    let detail = ws.shown_detail(cx).map_err(str::to_owned)?;
+    check_on(ws, detail.read(cx), action, cx)
+}
+
+/// [`check`] for the row whose menu is open: the menu shows the row, so it is on screen, and is
+/// built while its list is being updated, which cannot be asked then. What the menu's entry runs
+/// goes through [`check`] again.
+pub(in crate::ui) fn check_on(
     ws: &Workspace,
+    detail: &DetailView,
     action: ResourceAction,
     cx: &App,
 ) -> Result<(), Refusal> {
-    let detail = ws.shown_detail(cx).map_err(str::to_owned)?;
-    let detail = detail.read(cx);
     let object = detail.object();
     let key = WriteKey::new(
         &object.cluster,

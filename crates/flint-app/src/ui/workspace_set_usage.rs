@@ -777,6 +777,8 @@ mod tests {
             let before = state(cx);
             assert!(before.0 && before.1 && before.2.is_some());
             cover_the_set_list(cx, &t, cover).await;
+            // The dashboard clears the selection as it opens.
+            let covered = state(cx);
             if !matches!(cover, Cover::Settings) {
                 t.focus_workspace(cx);
                 for key in ["home", "end", "up", "down", "escape"] {
@@ -789,7 +791,7 @@ mod tests {
             }
             let after = state(cx);
             assert!(!after.1, "{cover:?} leaves the object out of reach");
-            assert_eq!(after.2, before.2, "{cover:?} moved the selection");
+            assert_eq!(after.2, covered.2, "{cover:?} moved the selection");
         }
     }
 

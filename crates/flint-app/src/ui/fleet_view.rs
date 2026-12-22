@@ -66,7 +66,7 @@ use gpui_kit::*;
 use super::cluster_tag::mark_chip;
 use super::clusters::ClustersModel;
 use super::confirm::{self, ConfirmState, DialogText};
-use super::detail::protected_reason;
+use super::detail::{DetailView, protected_reason};
 use super::fleet_plan::{
     FleetChoice, Outcome, PlanLine, ResultLine, TargetRow, current, cut_diffs, ended, ended_badly,
     leave_out_changed, nothing_to_run, outcome_text, plan_dialog, plan_lines, record, remaining,
@@ -91,14 +91,30 @@ use super::write_binding::{ConnectionGuard, connection_changed_text};
 /// Whether `choice` can run on the selected row now, and why not: what the row menu shows, the
 /// guards check, and the handler checks again.
 pub(in crate::ui) fn available(ws: &Workspace, choice: FleetChoice, cx: &App) -> Availability {
+    free_members(ws, cx)?;
+    let detail = ws.shown_detail(cx)?;
+    available_on(ws, detail.read(cx), choice, cx)
+}
+
+/// The open set's members, with no fleet run going in the window.
+fn free_members(ws: &Workspace, cx: &App) -> Result<Vec<(AdmittedMember, Option<String>)>, String> {
     if ws.fleet_run.as_ref().is_some_and(|run| run.is_running(cx)) {
         return Err("a fleet run is still going in this window".to_owned());
     }
-    let Some(members) = ws.set_members_to_act_on(cx) else {
-        return Err("no cluster set is open".to_owned());
-    };
-    let detail = ws.shown_detail(cx)?;
-    let object = detail.read(cx).object();
+    ws.set_members_to_act_on(cx)
+        .ok_or_else(|| "no cluster set is open".to_owned())
+}
+
+/// [`available`] for the row whose menu is open, which is on screen
+/// ([`super::resource_actions::check_on`]).
+pub(in crate::ui) fn available_on(
+    ws: &Workspace,
+    detail: &DetailView,
+    choice: FleetChoice,
+    cx: &App,
+) -> Availability {
+    let members = free_members(ws, cx)?;
+    let object = detail.object();
     if !members.iter().any(|(m, _)| m.context() == object.cluster) {
         return Err("the selected row is not from the open cluster set".to_owned());
     }
@@ -114,15 +130,15 @@ pub(in crate::ui) fn available(ws: &Workspace, choice: FleetChoice, cx: &App) ->
         }
         // Its manifest opens from the selected object, so that object must be readable, and
         // still the one shown.
-        None if detail.read(cx).is_gone() || detail.read(cx).edit_moved() => {
+        None if detail.is_gone() || detail.edit_moved() => {
             return Err("the selected object changed; open it again".to_owned());
         }
-        None if detail.read(cx).is_secret() => {
+        None if detail.is_secret() => {
             return Err(
                 "Secret values are hidden, so a Secret cannot be applied across the set".to_owned(),
             );
         }
-        None if !detail.read(cx).has_loaded_object() => {
+        None if !detail.has_loaded_object() => {
             return Err("the object is not loaded".to_owned());
         }
         None => {}
