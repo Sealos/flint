@@ -261,7 +261,9 @@ A Rust crate of helpers and integration tests: the fake API server (below), and 
 
 - **`App`** (`flint_e2e::app`): runs `flint` built with `--features automation` (see "Binaries" below) with:
   - a scratch `FLINT_CONFIG_DIR` (mode 0700, under `/tmp` so the socket path stays short) and a scratch `HOME`;
-  - a `settings.toml` with a fixed `path` (no login shell);
+  - a `settings.toml` with a fixed `path` (no login shell), unless `AppOptions::login_shell` gives a `SHELL` to ask.
+    A debug build then gives that shell `FLINT_SHELL_TIMEOUT_MS` in place of its 3 s, so a test does not race the
+    limit;
   - exactly the `KUBECONFIG` the test gives, or none with `AppOptions::no_kubeconfig()` (the app then looks in the
     scratch `HOME`, finds nothing, and the automation channel allows that only because `HOME` is not the account's
     home and has no `.kube/config`). Inherited `KUBECONFIG` and `FLINT_*` variables are dropped, and

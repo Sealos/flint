@@ -349,6 +349,7 @@ impl NotificationSender for FreedesktopSender {
 
 #[cfg(any(test, not(target_os = "macos")))]
 fn run(mut command: Command) -> Result<(), DeliveryError> {
+    flint_core::env_path::give_path(&mut command);
     let status = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())

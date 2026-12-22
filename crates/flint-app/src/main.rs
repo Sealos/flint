@@ -77,7 +77,7 @@ fn main() -> ExitCode {
     };
 
     // SAFETY: nothing has started a thread yet. This must stay ahead of anything that might:
-    // it changes the process environment (PATH), which is only sound while single-threaded.
+    // it may change the process environment (PATH), which is only sound while single-threaded.
     let boot = match unsafe { bootstrap::bootstrap() } {
         Ok(boot) => boot,
         Err(e) => {
