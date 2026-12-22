@@ -104,8 +104,8 @@ local activity, not a team audit log.
 manage them. **Show Helm Releases…** reads releases, with history, masked values and manifest, read-only, straight
 from Helm's records in the cluster with no `helm` needed. Clusters behind an HTTP CONNECT or SOCKS5
 proxy connect through it (a kubeconfig `proxy-url`, the
-`[proxy]` setting or `HTTPS_PROXY`). **Disconnect Cluster…** ends what you opened on a cluster (views, shells, log
-follows, port forwards, edits). A cluster saved as kept watching stays watched in the background after a disconnect;
+`[proxy]` setting or `HTTPS_PROXY`). **Disconnect Cluster…** closes what you opened on a cluster (views, shells, log
+follows, port forwards, edits); a command running in a shell may go on in its pod. A cluster saved as kept watching stays watched in the background after a disconnect;
 **Stop Watching** is the way to stop that.
 
 **Stay light on memory.** In [one measured run](docs/BENCHMARK.md#release-build-an-open-live-list) of the bare arm64

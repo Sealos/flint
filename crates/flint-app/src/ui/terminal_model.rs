@@ -365,7 +365,7 @@ pub fn close_question(request: &ShellRequest) -> (String, String) {
         "Close the shell?".to_owned(),
         format!(
             "Closing this tab ends Flint's connection to {}. A command still running in it may go \
-             on in the pod. Its output is not kept.",
+             on in the pod. What this tab shows is not kept.",
             request.runs("the shell in ")
         ),
     )
@@ -537,7 +537,8 @@ fn kind_words(kind: ExecFailureKind) -> &'static str {
              WebSocket upgrades)."
         }
         ExecFailureKind::ContextChanged => {
-            "The shell ended: its context now points to another cluster, or is gone."
+            "Flint ended its connection to the shell: its context now points to another cluster, \
+             or is gone."
         }
         ExecFailureKind::NotStartedMoved => {
             "The shell did not start: its context now points to another cluster."
@@ -560,7 +561,7 @@ fn kind_words(kind: ExecFailureKind) -> &'static str {
             "The shell did not start: Flint couldn't check that this is still the same pod."
         }
         ExecFailureKind::EndedStale => {
-            "The shell ended: its context changed since this tab was opened."
+            "Flint ended its connection to the shell: its context changed since this tab was opened."
         }
         ExecFailureKind::Other | ExecFailureKind::Server => "The shell could not start.",
     }
@@ -884,7 +885,7 @@ mod tests {
                 "Close the shell?".to_owned(),
                 "Closing this tab ends Flint's connection to the shell in pod api-1, container \
                  app, in namespace payments on prod-eu. A command still running in it may go on \
-                 in the pod. Its output is not kept."
+                 in the pod. What this tab shows is not kept."
                     .to_owned()
             )
         );
@@ -1114,7 +1115,7 @@ mod tests {
         );
         assert_eq!(
             words(ExecFailureKind::EndedStale, "stale"),
-            "The shell ended: its context changed since this tab was opened."
+            "Flint ended its connection to the shell: its context changed since this tab was opened."
         );
         assert_eq!(
             state_text(&ExecState::Failed(ExecFailure::new(
@@ -1208,7 +1209,8 @@ mod tests {
                 ExecFailureKind::ContextChanged,
                 "\"main\" is no longer in your kubeconfig files"
             ),
-            "The shell ended: its context now points to another cluster, or is gone."
+            "Flint ended its connection to the shell: its context now points to another cluster, \
+             or is gone."
         );
         assert_eq!(
             failure_words(

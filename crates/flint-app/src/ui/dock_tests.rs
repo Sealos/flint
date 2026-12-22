@@ -270,8 +270,8 @@ async fn closing_a_running_shell_asks_first(cx: &mut TestAppContext) {
         assert_eq!(
             dialog.text,
             "Closing this tab ends Flint's connection to the shell in pod web-1, container app, in \
-             namespace demo on test. A command still running in it may go on in the pod. Its \
-             output is not kept."
+             namespace demo on test. A command still running in it may go on in the pod. What \
+             this tab shows is not kept."
         );
         assert_eq!(
             (dialog.ok.as_str(), dialog.default_cancel),
@@ -657,7 +657,11 @@ async fn a_shell_ends_when_its_context_is_re_pointed(cx: &mut TestAppContext) {
     assert!(fake.is_closed(), "the session ends");
     assert_eq!(status(cx), super::dock::TabStatus::Ended);
     cx.update_window(window, |_, window, _| {
-        assert!(window.try_find("terminal-ended").is_some());
+        let said = window.find("terminal-ended").label().map(str::to_owned);
+        assert_eq!(
+            said.as_deref(),
+            Some(super::dock_model::repointed_note("test").as_str())
+        );
     })
     .unwrap();
     let found = dock.read_with(cx, |d, cx| {

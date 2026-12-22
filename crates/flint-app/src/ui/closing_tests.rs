@@ -441,8 +441,8 @@ fn the_dialog_names_the_sessions_that_end() {
     assert_eq!(
         window.text,
         "Closing the window ends 3 sessions still running in the dock: 1 shell and 2 log \
-         streams. A command still running in the shell may go on in the pod. Their output is not \
-         kept."
+         streams. A command still running in the shell may go on in the pod. What their tabs \
+         show is not kept."
     );
     assert_eq!(
         (window.ok.as_str(), window.cancel.as_str()),
@@ -457,8 +457,8 @@ fn the_dialog_names_the_sessions_that_end() {
     assert_eq!(app.title, "Quit Flint?");
     assert_eq!(
         app.text,
-        "Quitting ends 1 session still running in the dock: 1 log stream. Its output is not \
-         kept."
+        "Quitting ends 1 session still running in the dock: 1 log stream. What its tab shows \
+         is not kept."
     );
     assert_eq!(app.ok, "Quit");
     assert_ne!(window.id, app.id);
@@ -489,8 +489,8 @@ fn the_dialog_names_the_forwards_that_stop() {
     assert_eq!(
         dialog(Ending::App, losses(2, 1, 0)).text,
         "Quitting ends 1 session still running in the dock: 1 shell, and stops 2 running port \
-         forwards. A command still running in the shell may go on in the pod. Its output is not \
-         kept."
+         forwards. A command still running in the shell may go on in the pod. What its tab shows \
+         is not kept."
     );
     assert_eq!(
         dialog(Ending::App, losses(1, 0, 1)).text,
