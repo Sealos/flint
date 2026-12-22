@@ -688,24 +688,7 @@ impl DashboardModel {
             snapshot.availability,
             Availability::Checked | Availability::Partial
         );
-        // Usage goes with the history tiles: none from a feed that is not being read, such as a
-        // paused or held one, nor once its newest samples are old.
-        let current = readable
-            && [TrendResource::Cpu, TrendResource::Memory]
-                .into_iter()
-                .all(|resource| recent_sample(&total_samples(input, resource)));
-        let usage = if current {
-            input.node_usage
-        } else {
-            &UsageRead::Waiting
-        };
-        let mut capacity = capacity_panel(snapshot.capacity.as_ref(), usage);
-        let unready = unready::leave_out(
-            &mut capacity,
-            snapshot.capacity.as_ref(),
-            &snapshot.unready_nodes,
-        );
-        bind_capacity(&mut capacity, &scope, input.thresholds);
+        let (capacity, unready) = capacity(input, &scope);
         Self {
             status: status(&snapshot.availability, snapshot),
             tiles: ProblemCategory::ALL
@@ -733,6 +716,37 @@ impl DashboardModel {
     }
 }
 
+/// The capacity panel and the nodes it leaves out. Usage goes with the history tiles: none from
+/// a feed that is not being read, such as a paused or held one, nor once the newest samples of
+/// `input.trends` are old.
+fn capacity(
+    input: &DashboardInput<'_>,
+    scope: &OpenScope,
+) -> (CapacityPanel, unready::UnreadyNodes) {
+    let snapshot = input.snapshot;
+    let readable = matches!(
+        snapshot.availability,
+        Availability::Checked | Availability::Partial
+    );
+    let current = readable
+        && [TrendResource::Cpu, TrendResource::Memory]
+            .into_iter()
+            .all(|resource| recent_sample(&total_samples(input, resource)));
+    let usage = if current {
+        input.node_usage
+    } else {
+        &UsageRead::Waiting
+    };
+    let mut capacity = capacity_panel(snapshot.capacity.as_ref(), usage);
+    let unready = unready::leave_out(
+        &mut capacity,
+        snapshot.capacity.as_ref(),
+        &snapshot.unready_nodes,
+    );
+    bind_capacity(&mut capacity, scope, input.thresholds);
+    (capacity, unready)
+}
+
 /// What a capacity panel cannot know by itself: how full each card's usage is against the
 /// cluster's thresholds, and the node each row opens.
 fn bind_capacity(panel: &mut CapacityPanel, scope: &OpenScope, thresholds: &Thresholds) {
@@ -749,6 +763,16 @@ fn bind_capacity(panel: &mut CapacityPanel, scope: &OpenScope, thresholds: &Thre
 }
 
 impl DashboardModel {
+    /// Builds what depends on `input.trends` again: the history, and the usage capacity shows.
+    fn read_trends(&mut self, input: &DashboardInput<'_>) {
+        let scope = OpenScope {
+            cluster: input.snapshot.cluster.to_string(),
+            server: input.server.map(str::to_owned),
+        };
+        self.metrics = metrics(input);
+        (self.capacity, self.unready) = capacity(input, &scope);
+    }
+
     /// Says a cluster whose feed never began could not be read, in place of "Checking…" forever.
     /// Nothing that was waiting turns into a value.
     pub(super) fn could_not_start_reading(&mut self) {

@@ -647,7 +647,8 @@ pub(super) fn read(
         now,
     };
     let mut model = DashboardModel::build(&input);
-    model.metrics = telemetry.with_trends(|trends| metrics(&DashboardInput { trends, ..input }));
+    // What depends on how old the samples are is built again with the trends at hand.
+    telemetry.with_trends(|trends| model.read_trends(&DashboardInput { trends, ..input }));
     (model, problem_lists(telemetry, now))
 }
 
