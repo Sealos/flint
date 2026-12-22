@@ -3554,7 +3554,7 @@ async fn header_distinguishes_overrides_from_global_default(cx: &mut TestAppCont
     cx.update(|cx| super::install_with(&t.model, Arc::new(CountingSender::default()), cx));
     for (global, choice, readable, want) in [
         (false, Some(true), true, "Alerts: default off · 1 on"),
-        (false, Some(true), false, "Alerts: off"),
+        (false, Some(true), false, "Alerts: paused"),
         (true, Some(false), true, "Alerts: default on · 1 off"),
         (true, None, true, "Alerts: on"),
         (false, None, true, "Alerts: off"),

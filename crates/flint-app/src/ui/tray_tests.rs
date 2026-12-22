@@ -84,7 +84,7 @@ async fn a_sign_in_row_opens_home_at_its_cluster(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let statuses = [("kind-alpha", SignInNeeded), ("kind-beta", SignInNeeded)];
     let (t, _) = installed(cx, dir.path(), &statuses).await;
-    t.dispatch(cx, "workspace::ShowRecordings", serde_json::Value::Null)
+    t.dispatch(cx, "recordings::ShowRecordings", serde_json::Value::Null)
         .unwrap();
     cx.update(|cx| Choice::SignIn("kind-beta".to_owned()).perform(cx));
     cx.run_until_parked();
@@ -113,7 +113,7 @@ fn only_changed_sign_in_names_rebuild_the_menu_rows() {
 #[test]
 fn the_item_follows_kept_watches_and_the_worst_problem() {
     let sign_in = rows(&["alpha", "beta"]);
-    assert_eq!(state(0, std::iter::empty(), sign_in.clone()), None);
+    assert_eq!(state(0, std::iter::empty(), Vec::new()), None);
 
     let quiet = state(1, [counts(0, 0, false)].into_iter(), sign_in.clone()).unwrap();
     assert_eq!(quiet.icon, Icon::Watching);

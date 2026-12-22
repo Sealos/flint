@@ -3718,12 +3718,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::Flint, S::Settings),
         Spec::unit::<RevealSettingsFile>(
-            "Reveal settings.toml",
+            "Reveal Settings File",
             "Show settings.toml in the file manager.",
         )
         .of(C::Flint, S::Settings),
         Spec::unit::<CopySettingsPath>(
-            "Copy settings.toml Path",
+            "Copy Settings File Path",
             "Copy the path of settings.toml to the clipboard.",
         )
         .of(C::Flint, S::Settings),
