@@ -472,7 +472,6 @@ fn open_dialog(
             })
             .on_ok(move |_, window, cx| {
                 if !live_ok.is_newest(window, cx)
-                    || live_ok.key_too_early(window, cx)
                     || gate.as_ref().is_some_and(|gate| gate(cx).blocked)
                 {
                     return false;
@@ -483,6 +482,9 @@ fn open_dialog(
                     if live_ok.retire(window, cx) {
                         close_returning_focus(before, window, cx);
                     }
+                    return false;
+                }
+                if live_ok.key_too_early(window, cx) {
                     return false;
                 }
                 if on_ok(window, cx) && live_ok.retire(window, cx) {
@@ -1957,6 +1959,8 @@ mod tests {
             .unwrap();
             ringed(cx, window);
             cx.executor().advance_clock(confirm_keys::SETTLE);
+            // The Enter before was let go once its dialog was gone, with no workspace to hear it.
+            cx.update(|cx| confirm_keys::released("enter", cx));
             for _ in 0..tabs {
                 cx.update_window(window, |_, window, cx| window.press("tab", cx))
                     .unwrap();

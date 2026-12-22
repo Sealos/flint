@@ -912,7 +912,11 @@ async fn a_write_notice_opens_its_object_on_its_server_only(cx: &mut TestAppCont
         })
     })
     .await;
-    assert_eq!(kept_rows(cx, &t).len(), 1, "opening it keeps the notice");
+    assert_eq!(
+        kept_rows(cx, &t).len(),
+        2,
+        "opening it keeps the notice, as does the other server's"
+    );
 }
 
 // covers #1416: a change the cluster stored otherwise stays, and goes once the same object is

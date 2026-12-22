@@ -3832,6 +3832,8 @@ async fn enter_keeps_an_unsaved_set(cx: &mut TestAppContext) {
         t.find(cx, "alternative").is_some(),
         "Discard is its own button"
     );
+    // A key pressed as the question appears answers nothing.
+    cx.executor().advance_clock(crate::ui::confirm_keys::SETTLE);
     t.press(cx, "enter");
     answered(cx, &t).await;
     cx.run_until_parked();
