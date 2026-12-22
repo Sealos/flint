@@ -844,18 +844,32 @@ fn notes(unreadable: &[(EsKind, String)], loaded: &Loaded, input: &Input) -> Vec
         })
         .collect();
     let unchecked = loaded.assessment.targets_unchecked.len();
-    // A target with no answer yet; one checked again keeps its last answer meanwhile.
+    // A target never asked about; one checked again keeps its last answer meanwhile.
+    let asked: BTreeSet<(&str, &str)> = loaded
+        .assessment
+        .targets_unchecked
+        .iter()
+        .map(|target| (target.namespace.as_str(), target.secret.as_str()))
+        .collect();
     let unanswered = targets_to_check(&loaded.inventory.external_secrets)
         .into_iter()
-        .filter(|(namespace, name)| loaded.inventory.secrets.exists(namespace, name).is_none())
+        .filter(|(namespace, name)| {
+            loaded.inventory.secrets.exists(namespace, name).is_none()
+                && !asked.contains(&(namespace.as_str(), name.as_str()))
+        })
         .count();
     if let Some(why) = input.targets_error {
         notes.push(format!(
             "Target Secrets could not be checked: {}.",
             clean(why).trim_end_matches('.')
         ));
-    } else if unanswered > unchecked {
+    } else if unanswered > 0 && input.targets_pending {
         notes.push(CHECKING_TARGETS.to_owned());
+    } else if unanswered > 0 {
+        notes.push(format!(
+            "{unanswered} target Secret{} not checked yet.",
+            if unanswered == 1 { " is" } else { "s are" },
+        ));
     }
     if unchecked > 0 {
         notes.push(format!(
