@@ -848,7 +848,7 @@ impl RecordingsView {
             span: opened.span,
             // Asked back to the whole recording, it is that however far it has run by then.
             view: match opened.asked {
-                Some(asked) => Some(asked).filter(|_| opened.asked != opened.span),
+                Some(asked) => (opened.asked != opened.span).then_some(asked),
                 None => opened.view,
             },
             moment: opened.moment,

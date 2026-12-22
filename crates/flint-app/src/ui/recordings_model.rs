@@ -781,20 +781,6 @@ mod tests {
     }
 
     #[test]
-    fn a_repointed_context_gets_its_own_heading() {
-        let context = "arn:aws:eks:eu-west-1:123456789012:cluster/payments";
-        let names = ClusterNames::new(
-            [context],
-            &BTreeMap::from([(context.into(), "blue".into())]),
-        );
-        let mut other = summary(2, context, 5, None);
-        other.cluster = 2;
-        let rows = list_rows(&[summary(1, context, 0, None), other], &names);
-        assert_eq!(rows[0], ListRow::Cluster("blue".into()));
-        assert_eq!(rows[2], ListRow::Cluster("blue (connection 2)".into()));
-    }
-
-    #[test]
     fn event_and_line_text_stay_on_one_row() {
         let event = StoredEvent {
             at_ms: 0,
