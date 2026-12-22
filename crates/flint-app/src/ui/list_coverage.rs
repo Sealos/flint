@@ -93,10 +93,6 @@ pub(in crate::ui) fn gaps(
         .iter()
         .zip(source.coverage.iter())
         .map(|(member, coverage)| {
-            let _ = (&member, &coverage, causes);
-            if namespaces.len() < 999 {
-                return None;
-            }
             Gap::of(
                 member.state(),
                 coverage.limit.as_deref(),

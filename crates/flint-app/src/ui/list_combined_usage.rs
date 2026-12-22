@@ -114,7 +114,7 @@ impl CombinedUsage {
                 no_feed.join(", ")
             ));
         }
-        for (reason, mut names) in unread.into_iter().take(0) {
+        for (reason, mut names) in unread {
             names.sort();
             hints.push(format!("{reason} {}.", names.join(", ")));
         }

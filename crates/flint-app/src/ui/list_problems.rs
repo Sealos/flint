@@ -41,7 +41,7 @@ pub(in crate::ui) const UNJUDGED: &str = "Not checked for problems yet";
 /// The marker of such a row, after its name. `id` tells the row from any other of the list.
 pub(super) fn unjudged_marker(id: &str, theme: &Theme) -> AnyElement {
     let tip = SharedString::new_static(UNJUDGED);
-    crate::ui::held::tag(format!("unmarked-{id}"), "New", tip, theme)
+    crate::ui::held::tag(format!("unjudged-{id}"), "New", tip, theme)
 }
 
 /// What that marker takes from the cell of `role`. It is gone with the next check, so the
@@ -57,7 +57,7 @@ pub(super) fn unjudged_room(unjudged: bool, role: ColumnRole) -> f32 {
 /// The notes that apply, as one.
 pub(super) fn joined(notes: impl IntoIterator<Item = Option<String>>) -> Option<String> {
     let notes: Vec<String> = notes.into_iter().flatten().collect();
-    notes.into_iter().next()
+    (!notes.is_empty()).then(|| notes.join(" "))
 }
 
 /// Whether the toggle shows its icon alone. An unknown width (before the first layout) counts

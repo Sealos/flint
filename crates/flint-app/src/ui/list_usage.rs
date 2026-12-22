@@ -440,7 +440,7 @@ impl UsageSource {
     /// Why the columns show but hold no value.
     pub(in crate::ui) fn gap(&self) -> Option<&MetricsGap> {
         match self {
-            Self::Unread(gap) if gap.members_text().is_empty() => Some(gap),
+            Self::Unread(gap) => Some(gap),
             _ => None,
         }
     }
