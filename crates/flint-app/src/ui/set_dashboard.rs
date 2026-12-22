@@ -620,6 +620,8 @@ impl Render for SetDashboardView {
                 .test_support()
             }))
             .test_support();
+        // Before the reveal order closes: its controls and rows scroll into view like the cards.
+        let (helm, helm_cells) = self.render_helm(&mut reveals, cx);
         let screen = link_focus_then(
             v_flex().id("set-dashboard"),
             focus,
@@ -650,19 +652,18 @@ impl Render for SetDashboardView {
         // The worst incidents come first, the cards under them.
         .child(problems)
         .child(cards)
-        .child(self.render_helm(cx))
+        .child(helm)
         .test_support();
-        div()
-            .size_full()
-            .relative()
-            .child(screen)
-            .when(focus.is_focused(window), |el| {
-                el.child(
-                    super::super::theme::pane_focus_ring(theme)
-                        .id("set-dashboard-focus-ring")
-                        .test_support(),
-                )
-            })
+        let ring = focus.is_focused(window);
+        self.reveal_helm_cell(&helm_cells, window, cx);
+        let theme = cx.theme();
+        div().size_full().relative().child(screen).when(ring, |el| {
+            el.child(
+                super::super::theme::pane_focus_ring(theme)
+                    .id("set-dashboard-focus-ring")
+                    .test_support(),
+            )
+        })
     }
 }
 

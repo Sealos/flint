@@ -336,6 +336,8 @@ pub struct Workspace {
     dashboard_range: HistoryRange,
     /// The active cluster's External Secrets screen, in place of a list.
     external_secrets: Option<Entity<ExternalSecretsView>>,
+    /// The refreshes behind a store that are running.
+    store_refreshes: Vec<es_refresh::StoreRun>,
     /// The Recordings screen, over the main area while it is open.
     recordings: Option<Entity<RecordingsView>>,
     /// The active cluster when the Recordings screen opened: another one closes it.
@@ -464,6 +466,10 @@ pub struct Workspace {
     _list_subscriptions: Vec<Subscription>,
     _detail_subscriptions: Vec<Subscription>,
     _subscriptions: Vec<Subscription>,
+    /// Draws the window again when a forward changes ([`Workspace::open_forwards`]).
+    _forwards: Option<Subscription>,
+    /// Around the controls of the failed forwards' notice, for Tab.
+    forward_notice_focus: FocusHandle,
 }
 
 impl Workspace {
@@ -646,6 +652,7 @@ impl Workspace {
             last_overview: None,
             dashboard_range: HistoryRange::default(),
             external_secrets: None,
+            store_refreshes: Vec::new(),
             recordings: None,
             recordings_over: None,
             action_log: None,
@@ -707,6 +714,8 @@ impl Workspace {
             _tick: tick,
             _list_subscriptions: Vec::new(),
             _detail_subscriptions: Vec::new(),
+            _forwards: None,
+            forward_notice_focus: cx.focus_handle(),
             _subscriptions: vec![
                 // A write that starts or ends, in any window, changes what the menu offers.
                 cx.observe_global::<resource_actions::RunningWrites>(|_, cx| cx.notify()),
@@ -743,9 +752,12 @@ impl Workspace {
     /// it: its text and tooltip ([`super::dock_model::live_badge`]).
     fn live_badge(&self, cluster: &str, cx: &App) -> Option<LiveBadge> {
         let dock = self.dock.read(cx);
+        // Forwards of the server the context is on now: one it has left keeps its own group in
+        // the panel, and says nothing of this cluster.
+        let now = TabCluster::new(cluster, self.shown_server(cluster, cx).as_deref());
         super::dock_model::live_badge(
             dock.open_sessions_on(cluster, cx),
-            dock.live_forwards_on(cluster, cx),
+            dock.forward_counts_on(&now, cx),
         )
     }
 
@@ -1086,7 +1098,7 @@ impl Workspace {
         let opening = match &key {
             TabKey::Logs(_) => Opening::ReconnectLogs,
             TabKey::Shell(_) => Opening::RestartShell,
-            TabKey::Compare(..) | TabKey::Forwards(_) | TabKey::Helm(_) | TabKey::SetLogs(_) => {
+            TabKey::Compare(..) | TabKey::Forwards | TabKey::Helm(_) | TabKey::SetLogs(_) => {
                 return;
             }
         };
@@ -1118,7 +1130,7 @@ impl Workspace {
             TabKey::Logs(_) => Opening::ReconnectLogs,
             TabKey::Shell(_) => Opening::RestartShell,
             // Runs no session to start again, or (merged logs) one per cluster, each retrying.
-            TabKey::Compare(..) | TabKey::Forwards(_) | TabKey::Helm(_) | TabKey::SetLogs(_) => {
+            TabKey::Compare(..) | TabKey::Forwards | TabKey::Helm(_) | TabKey::SetLogs(_) => {
                 return;
             }
         };
@@ -1173,7 +1185,7 @@ impl Workspace {
                     }
                     // It returned above: these tabs have no session to start again.
                     TabKey::Compare(..)
-                    | TabKey::Forwards(_)
+                    | TabKey::Forwards
                     | TabKey::Helm(_)
                     | TabKey::SetLogs(_) => {
                         unreachable!("these tabs do not restart")
@@ -1300,10 +1312,8 @@ impl Workspace {
             // the endpoint changes. A comparison depends on neither.
             TabKey::Shell(_) | TabKey::Helm(_) => summary.map_or(0, |c| c.definition),
             TabKey::Logs(_) => summary.map_or(0, |c| c.endpoint),
-            // Each member's session is bound on its own, to what that member was read on.
-            TabKey::Compare(..) | TabKey::SetLogs(_) => 0,
-            // Pinned like a shell: the core ends a forward on the same changes.
-            TabKey::Forwards(_) => summary.map_or(0, |c| c.definition),
+            // Each member's session, and each forward, is bound on its own.
+            TabKey::Compare(..) | TabKey::SetLogs(_) | TabKey::Forwards => 0,
         };
         TabCluster::new(context, self.shown_server(context, cx).as_deref()).defined_by(definition)
     }
@@ -2999,14 +3009,18 @@ impl Workspace {
                             .into_any_element(),
                     })
                     // The sessions open on this cluster: what disconnecting it would end.
-                    .when_some(live, |col, LiveBadge { label, tip }| {
+                    .when_some(live, |col, LiveBadge { label, tip, failed }| {
                         col.child(
                             div()
                                 .id(SharedString::from(format!("cluster-live-{name}")))
                                 .aria_label(format!("{label}: {tip}"))
                                 .pt_0p5()
                                 .flex()
-                                .child(Tag::secondary().outline().xsmall().child(label))
+                                .child(if failed {
+                                    Tag::danger().outline().xsmall().child(label)
+                                } else {
+                                    Tag::secondary().outline().xsmall().child(label)
+                                })
                                 .tooltip(move |window, cx| {
                                     Tooltip::new(tip.clone()).build(window, cx)
                                 })
@@ -3176,7 +3190,14 @@ impl Workspace {
         let name = cluster.info.name.clone();
         let filter = self.ui_state.namespace_filter(&name).to_vec();
         let list = self.list.as_ref().map(|l| l.read(cx));
-        let controls = header_controls(&self.model.read(cx).coverage(cluster), list);
+        let every_namespace = self.external_secrets_open();
+        let controls = header_controls(
+            &self.model.read(cx).coverage(cluster),
+            list,
+            every_namespace,
+        );
+        // What the screen shows, not the filter saved for the lists.
+        let filter = if every_namespace { Vec::new() } else { filter };
         let ns_summary = namespace_button_text(&filter, list.and_then(|l| l.limited_to()));
         let ns_label = namespace_label(&filter, &ns_summary);
 
@@ -3187,6 +3208,8 @@ impl Workspace {
         // The namespaces are not a crumb: the namespace filter next to it already shows them.
         if let Some(list) = list {
             crumbs.push((list.label().to_owned().into(), list.kind().to_string()));
+        } else if every_namespace {
+            crumbs.push((EXTERNAL_SECRETS.into(), EXTERNAL_SECRETS.to_owned()));
         }
         if let Some(detail) = &self.detail {
             let object = detail.read(cx).object();
@@ -3278,7 +3301,10 @@ impl Workspace {
         let controls = set_header_controls(self.set_namespace_filter_shown(cx));
         let default_mode = self.model.read(cx).settings.watch_mode;
         let per_cluster = "Applies to one cluster: select a cluster to change it.";
-        let filter = self.open_set_filter(cx).unwrap_or_default();
+        let filter = self
+            .open_set_filter(cx)
+            .filter(|_| !self.external_secrets_open())
+            .unwrap_or_default();
         let summary = namespace_summary(&filter);
         let namespaces = self.render_namespace_filter(
             &summary,
@@ -3577,7 +3603,11 @@ impl Workspace {
                     .accessibility_label(summary.to_owned())
                     .track_focus(&self.namespace_button_focus)
                     .tab_stop(false)
-                    .tooltip(format!("{tooltip_head}\nFilter by namespace ({kept})")),
+                    .tooltip(if self.external_secrets_open() {
+                        format!("{tooltip_head}\n{EVERY_NAMESPACE}")
+                    } else {
+                        format!("{tooltip_head}\nFilter by namespace ({kept})")
+                    }),
             )
             .content(move |_, window, cx| {
                 // Just opened: its controls have tab stops once this frame is drawn.
@@ -3674,6 +3704,7 @@ impl Workspace {
             header_controls(
                 &self.model.read(cx).coverage(cluster),
                 self.list.as_ref().map(|l| l.read(cx)),
+                self.external_secrets_open(),
             )
             .namespaces
         })
@@ -5136,10 +5167,11 @@ struct HeaderControls {
 fn header_controls(
     coverage: &Coverage,
     list: Option<&super::list::ResourceList>,
+    every_namespace: bool,
 ) -> HeaderControls {
     let stopped = connection_stopped(coverage);
     HeaderControls {
-        namespaces: !stopped && list.is_none_or(|l| l.namespaced()),
+        namespaces: !stopped && !every_namespace && list.is_none_or(|l| l.namespaced()),
         keep_watching: !stopped,
         watch_mode: !stopped,
     }
@@ -5208,6 +5240,12 @@ pub fn namespace_summary(filter: &[String]) -> String {
         many => format!("{} namespaces", many.len()),
     }
 }
+
+/// The External Secrets screens as the header names them.
+const EXTERNAL_SECRETS: &str = "External Secrets";
+
+/// Why the namespace filter is off on an External Secrets screen.
+const EVERY_NAMESPACE: &str = "External Secrets always shows every namespace.";
 
 /// The prefix that names a single namespace chip.
 const NAMESPACE_PREFIX: &str = "Namespace: ";
@@ -5490,6 +5528,7 @@ impl Render for Workspace {
                         cx,
                     ))
                     .children(super::fleet_view::run_strip(self, theme, cx))
+                    .children(self.render_forward_failures(theme, cx))
                     .when_some(self.action_error.clone(), |el, why| {
                         el.child(refusal_strip(why, theme))
                     })
@@ -5625,6 +5664,9 @@ mod action_log_entry;
 
 #[path = "workspace_es_refresh.rs"]
 mod es_refresh;
+
+#[path = "workspace_forward_notices.rs"]
+mod forward_notices;
 
 #[path = "workspace_forwards.rs"]
 pub(in crate::ui) mod forwards;

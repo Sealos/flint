@@ -48,8 +48,12 @@ pub enum Readiness {
     /// `Ready` is `True`. `reason` only when it is a plain identifier (`SecretSynced`,
     /// `SecretDeleted`, `SecretMissing`).
     Ready { reason: Option<String> },
-    /// `Ready` is `False`. `reason` only when it is a plain identifier (`SecretSyncedError`).
-    NotReady { reason: Option<String> },
+    /// `Ready` is `False`. `reason` only when it is a plain identifier (`SecretSyncedError`);
+    /// `since` is when it turned `False` (`lastTransitionTime`), where the operator says.
+    NotReady {
+        reason: Option<String>,
+        since: Option<Timestamp>,
+    },
     /// No `Ready` condition yet, or its status is `Unknown`.
     Unknown,
 }
@@ -62,8 +66,16 @@ impl Readiness {
     /// The condition's reason, whatever its status.
     pub fn reason(&self) -> Option<&str> {
         match self {
-            Readiness::Ready { reason } | Readiness::NotReady { reason } => reason.as_deref(),
+            Readiness::Ready { reason } | Readiness::NotReady { reason, .. } => reason.as_deref(),
             Readiness::Unknown => None,
+        }
+    }
+
+    /// When it turned not ready, where it is not ready and the operator says when.
+    pub fn not_ready_since(&self) -> Option<Timestamp> {
+        match self {
+            Readiness::NotReady { since, .. } => *since,
+            Readiness::Ready { .. } | Readiness::Unknown => None,
         }
     }
 
@@ -82,7 +94,10 @@ impl Readiness {
         };
         match text(ready, "status") {
             Some("True") => Readiness::Ready { reason: reason() },
-            Some("False") => Readiness::NotReady { reason: reason() },
+            Some("False") => Readiness::NotReady {
+                reason: reason(),
+                since: text(ready, "lastTransitionTime").and_then(|t| t.parse().ok()),
+            },
             _ => Readiness::Unknown,
         }
     }
@@ -514,7 +529,8 @@ mod tests {
         assert_eq!(
             es.ready,
             Readiness::NotReady {
-                reason: Some("SecretSyncedError".into())
+                reason: Some("SecretSyncedError".into()),
+                since: None,
             }
         );
         assert_eq!(
@@ -576,16 +592,37 @@ mod tests {
     }
 
     #[test]
+    fn reads_when_a_resource_turned_not_ready() {
+        let since = |status: &str, at: Value| {
+            Readiness::of(&json!({"status": {"conditions": [
+                {"type": "Ready", "status": status, "lastTransitionTime": at}]}}))
+            .not_ready_since()
+        };
+        let at = "2026-11-30T10:00:00Z";
+        assert_eq!(since("False", json!(at)), Some(at.parse().unwrap()));
+        assert_eq!(since("False", json!("lately")), None);
+        assert_eq!(since("False", Value::Null), None);
+        assert_eq!(since("True", json!(at)), None, "ready since then");
+    }
+
+    #[test]
     fn drops_reasons_that_are_not_identifiers() {
         let ready = |reason: &str| {
             Readiness::of(&json!({"status": {"conditions": [
                 {"type": "Ready", "status": "False", "reason": reason}]}}))
         };
-        assert_eq!(ready("has spaces"), Readiness::NotReady { reason: None });
+        assert_eq!(
+            ready("has spaces"),
+            Readiness::NotReady {
+                reason: None,
+                since: None,
+            }
+        );
         assert_eq!(
             ready("InvalidProviderConfig"),
             Readiness::NotReady {
-                reason: Some("InvalidProviderConfig".into())
+                reason: Some("InvalidProviderConfig".into()),
+                since: None,
             }
         );
         assert_eq!(

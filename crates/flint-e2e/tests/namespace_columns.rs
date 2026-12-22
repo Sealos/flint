@@ -14,7 +14,7 @@ mod namespace_columns_support;
 
 use core_support::{Core, WAIT};
 use namespace_columns_support::{
-    DEMO, HEALTHY, OTHER, SHORT_DB, populate, requested_pod, set_metrics,
+    DEMO, HEALTHY, OTHER, SHORT_DB, add_aged, populate, requested_pod, set_metrics,
 };
 
 async fn open_watch(core: &Core) -> NamespaceWatch {
@@ -105,6 +105,23 @@ async fn up_69_sums_effective_requests_and_current_usage() {
     assert_eq!(demo.requests, Some(usage("500m", "184Mi")));
     assert_eq!(demo.pods, Some(3));
     assert_eq!(demo.usage, NamespaceUsage::Current(usage("60m", "48Mi")));
+
+    // A running pod without a sample leaves the sum partial.
+    add_aged(&server, requested_pod(DEMO, "silent", "1m", "1Mi"));
+    until_row(&mut watch, DEMO, |row| {
+        row.usage
+            == NamespaceUsage::Partial {
+                used: usage("60m", "48Mi"),
+                sampled: 2,
+                running: 3,
+            }
+    })
+    .await;
+    server.force_delete_pod(DEMO, "silent");
+    until_row(&mut watch, DEMO, |row| {
+        row.pods == Some(3) && row.requests == demo.requests
+    })
+    .await;
 
     // The requests watch subtracts the deleted pod's contribution from the initial tally.
     server.force_delete_pod(DEMO, HEALTHY);
@@ -197,6 +214,7 @@ async fn up_69_without_metrics_server_counts_and_requests_still_show() {
 async fn up_69_limited_access_counts_problems_for_the_readable_namespace_only() {
     let server = FakeApiServer::start().await.unwrap();
     populate(&server);
+    set_metrics(&server);
     let namespaces = server.rows(&Gvr::core("namespaces"));
     for kind in [
         Gvr::core("pods"),
@@ -219,7 +237,9 @@ async fn up_69_limited_access_counts_problems_for_the_readable_namespace_only() 
     let core = Core::start_with(&server, Some(DEMO), Settings::default()).await;
     let mut watch = open_watch(&core).await;
     let demo = until_row(&mut watch, DEMO, |row| {
-        row.problems.is_some() && row.requests.is_some()
+        row.problems.is_some()
+            && row.requests.is_some()
+            && row.usage == NamespaceUsage::Current(usage("60m", "48Mi"))
     })
     .await;
     assert_eq!(demo.pods, Some(2));
