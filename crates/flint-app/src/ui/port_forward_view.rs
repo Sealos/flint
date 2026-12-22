@@ -1,6 +1,7 @@
 //! The port-forward panel (UP-70, UP-73, UP-74): one dock tab per window with a form for the
 //! selected pod or service and every forward of the window, under its cluster, each with its
-//! local address, state and Stop and Open in Browser actions in buttons and a context menu.
+//! local address, state and actions (Stop, Restart, Copy Address, Open in Browser) in buttons
+//! and a context menu.
 //!
 //! The core owns the forwarding and its gate ([`flint_core::port_forward`]). A row holds its
 //! forward, so closing the tab or the window, or quitting, stops it. The core ends a forward
@@ -32,8 +33,9 @@ use super::dock::{DockItem, TabKey, TabStatus};
 use super::dock_model::{self, TabCluster};
 use super::port_forward_row::{EndedBy, Expected, ForwardFailed, Row, Tally};
 use super::registry::{
-    self, OpenForwardedPort, RestartPortForward, SelectFirst, SelectLast, SelectNext, SelectPrev,
-    ShowRowMenu, StartPortForward, StopPortForward,
+    self, ClearEndedForwards, CopyForwardAddress, CopyForwardUrl, OpenForwardedPort,
+    RestartPortForward, SelectFirst, SelectLast, SelectNext, SelectPrev, ShowRowMenu,
+    StartPortForward, StopPortForward,
 };
 use super::row_menu::{self, RowMenu, RowMenuHost, RowMenus};
 
@@ -578,6 +580,8 @@ impl PortForwardsView {
         let row = &self.rows[ix];
         let id = row.id;
         let can_open = row.url().is_some();
+        let can_copy = row.address().is_some();
+        let has_url = can_open && row.declares_http();
         let stop_label = row.stop_label();
         let can_restart = row.can_restart();
         let focus = self.focus.clone();
@@ -587,6 +591,20 @@ impl PortForwardsView {
                     menu.item(PopupMenuItem::new("Open in Browser").on_click(
                         registry::on_click_in(focus.clone(), OpenForwardedPort { id }),
                     ))
+                })
+                .when(can_copy, |menu| {
+                    menu.item(
+                        PopupMenuItem::new("Copy Address").on_click(registry::on_click_in(
+                            focus.clone(),
+                            CopyForwardAddress { id },
+                        )),
+                    )
+                })
+                .when(has_url, |menu| {
+                    menu.item(
+                        PopupMenuItem::new("Copy URL")
+                            .on_click(registry::on_click_in(focus.clone(), CopyForwardUrl { id })),
+                    )
                 })
                 .when(can_restart, |menu| {
                     menu.item(
@@ -628,11 +646,41 @@ impl PortForwardsView {
         self.remote.read(cx).value().to_string()
     }
 
-    /// Stops forward `id` and takes its row away.
+    /// Stops forward `id`, whose row stays with Restart and Dismiss; once it has ended, takes
+    /// the row away.
     pub fn stop(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(ix) = self.rows.iter().position(|row| row.id == id) {
+        let Some(ix) = self.rows.iter().position(|row| row.id == id) else {
+            return;
+        };
+        let row = &mut self.rows[ix];
+        if row.is_running() {
+            row.ended_by = Some(EndedBy::Panel);
+            row.forward.stop();
+            cx.notify();
+        } else {
             self.remove_row(ix, window, cx);
         }
+    }
+
+    /// Whether any forward listed has ended.
+    pub fn has_ended(&self) -> bool {
+        self.rows.iter().any(|row| !row.is_running())
+    }
+
+    /// Takes the rows of every ended forward away; running ones stay as they are.
+    pub fn clear_ended(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        while let Some(ix) = self.rows.iter().position(|row| !row.is_running()) {
+            self.remove_row(ix, window, cx);
+        }
+    }
+
+    /// The forward to look at first on `cluster`: one that failed, else its first.
+    pub fn first_on(&self, cluster: &TabCluster) -> Option<u64> {
+        let on_it = |row: &&Row| row.cluster == *cluster;
+        let failed = |row: &&Row| on_it(row) && matches!(row.shown.state, ForwardState::Failed(_));
+        let row = self.rows.iter().find(failed);
+        row.or_else(|| self.rows.iter().find(on_it))
+            .map(|row| row.id)
     }
 
     fn remove_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -812,7 +860,18 @@ impl PortForwardsView {
         self.rows.iter().filter(|r| r.is_running()).count()
     }
 
-    /// The address of forward `id`, while it listens.
+    /// The local address of forward `id`, while it listens.
+    pub fn address(&self, id: u64) -> Option<String> {
+        self.rows.iter().find(|r| r.id == id)?.address()
+    }
+
+    /// The URL of forward `id`, while it listens on a port that says it speaks HTTP.
+    pub fn http_url(&self, id: u64) -> Option<String> {
+        let row = self.rows.iter().find(|r| r.id == id)?;
+        row.url().filter(|_| row.declares_http())
+    }
+
+    /// The address a browser opens for forward `id`, while it listens.
     pub fn url(&self, id: u64) -> Option<String> {
         self.rows.iter().find(|r| r.id == id)?.url()
     }
@@ -854,6 +913,13 @@ impl PortForwardsView {
     #[cfg(test)]
     pub fn row_ids(&self) -> Vec<u64> {
         self.rows.iter().map(|row| row.id).collect()
+    }
+
+    /// The local port forward `id` was asked to take.
+    #[cfg(test)]
+    pub fn asked_local_port(&self, id: u64) -> Option<u16> {
+        let row = self.rows.iter().find(|row| row.id == id)?;
+        row.forward.request().local_port
     }
 
     /// Where forward `id`'s row is drawn, and the part of the list that shows.
@@ -935,6 +1001,18 @@ impl PortForwardsView {
                     div()
                         .text_color(theme.muted_foreground)
                         .child(ports_hint(&f.ports)),
+                )
+            })
+            .when(self.has_ended(), |el| {
+                el.child(
+                    Button::new("forwards-clear-ended")
+                        .ghost()
+                        .xsmall()
+                        .label("Clear Ended")
+                        .on_click(registry::on_click_in(
+                            self.focus.clone(),
+                            ClearEndedForwards,
+                        )),
                 )
             })
             .when_some(self.error.clone(), |el, error| {
@@ -1051,6 +1129,18 @@ impl PortForwardsView {
                         .on_click(registry::on_click_in(
                             self.focus.clone(),
                             OpenForwardedPort { id },
+                        )),
+                )
+            })
+            .when(row.address().is_some(), |el| {
+                el.child(
+                    Button::new(("forward-copy", id))
+                        .ghost()
+                        .xsmall()
+                        .label("Copy Address")
+                        .on_click(registry::on_click_in(
+                            self.focus.clone(),
+                            CopyForwardAddress { id },
                         )),
                 )
             })

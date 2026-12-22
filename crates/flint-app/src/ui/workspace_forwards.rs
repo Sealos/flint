@@ -22,8 +22,8 @@ use super::super::dock::{DockTab, TabKey};
 use super::super::dock_model::{self, TabCluster};
 use super::super::port_forward_view::{self, FormBinding, FormTarget, PortForwardsView};
 use super::super::registry::{
-    ForwardPort, OpenForwardedPort, RestartPortForward, ShowPortForwards, StartPortForward,
-    StopAllPortForwards, StopPortForward,
+    ClearEndedForwards, CopyForwardAddress, CopyForwardUrl, ForwardPort, OpenForwardedPort,
+    RestartPortForward, ShowPortForwards, StartPortForward, StopAllPortForwards, StopPortForward,
 };
 use super::Workspace;
 
@@ -48,6 +48,32 @@ pub(in crate::ui) struct ForwardQuestion {
     pub title: &'static str,
     pub ok: &'static str,
     pub id: &'static str,
+    /// Keep Watching would have the forwards survive the move, which the question then says.
+    pub kept_by_watching: bool,
+}
+
+impl ForwardQuestion {
+    /// The question before `doing` ends the forwards in `groups`.
+    fn dialog(&self, doing: &str, groups: &Groups) -> confirm::DialogText {
+        let doing = capitalized(doing);
+        let mut dialog =
+            port_forward_view::ending_dialog(self.title, &doing, self.ok, self.id, groups);
+        if self.kept_by_watching {
+            dialog.text = format!("{} {}", dialog.text, keep_hint(groups));
+        }
+        dialog
+    }
+}
+
+/// How to keep the forwards in `groups` across a move that Keep Watching has them survive.
+fn keep_hint(groups: &Groups) -> String {
+    let mut named: Vec<String> = groups.iter().map(|(name, _)| format!("{name:?}")).collect();
+    named.dedup();
+    format!(
+        "To keep them running, cancel and turn on Keep Watching for {} first, for this session \
+         or for good.",
+        named.join(" and ")
+    )
 }
 
 /// The question before a switch of cluster.
@@ -55,6 +81,7 @@ pub(in crate::ui) const SWITCH_QUESTION: ForwardQuestion = ForwardQuestion {
     title: "Switch cluster?",
     ok: "Switch",
     id: "switch-cluster-description",
+    kept_by_watching: true,
 };
 
 /// The question before no longer keeping a cluster watched.
@@ -62,6 +89,7 @@ pub(in crate::ui) const STOP_WATCHING_QUESTION: ForwardQuestion = ForwardQuestio
     title: "Stop watching?",
     ok: "Stop Watching",
     id: "stop-watching-description",
+    kept_by_watching: false,
 };
 
 /// The question before turning a cluster's background sign-in off.
@@ -69,6 +97,7 @@ pub(in crate::ui) const SIGN_IN_OFF_QUESTION: ForwardQuestion = ForwardQuestion 
     title: "Turn off background sign-in?",
     ok: "Turn Off",
     id: "sign-in-off-description",
+    kept_by_watching: false,
 };
 
 /// The question before leaving a cluster set.
@@ -76,6 +105,7 @@ pub(in crate::ui) const LEAVE_SET_QUESTION: ForwardQuestion = ForwardQuestion {
     title: "Leave the cluster set?",
     ok: "Leave Set",
     id: "leave-set-forwards-description",
+    kept_by_watching: true,
 };
 
 /// Why a move that would end forwards did nothing: another question is open, which this one
@@ -452,13 +482,7 @@ impl Workspace {
             self.sign_in_off_unasked(cluster, SIGN_IN_OFF_BEHIND_QUESTION, cx);
             return;
         }
-        let dialog = port_forward_view::ending_dialog(
-            SIGN_IN_OFF_QUESTION.title,
-            &capitalized(&mv.doing),
-            SIGN_IN_OFF_QUESTION.ok,
-            SIGN_IN_OFF_QUESTION.id,
-            &groups,
-        );
+        let dialog = SIGN_IN_OFF_QUESTION.dialog(&mv.doing, &groups);
         let model = self.model.downgrade();
         let pending = Rc::new(PendingSignInOff::new(cluster, model, cx));
         let kept = pending.clone();
@@ -626,13 +650,7 @@ impl Workspace {
             self.refuse(ANOTHER_QUESTION_OPEN.to_owned(), cx);
             return true;
         }
-        let dialog = port_forward_view::ending_dialog(
-            question.title,
-            &capitalized(&mv.doing),
-            question.ok,
-            question.id,
-            &groups,
-        );
+        let dialog = question.dialog(&mv.doing, &groups);
         let view = cx.weak_entity();
         let again = Rc::new(again);
         let marks = self.forward_marks(named.forwards(), cx);
@@ -663,13 +681,7 @@ impl Workspace {
         if confirm::any_open(window, cx) {
             return Err(ANOTHER_QUESTION_OPEN.to_owned());
         }
-        let dialog = port_forward_view::ending_dialog(
-            SWITCH_QUESTION.title,
-            &capitalized(&mv.doing),
-            SWITCH_QUESTION.ok,
-            SWITCH_QUESTION.id,
-            &groups,
-        );
+        let dialog = SWITCH_QUESTION.dialog(&mv.doing, &groups);
         let view = cx.weak_entity();
         let context = context.to_owned();
         let marks = self.forward_marks(named.forwards(), cx);
@@ -723,6 +735,53 @@ impl Workspace {
         self.forward_view(id, cx)?.read(cx).url(id)
     }
 
+    pub(super) fn forward_address(&self, id: u64, cx: &App) -> Option<String> {
+        self.forward_view(id, cx)?.read(cx).address(id)
+    }
+
+    pub(super) fn forward_http_url(&self, id: u64, cx: &App) -> Option<String> {
+        self.forward_view(id, cx)?.read(cx).http_url(id)
+    }
+
+    pub(super) fn copy_forward_address(
+        &mut self,
+        action: &CopyForwardAddress,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let address = self.forward_address(action.id, cx);
+        self.copy_forward(address, cx);
+    }
+
+    pub(super) fn copy_forward_url(
+        &mut self,
+        action: &CopyForwardUrl,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let url = self.forward_http_url(action.id, cx);
+        self.copy_forward(url, cx);
+    }
+
+    fn copy_forward(&mut self, what: Option<String>, cx: &mut Context<Self>) {
+        if let Some(what) = what {
+            cx.write_to_clipboard(ClipboardItem::new_string(what.clone()));
+            self.show_copied(what, cx);
+        }
+    }
+
+    /// Clear Ended: the rows of forwards that ended go; none that runs is touched.
+    pub(super) fn clear_ended_forwards(
+        &mut self,
+        _: &ClearEndedForwards,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(view) = self.forwards(cx) {
+            view.update(cx, |view, cx| view.clear_ended(window, cx));
+        }
+    }
+
     /// The forwards tab shown, when its form has a target.
     pub(super) fn can_start_forward(&self, cx: &App) -> bool {
         self.dock
@@ -747,10 +806,7 @@ impl Workspace {
             return Some(why);
         }
         // As the core decides it: such a forward would end at the next change of cluster.
-        let kept = self.model.read(cx).keep_watching(cluster);
-        let stays = self.cluster.as_deref() == Some(cluster)
-            || self.sets.has_member(Some(cluster))
-            || kept.is_some_and(|view| view.status == KeepWatching::Watching);
+        let stays = self.forwards_stay(cluster, cx) != dock_model::ForwardsStay::Unneeded;
         (!stays).then(|| {
             let shown = self.cluster_names(cx).exact(cluster);
             format!(
@@ -759,6 +815,21 @@ impl Workspace {
                  watching it"
             )
         })
+    }
+
+    /// What keeps a forward on `cluster` running now.
+    pub(super) fn forwards_stay(&self, cluster: &str, cx: &App) -> dock_model::ForwardsStay {
+        use dock_model::ForwardsStay;
+        let kept = self.model.read(cx).keep_watching(cluster);
+        if kept.is_some_and(|view| view.status == KeepWatching::Watching) {
+            ForwardsStay::KeptWatching
+        } else if self.sets.has_member(Some(cluster)) {
+            ForwardsStay::InSet
+        } else if self.cluster.as_deref() == Some(cluster) {
+            ForwardsStay::Selected
+        } else {
+            ForwardsStay::Unneeded
+        }
     }
 
     /// The connection a forward on `cluster`, admitted as `member` if in a set, starts through

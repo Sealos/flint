@@ -27,6 +27,16 @@ pub fn state_text(snapshot: &ForwardSnapshot) -> String {
     }
 }
 
+/// How many connections are open through a running forward, if any is.
+fn connections_text(snapshot: &ForwardSnapshot) -> Option<String> {
+    match snapshot.connections {
+        _ if snapshot.state.is_finished() => None,
+        0 => None,
+        1 => Some("1 connection open".to_owned()),
+        n => Some(format!("{n} connections open")),
+    }
+}
+
 /// How many of some forwards are in each state.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Tally {
@@ -110,7 +120,7 @@ pub struct ForwardFailed {
 /// What ended a forward, as its row says it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum EndedBy {
-    /// Stop All Port Forwards.
+    /// Its Stop, or Stop All Port Forwards.
     Panel,
     /// A move such as `switching to "prod"`, which ends it in the core.
     Move(String),
@@ -134,7 +144,7 @@ pub(super) struct Row {
     pub(super) declared: Option<DeclaredPort>,
     /// The connection the forward started on, which a restart starts through again.
     pub(super) binding: Option<FormBinding>,
-    /// What ended it, or is about to: this panel (Stop All), or the move that was going ahead
+    /// What ended it, or is about to: this panel (Stop, Stop All), or the move that was going ahead
     /// when the core reported it stopped. `None` for a forward the core ended on its own
     /// account.
     pub(super) ended_by: Option<EndedBy>,
@@ -165,6 +175,18 @@ impl Row {
         ))
     }
 
+    /// Its local address for any client, `127.0.0.1:8080`, while it listens.
+    pub(super) fn address(&self) -> Option<String> {
+        let now = self.forward.snapshot();
+        let port = now.local_port?;
+        (now.state == ForwardState::Listening).then(|| format!("127.0.0.1:{port}"))
+    }
+
+    /// Whether the target declares the port and says it speaks HTTP: its URL is worth copying.
+    pub(super) fn declares_http(&self) -> bool {
+        self.declared.is_some() && self.is_http()
+    }
+
     /// Whether the port says it speaks HTTP, and so shows the Open in Browser button.
     pub(super) fn is_http(&self) -> bool {
         // A port the target does not declare (or whose details were not loaded yet) cannot be
@@ -185,7 +207,10 @@ impl Row {
                  set or kept watching"
                     .to_owned()
             }
-            _ => state_text(&self.shown),
+            _ => match (state_text(&self.shown), connections_text(&self.shown)) {
+                (state, Some(connections)) => format!("{state}, {connections}"),
+                (state, None) => state,
+            },
         }
     }
 
@@ -198,7 +223,8 @@ impl Row {
         !self.shown.state.is_finished()
     }
 
-    /// Target, local address and remote port, as questions and notices name it.
+    /// Target, local address and remote port, as questions and notices name it, and how many
+    /// connections are open through it.
     pub(super) fn line(&self) -> String {
         let request = self.forward.request();
         let local = self
@@ -206,8 +232,9 @@ impl Row {
             .local_port
             .or(request.local_port)
             .map_or("a free port".to_owned(), |p| format!("127.0.0.1:{p}"));
+        let used = connections_text(&self.shown).map_or_else(String::new, |n| format!(", {n}"));
         format!(
-            "{}/{} ({local} → {})",
+            "{}/{} ({local} → {}{used})",
             request.namespace, request.target, request.remote_port
         )
     }
@@ -242,7 +269,7 @@ impl Row {
 mod tests {
     use flint_core::port_forward::{ForwardSnapshot, ForwardState};
 
-    use super::{TabStatus, Tally, state_text};
+    use super::{TabStatus, Tally, connections_text, state_text};
 
     fn snapshot(state: ForwardState) -> ForwardSnapshot {
         ForwardSnapshot {
@@ -267,6 +294,19 @@ mod tests {
             "Listening, but a connection to port 80 dropped"
         );
         assert_eq!(state_text(&snapshot(ForwardState::Stopped)), "Stopped");
+    }
+
+    // covers UP-70: a forward in use says so, one that ended never does.
+    #[test]
+    fn open_connections_are_counted_while_it_runs() {
+        let mut shown = snapshot(ForwardState::Listening);
+        assert_eq!(connections_text(&shown), None);
+        for (n, text) in [(1, "1 connection open"), (3, "3 connections open")] {
+            shown.connections = n;
+            assert_eq!(connections_text(&shown).as_deref(), Some(text));
+        }
+        shown.state = ForwardState::Stopped;
+        assert_eq!(connections_text(&shown), None);
     }
 
     // covers UP-70: one running forward never makes the tab read as live over another that

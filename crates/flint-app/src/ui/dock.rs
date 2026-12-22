@@ -53,9 +53,9 @@ use super::menu_fit;
 use super::menu_record;
 use super::port_forward_view::{self, PortForwardsView};
 use super::registry::{
-    self, ActionError, ActivateTab, Bind, CloseActiveTab, CloseTab, CopyTabError, NextTab, OnView,
-    PrevTab, ReconnectLogs, RestartShell, ScrollTabsLeft, ScrollTabsRight, ShowTabList, ToggleDock,
-    ToggleTabErrorDetails,
+    self, ActionError, ActivateTab, Bind, CloseActiveTab, CloseEndedTabs, CloseTab, CopyTabError,
+    MaximizeDock, NextTab, OnView, PrevTab, ReconnectLogs, RestartShell, ScrollTabsLeft,
+    ScrollTabsRight, ShowTabList, ToggleDock, ToggleTabErrorDetails,
 };
 use super::set_log_view::{SetLogRequest, SetLogView};
 use super::terminal_model::{self, ShellRequest};
@@ -257,6 +257,8 @@ pub struct Dock {
     tabs: Vec<Tab>,
     active: Option<u64>,
     visible: bool,
+    /// It fills the main area, as the workspace last said ([`Dock::set_maximized`]).
+    maximized: bool,
     /// The log tab whose session was last told it is shown ([`Dock::sync_shown_log`]).
     shown_log: Option<u64>,
     next_id: u64,
@@ -328,6 +330,7 @@ impl Dock {
             tabs: Vec::new(),
             active: None,
             visible: false,
+            maximized: false,
             shown_log: None,
             next_id: 1,
             focus: cx.focus_handle(),
@@ -594,6 +597,61 @@ impl Dock {
             .filter(|t| is_live(t))
             .map(|t| (t, matches!(t.tab, DockTab::Shell(_))))
             .collect()
+    }
+
+    /// The tabs whose session ended or failed, which hold only output. The forwards panel is not
+    /// one: its ended rows are cleared in it.
+    pub fn ended_tabs(&self, cx: &App) -> Vec<u64> {
+        self.tabs
+            .iter()
+            .filter(|t| {
+                matches!(
+                    t.tab,
+                    DockTab::Logs(_) | DockTab::Shell(_) | DockTab::SetLogs(_)
+                )
+            })
+            .filter(|t| {
+                let status = t.tab.item(cx).tab_status();
+                matches!(status, TabStatus::Ended | TabStatus::Failed)
+            })
+            .map(|t| t.id)
+            .collect()
+    }
+
+    /// Close Ended Dock Tabs: every tab of [`Self::ended_tabs`]. Nothing running ends, so
+    /// nothing is asked.
+    fn close_ended(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let had_focus = self.focus.contains_focused(window, cx);
+        for id in self.ended_tabs(cx) {
+            self.close_now(id, had_focus, window, cx);
+        }
+    }
+
+    /// Of the tabs with something open on `cluster`, the next after the one shown: what the
+    /// sidebar's badge counts there, its shells and logs, then its forwards.
+    pub fn next_session_tab(&self, cluster: &TabCluster, cx: &App) -> Option<u64> {
+        let live = self.live_tabs(Some(&cluster.context), true, cx);
+        let mut ids: Vec<u64> = live.into_iter().map(|(tab, _)| tab.id).collect();
+        if self.forward_counts_on(cluster, cx) != (0, 0) {
+            let panel = self.tabs.iter().find(|t| !t.names_a_cluster());
+            ids.extend(panel.map(|t| t.id));
+        }
+        let shown = self.shown_tab();
+        let at = ids.iter().position(|id| Some(*id) == shown);
+        ids.get(at.map_or(0, |at| (at + 1) % ids.len())).copied()
+    }
+
+    /// Shows the dock on tab `id` and focuses it.
+    pub fn show(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.activate(id, window, cx);
+    }
+
+    /// Whether the dock fills the main area: what its button beside Hide then undoes.
+    pub fn set_maximized(&mut self, maximized: bool, cx: &mut Context<Self>) {
+        if self.maximized != maximized {
+            self.maximized = maximized;
+            cx.notify();
+        }
     }
 
     /// The id of the tab whose session `key` names on `cluster` (its context and server).
@@ -1384,6 +1442,7 @@ impl Dock {
     /// Every other dock action and its handler, for [`Bind`].
     pub fn bind_actions<B: Bind<Self>>(bind: B) -> B {
         bind.bind::<ToggleDock>(|dock, _, window, cx| dock.toggle(window, cx))
+            .bind::<CloseEndedTabs>(|dock, _, window, cx| dock.close_ended(window, cx))
             .bind::<ShowTabList>(|dock, _, window, cx| dock.show_tab_list(window, cx))
             .bind::<ScrollTabsLeft>(|dock, _, _, cx| dock.step_strip(StripEdge::Left, cx))
             .bind::<ScrollTabsRight>(|dock, _, _, cx| dock.step_strip(StripEdge::Right, cx))
@@ -1591,6 +1650,24 @@ impl Dock {
         )
     }
 
+    fn render_maximize(&self) -> impl IntoElement {
+        let (icon, name) = match self.maximized {
+            true => (IconName::Minimize, "Restore the dock"),
+            false => (IconName::Maximize, "Maximize the dock"),
+        };
+        Button::new("dock-maximize")
+            .accessibility_label(name)
+            .icon(icon)
+            .xsmall()
+            .ghost()
+            .tab_stop(false)
+            .tooltip(format!(
+                "{name} ({})",
+                registry::key_hint("secondary-alt-j")
+            ))
+            .on_click(registry::on_click(MaximizeDock))
+    }
+
     fn render_hide(&self) -> impl IntoElement {
         Button::new("dock-hide")
             .accessibility_label("Hide the dock")
@@ -1680,7 +1757,14 @@ impl Render for Dock {
             return root
                 .relative()
                 .child(self.render_empty(&theme))
-                .child(div().absolute().top_1().right_1().child(self.render_hide()))
+                .child(
+                    h_flex()
+                        .absolute()
+                        .top_1()
+                        .right_1()
+                        .child(self.render_maximize())
+                        .child(self.render_hide()),
+                )
                 .test_support();
         };
         let content = div()
@@ -1825,6 +1909,7 @@ impl Render for Dock {
                             .size_full()
                         })
                         .child(self.render_tab_list())
+                        .child(self.render_maximize())
                         .child(self.render_hide()),
                 ),
         )
