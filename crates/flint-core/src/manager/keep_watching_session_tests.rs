@@ -8,7 +8,7 @@ use super::settings_tests::{off, on, save as save_settings};
 use super::tests::{allow, land_kept, open_set, set_manager, sync};
 use crate::ServerVersion;
 use crate::auth_plugin::tests::FakePlugin;
-use crate::connection::member::MemberState;
+use crate::connection::member::{Member, MemberState, ServerIdentity};
 use crate::credential::{CredentialSource, WriteCredential};
 use crate::handle::ConnectionState;
 use crate::keep_watching::{
@@ -1355,6 +1355,36 @@ async fn a_forward_fails_when_flint_stops_watching_and_stops_when_a_person_does(
     manager.unlocks.lock("other");
     manager.sync_forwards();
     assert_eq!(*grant.ended.borrow(), Some(ForwardState::Stopped));
+}
+
+// covers UP-70: a forward started in a set and kept after it was left is a kept cluster's: once
+// Flint stops watching that cluster, it fails, saying why, and is not taken for one the set's
+// end stopped.
+#[tokio::test]
+async fn a_forward_that_outlived_its_set_fails_when_flint_stops_watching() {
+    let plugin = FakePlugin::new("exit 1\n");
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
+    let _connected = forwarded_other(&mut manager).await;
+    let server = manager.cluster("other").unwrap().info.server.clone();
+    let (member, _) = Member::join(ServerIdentity::new(server.unwrap()), None, None);
+    manager.members.insert("other".to_owned(), member);
+    let grant = manager.bound_forward_for_tests("other", 8081);
+    manager.sync_forwards();
+
+    manager.members.remove("other");
+    manager.active = Some("dev".to_owned());
+    manager.sync_roles();
+    manager.sync_forwards();
+    assert!(grant.ended.borrow().is_none(), "watched, it goes on");
+
+    manager.keep.voided.insert("other".to_owned());
+    manager.sync_forwards();
+    let ended = grant.ended.borrow().clone();
+    assert!(
+        matches!(&ended, Some(ForwardState::Failed(why)) if why.to_string().contains("stopped watching")),
+        "{ended:?}"
+    );
 }
 
 // A saved Off is decided by the choices for the session sent before it alone: a refused On

@@ -42,6 +42,9 @@ struct LiveForward {
     kept: bool,
     /// Its cluster was a running-set member when it started.
     in_set: bool,
+    /// Its cluster left that set and is kept watching, so it went on: it is a kept cluster's
+    /// forward from then on, until the cluster joins the running set again.
+    outlived_set: bool,
     /// Admitted through that membership: its listener checks every connection against the
     /// route the member was admitted on, for its whole life.
     set_bound: bool,
@@ -283,6 +286,7 @@ impl ClusterManager {
                 connection,
                 kept,
                 in_set,
+                outlived_set: false,
                 set_bound,
                 ended,
                 binding,
@@ -394,6 +398,7 @@ impl ClusterManager {
     /// Whether it started on a set's member that is now neither in the set nor active.
     fn left_its_set(&self, live: &LiveForward) -> bool {
         live.in_set
+            && !live.outlived_set
             && !self.members.contains_key(&live.cluster)
             && self.active.as_deref() != Some(live.cluster.as_str())
     }
@@ -792,6 +797,7 @@ impl ClusterManager {
         let grants = self.kept_grants();
         let mut over = Vec::new();
         let mut now_kept = Vec::new();
+        let mut outlived = Vec::new();
         let mut rebound = Vec::new();
         for (id, live) in &self.forwards.live {
             if live.ended.is_closed() {
@@ -838,10 +844,20 @@ impl ClusterManager {
             if kept && !live.kept {
                 now_kept.push(*id);
             }
+            let member = self.members.contains_key(&live.cluster);
+            let outlives = !member && (live.outlived_set || (kept && self.left_its_set(live)));
+            if outlives != live.outlived_set {
+                outlived.push((*id, outlives));
+            }
         }
         for id in now_kept {
             if let Some(live) = self.forwards.live.get_mut(&id) {
                 live.kept = true;
+            }
+        }
+        for (id, outlives) in outlived {
+            if let Some(live) = self.forwards.live.get_mut(&id) {
+                live.outlived_set = outlives;
             }
         }
         for (id, (pin, connection)) in rebound {
