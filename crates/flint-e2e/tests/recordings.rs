@@ -5,7 +5,10 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::time::Duration;
 
 use flint_core::handle::{Command, Event, RecordingRead};
-use flint_core::recordings::{Contents, EventKind, RecordingId, RecordingTarget};
+use flint_core::recordings::{
+    Contents, EventKind, MAX_AUTO_RECORDINGS, Missed, NotRecorded, RecordingId, RecordingTarget,
+    Uncaptured,
+};
 use flint_e2e::fake_api::{CONTEXT, ContainerLog, FakeApiServer, FakePod, Fault, MetricsTarget};
 
 #[allow(dead_code)]
@@ -834,5 +837,112 @@ async fn an_automatic_start_is_published() {
     .clone();
     let recording = published.iter().find(|r| r.target == crash_loop).unwrap();
     assert_eq!(recording.context, CONTEXT);
+    assert!(server.writes().is_empty(), "a recording reads only");
+}
+
+/// What the store says recording `id` did not capture, once `done` holds.
+async fn uncaptured_until(
+    core: &Core,
+    id: RecordingId,
+    done: impl Fn(&Uncaptured) -> bool,
+) -> Uncaptured {
+    let mut last = None;
+    let found = tokio::time::timeout(WAIT, async {
+        loop {
+            let listed = core.handle.list_recordings().await.expect("a list");
+            let summary = listed.into_iter().find(|s| s.id == id).expect("listed");
+            if done(&summary.uncaptured) {
+                return summary.uncaptured;
+            }
+            last = Some(summary.uncaptured);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    found.unwrap_or_else(|_| panic!("timed out; last {last:?}"))
+}
+
+// covers UP-112: a recording made where events are forbidden says so, rather than that there were
+// none, and its usage, read all the same, is not blamed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recording_without_events_access_says_they_could_not_be_read() {
+    let server = FakeApiServer::start().await.unwrap();
+    server.set_metrics(&MetricsTarget::pod("demo", A), "250m", "64Mi");
+    let core = Core::start_with(&server, Some("demo"), Default::default()).await;
+    let read = web_read(&core, &server).await;
+    server.inject(Fault::forbidden().on(&server.gvr("events")));
+    let id = core
+        .handle
+        .start_recording(CONTEXT, read, "demo", web())
+        .await
+        .expect("recording starts");
+
+    let missing = uncaptured_until(&core, id, |u| {
+        u.events.is_some() && u.usage.is_some_and(|usage| usage.read > 0)
+    })
+    .await;
+    let events = missing.events.unwrap();
+    assert_eq!(events.read, 0);
+    assert_eq!(events.last_missed.map(|(why, _)| why), Some(Missed::Denied));
+    assert!(events.missing_since_ms.is_some());
+    assert_eq!(missing.usage.map(|usage| usage.missed), Some(0));
+    assert!(server.writes().is_empty(), "a recording reads only");
+}
+
+// covers UP-111: with every automatic recording in use, one more failing workload is told as not
+// recorded, with why, and can be recorded by hand.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failing_workload_past_the_limit_is_told_and_can_be_recorded() {
+    let server = FakeApiServer::start().await.unwrap();
+    // With the fake cluster's own `crash-loop`, one more than may be recorded.
+    for n in 0..MAX_AUTO_RECORDINGS {
+        let mut pod = FakePod::new("demo", &format!("failing-{n}"), &["app"]);
+        for _ in 0..4 {
+            pod = pod.restarted("app");
+        }
+        server.add_pod(pod.waiting("app", "CrashLoopBackOff"));
+    }
+    let settings = flint_core::Settings {
+        watched_clusters: vec![flint_core::keep_watching::WatchedCluster::new(
+            CONTEXT.to_owned(),
+            server.url(),
+        )],
+        auto_record_clusters: vec![flint_core::settings::AutoRecordCluster {
+            context: CONTEXT.to_owned(),
+            server: server.url(),
+        }],
+        ..flint_core::Settings::default()
+    };
+    let core = Core::start_with(&server, Some("demo"), settings).await;
+    let mut auto = core.handle.auto_recordings();
+    let told = tokio::time::timeout(
+        Duration::from_secs(90),
+        auto.wait_for(|a| a.in_use == MAX_AUTO_RECORDINGS && !a.unrecorded.is_empty()),
+    )
+    .await
+    .expect("the workload left out is told")
+    .expect("the core runs")
+    .clone();
+    let left_out = &told.unrecorded[0];
+    assert_eq!(left_out.why, NotRecorded::AllInUse);
+    assert_eq!(left_out.cluster, CONTEXT);
+
+    let record = |definition| {
+        core.handle.record_unrecorded(
+            CONTEXT,
+            definition,
+            &left_out.namespace,
+            left_out.target.clone(),
+        )
+    };
+    let moved = record(left_out.definition.wrapping_add(1)).await;
+    assert!(moved.is_err(), "another connection than it failed on");
+    let id = record(left_out.definition).await.expect("it is recorded");
+    let running = core.handle.running_recordings().borrow().clone();
+    assert!(
+        running
+            .iter()
+            .any(|r| r.id == id && r.target == left_out.target)
+    );
     assert!(server.writes().is_empty(), "a recording reads only");
 }
