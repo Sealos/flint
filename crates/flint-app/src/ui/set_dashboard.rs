@@ -372,6 +372,11 @@ impl Focusable for SetDashboardView {
 }
 
 impl SetDashboardView {
+    /// Whether `focus` is the row of a problem listed here.
+    pub fn is_problem_row(&self, focus: &FocusHandle) -> bool {
+        self.model.problems.is_row(focus)
+    }
+
     pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
             home_actions: None,

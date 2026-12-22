@@ -56,6 +56,11 @@ struct Plugin {
 impl Plugin {
     /// Sets `two`'s `kind-fake-a` to authenticate with the plugin, which is not installed yet.
     fn configure(two: &TwoClusters) -> Result<Plugin> {
+        Self::configure_as(two, |plugin| plugin.path().display().to_string())
+    }
+
+    /// [`Plugin::configure`], with `command` as the kubeconfig names the program.
+    fn configure_as(two: &TwoClusters, command: impl FnOnce(&Plugin) -> String) -> Result<Plugin> {
         let dir = two.scratch.path().join("plugin");
         std::fs::create_dir(&dir)?;
         let plugin = Plugin { dir };
@@ -69,7 +74,7 @@ impl Plugin {
             .context("kind-fake-a's user")?;
         user.exec = Some(serde_json::from_value::<ExecConfig>(json!({
             "apiVersion": "client.authentication.k8s.io/v1beta1",
-            "command": plugin.path(),
+            "command": command(&plugin),
             "interactiveMode": "Never",
         }))?);
         kubeconfig::write(&path, &config)?;
@@ -279,5 +284,114 @@ fn up_04_hanging_exec_plugin_times_out_and_retries() -> Result<()> {
     retry_connects(&app)?;
     assert_eq!(plugin.starts().len(), 3, "Retry ran the plugin again");
     assert!(!two.a.requests().is_empty());
+    Ok(())
+}
+
+/// How long a debug build gives the login shell, in milliseconds.
+const SHELL_TIMEOUT_ENV: &str = "FLINT_SHELL_TIMEOUT_MS";
+
+/// A login shell that notes its process id in `asked`, waits for `go` and then runs the script it
+/// is given as a shell does, with the stub plugin's directory on its `PATH`.
+const LOGIN_SHELL: &str = r#"#!/bin/sh
+dir=$(dirname "$0")
+echo $$ > "$dir/asked"
+while [ -d "$dir" ] && [ ! -e "$dir/go" ]; do
+  sleep 0.05
+done
+echo answered > "$dir/answered"
+PATH="$dir:/usr/bin:/bin" exec /bin/sh -c "$2"
+"#;
+
+impl Plugin {
+    /// Puts [`LOGIN_SHELL`] next to the stub.
+    fn login_shell(&self) -> Result<PathBuf> {
+        let shell = self.dir.join("login-shell");
+        std::fs::write(&shell, LOGIN_SHELL)?;
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755))?;
+        Ok(shell)
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.dir.join(name).exists()
+    }
+}
+
+// covers UP-05: the window lists the clusters and one without a plugin connects while the login
+// shell is still asked for its PATH. A cluster whose plugin is only on that PATH shows that it
+// connects, runs nothing until the shell answers, and then connects.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn up_05_the_window_shows_before_the_login_shell_answers() -> Result<()> {
+    let two = TwoClusters::start()?;
+    let plugin = Plugin::configure_as(&two, |_| PLUGIN.to_owned())?;
+    plugin.install()?;
+    plugin.answer()?;
+    let shell = plugin.login_shell()?;
+    // A limit that a slow machine never reaches: the test says when the shell answers.
+    let app = App::launch(
+        AppOptions::new(two.kubeconfig())
+            .login_shell(shell)
+            .env(SHELL_TIMEOUT_ENV, "600000"),
+    )?;
+    app.wait_for("/kubeconfig/loaded", Equals(true.into()))?;
+    app.select_cluster(TwoClusters::A)?;
+    app.wait_for("/main/view", Equals("connecting".into()))?;
+    until(
+        "the login shell to be asked",
+        || plugin.has("asked"),
+        |asked| *asked,
+    )?;
+    assert!(!plugin.has("answered"), "it has not answered yet");
+    assert!(plugin.starts().is_empty(), "nothing runs before it does");
+
+    std::fs::write(plugin.dir.join("go"), "")?;
+    app.wait_for("/main/view", Equals("connected".into()))?;
+    assert_eq!(plugin.starts().len(), 1);
+    assert!(app.log().contains("PATH from login shell"));
+    Ok(())
+}
+
+// covers UP-05: a login shell that never answers is given up on after its limit, and the plugin's
+// error says that the fallback PATH was searched. The window was up before that.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn up_05_a_login_shell_that_hangs_falls_back() -> Result<()> {
+    let two = TwoClusters::start()?;
+    let plugin = Plugin::configure_as(&two, |_| PLUGIN.to_owned())?;
+    plugin.install()?;
+    plugin.answer()?;
+    let shell = plugin.login_shell()?;
+    // Longer than the 3 s of a release, so a slow machine has the window up well before it.
+    let app = App::launch(
+        AppOptions::new(two.kubeconfig())
+            .login_shell(&shell)
+            .env(SHELL_TIMEOUT_ENV, "12000"),
+    )?;
+    app.wait_for("/kubeconfig/loaded", Equals(true.into()))?;
+    let asked = until(
+        "the login shell to be asked",
+        || read_pids(&plugin.dir.join("asked")),
+        |asked| asked.len() == 1,
+    )?[0];
+    assert!(
+        runs(asked, &shell.display().to_string()),
+        "the window is up while the login shell hangs"
+    );
+    connect(&app, TwoClusters::B)?;
+
+    app.select_cluster(TwoClusters::A)?;
+    let state = app.wait_for("/main/view", Equals("failed".into()))?;
+    let error = main_error(&state);
+    assert!(
+        error.contains("fallback PATH: the login shell could not be read"),
+        "{error}"
+    );
+    assert!(plugin.starts().is_empty());
+    until(
+        "the login shell to be ended",
+        || exists(asked),
+        |there| !there,
+    )?;
+    assert!(app.log().contains("PATH from fallback"));
     Ok(())
 }

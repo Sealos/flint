@@ -429,6 +429,15 @@ impl CombinedResourceList {
                 .is_some_and(|id| self.is_listed_row(id))
     }
 
+    /// Whether the row of object `uid` on `cluster` is the selected one, among those listed.
+    pub(in crate::ui) fn lists_selected(&self, cluster: &str, uid: &str) -> bool {
+        !self.out_of_date()
+            && self.selected_line.is_some()
+            && self.selected.as_ref().is_some_and(|id| {
+                *id.cluster == *cluster && *id.uid == *uid && !self.problems_hide(id)
+            })
+    }
+
     /// Whether a row's context menu is open on this list.
     pub(in crate::ui) fn has_open_row_menu(&self) -> bool {
         self.row_menus.is_open()
@@ -442,7 +451,7 @@ impl CombinedResourceList {
 
     /// Shift-F10 or the Menu key, or Show Row Menu from the palette: the selected row's menu, as
     /// a right-click opens it. A dialog keeps the keys.
-    fn show_selected_row_menu(
+    pub(in crate::ui) fn show_selected_row_menu(
         &mut self,
         _: &ShowRowMenu,
         window: &mut Window,
