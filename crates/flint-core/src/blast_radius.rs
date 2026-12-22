@@ -81,7 +81,7 @@ impl Gap {
         }
     }
 
-    fn failed(text: &str) -> Gap {
+    pub(crate) fn failed(text: &str) -> Gap {
         Gap::Failed(SafeErrorText::reduced(text))
     }
 }
@@ -245,7 +245,8 @@ pub enum BlastRadius {
     /// Deleting a PersistentVolumeClaim, and what that does to its volume.
     Claim(Reading<Volume>),
     /// A scale to `to` replicas, and the autoscalers that may set another count.
-    /// `scaled_objects` is `None` where the cluster serves no KEDA ScaledObjects.
+    /// `scaled_objects` is `None` where the cluster serves no KEDA ScaledObjects, which its
+    /// discovery must vouch for: otherwise it is a gap.
     Scale {
         to: u32,
         autoscalers: Reading<Vec<Autoscaler>>,
@@ -296,7 +297,7 @@ impl Clock {
 }
 
 /// Reads what `change` to `live` (`target`, of `kind`) reaches. `scaled_objects` is the cluster's
-/// KEDA ScaledObject kind, if it serves one. A refusal of the gate ends the review; a read that
+/// KEDA ScaledObject kind, if it serves one, or why that is not known. A refusal of the gate ends the review; a read that
 /// fails is kept as a [`Gap`].
 pub(crate) async fn read(
     gate: &mut impl ActionGate,
@@ -304,7 +305,7 @@ pub(crate) async fn read(
     target: &WriteTarget,
     live: &Value,
     change: &ResourceChange,
-    scaled_objects: Option<&KindInfo>,
+    scaled_objects: Option<Reading<&KindInfo>>,
 ) -> Result<BlastRadius, WriteError> {
     let clock = Clock::start();
     let id = kind.id();
@@ -676,7 +677,9 @@ fn group_of(api_version: &str) -> &str {
 }
 
 /// Whether `reference` (a `scaleTargetRef`) names `kind`'s object `name`. A KEDA reference
-/// without a kind or `apiVersion`, or with an empty one, means a Deployment, as KEDA reads it.
+/// without a kind or `apiVersion`, or with an empty one, means a Deployment, as KEDA reads it. An
+/// HPA's without an `apiVersion` is in the core group, as Kubernetes reads it: only a
+/// ReplicationController there can be scaled.
 fn targets(reference: &Value, kind: &KindInfo, name: &str, keda: bool) -> bool {
     let text = |key: &str| {
         reference
@@ -684,11 +687,10 @@ fn targets(reference: &Value, kind: &KindInfo, name: &str, keda: bool) -> bool {
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
     };
-    let default = |value: Option<&'static str>| if keda { value } else { None };
     let (Some(ref_name), Some(ref_kind), Some(api_version)) = (
         text("name"),
-        text("kind").or(default(Some("Deployment"))),
-        text("apiVersion").or(default(Some("apps/v1"))),
+        text("kind").or(keda.then_some("Deployment")),
+        text("apiVersion").or(Some(if keda { "apps/v1" } else { "v1" })),
     ) else {
         return false;
     };
@@ -740,7 +742,7 @@ async fn scale(
     kind: &KindInfo,
     target: &WriteTarget,
     to: u32,
-    scaled_objects: Option<&KindInfo>,
+    scaled_objects: Option<Reading<&KindInfo>>,
 ) -> Result<BlastRadius, WriteError> {
     let hpa = ApiResource::erase::<HorizontalPodAutoscaler>(&());
     let mut found = autoscalers(
@@ -753,7 +755,8 @@ async fn scale(
     )
     .await?;
     let scaled_objects = match scaled_objects {
-        Some(keda) => Some(
+        Some(Err(gap)) => Some(Err(gap)),
+        Some(Ok(keda)) => Some(
             autoscalers(
                 gate,
                 clock,

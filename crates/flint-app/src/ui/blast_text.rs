@@ -21,7 +21,10 @@ pub(in crate::ui) fn lines(blast: &BlastRadius) -> Vec<String> {
             to,
             autoscalers,
             scaled_objects,
-        } => scale_lines(*to, autoscalers, scaled_objects.as_ref()),
+        } => match no_autoscaler(blast) {
+            Some(none) => vec![none.to_owned()],
+            None => scale_lines(*to, autoscalers, scaled_objects.as_ref()),
+        },
         BlastRadius::Drain { pods, budgets } => drain_lines(pods, budgets),
         _ => Vec::new(),
     }
@@ -224,14 +227,42 @@ fn autoscaler_line(autoscaler: &Autoscaler, to: u32) -> String {
     }
 }
 
+/// What a scale of a workload no autoscaler targets says, once every kind the cluster serves was
+/// read: `None` when one targets it, or when that is not known.
+pub(in crate::ui) fn no_autoscaler(blast: &BlastRadius) -> Option<&'static str> {
+    let BlastRadius::Scale {
+        autoscalers,
+        scaled_objects,
+        ..
+    } = blast
+    else {
+        return None;
+    };
+    let none = |reading: &Reading<Vec<Autoscaler>>| reading.as_ref().is_ok_and(Vec::is_empty);
+    match scaled_objects {
+        _ if !none(autoscalers) => None,
+        Some(scaled) => {
+            none(scaled).then_some("No HorizontalPodAutoscaler or KEDA ScaledObject targets it.")
+        }
+        None => Some("No HorizontalPodAutoscaler targets it."),
+    }
+}
+
+/// [`lines`] for one cluster of several, without the line a plan says once for all of them
+/// ([`no_autoscaler`]).
+pub(in crate::ui) fn member_lines(blast: &BlastRadius) -> Vec<String> {
+    match no_autoscaler(blast) {
+        Some(_) => Vec::new(),
+        None => lines(blast),
+    }
+}
+
 fn scale_lines(
     to: u32,
     autoscalers: &Reading<Vec<Autoscaler>>,
     scaled_objects: Option<&Reading<Vec<Autoscaler>>>,
 ) -> Vec<String> {
     let mut lines = Vec::new();
-    let mut all_read = true;
-    let mut any = false;
     for (reading, kinds) in [
         (Some(autoscalers), "HorizontalPodAutoscalers"),
         (scaled_objects, "KEDA ScaledObjects"),
@@ -239,23 +270,15 @@ fn scale_lines(
         match reading {
             None => {}
             Some(Ok(found)) => {
-                any |= !found.is_empty();
                 lines.extend(found.iter().map(|a| autoscaler_line(a, to)));
             }
             Some(Err(gap)) => {
-                all_read = false;
                 lines.push(format!(
                     "Could not read its {kinds} ({}): one may override this count.",
                     gap_text(gap)
                 ));
             }
         }
-    }
-    if all_read && !any {
-        lines.push(match scaled_objects {
-            Some(_) => "No HorizontalPodAutoscaler or KEDA ScaledObject targets it.".to_owned(),
-            None => "No HorizontalPodAutoscaler targets it.".to_owned(),
-        });
     }
     lines
 }

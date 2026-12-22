@@ -360,3 +360,38 @@ fn a_drain_that_could_not_be_read_says_so() {
 fn nothing_read_says_nothing() {
     assert!(lines(&BlastRadius::None).is_empty());
 }
+
+// covers #1405: a member of a fleet scale says each autoscaler and each kind it could not read as
+// one object does; that none targets it is kept apart, for the plan to say once.
+#[test]
+fn a_fleet_member_keeps_no_autoscaler_apart() {
+    let scale = |autoscalers, scaled_objects| BlastRadius::Scale {
+        to: 5,
+        autoscalers,
+        scaled_objects,
+    };
+    let scaler = || autoscaler(AutoscalerKind::ScaledObject, HoldState::Scaling);
+    for (blast, none) in [
+        (
+            scale(Ok(vec![]), None),
+            Some("No HorizontalPodAutoscaler targets it."),
+        ),
+        (
+            scale(Ok(vec![]), Some(Ok(vec![]))),
+            Some("No HorizontalPodAutoscaler or KEDA ScaledObject targets it."),
+        ),
+        (scale(Ok(vec![]), Some(Ok(vec![scaler()]))), None),
+        (scale(Err(Gap::Forbidden), Some(Ok(vec![]))), None),
+        (scale(Ok(vec![]), Some(Err(Gap::Forbidden))), None),
+        (BlastRadius::None, None),
+    ] {
+        assert_eq!(super::no_autoscaler(&blast), none, "{blast:?}");
+        match none {
+            Some(none) => {
+                assert_eq!(super::lines(&blast), [none]);
+                assert!(super::member_lines(&blast).is_empty());
+            }
+            None => assert_eq!(super::member_lines(&blast), super::lines(&blast)),
+        }
+    }
+}

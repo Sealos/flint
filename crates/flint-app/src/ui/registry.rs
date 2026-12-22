@@ -360,6 +360,8 @@ actions!(
     [
         /// Show the window's port forwards, on every cluster.
         ShowPortForwards,
+        /// Take the rows of ended port forwards out of the panel; running ones stay.
+        ClearEndedForwards,
         /// Show the row of the port forward that failed last, while its notice shows.
         ShowForwardFailure,
         /// Take the notices of failed port forwards away; their rows stay in the panel.
@@ -395,6 +397,30 @@ pub struct RestartPortForward {
     pub id: u64,
 }
 
+/// Copy a running port-forward's local address.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = port_forward, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct CopyForwardAddress {
+    pub id: u64,
+}
+
+/// Copy the URL of a running port-forward to an HTTP port.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = port_forward, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct CopyForwardUrl {
+    pub id: u64,
+}
+
+/// Show the dock on what is open on one cluster: a shell, a log tab or its port forwards.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = dock, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct ShowClusterSessions {
+    pub cluster: String,
+}
+
 /// Open a running port-forward's local address in the browser.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
 #[action(namespace = port_forward, no_json)]
@@ -421,6 +447,10 @@ actions!(
         ShowDrainReport,
         /// Stop following every rollout this window follows. Nothing is sent to the cluster.
         StopFollowingRollouts,
+        /// Take down every notice of a write that did not end well.
+        DismissWriteNotices,
+        /// Show every notice of a write that did not end well, or only the newest.
+        ToggleWriteNotices,
         /// Stop the selected autoscaler scaling, after a review and a confirmation.
         PauseAutoscaler,
         /// Ask for a replica count to hold the selected autoscaler's workload at, then review
@@ -472,6 +502,8 @@ actions!(
         ToggleDock,
         /// Close the dock's active tab, ending its session.
         CloseActiveTab,
+        /// Close every log and shell tab whose session ended or failed.
+        CloseEndedTabs,
         /// List every dock tab, with its cluster and status, to show one.
         ShowTabList,
         /// Scroll the dock's tab strip one tab to the left without changing the active tab.
@@ -556,6 +588,22 @@ actions!(
 #[action(namespace = workspace, no_json)]
 #[serde(deny_unknown_fields)]
 pub struct StopFollowingRollout {
+    pub id: u64,
+}
+
+/// Open the object of a write that did not end well on its cluster, by its notice.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct OpenWriteNotice {
+    pub id: u64,
+}
+
+/// Take down the notice of a write that did not end well.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct DismissWriteNotice {
     pub id: u64,
 }
 
@@ -2560,7 +2608,7 @@ pub fn init(cx: &mut App) {
         push(&mut bindings, keys, Box::new(NoAction), &field, cx);
     }
     // In a confirmation whose OK ends sessions, Enter cancels, as Escape does: that dialog's own
-    // keys are off, and these answer for it.
+    // keys are off, and these answer for it. So it does on any confirmation's focused Cancel.
     for keys in ["enter", "escape"] {
         bindings.push(KeyBinding::new(
             keys,
@@ -2568,6 +2616,12 @@ pub fn init(cx: &mut App) {
             Some(super::confirm::DEFAULT_CANCEL),
         ));
     }
+    // A confirmation's third button takes its own Enter, which the dialog would confirm with.
+    bindings.push(KeyBinding::new(
+        "enter",
+        NoAction,
+        Some(super::confirm::OWN_ENTER),
+    ));
     // On a focused background sign-in switch Enter is the switch's own: the Settings dialog binds
     // it to Confirm, which would take it before the switch sees it. The deeper context wins, and
     // no binding there lets the key through. Consent still comes from the switch's handler alone.
@@ -3063,6 +3117,7 @@ const SIDEBAR_PIN: &[Arg] = &[
     arg("pinned", "true or false", ArgKind::Bool),
 ];
 const FOLLOW_ID: &[Arg] = &[arg("id", "the followed rollout's line", ArgKind::Number)];
+const WRITE_NOTICE_ID: &[Arg] = &[arg("id", "the write's notice", ArgKind::Number)];
 const ALERT_FILTER: &[Arg] = &[
     arg(
         "field",
@@ -5618,6 +5673,32 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::View, S::Workspace)
         .hidden(),
+        Spec::with_args::<CopyForwardAddress>(
+            "Copy Forward Address…",
+            "Copy a running port forward's local address.",
+            FORWARD_ID,
+        )
+        .of(C::View, S::Workspace)
+        .hidden(),
+        Spec::with_args::<CopyForwardUrl>(
+            "Copy Forward URL…",
+            "Copy the URL of a running port forward to an HTTP port.",
+            FORWARD_ID,
+        )
+        .of(C::View, S::Workspace)
+        .hidden(),
+        Spec::with_args::<ShowClusterSessions>(
+            "Show Cluster Sessions…",
+            "Show the dock on what is open on one cluster. The selected cluster stays.",
+            CLUSTER,
+        )
+        .of(C::View, S::Workspace)
+        .hidden(),
+        Spec::unit::<ClearEndedForwards>(
+            "Clear Ended Port Forwards",
+            "Take the rows of ended port forwards out of the panel. Running ones stay.",
+        )
+        .of(C::View, S::Workspace),
         Spec::unit::<ShowForwardFailure>(
             "Show Failed Port Forward",
             "Show the row of the port forward that failed last, while its notice shows.",
@@ -5711,6 +5792,32 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Stop Following Rollout…",
             "Stop following one rollout, by its line. Nothing is sent to the cluster.",
             FOLLOW_ID,
+        )
+        .of(C::Detail, S::Workspace)
+        .hidden(),
+        Spec::unit::<DismissWriteNotices>(
+            "Dismiss All Write Notices",
+            "Take down every notice of a write that did not end well. Nothing is sent to the \
+             cluster.",
+        )
+        .of(C::Detail, S::Workspace),
+        Spec::unit::<ToggleWriteNotices>(
+            "Show All Write Notices",
+            "Show every notice of a write that did not end well, or only the newest five.",
+        )
+        .of(C::Detail, S::Workspace),
+        Spec::with_args::<OpenWriteNotice>(
+            "Open Written Object…",
+            "Open the object of a write that did not end well on its cluster, by its notice.",
+            WRITE_NOTICE_ID,
+        )
+        .of(C::Detail, S::Workspace)
+        .hidden(),
+        Spec::with_args::<DismissWriteNotice>(
+            "Dismiss Write Notice…",
+            "Take down the notice of a write that did not end well. Nothing is sent to the \
+             cluster.",
+            WRITE_NOTICE_ID,
         )
         .of(C::Detail, S::Workspace)
         .hidden(),
@@ -5915,6 +6022,11 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .of(C::View, S::Dock)
         // Wherever focus is in the window, not only in the dock (#177).
         .keys(&["secondary-w"], Some(WORKSPACE)),
+        Spec::unit::<CloseEndedTabs>(
+            "Close Ended Dock Tabs",
+            "Close every log and shell tab whose session ended or failed. Running ones stay.",
+        )
+        .of(C::View, S::Dock),
         Spec::unit::<NextTab>("Next Dock Tab", "Show the dock's next tab.")
             .of(C::View, S::Dock)
             .keys(&["ctrl-tab"], Some(DOCK)),

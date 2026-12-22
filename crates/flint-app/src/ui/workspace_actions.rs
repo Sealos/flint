@@ -86,6 +86,11 @@ use super::super::registry::{
     UnlockCluster, UntrustCluster,
 };
 use super::super::registry::{
+    ClearEndedForwards, CloseEndedTabs, CopyForwardAddress, CopyForwardUrl, DismissForwardFailures,
+    ForwardPort, OpenForwardedPort, RestartPortForward, ShowClusterSessions, ShowForwardFailure,
+    ShowPortForward, ShowPortForwards, StartPortForward, StopAllPortForwards, StopPortForward,
+};
+use super::super::registry::{
     ClearHomeFilters, CycleHomeCoverageFilter, CycleHomeSetFilter, CycleHomeSeverityFilter,
     FilterHomeCoverage, FilterHomeVersion, FocusHomeCluster, ShowHomeProblems, SortHomeTable,
     StopHomeSignIns, ToggleHomeHeldFilter,
@@ -97,15 +102,11 @@ use super::super::registry::{
     ToggleCompareRow, ToggleCompareSame, ToggleCompareVolatile,
 };
 use super::super::registry::{
-    CordonNode, DeleteObject, DrainNode, HoldReplicas, NamespacePickerNext,
-    NamespacePickerPrevious, OpenNamespaceFilter, PauseAutoscaler, ProtectNode, RestartObject,
-    ResumeAutoscaler, ResumeCronJob, ScaleObject, ShowDrainReport, StopFollowingRollout,
-    StopFollowingRollouts, SuspendCronJob, TriggerCronJob, UncordonNode, UndoRollout,
-    UnprotectNode,
-};
-use super::super::registry::{
-    DismissForwardFailures, ForwardPort, OpenForwardedPort, RestartPortForward, ShowForwardFailure,
-    ShowPortForward, ShowPortForwards, StartPortForward, StopAllPortForwards, StopPortForward,
+    CordonNode, DeleteObject, DismissWriteNotice, DismissWriteNotices, DrainNode, HoldReplicas,
+    NamespacePickerNext, NamespacePickerPrevious, OpenNamespaceFilter, OpenWriteNotice,
+    PauseAutoscaler, ProtectNode, RestartObject, ResumeAutoscaler, ResumeCronJob, ScaleObject,
+    ShowDrainReport, StopFollowingRollout, StopFollowingRollouts, SuspendCronJob,
+    ToggleWriteNotices, TriggerCronJob, UncordonNode, UndoRollout, UnprotectNode,
 };
 use super::super::registry::{NextProblem, PreviousProblem, SelectProblem, ToggleProblemSwitcher};
 use super::super::registry::{ShowMoreExternalSecrets, ToggleExternalSecretsGroup};
@@ -280,6 +281,10 @@ impl Workspace {
         .bind::<ShowPortForwards>(Self::show_port_forwards)
         .bind::<ShowPortForward>(Self::show_port_forward)
         .bind::<ShowForwardFailure>(Self::show_forward_failure)
+        .bind::<ClearEndedForwards>(Self::clear_ended_forwards)
+        .bind::<CopyForwardAddress>(Self::copy_forward_address)
+        .bind::<CopyForwardUrl>(Self::copy_forward_url)
+        .bind::<ShowClusterSessions>(Self::show_cluster_sessions)
         .bind::<DismissForwardFailures>(Self::dismiss_forward_failures)
         .bind::<StartPortForward>(Self::start_port_forward)
         .bind::<StopPortForward>(Self::stop_port_forward)
@@ -382,6 +387,12 @@ impl Workspace {
         })
         .bind::<StopFollowingRollout>(|_, action, window, cx| {
             crate::ui::write_follow::stop_one(action.id, window.window_handle().window_id(), cx)
+        })
+        .bind::<DismissWriteNotices>(|_, _, _, cx| crate::ui::write_notices::dismiss_all(cx))
+        .bind::<ToggleWriteNotices>(|_, _, _, cx| crate::ui::write_notices::toggle_all(cx))
+        .bind::<OpenWriteNotice>(Self::open_write_notice)
+        .bind::<DismissWriteNotice>(|_, action, _, cx| {
+            crate::ui::write_notices::dismiss(action.id, cx)
         })
         .bind::<RetryConnection>(Self::retry_connection)
         .bind::<CancelConnection>(|this, _, _, cx| {
@@ -777,6 +788,34 @@ impl Workspace {
                     && detail(ws, cx).is_some_and(|d| d.forward_check::<ForwardPort>().is_ok())
             })
             .when::<ShowPortForwards>(|_, _| true)
+            .when::<ClearEndedForwards>(|ws, cx| {
+                ws.forwards(cx)
+                    .is_some_and(|view| view.read(cx).has_ended())
+            })
+            .add::<CopyForwardAddress>(
+                |_, _| true,
+                |ws, a, cx| {
+                    ws.forward_address(a.id, cx)
+                        .map(drop)
+                        .ok_or_else(ActionError::unavailable::<CopyForwardAddress>)
+                },
+            )
+            .add::<CopyForwardUrl>(
+                |_, _| true,
+                |ws, a, cx| {
+                    ws.forward_http_url(a.id, cx)
+                        .map(drop)
+                        .ok_or_else(ActionError::unavailable::<CopyForwardUrl>)
+                },
+            )
+            .add::<ShowClusterSessions>(
+                |_, _| true,
+                |ws, a, cx| {
+                    ws.next_session_tab(&a.cluster, cx)
+                        .map(drop)
+                        .ok_or_else(ActionError::unavailable::<ShowClusterSessions>)
+                },
+            )
             .when::<ShowForwardFailure>(|ws, cx| !ws.forward_failures(cx).is_empty())
             .when::<DismissForwardFailures>(|ws, cx| !ws.forward_failures(cx).is_empty())
             .add::<ShowPortForward>(
@@ -888,6 +927,10 @@ impl Workspace {
                     crate::ui::write_follow::is_following_in(window.window_handle().window_id(), cx)
                 },
             )
+            .when::<DismissWriteNotices>(|_, cx| crate::ui::write_notices::any(cx))
+            .when::<ToggleWriteNotices>(|_, cx| crate::ui::write_notices::many(cx))
+            .when::<OpenWriteNotice>(|_, cx| crate::ui::write_notices::any(cx))
+            .when::<DismissWriteNotice>(|_, cx| crate::ui::write_notices::any(cx))
             .when::<OpenCompare>(|ws, cx| ws.compare_check(cx).is_ok())
             .add::<CompareObject>(
                 |_, _| true,
@@ -986,6 +1029,7 @@ impl Workspace {
                 let dock = ws.dock.read(cx);
                 dock.is_visible() && dock.strip_fit().hidden_after() > 0
             })
+            .when::<CloseEndedTabs>(|ws, cx| !ws.dock.read(cx).ended_tabs(cx).is_empty())
             .when::<ShowTabList>(|ws, cx| ws.dock.read(cx).tab_count() > 0)
             .when::<CopyTabError>(|ws, cx| ws.dock.read(cx).shown_error(cx).is_some())
             .when::<ToggleTabErrorDetails>(|ws, cx| ws.dock.read(cx).shown_error(cx).is_some())

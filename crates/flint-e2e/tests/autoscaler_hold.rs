@@ -3,7 +3,9 @@
 
 use std::path::Path;
 
-use flint_core::autoscaler_hold::{HoldChange, HoldState, KEDA_PAUSED, KEDA_PAUSED_REPLICAS};
+use flint_core::autoscaler_hold::{
+    HoldChange, HoldState, KEDA_PAUSED, KEDA_PAUSED_REPLICAS, ScaleTarget, ScaledWorkload,
+};
 use flint_core::write::{
     ResourceChange, Stored, WriteAction, WriteError, WriteProposal, WriteReview, WriteTarget,
 };
@@ -165,6 +167,17 @@ fn change_of(review: &WriteReview) -> ResourceChange {
     action.change().clone()
 }
 
+/// What [`NAME`] scales: a Deployment of another name, and a status with no count of it.
+fn web() -> ScaledWorkload {
+    ScaledWorkload {
+        target: Some(ScaleTarget {
+            kind: "Deployment".to_owned(),
+            name: "web".to_owned(),
+        }),
+        replicas: None,
+    }
+}
+
 fn pause(change: HoldChange) -> WriteProposal {
     WriteProposal::Autoscaler(change)
 }
@@ -212,7 +225,11 @@ async fn each_change_is_dry_run_then_written_with_kedas_annotations() {
             .unwrap();
         assert_eq!(
             change_of(&review),
-            ResourceChange::Autoscaler { change, from }
+            ResourceChange::Autoscaler {
+                change,
+                from,
+                workload: web(),
+            }
         );
         let body = json!({"metadata": {
             "uid": "uid-scaler", "resourceVersion": read, "annotations": sent,
@@ -593,6 +610,7 @@ async fn a_false_pause_is_refused_a_pause_and_resumed() {
         ResourceChange::Autoscaler {
             change: HoldChange::Resume,
             from: HoldState::Unreadable,
+            workload: web(),
         }
     );
     core.handle.run_write(review.into_intent()).await.unwrap();
@@ -616,6 +634,11 @@ async fn a_retargeted_scaler_is_a_conflict() {
             .review_write(target(&server), pause(change))
             .await
             .unwrap();
+        // The confirmation names the target the change is bound to.
+        let ResourceChange::Autoscaler { workload, .. } = change_of(&review) else {
+            panic!("an autoscaler's change");
+        };
+        assert_eq!(workload, web(), "{change:?}");
         let mut moved = live(&server);
         moved["spec"]["scaleTargetRef"] = json!({"name": "payments"});
         server.set_object(&scaled_objects(), moved);
