@@ -65,7 +65,7 @@ impl Workspace {
         }
     }
 
-    pub(super) fn usage_panes_covered(&self, cx: &App) -> bool {
+    pub(in crate::ui::workspace) fn usage_panes_covered(&self, cx: &App) -> bool {
         self.home_shown(cx)
             || self.local_screen_open()
             || self.dock_maximized

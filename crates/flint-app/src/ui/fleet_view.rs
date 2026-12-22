@@ -79,7 +79,8 @@ use super::registry::{
     StopFleetRun, ToggleFleetTarget, ViewFleetDiff,
 };
 use super::resource_actions::{
-    ResourceAction, WriteKey, claim, offered_for, parse_replicas, release, scale_field,
+    ResourceAction, WriteKey, claim, offered_for, parse_replicas, release, review_dropped,
+    scale_field,
 };
 use super::row_menu::Availability;
 use super::validated_field::ValidatedField;
@@ -622,7 +623,7 @@ fn previewed(
     }
     // Nor over a view that covers the set it was asked for in. Home's own runs start on Home.
     if matches!(planned.origin, Origin::Set(_)) && ws.selection_covered(cx) {
-        ws.refuse(resource_actions::review_dropped(&object.name), cx);
+        ws.refuse(review_dropped(&object.name), cx);
         return;
     }
     if lists_targets(&planned, &preview) {
