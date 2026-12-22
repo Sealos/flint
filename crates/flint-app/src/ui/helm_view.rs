@@ -2801,7 +2801,7 @@ mod tests {
             releases: names.iter().map(|name| release(name, "demo")).collect(),
             truncated: timed_out,
             timed_out,
-            stopped,
+            stopped: false,
             limited: Vec::new(),
         };
 
