@@ -1280,6 +1280,18 @@ fn problems_on(
     crate::ui::list::problems::ClusterProblems::read(Some(snapshot))
 }
 
+/// The accessible name of `id` once the window is drawn again.
+fn drawn(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    id: impl Into<gpui_kit::ElementId>,
+) -> Option<String> {
+    cx.run_until_parked();
+    cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    t.label(cx, id)
+}
+
 fn failing(
     kind: flint_core::problems::ProblemKind,
     subject: flint_core::problems::ProblemSubject,
@@ -1334,16 +1346,20 @@ async fn a_collapsed_section_says_the_problems_of_the_kinds_inside_it(cx: &mut T
     let nav = nav(cx, &t);
     assert_eq!(collapsed(cx, &t, "Cluster"), Some(true));
     let header = ("nav-section", 3_usize);
-    t.wait_for_label(cx, header, "Cluster").await;
+    assert_eq!(drawn(cx, &t, header).as_deref(), Some("Cluster"));
 
     nav.update(cx, |nav, cx| {
         let one = problems_on(vec![node_down("a")], None);
         nav.set_problem_badges(nav_badges(&[one], &[]), cx);
     });
-    t.wait_for_label(cx, "nav-section-problems-3", "1 problem: 1 Nodes")
-        .await;
-    t.wait_for_label(cx, header, "Cluster, 1 problem: 1 Nodes")
-        .await;
+    assert_eq!(
+        drawn(cx, &t, "nav-section-problems-3").as_deref(),
+        Some("1 problem: 1 Nodes")
+    );
+    assert_eq!(
+        drawn(cx, &t, header).as_deref(),
+        Some("Cluster, 1 problem: 1 Nodes")
+    );
     // Open, its entries say it, not the header.
     nav.update(cx, |nav, cx| {
         nav.collapsed
@@ -1352,8 +1368,8 @@ async fn a_collapsed_section_says_the_problems_of_the_kinds_inside_it(cx: &mut T
             .open_titled("Cluster");
         cx.notify();
     });
-    t.wait_for_label(cx, header, "Cluster").await;
-    assert!(t.label(cx, "nav-section-problems-3").is_none());
+    assert_eq!(drawn(cx, &t, header).as_deref(), Some("Cluster"));
+    assert_eq!(drawn(cx, &t, "nav-section-problems-3"), None);
     nav.update(cx, |nav, cx| {
         nav.collapsed.clear();
         cx.notify();
@@ -1368,24 +1384,20 @@ async fn a_collapsed_section_says_the_problems_of_the_kinds_inside_it(cx: &mut T
         ];
         nav.set_problem_badges(nav_badges(&members, &[]), cx);
     });
-    t.wait_for_label(
-        cx,
-        "nav-section-problems-3",
-        "2 problems: 2 Nodes, some checks couldn't run (Nodes)",
-    )
-    .await;
+    assert_eq!(
+        drawn(cx, &t, "nav-section-problems-3").as_deref(),
+        Some("2 problems: 2 Nodes, some checks couldn't run (Nodes)")
+    );
 
     // Nothing found and nothing readable is not a clean header.
     nav.update(cx, |nav, cx| {
         let unread = [crate::ui::list::problems::ClusterProblems::unchecked()];
         nav.set_problem_badges(nav_badges(&unread, &[]), cx);
     });
-    t.wait_for_label(
-        cx,
-        "nav-section-problems-3",
-        "Problems cannot be checked: Nodes",
-    )
-    .await;
+    assert_eq!(
+        drawn(cx, &t, "nav-section-problems-3").as_deref(),
+        Some("Problems cannot be checked: Nodes")
+    );
 }
 
 #[gpui_kit::test]
@@ -1417,30 +1429,23 @@ async fn the_external_secrets_entry_counts_its_four_kinds_once(cx: &mut TestAppC
     };
 
     show(cx, vec![store_down("vault")], None, false);
-    t.wait_for_label(
-        cx,
-        "nav-section-problems-0",
-        "1 problem: 1 External Secrets",
-    )
-    .await;
+    assert_eq!(
+        drawn(cx, &t, "nav-section-problems-0").as_deref(),
+        Some("1 problem: 1 External Secrets")
+    );
     show(cx, vec![store_down("vault")], None, true);
-    t.wait_for_label(
-        cx,
-        "nav-problems-external-secrets",
-        "1 problem: 1 SecretStore",
-    )
-    .await;
+    assert_eq!(
+        drawn(cx, &t, "nav-problems-external-secrets").as_deref(),
+        Some("1 problem: 1 SecretStore")
+    );
 
     show(cx, vec![], None, true);
-    cx.run_until_parked();
+    assert_eq!(drawn(cx, &t, "nav-problems-external-secrets"), None);
     t.wait_for_element(cx, "nav-external-secrets").await;
-    assert!(t.label(cx, "nav-problems-external-secrets").is_none());
 
     show(cx, vec![], Some(WatchedKind::SecretStores), true);
-    t.wait_for_label(
-        cx,
-        "nav-problems-external-secrets",
-        "Problems cannot be checked: SecretStore",
-    )
-    .await;
+    assert_eq!(
+        drawn(cx, &t, "nav-problems-external-secrets").as_deref(),
+        Some("Problems cannot be checked: SecretStore")
+    );
 }
