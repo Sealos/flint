@@ -43,6 +43,7 @@ mod m4;
 mod namespaces;
 mod notifications;
 mod pointer;
+mod port_forwards;
 mod quit;
 mod recordings;
 mod release_memory;

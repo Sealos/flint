@@ -103,12 +103,22 @@ pub(in crate::ui) fn open_marked(
     marks: impl Fn(&App) -> Vec<ClusterMark> + 'static,
     on_ok: impl Fn(&mut Window, &mut App) + 'static,
 ) {
-    open_marked_pinned(window, cx, dialog, 0, marks, on_ok);
+    let guards = Guards {
+        marks: Some(Rc::new(marks)),
+        ..Guards::default()
+    };
+    let on_ok = move |window: &mut Window, cx: &mut App| {
+        on_ok(window, cx);
+        true
+    };
+    open_dialog(window, cx, dialog, 0, None, None, guards, on_ok);
 }
 
-/// [`open_marked`], with the last `pinned` lines of the text always on show, under the marks and
-/// above the rest, which scrolls.
-pub(in crate::ui) fn open_marked_pinned(
+/// [`open_marked`] for a question whose OK sends input to a live session, with the last `pinned`
+/// lines of the text always on show, under the marks and above the rest, which scrolls. It opens
+/// by itself once the session answered, so a key held or pressed for something else may not answer
+/// it, as for a write ([`confirm_keys`]).
+pub(in crate::ui) fn open_session_input(
     window: &mut Window,
     cx: &mut App,
     dialog: DialogText,
@@ -118,6 +128,7 @@ pub(in crate::ui) fn open_marked_pinned(
 ) {
     let guards = Guards {
         marks: Some(Rc::new(marks)),
+        sends_input: true,
         ..Guards::default()
     };
     let on_ok = move |window: &mut Window, cx: &mut App| {
@@ -188,6 +199,8 @@ struct Guards {
     cancelled: Option<Rc<dyn Fn()>>,
     /// A third answer, which no key may give too early either.
     has_alternative: bool,
+    /// It sends input to a live session, which no key may confirm too early either.
+    sends_input: bool,
     /// Since when it is on screen, for the keys that may answer it.
     shown: Rc<confirm_keys::Shown>,
 }
@@ -682,9 +695,10 @@ impl LiveDialog {
     }
 
     /// Whether [`confirm_keys`] holds for this dialog: one that leads to a write (it is held to a
-    /// connection), or that has a third answer. Any other question takes every key at once.
+    /// connection) or sends input to a live session, or that has a third answer. Any other
+    /// question takes every key at once.
     fn minds_keys(&self) -> bool {
-        self.0.connection.is_some() || self.0.has_alternative
+        self.0.connection.is_some() || self.0.sends_input || self.0.has_alternative
     }
 
     /// Whether a key asks for an answer now that may not confirm this dialog ([`confirm_keys`]). Not while a text field has focus, where the keys typed are its own.
