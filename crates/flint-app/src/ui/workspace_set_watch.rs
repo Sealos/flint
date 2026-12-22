@@ -16,6 +16,7 @@ use gpui_kit::*;
 
 use super::super::super::alert_center::menu::SetMember;
 use super::super::super::alert_reach::Alerting;
+use super::super::super::clusters::{kept_watching, moved_word};
 use super::super::super::registry::{Bind, WatchClusterSet};
 use super::super::super::set_watch::{self, Standing, WatchNote, WatchPlan};
 use super::{RunningSet, Workspace};
@@ -179,6 +180,31 @@ impl Workspace {
         }
     }
 
+    /// Whether `cluster` is kept watched in the background now.
+    fn set_member_kept(&self, cluster: &str, cx: &App) -> bool {
+        kept_watching(self.model.read(cx).keep_watching(cluster))
+    }
+
+    /// The set bar's [`set_watch::close_note`]: the members closing the set stops checking.
+    pub(super) fn set_close_note(&self, run: &RunningSet, cx: &App) -> Option<String> {
+        let names = self.cluster_names(cx);
+        let only: Vec<String> = run
+            .members
+            .iter()
+            .map(|member| member.context())
+            .filter(|cluster| {
+                set_watch::stops_with_set(
+                    &self.model.read(cx).coverage_of(cluster),
+                    self.set_member_kept(cluster, cx),
+                    self.cluster.as_deref() == Some(*cluster),
+                    self.set_member_cause(run, cluster, cx),
+                )
+            })
+            .map(|cluster| names.exact(cluster))
+            .collect();
+        set_watch::close_note(&only)
+    }
+
     /// The set bar's words for `member` of the running set: its watch, background sign-in and
     /// alert state, or that it changed since the set opened, rather than another server's state
     /// under its name.
@@ -197,9 +223,24 @@ impl Workspace {
         }
         let model = self.model.read(cx);
         let view = model.keep_watching(cluster);
+        let unread = model
+            .clusters
+            .iter()
+            .find(|summary| summary.info.name == cluster)
+            .and_then(|summary| model.sidebar_status(summary).phase.word());
+        let kept = self.set_member_kept(cluster, cx);
+        // The set's list and the bar must not disagree: no rows is not "connected".
+        let cause = (!kept)
+            .then(|| self.set_member_cause(run, cluster, cx))
+            .flatten();
+        let unread = set_watch::unread_word(cause)
+            .or(unread)
+            .or_else(|| moved_word(&model.coverage_of(cluster), view));
         set_watch::member_state(
             &model.coverage_of(cluster),
             view.and_then(|view| view.session),
+            kept,
+            unread,
             view.is_some_and(|view| view.sign_in == BackgroundSignIn::On),
             Alerting::named(model, cluster),
         )

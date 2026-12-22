@@ -658,7 +658,9 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - **Then** each section lists only its kinds with at least one object anywhere in the cluster, and ends in a dimmed
   "… N more" row that expands in place. For kinds watched across the whole cluster, changing my namespace filter
   changes nothing. A collapsed section's count is its kinds in use; a section with none in use shows only its
-  "… N more" row. The two empty CRD groups fold into one "… 2 empty groups" row at the end. Kinds I may not list sit
+  "… N more" row. A collapsed section holding problems also shows a pill with their number in the worst severity's
+  colour (`+` when some checks couldn't run, `?` when none could), naming the kinds; the External Secrets entry shows
+  its four kinds' count the same way. The two empty CRD groups fold into one "… 2 empty groups" row at the end. Kinds I may not list sit
   under "N more" with the dimmed "cannot be listed" text and red dot, and hovering says why. No counts appear next to
   names. Cmd-P still finds every hidden kind, and opening one keeps it visible until I navigate away. The expanded
   rows are remembered per cluster.
@@ -764,6 +766,12 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
 - Under the counts, the problems are listed most severe first, those of one controller as one row with their number.
   The top 20 rows show, and View all shows the rest. Suppressed problems are in neither, so the list says how many
   there are and **Show Suppressed** opens them (UP-124).
+- A row says how long ago its newest problem started only where that is known: a pod, node, Job or workload records
+  it, a crash loop or OOM kill says when the container last exited, and a stale External Secret when it last synced.
+  Autoscaler and GitOps problems give no age yet, nor does a row of several while one of them is undated. A row has the menu a Home row has (the menu button, or `Shift-F10`), and keeps the keyboard
+  focus as other problems rank above it.
+- The namespace filter is off on the Overview, which covers every namespace: the sidebar's problem counts do too,
+  `0` does nothing there, and Set Namespaces says that it changed the lists' filter.
 - Tests: unit (problem rules), ui, e2e (fake API server).
 
 ### UP-66 See how full the cluster is
@@ -771,7 +779,9 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
 - **Then** I see CPU and memory used against allocatable, and requests and limits against capacity, per node and in
   total. I can choose a time window for the CPU and memory sparklines and see how much history this cluster keeps; the chosen range is marked on its button, a dashed line shows the threshold, and the keyboard reads each chart (`Left`, `Right`, `Home`, `End`, `Esc`). Without metrics-server the
   tiles say how to install it. What is left of each resource leaves out cordoned and NotReady
-  nodes; node taints are not looked at. A note says how many are left out and how many of them the node table does not
+  nodes; node taints are not looked at. CPU and memory say what no pod requests ("unrequested"), with a mark on the
+  bar where live usage is; usage is left out once its samples are old, or while the cluster is not being read. The history charts come next, then the nodes: the five most allocated and those left out,
+  until **Show All**. A node's row opens it, and says its limits. A note says how many are left out and how many of them the node table does not
   show, and the table marks the others.
 - Tests: unit (ring buffer, aggregation), e2e (fake API server: `flint-e2e/tests/dashboard_usage.rs`; the growing sparkline:
   `flint-e2e/tests/app/dashboard_usage.rs`), ui.
@@ -796,7 +806,9 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
 - **When** a rollout starts or a Warning event fires while the dashboard is open.
 - **Then** it appears at the top of the activity feed within seconds, and clicking it opens the object. A
   Deployment's rollout is one row that moves from started to progressing to complete (or stalled, once the progress
-  deadline passes) instead of a row per update, and a complete rollout leaves the feed after an hour.
+  deadline passes) instead of a row per update, and a complete rollout leaves the feed after an hour. The Warning
+  events of one object are one row with the latest reason and message and their total; a rollout under way or stalled
+  stays in the feed however many warnings are newer. Hovering a row shows it whole.
 - Tests: ui, e2e.
 
 ### UP-69 Find the namespace that is broken or full
@@ -1042,8 +1054,10 @@ M5.5 was added after M5 and M6 were numbered, so it shares the 7x block with M5 
   cluster's on Home and a saved set's on Home, has a red border for a critical problem and an amber one for a warning
   (or a CPU or memory threshold reached). Clicking a count opens the combined list filtered to it. The card of a
   member whose connection failed says why and has the Retry, Sign In or Select of its chip in the list (UP-84), also
-  while its background watch still fills the card; that of a signed-out one has the same one-time Sign In. The set bar shows each member's
-  watch state, and for a watched member its background sign-in and alert state ("watching · alerts on"); a member
+  while its background watch still fills the card; that of a signed-out one has the same one-time Sign In. The set bar
+  shows each member's state, background sign-in and alerts, one chip per member. Only a member kept watching says so
+  ("watching · alerts on"); one that is only read, by the open set or as the selected cluster, says "connected", and
+  the bar says beside Watch Set which members closing the set stops checking. The sidebar and Home use the same words. A member
   that changed since the set opened shows that instead. Watch Set saves Keep Watching (UP-123) on for every member
   it can, each with its own entry and at the exact definition and route the set opened it on: a member whose
   credentials or route changed since, or that was turned off since the click, is refused and named. A member whose
@@ -1108,7 +1122,10 @@ Deferred until cluster sets are scheduled (#199).
 
 ### UP-123 Keep a cluster watched in the background
 - **When** I choose Keep Watching Cluster… in a cluster's row menu and switch to another cluster.
-- **Then** the cluster keeps gathering overview data and alerts, and the sidebar shows it. If its credential runs an
+- **Then** the cluster keeps gathering overview data and alerts, and the sidebar shows it. The Cluster menu then reads
+  Stop Watching Cluster…, and the palette's Keep Watching Cluster… and Stop Watching Cluster… each list only the
+  clusters they apply to. A cluster whose checks are incomplete and show no problem is marked "partial" in the
+  sidebar, never left looking healthy. If its credential runs an
   exec plugin, nothing runs until I consent to background sign-in for that exact definition; any change of the
   definition voids the consent, and a failed plugin or token refresh stops until I act. Consent given for the saved
   choice is saved with it: after a restart the sign-in runs with no click while the definition, the program's path

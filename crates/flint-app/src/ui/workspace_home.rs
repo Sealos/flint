@@ -807,7 +807,8 @@ impl Workspace {
         {
             self.refresh_home(cx);
         }
-        if self.home_shown(cx) || self.set_dashboard().is_some() {
+        // The Overview's rows offer Replay too.
+        if self.home_shown(cx) || self.set_dashboard().is_some() || self.dashboard.is_some() {
             self.refresh_home_recordings(cx);
         }
         self.show_home_target(window, cx);
@@ -1147,6 +1148,7 @@ impl Workspace {
                     .home_card(&cluster, status, cx)
                     .filter(|card| unreachable.is_none() || card.card.carried)
                     .filter(|card| blocked.is_none() || card.card.state.note() == blocked);
+                let moved = super::super::clusters::moved_word(&coverage, view);
                 WatchedCard {
                     alerts_off: false,
                     coverage,
@@ -1163,6 +1165,8 @@ impl Workspace {
                     waiting_for,
                     cluster,
                     session: view.and_then(|view| view.session),
+                    kept: super::super::clusters::kept_watching(view),
+                    moved,
                     session_tip: view.and_then(keep_watching::session_tip),
                     sign_in,
                 }
@@ -1661,12 +1665,17 @@ impl Workspace {
                 .iter()
                 .map(|watched| HomeCardState {
                     cluster: watched.cluster.clone(),
-                    status: watched
-                        .missing
-                        .or_else(|| watched.read_phase().word())
-                        .unwrap_or_else(|| {
-                            super::super::clusters::CoverageView::word(&watched.coverage)
-                        }),
+                    status: watched.missing.map_or_else(
+                        || {
+                            super::super::clusters::state_words(
+                                &watched.coverage,
+                                watched.kept,
+                                None,
+                                watched.read_phase().word().or(watched.moved),
+                            )
+                        },
+                        str::to_owned,
+                    ),
                     sign_in_wait: watched.waiting_for.clone(),
                     note: watched.unreachable.clone(),
                     dot: if let Some(word) = watched.read_phase().word() {

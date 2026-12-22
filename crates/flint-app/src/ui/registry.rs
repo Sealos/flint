@@ -130,6 +130,7 @@ actions!(
         DismissRemovedCluster,
         /// Open the active cluster's overview.
         OpenClusterOverview,
+        ShowMetricsInstall,
         /// Open the active cluster's External Secrets screen.
         OpenExternalSecrets,
         /// Show the fleet home screen. The active cluster stays connected.
@@ -688,6 +689,27 @@ pub struct StopWatchingMissingCluster {
 #[action(namespace = workspace, no_json)]
 #[serde(deny_unknown_fields)]
 pub struct ToggleKeepWatching {
+    pub cluster: String,
+}
+
+/// Save keeping a cluster watched, as [`ToggleKeepWatching`] does, and never turn it off.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct KeepWatchingCluster {
+    pub cluster: String,
+    /// Where the cluster was listed as leading ([`flint_core::ContextInfo::grant_server`], what
+    /// is saved): refused if it leads elsewhere by now, or no load confirmed it.
+    #[serde(default)]
+    pub server: Option<String>,
+}
+
+/// Save no longer keeping a cluster watched, as [`ToggleKeepWatching`] does, and never turn it
+/// on.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct StopWatchingCluster {
     pub cluster: String,
 }
 
@@ -4479,9 +4501,25 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Hide the notice that the selected cluster was removed from kubeconfig.",
         )
         .of(C::Cluster, S::Workspace),
+        // The buttons' and row menu's toggle. The palette and the menu name the direction.
         Spec::with_args::<ToggleKeepWatching>(
+            "Toggle Keep Watching Cluster…",
+            "Turn keeping a cluster watched in the background on or off.",
+            CLUSTER,
+        )
+        .of(C::Cluster, S::Workspace)
+        .hidden(),
+        Spec::with_args::<KeepWatchingCluster>(
             "Keep Watching Cluster…",
-            "Gather overview data and alerts for a cluster while it is not selected, or stop.",
+            "Save a cluster as kept watching: overview data and alerts while it is not selected. A \
+             choice for this session still applies until Flint quits.",
+            CLUSTER,
+        )
+        .of(C::Cluster, S::Workspace),
+        Spec::with_args::<StopWatchingCluster>(
+            "Stop Watching Cluster…",
+            "Turn off a cluster's saved Keep Watching, after restarts too. A choice for this session \
+             still applies until Flint quits.",
             CLUSTER,
         )
         .of(C::Cluster, S::Workspace),
@@ -4511,7 +4549,8 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .of(C::Cluster, S::Workspace),
         Spec::with_args::<DisconnectCluster>(
             "Disconnect Cluster…",
-            "Stop a cluster's watches, log streams and background watching until it is selected.",
+            "End what is open on a cluster: views, shells, log follows, port forwards and edits. \
+             A saved Keep Watching stays on.",
             CLUSTER,
         )
         .of(C::Cluster, S::Workspace),
@@ -4825,6 +4864,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             KIND,
         )
         .of(C::View, S::Workspace),
+        Spec::unit::<ShowMetricsInstall>(
+            "Show Metrics Server Install Command",
+            "Open the Overview at the command that installs metrics-server.",
+        )
+        .of(C::View, S::Workspace)
+        .hidden(),
         Spec::unit::<OpenClusterOverview>(
             "Open Cluster Overview",
             "Show what needs attention on the active cluster.",
@@ -4893,6 +4938,16 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::View, S::Dashboard)
         .hidden(),
+        Spec::unit::<super::dashboard::ToggleOverviewNodes>(
+            "Toggle All Overview Nodes",
+            "Show every node row of the cluster overview, or only the most allocated.",
+        )
+        .of(C::View, S::Dashboard),
+        Spec::unit::<super::dashboard::CopyInstallCommand>(
+            "Copy Install Command",
+            "Copy the command that installs metrics-server on this cluster.",
+        )
+        .of(C::View, S::Dashboard),
         Spec::unit::<super::dashboard::ToggleOverviewProblems>(
             "Toggle All Overview Problems",
             "Show every problem row of the cluster overview, or only its top rows.",
@@ -5002,7 +5057,7 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .hidden(),
         Spec::with_args::<ShowProblemRowMenu>(
             "Show Problem Row Menu…",
-            "Open the menu of a problem row on Home or the set dashboard.",
+            "Open the menu of a problem row on Home, the set dashboard or the Overview.",
             PROBLEM_ROW_ARG,
         )
         .of(C::View, S::Workspace)
