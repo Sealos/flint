@@ -455,9 +455,12 @@ impl StoreRow {
             None => "read by an unknown number of ExternalSecrets".to_owned(),
         };
         format!(
-            "{} {}, {}, {}, {readers}",
+            "{} {}{}, {}, {}, {readers}",
             self.kind.kind(),
             self.name,
+            self.namespace
+                .as_ref()
+                .map_or_else(String::new, |namespace| format!(" in {namespace}")),
             self.provider,
             self.status_text().to_lowercase(),
         )
@@ -1240,6 +1243,10 @@ impl ExternalSecretsView {
     /// Starts reading (at once) or stops, as [`Self::reading`] says. Stopping drops the read in
     /// flight, so nothing it would have answered lands.
     fn restart(&mut self, cx: &mut Context<Self>) {
+        // A check under way is dropped with its read, so it was none.
+        if self.targets_pending {
+            self.targets_at = None;
+        }
         if self.reading() {
             self._reads = self.read_loop(cx);
         } else {
@@ -1298,7 +1305,7 @@ impl ExternalSecretsView {
     /// How long to wait for the next read: less while the operator's answer to a refresh is
     /// waited for.
     fn read_every(&self) -> Duration {
-        if self.follows.waits() {
+        if self.follows.waits(Timestamp::now()) {
             FOLLOW_EVERY
         } else {
             READ_EVERY
@@ -1339,7 +1346,7 @@ impl ExternalSecretsView {
                 let checked = |at: Timestamp| {
                     now.duration_since(at).unsigned_abs() + FOLLOW_EVERY / 2 < READ_EVERY
                 };
-                if self.follows.waits() && self.targets_at.is_some_and(checked) {
+                if self.follows.waits(now) && self.targets_at.is_some_and(checked) {
                     self.hold_open();
                     return Next::Wait;
                 }
@@ -1594,9 +1601,9 @@ impl ExternalSecretsView {
         (&self.scope.cluster, self.scope.server.as_deref())
     }
 
-    /// Follows a refresh the cluster stored at `at`: `asked` for `what`.
-    pub(in crate::ui) fn follow(&mut self, what: Followed, asked: Vec<Asked>, at: Timestamp) {
-        self.follows.add(what, asked, at);
+    /// Follows a refresh the cluster stored: `asked` for `what`.
+    pub(in crate::ui) fn follow(&mut self, what: Followed, asked: Vec<Asked>, now: Timestamp) {
+        self.follows.add(what, asked, now);
     }
 
     /// The refreshes under way behind a store of this cluster. Told as [`Self::set_read_only`].
@@ -1716,9 +1723,8 @@ impl ExternalSecretsView {
             let Some(action) = &row.refresh else {
                 continue;
             };
-            if let Some(at) = self
-                .follows
-                .waited_since(Some(&action.namespace), &action.name)
+            if let Some(target) = self.failing_external_secret(&action.namespace, &action.name)
+                && let Some(at) = self.follows.waited_since(&target, now)
                 && let Some(age) = age_since(Some(at), now)
             {
                 row.message

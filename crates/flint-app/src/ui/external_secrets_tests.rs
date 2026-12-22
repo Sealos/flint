@@ -2018,6 +2018,7 @@ async fn a_followed_refresh_reads_the_lists_more_often(cx: &mut TestAppContext) 
         };
         let asked = Asked {
             target,
+            at: Timestamp::now(),
             before: Some(Timestamp::now()),
         };
         view.follow(Subject::One, vec![asked], Timestamp::now());

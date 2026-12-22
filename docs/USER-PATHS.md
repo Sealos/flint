@@ -1371,7 +1371,8 @@ Deferred until cluster sets are scheduled (#199).
 - Afterwards it says, for each refresh asked for from the open screen, only what the cluster has confirmed: how many
   synced since, how many still wait for the operator, and after two minutes how many are still failing or did not sync.
   An `ExternalSecret` counts as synced only once its own status shows a later sync than the one the refresh found.
-  While the cluster cannot be read, those not seen to sync are "not known". It reads every ten seconds meanwhile.
+  While the cluster cannot be read, or when it was not read in
+  time, those not seen to sync are "not known". It reads every ten seconds meanwhile.
 - On a protected cluster, or one whose writes are paused, every Refresh is off and the screen says why.
 - Tests: unit, ui, e2e (fake API).
 

@@ -950,6 +950,18 @@ async fn a_replaced_review_is_not_under_way(cx: &mut TestAppContext) {
         .workspace
         .update(cx, |ws, _| ws.mark_refresh(&run, Phase::Reviewing(2)));
     assert_eq!(under_way(cx), 1);
+    // Another review is asked for: this one says that it was not made.
+    t.workspace.update(cx, |ws, cx| ws.replace_review(cx));
+    assert_eq!(under_way(cx), 0);
+    assert_eq!(
+        t.label(cx, "action-error").as_deref(),
+        Some("Nothing behind SecretStore shop/vault was refreshed: another review took its place.")
+    );
+    drop(alive);
+    let alive = t
+        .workspace
+        .update(cx, |ws, _| ws.mark_refresh(&run, Phase::Reviewing(2)));
+    assert_eq!(under_way(cx), 1);
     drop(alive);
     assert_eq!(under_way(cx), 0);
     t.workspace

@@ -2,7 +2,8 @@
 //! cluster says and nothing else. That a refresh was asked for is known from its write. That the
 //! operator synced is known only from the `ExternalSecret`'s own status: a sync later than the one
 //! the write found, never because time passed. One not seen to sync within [`FOLLOW_FOR`] is said
-//! to be still failing, or not synced; one the screen cannot read now is not known.
+//! to be still failing, or not synced; one the screen cannot read now, or did not read again in
+//! time, is not known.
 
 use std::time::Duration;
 
@@ -15,7 +16,10 @@ use jiff::{SignedDuration, Timestamp};
 pub const FOLLOW_FOR: SignedDuration = SignedDuration::from_mins(2);
 /// How often the screen reads while it waits for one.
 pub const FOLLOW_EVERY: Duration = Duration::from_secs(10);
-/// The most refreshes the screen keeps saying the outcome of.
+/// How long after a refresh was asked for the read that ends the wait may come: [`FOLLOW_FOR`] and
+/// two reads. Without one by then the wait ends all the same, and what came of it is not known.
+const GIVE_UP_AFTER: SignedDuration = SignedDuration::from_secs(140);
+/// The most refreshes the screen keeps saying the outcome of, beside those still waited for.
 const KEPT: usize = 5;
 
 /// What a refresh was asked for.
@@ -31,6 +35,8 @@ pub enum Subject {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Asked {
     pub target: RefreshTarget,
+    /// When its own refresh was written, not when its batch ended.
+    pub at: Timestamp,
     /// When it had last synced as the refresh was stored.
     pub before: Option<Timestamp>,
 }
@@ -73,7 +79,6 @@ fn seen(asked: &Asked, listed: &[ExternalSecret]) -> Seen {
 #[derive(Debug, Clone)]
 struct Followed {
     subject: Subject,
-    at: Timestamp,
     targets: Vec<(Asked, Option<Seen>)>,
     /// When the `ExternalSecret`s were last listed since.
     read_at: Option<Timestamp>,
@@ -109,20 +114,34 @@ impl Tally {
 }
 
 impl Followed {
-    /// Whether a sync is still waited for: until a list read after [`FOLLOW_FOR`] says.
-    fn waits(&self) -> bool {
+    /// Whether a list read [`FOLLOW_FOR`] after `asked` or later says what came of it.
+    fn has_verdict(&self, asked: &Asked) -> bool {
         self.read_at
-            .is_none_or(|read| read.duration_since(self.at) < FOLLOW_FOR)
+            .is_some_and(|read| read.duration_since(asked.at) >= FOLLOW_FOR)
     }
 
-    fn tally(&self, readable: bool) -> Tally {
+    /// Whether the sync of `asked`, last `seen` so, is still waited for at `now`.
+    fn waits_for(&self, asked: &Asked, seen: Option<Seen>, now: Timestamp) -> bool {
+        !matches!(seen, Some(Seen::Synced | Seen::Gone))
+            && !self.has_verdict(asked)
+            && now.duration_since(asked.at) < GIVE_UP_AFTER
+    }
+
+    fn waits(&self, now: Timestamp) -> bool {
+        self.targets
+            .iter()
+            .any(|(asked, seen)| self.waits_for(asked, *seen, now))
+    }
+
+    fn tally(&self, now: Timestamp, readable: bool) -> Tally {
         let mut tally = Tally::default();
-        for (_, seen) in &self.targets {
+        for (asked, seen) in &self.targets {
             let count = match seen {
                 Some(Seen::Synced) => &mut tally.synced,
                 _ if !readable => &mut tally.unknown,
                 Some(Seen::Gone) => &mut tally.unknown,
-                _ if self.waits() => &mut tally.waiting,
+                _ if self.waits_for(asked, *seen, now) => &mut tally.waiting,
+                _ if !self.has_verdict(asked) => &mut tally.unknown,
                 Some(Seen::Failing) => &mut tally.failing,
                 Some(Seen::NotSynced) => &mut tally.not_synced,
                 None => &mut tally.unknown,
@@ -145,31 +164,39 @@ pub struct Outcome {
 pub struct Follows(Vec<Followed>);
 
 impl Follows {
-    /// Follows a refresh asked for at `at`, in place of an earlier one of the same.
-    pub fn add(&mut self, subject: Subject, targets: Vec<Asked>, at: Timestamp) {
+    /// Follows a refresh at `now`. A target asked for more than once is followed from the request
+    /// written last, whichever refresh ended last; what became of the others stays.
+    pub fn add(&mut self, subject: Subject, mut targets: Vec<Asked>, now: Timestamp) {
+        for followed in &mut self.0 {
+            followed.targets.retain(|(asked, _)| {
+                let again = targets.iter().position(|new| new.target == asked.target);
+                match again {
+                    Some(at) if targets[at].at < asked.at => {
+                        targets.swap_remove(at);
+                        true
+                    }
+                    Some(_) => false,
+                    None => true,
+                }
+            });
+        }
+        self.0.retain(|followed| !followed.targets.is_empty());
         if targets.is_empty() {
             return;
         }
-        // A target asked for again is followed from the later request alone.
-        for followed in &mut self.0 {
-            followed
-                .targets
-                .retain(|(asked, _)| targets.iter().all(|new| new.target != asked.target));
-        }
-        self.0.retain(|followed| {
-            !followed.targets.is_empty()
-                && (followed.subject == Subject::One || followed.subject != subject)
-        });
         self.0.insert(
             0,
             Followed {
                 subject,
-                at,
                 targets: targets.into_iter().map(|asked| (asked, None)).collect(),
                 read_at: None,
             },
         );
-        self.0.truncate(KEPT);
+        while self.0.len() > KEPT
+            && let Some(ended) = self.0.iter().rposition(|followed| !followed.waits(now))
+        {
+            self.0.remove(ended);
+        }
     }
 
     /// Takes `listed`, every `ExternalSecret` as read at `at`.
@@ -184,30 +211,21 @@ impl Follows {
         }
     }
 
-    /// Whether a sync is waited for, so the screen reads more often.
-    pub fn waits(&self) -> bool {
-        self.0.iter().any(|followed| {
-            followed.waits()
-                && followed
-                    .targets
-                    .iter()
-                    .any(|(_, seen)| !matches!(seen, Some(Seen::Synced | Seen::Gone)))
-        })
+    /// Whether a sync is waited for at `now`, so the screen reads more often.
+    pub fn waits(&self, now: Timestamp) -> bool {
+        self.0.iter().any(|followed| followed.waits(now))
     }
 
-    /// When a refresh of `namespace`/`name` was asked for, while its sync is waited for.
-    pub fn waited_since(&self, namespace: Option<&str>, name: &str) -> Option<Timestamp> {
-        self.0
-            .iter()
-            .filter(|followed| followed.waits())
-            .find(|followed| {
-                followed.targets.iter().any(|(asked, seen)| {
-                    Some(asked.target.namespace.as_str()) == namespace
-                        && asked.target.name == name
-                        && !matches!(seen, Some(Seen::Synced | Seen::Gone))
+    /// When a refresh of `target`, that very object, was asked for, while its sync is waited for.
+    pub fn waited_since(&self, target: &RefreshTarget, now: Timestamp) -> Option<Timestamp> {
+        self.0.iter().find_map(|followed| {
+            let mut targets = followed.targets.iter();
+            targets
+                .find(|(asked, seen)| {
+                    asked.target == *target && followed.waits_for(asked, *seen, now)
                 })
-            })
-            .map(|followed| followed.at)
+                .map(|(asked, _)| asked.at)
+        })
     }
 
     /// What is known of each refresh at `now`. `readable`: the cluster can be read, and its
@@ -236,8 +254,10 @@ impl Follows {
                     }
                     (Subject::One, None) => String::new(),
                 };
-                let tally = followed.tally(readable);
-                let age = human_duration(now.duration_since(followed.at).as_secs().max(0));
+                let tally = followed.tally(now, readable);
+                let last = followed.targets.iter().map(|(asked, _)| asked.at).max();
+                let age = last.map_or(0, |at| now.duration_since(at).as_secs().max(0));
+                let age = human_duration(age);
                 Outcome {
                     text: format!("Refresh of {what} asked for {age} ago: {}.", tally.text()),
                     tally,
@@ -264,8 +284,23 @@ mod tests {
                 name: name.into(),
                 uid: Some(format!("uid-{name}")),
             },
+            at: at(0),
             before: before.map(at),
         }
+    }
+
+    fn asked_at(name: &str, seconds: i64, before: i64) -> Asked {
+        Asked {
+            at: at(seconds),
+            ..asked(name, Some(before))
+        }
+    }
+
+    fn behind(store: &str) -> Subject {
+        Subject::Behind(StoreKey {
+            scope: flint_core::external_secrets::StoreScope::Cluster,
+            name: store.into(),
+        })
     }
 
     fn es(name: &str, ready: &str, synced: Option<i64>) -> ExternalSecret {
@@ -283,8 +318,9 @@ mod tests {
         follows
     }
 
+    /// What is known a moment after the request, or after the limit once a list was read then.
     fn tally(follows: &Follows, readable: bool) -> Tally {
-        follows.outcomes(at(300), readable)[0].tally
+        follows.outcomes(at(30), readable)[0].tally
     }
 
     // covers UP-131: only a sync later than the one the write found counts, however long ago the
@@ -313,7 +349,7 @@ mod tests {
             },
             "no list was read after the limit, so the others are still waited for"
         );
-        assert!(follows.waits());
+        assert!(follows.waits(at(30)));
         follows.read(&listed, at(130));
         assert_eq!(
             tally(&follows, true),
@@ -324,7 +360,7 @@ mod tests {
                 ..Tally::default()
             }
         );
-        assert!(!follows.waits());
+        assert!(!follows.waits(at(130)));
     }
 
     // covers UP-131: a cluster lost half way says nothing of those not seen to sync, and what was
@@ -357,7 +393,17 @@ mod tests {
         other.uid = Some("uid-other".into());
         follows.read(&[other], at(10));
         assert_eq!(tally(&follows, true).unknown, 1);
-        assert!(!follows.waits());
+        assert!(!follows.waits(at(30)));
+        let made_anew = RefreshTarget {
+            uid: Some("uid-other".into()),
+            ..asked("a", None).target
+        };
+        let fresh = follow(vec![asked("a", Some(-60))]);
+        assert_eq!(fresh.waited_since(&made_anew, at(5)), None);
+        assert_eq!(
+            fresh.waited_since(&asked("a", None).target, at(5)),
+            Some(at(0))
+        );
     }
 
     // covers UP-131: a refresh asked for again is followed from the later request.
@@ -365,10 +411,83 @@ mod tests {
     fn a_later_request_takes_the_place_of_the_earlier() {
         let mut follows = follow(vec![asked("a", Some(-60))]);
         follows.read(&[es("a", "True", Some(5))], at(10));
-        follows.add(Subject::One, vec![asked("a", Some(5))], at(20));
+        follows.add(Subject::One, vec![asked_at("a", 20, 5)], at(20));
         assert_eq!(follows.outcomes(at(30), true).len(), 1);
         assert_eq!(tally(&follows, true).waiting, 1);
-        assert_eq!(follows.waited_since(Some("shop"), "a"), Some(at(20)));
-        assert_eq!(follows.waited_since(Some("other"), "a"), None);
+        assert_eq!(
+            follows.waited_since(&asked("a", None).target, at(30)),
+            Some(at(20))
+        );
+    }
+
+    // covers UP-131: the next batch behind a store does not erase what became of the first, and a
+    // refresh still waited for is not dropped for being the oldest.
+    #[test]
+    fn the_next_batch_keeps_what_became_of_the_first() {
+        let mut follows = Follows::default();
+        let first = vec![asked("a", Some(-60)), asked("b", Some(-60))];
+        follows.add(behind("vault"), first, at(0));
+        follows.read(&[es("a", "True", Some(5))], at(10));
+        let next = vec![asked_at("b", 20, -60), asked_at("c", 20, -60)];
+        follows.add(behind("vault"), next, at(20));
+        let outcomes = follows.outcomes(at(30), true);
+        let tallies: Vec<_> = outcomes
+            .iter()
+            .map(|outcome| (outcome.tally.synced, outcome.tally.waiting))
+            .collect();
+        assert_eq!(tallies, [(0, 2), (1, 0)], "only b moved to the later one");
+
+        let mut many = follow(vec![asked("waited", Some(-60))]);
+        for n in 0..8 {
+            let name = format!("done{n}");
+            many.add(Subject::One, vec![asked(&name, Some(-60))], at(1));
+            let listed = [es(&name, "True", Some(5)), es("waited", "False", Some(-60))];
+            many.read(&listed, at(2));
+        }
+        assert!(
+            many.waited_since(&asked("waited", None).target, at(3))
+                .is_some()
+        );
+        assert_eq!(many.outcomes(at(3), true).len(), KEPT);
+    }
+
+    // covers UP-131: the later request is the one written later, not the one whose batch ended
+    // last: a sync between the two is no answer to the later one.
+    #[test]
+    fn a_slow_batch_does_not_take_back_a_later_request() {
+        let mut follows = Follows::default();
+        follows.add(behind("b"), vec![asked_at("a", 50, 40)], at(51));
+        // Written before that, and ended after it.
+        let slow = vec![asked_at("a", 10, -60), asked_at("other", 90, -60)];
+        follows.add(behind("a"), slow, at(91));
+        follows.read(
+            &[es("a", "True", Some(40)), es("other", "False", Some(-60))],
+            at(95),
+        );
+        let outcomes = follows.outcomes(at(95), true);
+        assert_eq!(outcomes.len(), 2);
+        assert!(
+            outcomes
+                .iter()
+                .all(|outcome| { (outcome.tally.synced, outcome.tally.waiting) == (0, 1) })
+        );
+        assert_eq!(
+            follows.waited_since(&asked("a", None).target, at(95)),
+            Some(at(50))
+        );
+    }
+
+    // covers UP-131: while no list can be read, the wait ends by the clock, and what came of the
+    // refresh is not known.
+    #[test]
+    fn the_wait_ends_without_a_read() {
+        let follows = follow(vec![asked("a", Some(-60))]);
+        assert!(follows.waits(at(119)));
+        assert!(!follows.waits(at(141)));
+        assert_eq!(follows.outcomes(at(141), true)[0].tally.unknown, 1);
+        assert_eq!(
+            follows.waited_since(&asked("a", None).target, at(141)),
+            None
+        );
     }
 }

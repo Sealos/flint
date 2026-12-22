@@ -337,6 +337,11 @@ fn attention_row(item: &Item<'_, AttentionRow>, theme: &Theme) -> impl IntoEleme
             .child(row.message.clone())
             .test_support(),
     );
+    let full = if row.last_synced == NO_VALUE {
+        item.description.clone()
+    } else {
+        format!("{} Last synced {} ago.", item.description, row.last_synced)
+    };
     // The reason has lines of its own at any width: beside the cells it would be cut first, and it
     // is what a person opens the row for.
     let shown = v_flex().w_full().min_w_0().child(cells).child(message);
@@ -347,7 +352,7 @@ fn attention_row(item: &Item<'_, AttentionRow>, theme: &Theme) -> impl IntoEleme
         .h_auto()
         .py_0p5()
         .w_full()
-        .child(with_full_text(shown, item.id, item.description.clone()))
+        .child(with_full_text(shown, item.id, full))
         .on_click(registry::on_click(row.open.clone()))
 }
 
