@@ -1225,7 +1225,7 @@ impl ProblemBadge {
     pub fn element(self, name: &str, theme: &Theme) -> impl IntoElement + Styled + use<> {
         problem_pill(
             format!("cluster-problems-{name}"),
-            self.text(),
+            self.pill_text(),
             self.label(),
             self.tooltip(),
             self.color(theme),
@@ -1250,11 +1250,17 @@ impl ProblemBadge {
         self.critical + self.warning
     }
 
-    /// The count, marked "+" when some checks could not run, or "partial" for none found.
-    pub fn text(self) -> String {
+    /// What the sidebar's pill reads: [`Self::text`], or "partial" for none found.
+    pub fn pill_text(self) -> String {
         if self.partial_only() {
-            return "partial".to_owned();
+            "partial".to_owned()
+        } else {
+            self.text()
         }
+    }
+
+    /// The count, marked "+" when some checks could not run.
+    pub fn text(self) -> String {
         let marker = if self.incomplete { "+" } else { "" };
         format!("{}{marker}", self.count())
     }

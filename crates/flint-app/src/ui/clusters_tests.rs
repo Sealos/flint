@@ -1177,7 +1177,9 @@ fn a_partly_checked_cluster_with_no_problem_still_has_a_badge() {
     })
     .expect("a partial mark");
     let words = "Some checks couldn't run, so there may be problems Flint cannot see";
-    assert_eq!(partial.text(), "partial");
+    assert_eq!(partial.pill_text(), "partial");
+    // The menu bar's count keeps its digits.
+    assert_eq!(partial.text(), "0+");
     assert_eq!(partial.tooltip(), words);
     assert_eq!(partial.label(), words);
     assert_eq!(partial.details(), words);
