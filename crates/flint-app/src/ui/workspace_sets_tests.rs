@@ -3588,7 +3588,8 @@ async fn a_chosen_member_reconnecting_closes_the_target_list(cx: &mut TestAppCon
         // As the core reports a definition that can't be confirmed for a while: the member can
         // be asked again afterwards, on the connection this fake core still has.
         set_unconfirmed(cx, t, moves, true);
-        t.wait_for_no_confirmation(cx).await;
+        // The next list opens only once this one has left, or both would be drawn.
+        t.wait_for_closed_dialog(cx, 0).await;
         set_unconfirmed(cx, t, moves, false);
         for writes in [&row.alpha_writes, &row.beta_writes] {
             assert_eq!(writes.load(Ordering::SeqCst), reviews, "dry runs only");
@@ -4956,7 +4957,7 @@ async fn home_only_watched(
                     .await;
             }
             let url = home_url(cx, t, cluster);
-            let now = std::time::Instant::now();
+            let now = flint_core::sign_in_click::SignInClick::now();
             core.sign_in_watched(cluster, &url, view.definition, view.shown_sign_in, now)
                 .await
                 .unwrap();
@@ -6168,6 +6169,9 @@ async fn compare_in_a_set_offers_only_its_current_members(cx: &mut TestAppContex
         vec![path]
     })
     .await;
+    // Every state here is fed: the core's own events, which arrive when its threads get to
+    // them, would replace a fed `Connected`.
+    t.stop_core_events(cx);
     connect(cx, &t, "kind-alpha");
     connect(cx, &t, "kind-beta");
     connect(cx, &t, "kind-gamma");
@@ -6185,8 +6189,6 @@ async fn compare_in_a_set_offers_only_its_current_members(cx: &mut TestAppContex
         ["kind-beta", "kind-alpha", "kind-gamma"]
     );
     open_both(cx, &t).await;
-    // Opening the set starts a real attempt on a member, which the silent server never answers.
-    t.stop_core_events(cx);
     connect(cx, &t, "kind-alpha");
     connect(cx, &t, "kind-beta");
     select_row(cx, &t, "kind-beta");
