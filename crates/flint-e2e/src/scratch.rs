@@ -117,9 +117,15 @@ pub fn write_settings(config_dir: &Path, settings: &str) -> Result<()> {
     } else {
         format!("{BASE_SETTINGS}{settings}")
     };
+    write_settings_as_given(config_dir, &text)
+}
+
+/// Writes `settings.toml` in `config_dir` exactly as given: without a `path` the app asks its
+/// login shell.
+pub(crate) fn write_settings_as_given(config_dir: &Path, settings: &str) -> Result<()> {
     let file = config_dir.join("settings.toml");
     let temp = config_dir.join(".settings.toml.tmp");
-    std::fs::write(&temp, text).with_context(|| format!("writing {}", temp.display()))?;
+    std::fs::write(&temp, settings).with_context(|| format!("writing {}", temp.display()))?;
     std::fs::rename(&temp, &file).with_context(|| format!("writing {}", file.display()))
 }
 

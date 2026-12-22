@@ -778,6 +778,21 @@ pub(crate) enum Request {
 }
 
 impl Request {
+    /// Whether answering it binds a sign-in to the program its command runs now, which takes
+    /// knowing the `PATH` it is found on ([`crate::env_path`]).
+    pub(crate) fn seals_a_program(&self) -> bool {
+        matches!(
+            self,
+            Request::OfferKeepWatching { .. }
+                | Request::OfferSettingsSignIn { .. }
+                | Request::SignInMember { .. }
+                | Request::SignInWatched { .. }
+                | Request::StartSignIns { .. }
+                | Request::AllowSignIns { .. }
+                | Request::SignInFleet { .. }
+        )
+    }
+
     /// Whether it selects a cluster or opens a cluster set, which may take over a slot connected
     /// for a fleet action. None of these is answered with a client.
     pub(crate) fn chooses_clusters(&self) -> bool {

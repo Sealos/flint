@@ -45,6 +45,8 @@ mod history;
 mod keep_watching;
 mod keep_watching_lists;
 mod keep_watching_set;
+#[cfg(test)]
+mod late_path_tests;
 mod member_retry;
 mod member_sign_in;
 mod presence;
@@ -794,14 +796,30 @@ impl ClusterManager {
         // Watching first, so a change after the first reads is noticed.
         self.arm_watcher();
         self.reload_kubeconfig().await;
+        // The window lists the clusters by now. A saved background sign-in is read back against
+        // the program its command finds on `PATH`, so nothing is said or done about any cluster
+        // until that is known: it would show, and could alert, that it needs a sign-in.
+        if self
+            .settings
+            .watched_clusters
+            .iter()
+            .any(|w| w.sign_in.is_some())
+        {
+            crate::env_path::settled().await;
+        }
         self.sync_keep_watching();
         self.sync_saved_sign_ins().await;
         let mut sign_in_waits = self.kept_grants().runs().queue().sign_in_waits();
         self.start_auto_ticker();
         // Every loaded cluster's state, before the first message, so no view waits for one.
         self.publish_cluster_status();
+        // A pass once Flint's `PATH` is known: what waited for it (a saved sign-in that came with
+        // a settings change meanwhile, say) has no message of its own to wake the loop.
+        let mut path_known = std::pin::pin!(crate::env_path::settled());
+        let mut path_pending = crate::env_path::pending();
         loop {
             tokio::select! {
+                _ = &mut path_known, if path_pending => path_pending = false,
                 Ok(()) = sign_in_waits.changed() => {
                     let waits = Arc::new(sign_in_waits.borrow_and_update().clone());
                     self.sign_in_waits = Arc::clone(&waits);
@@ -821,6 +839,10 @@ impl ClusterManager {
                 // fleet connection leaves, as every command does: it gives no client out, and may
                 // take a slot over.
                 Ok(request) = requests.recv() => {
+                    // Here, so what was asked after it still comes after it.
+                    if request.seals_a_program() {
+                        crate::env_path::settled().await;
+                    }
                     if !request.chooses_clusters() {
                         self.release_fleet_slots();
                     }
