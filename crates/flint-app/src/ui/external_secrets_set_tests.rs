@@ -258,7 +258,7 @@ fn a_set_where_no_member_can_be_read_counts_nothing() {
             Source::Closed(Closed::Waiting("Not connected.".into())),
         ),
     ];
-    let model = SetModel::build(&members);
+    let model = set_model(&members);
     assert_eq!(model.counted(), 0);
     assert!(model.counts.is_empty(), "no zero is shown as a count");
     assert!(model.attention.is_empty() && model.stores.is_empty());

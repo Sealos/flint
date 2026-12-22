@@ -13,7 +13,7 @@ use jiff::Timestamp;
 use serde_json::{Value, json};
 
 use super::{Entry, Place, nothing_to_refresh_text, result_text, results_text, review_text};
-use crate::ui::external_secrets::{Input, Loaded, OpenScope, ScreenModel};
+use crate::ui::external_secrets::{Input, Loaded, OpenScope, Opened, ScreenModel};
 use crate::ui::support_tests::{TestWorkspace, entry, open_workspace, section, standard_sections};
 
 fn now() -> Timestamp {
@@ -82,6 +82,7 @@ fn model(change: impl FnOnce(&mut Input)) -> ScreenModel {
         refused: None,
         targets_pending: false,
         targets_error: None,
+        opened: &Opened::default(),
         connected: true,
         now: now(),
         scope: &scope,
