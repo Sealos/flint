@@ -660,9 +660,11 @@ async fn settle(target: &Target, cx: &mut AsyncApp) {
     draw(target, cx);
 }
 
-/// Draws the window now (see [`settle`]).
+/// Draws the window now (see [`settle`]). It stands in for a frame, so what waits for the next one
+/// (a confirmation that takes no key before it has been seen) runs too.
 fn draw(target: &Target, cx: &mut AsyncApp) {
     let _ = in_window(target, cx, |window, cx| {
+        window.simulate_next_frame(cx);
         window.refresh();
         window.draw(cx).clear(cx);
     });
