@@ -20,6 +20,7 @@ mod store;
 #[cfg(test)]
 mod store_tests;
 pub(crate) mod trigger;
+mod uncaptured;
 mod writer;
 
 pub use identity::{ConnectionIdentity, IdentityMaterial};
@@ -36,6 +37,7 @@ pub use trigger::{
     AutoRecordings, MAX_AUTO_FOR, MAX_AUTO_JOBS, MAX_AUTO_PODS, MAX_AUTO_RECORDINGS, NotRecorded,
     Unrecorded,
 };
+pub use uncaptured::{Missed, TrackReads, Uncaptured};
 pub use writer::{FlushError, Recorder, RecorderError, Submitted};
 
 /// A recording this Flint runs now, as [`crate::CoreHandle::running_recordings`] publishes it:
