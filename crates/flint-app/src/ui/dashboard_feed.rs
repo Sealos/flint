@@ -148,7 +148,7 @@ impl DashboardView {
         view.feed.first_read = shown;
         view.range = range;
         view.lists = lists;
-        let mut updates = model.read(cx).core().telemetry_updates();
+        let mut updates = (model.read(cx).core()).telemetry_updates_of([cluster.as_str()]);
         let interest = model.read(cx).core().open_overview_on(&cluster, generation);
         let registered = interest.registered();
         view.feed.interest = Some(interest);

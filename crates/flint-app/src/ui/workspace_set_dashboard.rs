@@ -147,7 +147,10 @@ impl Workspace {
             self.nav
                 .update(cx, |nav, cx| nav.set_external_secrets_open(false, cx));
         }
-        let mut updates = self.model.read(cx).core().telemetry_updates();
+        // A set's members stay the same for as long as it is open.
+        let members = (self.sets.running.iter())
+            .flat_map(|run| run.members.iter().map(|member| member.context()));
+        let mut updates = self.model.read(cx).core().telemetry_updates_of(members);
         let workspace = cx.weak_entity();
         let view = cx.new(|cx| {
             let mut view = SetDashboardView::new(cx);
