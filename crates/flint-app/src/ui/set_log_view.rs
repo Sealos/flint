@@ -476,6 +476,7 @@ impl SetLogView {
         let state = match combined_status(&self.members) {
             TabStatus::Starting => S::Connecting,
             TabStatus::Live => S::Streaming,
+            TabStatus::Read => S::Read,
             TabStatus::Retrying => S::Reconnecting {
                 attempt: 0,
                 back_off: false,

@@ -23,6 +23,7 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jiff::Timestamp;
 use serde::Deserialize;
@@ -33,6 +34,7 @@ use super::dock_model::TabStatus;
 use super::object::MASK;
 use super::registry::{self, Bind};
 use super::text_size::at_base;
+#[cfg(any(test, feature = "automation"))]
 use super::view_state::TabStatusState;
 
 #[path = "compare_detail.rs"]
@@ -783,6 +785,7 @@ impl CompareView {
     }
 
     /// [`Self::read_state`] as automation reports it.
+    #[cfg(any(test, feature = "automation"))]
     pub(in crate::ui) fn status_state(&self) -> (TabStatusState, String) {
         let (status, text) = self.read_state();
         let status = match status {
