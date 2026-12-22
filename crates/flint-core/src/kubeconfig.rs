@@ -2,7 +2,7 @@
 //!
 //! Sources: the `KUBECONFIG` list if set, else `~/.kube/config`, then extra paths from settings.
 //! Files are merged in order and the first file to define a name wins (`Kubeconfig::merge`).
-//! An extra path may be a folder, read as its files in name order ([`folder`]).
+//! An extra path may be a folder, read as its files in name order (`folder.rs`).
 //! Every context becomes a Flint cluster, and Flint records which file each one came from.
 
 pub(crate) mod definition;
