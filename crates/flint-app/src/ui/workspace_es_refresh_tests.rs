@@ -793,7 +793,7 @@ async fn a_confirmed_refresh_is_remembered_and_runs_alone(cx: &mut TestAppContex
     t.wait_for_element(cx, "external-secrets-refresh-description")
         .await;
     let (hold, held) = Fault::hold();
-    api.inject(hold.on(&secrets).verb(Verb::Patch));
+    api.inject(hold.on(&secrets).verb(Verb::Other));
     t.click(cx, "ok");
     let refused = t.dispatch(cx, STORE, args.clone()).unwrap_err();
     assert!(
