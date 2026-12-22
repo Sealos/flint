@@ -675,15 +675,33 @@ mod tests {
         }
         let labels = cluster_labels(all[0], false, width(CLUSTER_MIN_CHARS));
         assert!(labels[0].contains("prod") && labels[1].contains("test"));
-        // A wide glyph takes two characters' room, and the part that differs is still shown.
-        let labels = cluster_labels(all[5], false, width(CLUSTER_MIN_CHARS));
-        assert!(
-            labels[0].contains("生产") && labels[1].contains("测试"),
-            "{labels:?}"
-        );
         // Too narrow for any cut: numbered, never alike.
         let labels = cluster_labels(all[0], false, width(2));
         assert_ne!(labels[0].chars().next(), labels[1].chars().next());
+    }
+
+    // A wide glyph takes two characters' room. Counted as one, a name would be drawn twice as wide
+    // as its cell, with the part that differs outside it.
+    #[test]
+    fn wide_cluster_names_are_cut_to_the_room_they_take() {
+        // Counted here on its own: every glyph of these names is wide, and the cut's mark is not.
+        let drawn = |label: &str| -> usize {
+            let marks = label.matches('…').count();
+            2 * (label.chars().count() - marks) + marks
+        };
+        let names = [
+            "平台生产环境集群美国东部区域",
+            "平台测试环境集群美国东部区域",
+        ];
+        assert_eq!(cluster_min(&names, false), width(CLUSTER_MIN_CHARS));
+        let labels = cluster_labels(&names, false, width(CLUSTER_MIN_CHARS));
+        for (label, differs) in labels.iter().zip(["生产", "测试"]) {
+            assert!(drawn(label) <= CLUSTER_MIN_CHARS, "{label} is too wide");
+            assert!(label.contains(differs), "{label}");
+        }
+        // As wide as they are, they show whole.
+        let labels = cluster_labels(&names, false, width(28));
+        assert_eq!(labels, names);
     }
 
     // The column of short names is as narrow as they are: they fit, so nothing cuts them.
