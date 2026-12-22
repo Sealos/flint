@@ -1135,6 +1135,7 @@ impl Workspace {
                     .home_card(&cluster, status, cx)
                     .filter(|card| unreachable.is_none() || card.card.carried)
                     .filter(|card| blocked.is_none() || card.card.state.note() == blocked);
+                let moved = super::super::clusters::moved_word(&coverage, view);
                 WatchedCard {
                     coverage,
                     keep,
@@ -1151,7 +1152,7 @@ impl Workspace {
                     cluster,
                     session: view.and_then(|view| view.session),
                     kept: super::super::clusters::kept_watching(view),
-                    moved: super::super::clusters::moved_word(&coverage, view),
+                    moved,
                     session_tip: view.and_then(keep_watching::session_tip),
                     sign_in,
                 }
