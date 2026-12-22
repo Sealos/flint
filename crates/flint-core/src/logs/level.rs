@@ -484,7 +484,7 @@ fn from_words(text: &str) -> Classification {
 /// once for a line, so it may read all of it.
 fn thread_name_end(before: &str, tail: &str) -> Option<usize> {
     let open = before.rfind(|c: char| c == '[' || c.is_whitespace())?;
-    let time = before[..open].as_bytes();
+    let time = &before.as_bytes()[..open];
     let has_time = time.windows(4).any(|w| {
         w[0].is_ascii_digit() && w[1] == b':' && w[2].is_ascii_digit() && w[3].is_ascii_digit()
     });
