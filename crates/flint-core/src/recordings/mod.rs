@@ -32,6 +32,10 @@ pub use store::{
     Appended, Batch, DATABASE_FILE, EventKind, EventRow, GapReason, LogRow, RecordingError,
     RecordingId, RecordingInfo, RecordingTarget, Retention, SampleRow, Store,
 };
+pub use trigger::{
+    AutoRecordings, MAX_AUTO_FOR, MAX_AUTO_JOBS, MAX_AUTO_PODS, MAX_AUTO_RECORDINGS, NotRecorded,
+    Unrecorded,
+};
 pub use writer::{FlushError, Recorder, RecorderError, Submitted};
 
 /// A recording this Flint runs now, as [`crate::CoreHandle::running_recordings`] publishes it:
