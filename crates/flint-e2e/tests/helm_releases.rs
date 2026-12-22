@@ -130,6 +130,7 @@ async fn releases_are_listed_from_their_records() {
         truncated,
         timed_out,
         limited,
+        ..
     } = read(&core, HelmQuery::List).await.unwrap()
     else {
         panic!("a list");
@@ -188,14 +189,18 @@ async fn one_release_reads_masked_from_its_newest_record() {
     assert_eq!(details.description, "Deployed.");
     assert!(!format!("{details:?}").contains(PASSWORD));
 
-    let HelmOutput::Text(values) = read(&core, HelmQuery::Values(web())).await.unwrap() else {
+    let HelmOutput::Text { text: values, .. } =
+        read(&core, HelmQuery::Values(web())).await.unwrap()
+    else {
         panic!("values");
     };
     assert!(!values.contains(PASSWORD), "{values}");
     assert!(values.contains(MASK), "{values}");
     assert!(values.contains("replicas: 2"), "{values}");
 
-    let HelmOutput::Text(manifest) = read(&core, HelmQuery::Manifest(web())).await.unwrap() else {
+    let HelmOutput::Text { text: manifest, .. } =
+        read(&core, HelmQuery::Manifest(web())).await.unwrap()
+    else {
         panic!("manifest");
     };
     assert!(!manifest.contains(PASSWORD), "{manifest}");
@@ -262,7 +267,9 @@ async fn a_release_kept_in_config_maps_is_read() {
         .expect("the ConfigMap release");
     assert_eq!((row.revision, row.status.as_str()), (3, "pending-upgrade"));
     let release = ReleaseRef::new("cm-app", "tools").unwrap();
-    let HelmOutput::Text(values) = read(&core, HelmQuery::Values(release)).await.unwrap() else {
+    let HelmOutput::Text { text: values, .. } =
+        read(&core, HelmQuery::Values(release)).await.unwrap()
+    else {
         panic!("values");
     };
     assert!(!values.contains(PASSWORD), "{values}");
@@ -734,6 +741,7 @@ async fn a_list_out_of_time_shows_what_it_found() {
         truncated,
         timed_out,
         limited,
+        ..
     } = within(Duration::from_secs(5)).await.unwrap()
     else {
         panic!("a list");
