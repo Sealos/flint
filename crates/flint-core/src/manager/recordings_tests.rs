@@ -547,6 +547,7 @@ async fn closing_ends_running_recordings_first() {
         max_pods: usize::MAX,
         pod_pin: Default::default(),
         earlier_left_out: 0,
+        on_pause: Arc::new(|_| {}),
     };
     let running = shared.clone();
     tokio::spawn(async move { running.run(id, capture, Vec::new(), stopped, ended).await });
@@ -611,6 +612,7 @@ async fn a_recording_whose_core_is_gone_ends_as_interrupted() {
             max_pods: usize::MAX,
             pod_pin: Default::default(),
             earlier_left_out: 0,
+            on_pause: Arc::new(|_| {}),
         };
         let running = shared.clone();
         let task =
@@ -905,6 +907,7 @@ async fn running_recordings_are_published_as_they_start_and_end() {
         max_pods: usize::MAX,
         pod_pin: Default::default(),
         earlier_left_out: 0,
+        on_pause: Arc::new(|_| {}),
     };
     let _kept = stopped;
     let (_stop, never) = tokio::sync::oneshot::channel();
@@ -1054,7 +1057,6 @@ fn a_start_refused_for_capacity_leaves_no_row() {
             ..running_of(RecordingId(0))
         },
         object: Default::default(),
-        paused: None,
     };
     let mut kept = Vec::new();
     for n in 0..recordings::MAX_RECORDINGS {
@@ -1095,7 +1097,6 @@ fn a_refused_start_whose_row_cannot_be_ended_is_left_unstored() {
             ..running_of(RecordingId(0))
         },
         object: Default::default(),
-        paused: None,
     };
     let _kept: Vec<_> = (0..recordings::MAX_RECORDINGS)
         .map(|n| {
