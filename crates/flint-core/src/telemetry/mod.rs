@@ -794,15 +794,15 @@ impl Telemetry {
         &mut self,
         discovery: KeptDiscovery,
         found: watch::Sender<KeptCoverage>,
-        version: watch::Sender<u64>,
+        signal: board::ClusterSignal,
     ) {
-        self.tasks.spawn(discovery.follow(found, version));
+        self.tasks.spawn(discovery.follow(found, signal));
     }
 
-    /// Counts each change of this feed on `version`, for as long as the feed runs.
+    /// Counts each change of this feed on `signal`, for as long as the feed runs.
     fn notify_changes(
         &mut self,
-        version: watch::Sender<u64>,
+        signal: board::ClusterSignal,
         last_good: Arc<Mutex<Option<Arc<TelemetrySnapshot>>>>,
     ) {
         let (mut latest, mut side) = (self.latest.clone(), self.side.clone());
@@ -824,7 +824,7 @@ impl Telemetry {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(snapshot);
                 }
-                version.send_modify(|count| *count += 1);
+                signal.bump();
             }
         });
     }
