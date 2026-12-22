@@ -664,12 +664,20 @@ impl Workspace {
             self.refuse(error.for_person(), cx);
             return;
         }
+        // The tab reads on what the matrix was read on: a kubeconfig read again since the check
+        // is refused there, and no other server's release is shown in the cell's name.
+        let Some(pin) = self
+            .set_dashboard()
+            .and_then(|view| view.read(cx).helm.pin_of(&action.cluster))
+        else {
+            return;
+        };
         let show = ShowHelmReleases {
             cluster: action.cluster.clone(),
             namespace: Some(action.namespace.clone()),
             name: Some(action.name.clone()),
         };
-        self.show_helm_releases(&show, window, cx);
+        self.show_helm_releases_on(&show, Some(pin), window, cx);
     }
 
     fn open_set_problem(

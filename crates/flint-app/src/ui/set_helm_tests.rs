@@ -3,14 +3,16 @@
 
 use flint_core::ConnectionState;
 use flint_e2e::fake_api::{
-    FakeApiServer, Fault, Gvr, Options, helm_release_secret, write_kubeconfigs,
+    FakeApiServer, Fault, Gvr, Options, Verb, helm_release_secret, write_kubeconfigs,
 };
 use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
 use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext, px, size};
 use serde_json::{Value, json};
 
 use super::super::SetDashboardView;
-use crate::ui::support_tests::{TestWorkspace, WAIT, open_workspace_with};
+use super::{List, Release, Text};
+use crate::ui::support_tests::{TestWorkspace, WAIT, kubeconfig_yaml, open_workspace_with};
+use crate::ui::workspace::SettingsDir;
 
 const OPEN_RELEASE: &str = "cluster_sets::OpenSetHelmRelease";
 
@@ -272,4 +274,265 @@ async fn the_member_columns_scroll_from_the_keyboard(cx: &mut TestAppContext) {
     // Focus moving to a cell outside the view brings its column in.
     focus_cell(cx, "b");
     assert!(offset(cx) < 0., "{}", offset(cx));
+}
+
+/// The lines the Helm tab shown lists.
+fn helm_rows(cx: &mut TestAppContext, t: &TestWorkspace) -> Vec<String> {
+    t.workspace.read_with(cx, |ws, cx| {
+        let helm = ws.dock_view().read(cx).active_helm();
+        helm.map(|helm| helm.read(cx).row_labels())
+            .unwrap_or_default()
+    })
+}
+
+#[gpui_kit::test]
+async fn a_cell_opens_on_the_definition_its_releases_were_read_on(cx: &mut TestAppContext) {
+    const CHANGED: &str = "This cluster's kubeconfig changed. Reopen Helm releases.";
+    let (a, b) = servers();
+    let dir = tempfile::tempdir().unwrap();
+    let (t, view) = open_set(cx, dir.path(), &a, &b).await;
+    t.wait_for_element(cx, cell("b", "demo", "shop")).await;
+    // What a kubeconfig read again between the check and the tab does: the matrix's pin no
+    // longer names what `b` is now.
+    let own = view.update(cx, |view, _| {
+        let other = view.helm.pins["a"].clone();
+        view.helm.pins.insert("b".into(), other)
+    });
+    let shop = json!({"cluster": "b", "namespace": "demo", "name": "shop"});
+    t.dispatch(cx, OPEN_RELEASE, shop.clone()).unwrap();
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        let helm = workspace.read(cx).dock_view().read(cx).active_helm();
+        helm.is_some_and(|helm| helm.read(cx).row_labels() != ["Loading\u{2026}"])
+    })
+    .await;
+    assert_eq!(helm_rows(cx, &t), [CHANGED]);
+    assert_eq!(selected(cx, &t), None);
+    // The tab already open is put on the matrix's own definition.
+    view.update(cx, |view, _| {
+        view.helm.pins.insert("b".into(), own.expect("b's pin"))
+    });
+    t.dispatch(cx, OPEN_RELEASE, shop).unwrap();
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        let helm = workspace.read(cx).dock_view().read(cx).active_helm();
+        helm.is_some_and(|helm| helm.read(cx).view_state().release.as_deref() == Some("demo/shop"))
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn a_read_under_way_finishes_when_only_differences_show(cx: &mut TestAppContext) {
+    let (a, b) = servers();
+    // Alike in the lists, not in the chart version.
+    release(&a, "demo", "api", "deployed", "1.0.0");
+    release(&b, "demo", "api", "deployed", "2.0.0");
+    let (fault, hold) = Fault::hold();
+    // Every record of `b`, so reads of rows shown and hidden are both under way.
+    b.inject(fault.on(&Gvr::core("secrets")).verb(Verb::Get));
+    let dir = tempfile::tempdir().unwrap();
+    let (t, _view) = open_set(cx, dir.path(), &a, &b).await;
+    t.wait_for_label(
+        cx,
+        "set-helm-summary",
+        "2 differ · 0 of 4 releases compared",
+    )
+    .await;
+    t.dispatch(cx, "cluster_sets::CompareSetHelmVersions", Value::Null)
+        .unwrap();
+    hold.reached().await;
+    t.dispatch(cx, "cluster_sets::ToggleSetHelmDifferences", Value::Null)
+        .unwrap();
+    hold.release();
+    t.wait_for_label(
+        cx,
+        "set-helm-summary",
+        "3 differ · 3 of 4 releases compared",
+    )
+    .await;
+}
+
+/// The dashboard of a set of six, too large to open together, shown over Home. Its clusters
+/// never answer, so the matrix is filled by hand with releases of the first two.
+async fn open_home_set(
+    cx: &mut TestAppContext,
+    dir: &std::path::Path,
+) -> (TestWorkspace, Entity<SetDashboardView>) {
+    let names: Vec<String> = (0..6).map(|i| format!("prod-{i}")).collect();
+    let t = open_workspace_with(cx, dir, |dir, servers| {
+        let path = dir.join("kubeconfig");
+        let contexts: Vec<_> = names
+            .iter()
+            .map(|name| (name.as_str(), servers.silent.as_str()))
+            .collect();
+        std::fs::write(&path, kubeconfig_yaml(&contexts)).unwrap();
+        vec![path]
+    })
+    .await;
+    cx.update(|cx| cx.set_global(SettingsDir(dir.to_owned())));
+    t.dispatch(cx, "cluster_sets::ToggleClusterPicking", Value::Null)
+        .unwrap();
+    for name in &names {
+        t.dispatch(
+            cx,
+            "cluster_sets::TogglePickedCluster",
+            json!({ "cluster": name }),
+        )
+        .unwrap();
+    }
+    t.dispatch(cx, "cluster_sets::SaveClusterSet", json!({"name": "prod"}))
+        .unwrap();
+    let deadline = std::time::Instant::now() + WAIT;
+    while t
+        .dispatch(cx, "cluster_sets::OpenClusterSet", json!({"name": "prod"}))
+        .is_err()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the set was not saved"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    t.dispatch(cx, "cluster_sets::OpenClusterSetDashboard", Value::Null)
+        .unwrap();
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        let view = workspace.read(cx).set_dashboard();
+        view.is_some_and(|view| view.read(cx).model.cards.len() == 6)
+    })
+    .await;
+    let view = t
+        .workspace
+        .read_with(cx, |ws, _| ws.set_dashboard())
+        .expect("the dashboard is open");
+    let core = t.model.read_with(cx, |model, _| model.core().clone());
+    view.update(cx, |view, cx| {
+        let mut members: Vec<_> = view
+            .model
+            .cards
+            .iter()
+            .map(|c| {
+                (
+                    c.cluster.clone(),
+                    c.feed.clone().filter(|_| c.state.counts()),
+                )
+            })
+            .collect();
+        members.sort_by(|a, b| a.0.cmp(&b.0));
+        view.helm.core = Some(core);
+        view.helm.members = members;
+        view.helm.loading = false;
+        for member in ["prod-0", "prod-1"] {
+            let releases = ["api", "web"]
+                .into_iter()
+                .map(|name| {
+                    let release = Release {
+                        status: Text::new("deployed"),
+                        versions: None,
+                    };
+                    ((name.to_owned(), "apps".to_owned()), release)
+                })
+                .collect();
+            let list = List {
+                partial: None,
+                releases,
+            };
+            view.helm.insert(member.to_owned(), list);
+        }
+        view.helm.loaded();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    (t, view)
+}
+
+/// Whether the element `id` is inside the dashboard's view, top to bottom.
+fn in_view(cx: &mut TestAppContext, t: &TestWorkspace, id: impl Into<gpui_kit::ElementId>) -> bool {
+    let screen = t.find(cx, "set-dashboard").expect("the dashboard").bounds();
+    let element = t.find(cx, id).expect("drawn").bounds();
+    element.top() >= screen.top() && element.bottom() <= screen.bottom()
+}
+
+fn holds_focus(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    view: &Entity<SetDashboardView>,
+    block: &str,
+) -> bool {
+    cx.update_window(t.window, |_, window, cx| {
+        window.render_frame(cx);
+        let handle = view.read(cx).blocks.handle(block);
+        handle.is_some_and(|handle| handle.contains_focused(window, cx))
+    })
+    .unwrap()
+}
+
+/// Presses Down from the top until the Helm controls and then each row have focus, each in the
+/// view as it takes it.
+fn down_reaches_the_matrix(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    view: &Entity<SetDashboardView>,
+) {
+    let (rows, columns) = view.read_with(cx, |view, _| {
+        let rows = view.helm.rows();
+        (rows.len(), rows[0].cells.len())
+    });
+    let last = ("set-helm-slot", (rows - 1) * columns);
+    assert!(!in_view(cx, t, last), "the matrix starts out of view");
+    cx.update_window(t.window, |_, window, cx| {
+        let focus = view.read(cx).focus.clone();
+        window.focus(&focus, cx);
+    })
+    .unwrap();
+    let mut blocks = vec![(
+        "set-helm-controls".to_owned(),
+        gpui_kit::ElementId::from("set-helm-differences"),
+    )];
+    blocks.extend((0..rows).map(|at| {
+        (
+            format!("set-helm-row-{at}"),
+            ("set-helm-slot", at * columns).into(),
+        )
+    }));
+    let mut next = 0;
+    for _ in 0..200 {
+        t.press(cx, "down");
+        let (block, element) = &blocks[next];
+        if holds_focus(cx, t, view, block) {
+            assert!(in_view(cx, t, element.clone()), "{block} is out of view");
+            next += 1;
+            if next == blocks.len() {
+                return;
+            }
+        }
+    }
+    panic!("Down never reached {}", blocks[next].0);
+}
+
+#[gpui_kit::test]
+async fn down_reaches_the_helm_section_of_a_set_and_scrolls_to_it(cx: &mut TestAppContext) {
+    let (a, b) = servers();
+    let dir = tempfile::tempdir().unwrap();
+    let (t, view) = open_set(cx, dir.path(), &a, &b).await;
+    VisualTestContext::from_window(t.window, cx).simulate_resize(size(px(1400.), px(500.)));
+    cx.run_until_parked();
+    down_reaches_the_matrix(cx, &t, &view);
+}
+
+#[gpui_kit::test]
+async fn over_home_down_reaches_the_helm_section_and_shift_right_scrolls_it(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, view) = open_home_set(cx, dir.path()).await;
+    VisualTestContext::from_window(t.window, cx).simulate_resize(size(px(900.), px(500.)));
+    cx.run_until_parked();
+    down_reaches_the_matrix(cx, &t, &view);
+    let offset = |cx: &mut TestAppContext| {
+        view.read_with(cx, |view, _| f32::from(view.helm.scroll.offset().x))
+    };
+    let before = offset(cx);
+    t.press(cx, "shift-right");
+    assert!(offset(cx) < before, "{} {before}", offset(cx));
 }

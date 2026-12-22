@@ -28,8 +28,8 @@ Services, Pods and Config Maps. Both pickers work with the default keymap. Insid
 the pickers.
 
 In a cluster set dashboard's Helm releases, Shift-Left and Shift-Right scroll the member columns while the release
-column stays in place. Tab reaches each cell that holds a release, and Enter or Space opens that member's Helm
-releases on it.
+column stays in place. Up and Down reach each cell that holds a release, and Enter or Space opens that member's
+Helm releases on it.
 
 ## Alerts
 

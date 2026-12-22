@@ -633,6 +633,27 @@ impl HelmView {
         }
     }
 
+    /// Reads with `pin` from here on, the definition the set's matrix was read on: a tab on
+    /// another one drops what it showed, and every read is refused once `pin` no longer holds.
+    pub(in crate::ui) fn pin_to(&mut self, pin: HelmPin, cx: &mut Context<Self>) {
+        // The pin asked for as the tab opened must not take this one's place.
+        self._pinning = Task::ready(());
+        let pin = Ok(pin);
+        if self.pin.as_ref() != Some(&pin) {
+            self.pin = Some(pin);
+            self.releases = Load::Loading;
+            self.read_at = None;
+            self.read_error = None;
+            self.limited = None;
+            self.refreshing = false;
+            self.selected = None;
+            self.list_task = None;
+            self.load_pane(cx);
+            self.feed = self.feed.next(self.telemetry().as_deref());
+        }
+        self.refresh(cx);
+    }
+
     /// Reads the list again, then the pane shown.
     pub(in crate::ui) fn refresh(&mut self, cx: &mut Context<Self>) {
         // Before the pin is back there is nothing to read with: its arrival starts the read.

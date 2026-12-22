@@ -189,8 +189,8 @@ impl SetDashboardView {
             .count();
         Some(if open > 0 {
             format!("No release is known to differ. {open} of {total} are not fully compared.")
-        } else if matrix.unread().next().is_some() || matrix.partial().next().is_some() {
-            "No release differs among the clusters read.".to_owned()
+        } else if matrix.partial().next().is_some() {
+            "No release differs among those listed.".to_owned()
         } else {
             "No release differs.".to_owned()
         })
@@ -359,10 +359,12 @@ impl SetDashboardView {
                 if matrix.compare {
                     "Drift marks a cell that differs from the most common chart version, app \
                      version and status. With no single most common one, every compared cell is \
-                     marked Different. Releases the lists show to differ come first."
+                     marked Different. Missing marks a member without a release another has. \
+                     Releases the lists show to differ come first."
                 } else {
                     "Compare Versions reads each release's record on this page from every \
-                     member. Releases the lists show to differ come first."
+                     member. Missing marks a member without a release another has. Releases the \
+                     lists show to differ come first."
                 },
             ));
             let mut table = v_flex()

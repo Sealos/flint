@@ -23,6 +23,7 @@ use super::super::registry::{
     ShowHelmManifest, ShowHelmValues, ToggleHelmProblemsOnly,
 };
 use flint_core::compare::CompareTarget;
+use flint_core::helm::HelmPin;
 use flint_core::keep_watching::SessionKeepWatching;
 
 use super::super::alert_center::inbox::{
@@ -2102,6 +2103,17 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.show_helm_releases_on(action, None, window, cx);
+    }
+
+    /// [`Self::show_helm_releases`], reading on the definition `pin` names when given one.
+    pub(super) fn show_helm_releases_on(
+        &mut self,
+        action: &ShowHelmReleases,
+        pin: Option<HelmPin>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Err(e) = self.check_cluster::<ShowHelmReleases>(&action.cluster, cx) {
             tracing::warn!("{e}");
             return;
@@ -2119,7 +2131,10 @@ impl Workspace {
             cx,
         );
         // A problem can show an existing tab. A new tab reads when its pin arrives.
-        self.on_helm(cx, HelmView::refresh);
+        match pin {
+            Some(pin) => self.on_helm(cx, |view, cx| view.pin_to(pin, cx)),
+            None => self.on_helm(cx, HelmView::refresh),
+        }
         if let (Some(namespace), Some(name)) = (&action.namespace, &action.name) {
             self.on_helm(cx, |view, cx| view.select_when_ready(namespace, name, cx));
         }

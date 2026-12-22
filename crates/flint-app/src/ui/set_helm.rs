@@ -6,6 +6,7 @@
 //! as the same as anything, nor as not installed. The table is drawn in [`table`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 
 use flint_core::CoreHandle;
 use flint_core::helm::{HelmError, HelmOutput, HelmPin, HelmQuery, LimitedView, MASK, ReleaseRef};
@@ -33,6 +34,7 @@ pub struct OpenSetHelmRelease {
     pub drawn: Option<u64>,
 }
 
+const NOT_INSTALLED: &str = "Not installed";
 const PAGE: usize = 12;
 const PARALLEL: usize = 4;
 /// The most characters kept of a status or version: a record can decode to 32 MiB.
@@ -63,7 +65,10 @@ pub(in crate::ui) struct Matrix {
     differences_only: bool,
     /// The records being read now.
     reading: BTreeSet<(String, Key)>,
-    /// When the lists on screen were read.
+    /// The first release of the page while only the differences show; [`Self::start`] keeps the
+    /// place in the whole list.
+    differences_start: usize,
+    /// When the earliest list on screen was read.
     read_at: Option<Timestamp>,
     /// When the first record on screen was read.
     versions_read_at: Option<Timestamp>,
@@ -71,7 +76,8 @@ pub(in crate::ui) struct Matrix {
     scroll: ScrollHandle,
     /// The cell with focus that was last scrolled into view.
     revealed: Option<SharedString>,
-    task: Option<Task<()>>,
+    /// The list reads, then the record reads under way.
+    tasks: Vec<Task<()>>,
 }
 
 struct List {
@@ -80,8 +86,31 @@ struct List {
 }
 
 struct Release {
-    status: String,
-    versions: Option<Result<(String, String), HelmError>>,
+    status: Text,
+    /// Chart version and app version, once the record is read.
+    versions: Option<Result<(Text, Text), HelmError>>,
+}
+
+/// A status or version as it is drawn, cut to [`CAP`] characters, and what stands for the whole
+/// of it when two are compared: a record can hold megabytes, which are not kept.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Text {
+    shown: String,
+    whole: u64,
+    /// Hidden values were scrubbed out of it, so it can't be compared.
+    hidden: bool,
+}
+
+impl Text {
+    fn new(text: &str) -> Self {
+        let mut hasher = DefaultHasher::new();
+        text.hash(&mut hasher);
+        Self {
+            shown: short(text),
+            whole: hasher.finish(),
+            hidden: text.contains(MASK),
+        }
+    }
 }
 
 /// Why a list is only a part: a few words, and everything Flint knows of it.
@@ -138,7 +167,8 @@ fn error_reason(error: &HelmError) -> &'static str {
 struct Verdict {
     /// Two members are known to differ: in status, in versions, or one has it and one does not.
     differs: bool,
-    /// The versions of every member that has it were read, and two members or more answered.
+    /// Every member is known to have it or not, two of them or more, and the versions of each
+    /// that has it were read.
     compared: bool,
 }
 
@@ -186,7 +216,7 @@ async fn list(core: CoreHandle, cluster: &str) -> Result<(HelmPin, List), HelmEr
                 (
                     (r.name.clone(), r.namespace.clone()),
                     Release {
-                        status: short(&r.status),
+                        status: Text::new(&r.status),
                         versions: None,
                     },
                 )
@@ -235,33 +265,28 @@ impl SetDashboardView {
             differences_only: self.helm.differences_only,
             ..Default::default()
         };
-        self.helm.task = Some(cx.spawn(async move |this, cx| {
+        let task = cx.spawn(async move |this, cx| {
             let lists = stream::iter(clusters.into_iter().filter_map(|cluster| {
                 let core = bound.get(&cluster)?.clone();
-                Some(async move { (cluster.clone(), list(core, &cluster).await) })
+                Some(async move {
+                    let result = list(core, &cluster).await;
+                    (cluster, result, Timestamp::now())
+                })
             }))
             .buffer_unordered(PARALLEL)
             .collect::<Vec<_>>()
             .await;
             let _ = this.update(cx, |view, cx| {
                 let matrix = &mut view.helm;
-                for (cluster, list) in lists {
-                    match list {
-                        Ok((pin, list)) => {
-                            matrix.pins.insert(cluster.clone(), pin);
-                            matrix.insert(cluster, list);
-                        }
-                        Err(error) => {
-                            matrix.errors.insert(cluster, error);
-                        }
-                    }
+                for (cluster, result, at) in lists {
+                    matrix.answered(cluster, result, at);
                 }
-                matrix.read_at = (!matrix.lists.is_empty()).then(Timestamp::now);
                 matrix.loaded();
                 // Lists only: no record is read until Compare versions.
                 view.helm_page(0, cx);
             });
-        }));
+        });
+        self.helm.tasks = vec![task];
         cx.notify();
     }
 
@@ -274,28 +299,30 @@ impl SetDashboardView {
     /// after it, until a refresh or a member change.
     pub(in crate::ui) fn compare_helm_versions(&mut self, cx: &mut Context<Self>) {
         if self.helm.can_compare() {
-            self.helm.compare = true;
-            self.helm_page(self.helm.start, cx);
+            let wanted = self.helm.compare_reads();
+            self.read_helm_records(wanted, cx);
+            cx.notify();
         }
     }
 
     pub(in crate::ui) fn previous_helm_page(&mut self, cx: &mut Context<Self>) {
         if self.helm.has_previous() {
-            self.helm_page(self.helm.start.saturating_sub(PAGE), cx);
+            self.helm_page(self.helm.current_start().saturating_sub(PAGE), cx);
         }
     }
 
     pub(in crate::ui) fn next_helm_page(&mut self, cx: &mut Context<Self>) {
         if self.helm.has_next() {
-            self.helm_page(self.helm.start + PAGE, cx);
+            self.helm_page(self.helm.current_start() + PAGE, cx);
         }
     }
 
-    /// Shows only the releases known to differ, or all again.
+    /// Shows only the releases known to differ, or all again, where it was. Reads under way go
+    /// on: one of a row now hidden may be what shows that it differs.
     pub(in crate::ui) fn toggle_helm_differences(&mut self, cx: &mut Context<Self>) {
         if self.helm.can_filter() {
-            self.helm.differences_only = !self.helm.differences_only;
-            self.helm_page(0, cx);
+            let wanted = self.helm.toggle_differences();
+            self.read_helm_records(wanted, cx);
             cx.notify();
         }
     }
@@ -306,18 +333,24 @@ impl SetDashboardView {
         cx.notify();
     }
 
+    /// Turns to the page at `start`, ending the reads of the page left.
     fn helm_page(&mut self, start: usize, cx: &mut Context<Self>) {
         let matrix = &mut self.helm;
-        if matrix.core.is_none() {
+        if matrix.core.is_none() || !matrix.can_turn_to(start) {
             return;
         }
-        let Some(wanted) = matrix.turn_to(start) else {
-            return;
-        };
+        matrix.tasks.clear();
+        matrix.reading.clear();
+        let wanted = matrix.turn_to(start).unwrap_or_default();
         cx.notify();
+        self.read_helm_records(wanted, cx);
+    }
+
+    fn read_helm_records(&mut self, wanted: Vec<(String, Key)>, cx: &mut Context<Self>) {
         if wanted.is_empty() {
             return;
         }
+        let matrix = &mut self.helm;
         let bound = matrix.bound.clone();
         let reads: Vec<_> = wanted
             .into_iter()
@@ -326,11 +359,12 @@ impl SetDashboardView {
                 Some((cluster, pin, key))
             })
             .collect();
-        matrix.reading = reads
-            .iter()
-            .map(|(cluster, _, key)| (cluster.clone(), key.clone()))
-            .collect();
-        matrix.task = Some(cx.spawn(async move |this, cx| {
+        matrix.reading.extend(
+            reads
+                .iter()
+                .map(|(cluster, _, key)| (cluster.clone(), key.clone())),
+        );
+        let task = cx.spawn(async move |this, cx| {
             let mut pending = stream::iter(reads.into_iter().filter_map(|(cluster, pin, key)| {
                 let core = bound.get(&cluster)?.clone();
                 Some(async move {
@@ -359,12 +393,12 @@ impl SetDashboardView {
                     release.versions = Some(match result {
                         Ok(HelmOutput::Details(d)) => {
                             if !d.status.is_empty() {
-                                release.status = short(&d.status);
+                                release.status = Text::new(&d.status);
                             }
                             view.helm
                                 .versions_read_at
                                 .get_or_insert_with(Timestamp::now);
-                            Ok((short(&d.chart_version), short(&d.app_version)))
+                            Ok((Text::new(&d.chart_version), Text::new(&d.app_version)))
                         }
                         Ok(_) => Err(HelmError::BadOutput),
                         Err(error) => Err(error),
@@ -372,7 +406,8 @@ impl SetDashboardView {
                     cx.notify();
                 });
             }
-        }));
+        });
+        matrix.tasks.push(task);
     }
 }
 
@@ -393,7 +428,11 @@ struct Cell {
     note: Option<&'static str>,
     /// Why its versions could not be read.
     why: Option<String>,
-    /// "Drift" from the most common combination, or "Different" when none is most common.
+    /// What stands for the whole status, chart version and app version: what is drawn is cut.
+    #[serde(skip)]
+    whole: (u64, u64, u64),
+    /// "Drift" from the most common combination, "Different" when none is most common, or
+    /// "Missing" where another member has the release.
     mark: Option<&'static str>,
     /// The member's list holds the release, so the cell opens it.
     held: bool,
@@ -409,22 +448,22 @@ impl Cell {
             status: String::new(),
             note: Some(missing),
             why: None,
+            whole: Default::default(),
             mark: None,
             held: false,
         };
         if let Some(r) = release {
             cell.held = true;
-            cell.status.clone_from(&r.status);
+            cell.status.clone_from(&r.status.shown);
             cell.note = match &r.versions {
                 // Hidden values were scrubbed out of it: not comparable, so it never votes.
-                Some(Ok((chart, app)))
-                    if [chart, app, &r.status].iter().any(|v| v.contains(MASK)) =>
-                {
+                Some(Ok((chart, app))) if [chart, app, &r.status].iter().any(|v| v.hidden) => {
                     Some("Version hidden")
                 }
                 Some(Ok((chart, app))) => {
-                    cell.chart.clone_from(chart);
-                    cell.app.clone_from(app);
+                    cell.chart.clone_from(&chart.shown);
+                    cell.app.clone_from(&app.shown);
+                    cell.whole = (r.status.whole, chart.whole, app.whole);
                     None
                 }
                 Some(Err(error)) => {
@@ -437,10 +476,6 @@ impl Cell {
         }
         cell
     }
-
-    fn values(&self) -> (&str, &str, &str) {
-        (&self.chart, &self.app, &self.status)
-    }
 }
 
 impl Row {
@@ -448,24 +483,24 @@ impl Row {
         // Compare known releases only.
         let mut counts = BTreeMap::new();
         for cell in cells.iter().filter(|c| c.note.is_none()) {
-            *counts.entry(cell.values()).or_insert(0usize) += 1;
+            *counts.entry(cell.whole).or_insert(0usize) += 1;
         }
         if counts.len() > 1 {
             let most = counts.values().copied().max().unwrap_or_default();
             let mut leading = counts.iter().filter(|(_, n)| **n == most);
-            let first = leading.next().map(|(values, _)| {
-                let (chart, app, status) = *values;
-                (chart.to_owned(), app.to_owned(), status.to_owned())
-            });
+            let first = leading.next().map(|(whole, _)| *whole);
             // With two combinations in the lead, none is the odd one out.
             let reference = first.filter(|_| leading.next().is_none());
             for cell in cells.iter_mut().filter(|c| c.note.is_none()) {
-                cell.mark = match &reference {
+                cell.mark = match reference {
                     None => Some("Different"),
-                    Some((chart, app, status)) => {
-                        (cell.values() != (chart, app, status)).then_some("Drift")
-                    }
+                    Some(whole) => (cell.whole != whole).then_some("Drift"),
                 };
+            }
+        }
+        if cells.iter().any(|c| c.held) {
+            for cell in cells.iter_mut().filter(|c| c.note == Some(NOT_INSTALLED)) {
+                cell.mark = Some("Missing");
             }
         }
         Self {
@@ -477,6 +512,30 @@ impl Row {
 }
 
 impl Matrix {
+    /// Takes a member's answer to the list read, at `at`.
+    fn answered(
+        &mut self,
+        cluster: String,
+        result: Result<(HelmPin, List), HelmError>,
+        at: Timestamp,
+    ) {
+        match result {
+            Ok((pin, list)) => {
+                self.listed_at(at);
+                self.pins.insert(cluster.clone(), pin);
+                self.insert(cluster, list);
+            }
+            Err(error) => {
+                self.errors.insert(cluster, error);
+            }
+        }
+    }
+
+    /// The members answer in their own time: the oldest list is the one to name.
+    fn listed_at(&mut self, at: Timestamp) {
+        self.read_at = Some(self.read_at.map_or(at, |before| before.min(at)));
+    }
+
     fn insert(&mut self, cluster: String, list: List) {
         self.keys.extend(list.releases.keys().cloned());
         self.lists.insert(cluster, list);
@@ -505,21 +564,23 @@ impl Matrix {
                 continue;
             };
             holders += 1;
-            if !release.status.contains(MASK) {
-                statuses.insert(release.status.as_str());
+            // A part of a list may not show the newest revision: its status counts only once
+            // the record was read.
+            let newest = list.partial.is_none() || matches!(release.versions, Some(Ok(_)));
+            if newest && !release.status.hidden {
+                statuses.insert(release.status.whole);
             }
             if let Some(Ok((chart, app))) = &release.versions
-                && ![chart, app, &release.status]
-                    .iter()
-                    .any(|v| v.contains(MASK))
+                && ![chart, app, &release.status].iter().any(|v| v.hidden)
             {
                 read += 1;
-                versions.insert((chart.as_str(), app.as_str()));
+                versions.insert((chart.whole, app.whole));
             }
         }
+        let all_known = holders + absent == self.members.len();
         Verdict {
             differs: statuses.len() > 1 || versions.len() > 1 || holders > 0 && absent > 0,
-            compared: holders > 0 && read == holders && holders + absent >= 2,
+            compared: holders > 0 && read == holders && all_known && self.members.len() >= 2,
         }
     }
 
@@ -531,34 +592,81 @@ impl Matrix {
             .collect()
     }
 
+    fn current_start(&self) -> usize {
+        if self.differences_only {
+            self.differences_start
+        } else {
+            self.start
+        }
+    }
+
     /// The first release of the page, also after a record read took one out of the differences.
     fn page_start(&self, shown: usize) -> usize {
-        if self.start < shown {
-            self.start
+        let start = self.current_start();
+        if start < shown {
+            start
         } else {
             shown.saturating_sub(1) / PAGE * PAGE
         }
     }
 
+    fn can_turn_to(&self, start: usize) -> bool {
+        !self.loading && (start == 0 || start < self.shown().len())
+    }
+
     /// Show the page at `start`. Returns the records to read for it, by member and release:
     /// none before Compare versions. `None` when that page cannot be shown.
     fn turn_to(&mut self, start: usize) -> Option<Vec<(String, Key)>> {
-        if self.loading || start > 0 && start >= self.shown().len() {
+        if !self.can_turn_to(start) {
             return None;
         }
-        self.start = start;
+        if self.differences_only {
+            self.differences_start = start;
+        } else {
+            self.start = start;
+        }
         if !self.compare {
             return Some(Vec::new());
         }
+        Some(self.records_of(self.page()))
+    }
+
+    /// Compare versions, and what to read for it: the page shown and, while only the
+    /// differences show, the page of the whole list too, where a difference in versions alone
+    /// is found.
+    fn compare_reads(&mut self) -> Vec<(String, Key)> {
+        self.compare = true;
+        let mut keys = self.page();
+        if self.differences_only {
+            for key in self.keys.iter().skip(self.start).take(PAGE) {
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+        }
+        self.records_of(keys)
+    }
+
+    /// Switches between the whole list and its differences, and what is now to be read.
+    fn toggle_differences(&mut self) -> Vec<(String, Key)> {
+        self.differences_only = !self.differences_only;
+        self.differences_start = 0;
+        self.turn_to(self.current_start()).unwrap_or_default()
+    }
+
+    /// The records of `keys` not read yet and not being read.
+    fn records_of(&self, keys: Vec<&Key>) -> Vec<(String, Key)> {
         let mut reads = Vec::new();
-        for key in self.page() {
+        for key in keys {
             for (cluster, list) in &self.lists {
-                if list.releases.get(key).is_some_and(|r| r.versions.is_none()) {
+                if list.releases.get(key).is_some_and(|r| r.versions.is_none())
+                    && !self.reading.contains(&(cluster.clone(), key.clone()))
+                {
                     reads.push((cluster.clone(), key.clone()));
                 }
             }
         }
-        Some(reads)
+        reads
     }
 
     /// Refresh needs the bound cores of a validated dashboard read.
@@ -575,11 +683,16 @@ impl Matrix {
     }
 
     pub(in crate::ui) fn has_previous(&self) -> bool {
-        self.start > 0
+        self.current_start() > 0
     }
 
     pub(in crate::ui) fn has_next(&self) -> bool {
-        self.start + PAGE < self.shown().len()
+        self.current_start() + PAGE < self.shown().len()
+    }
+
+    /// The definition `cluster`'s releases were read on.
+    pub(in crate::ui) fn pin_of(&self, cluster: &str) -> Option<HelmPin> {
+        self.pins.get(cluster).cloned()
     }
 
     /// The server `cluster` was read on, if its list holds the release.
@@ -614,7 +727,7 @@ impl Matrix {
                                 None if self.errors.contains_key(cluster) => "Unavailable",
                                 None => "Not read",
                                 Some(list) if list.partial.is_some() => "Unknown",
-                                Some(_) => "Not installed",
+                                Some(_) => NOT_INSTALLED,
                             };
                             Cell::new(
                                 cluster,
@@ -723,7 +836,8 @@ mod tests {
     use flint_core::helm::{Driver, HelmError, LimitedView};
 
     use super::{
-        CAP, Cell, List, MASK, Matrix, PAGE, Partial, Release, Row, error_reason, readable, short,
+        CAP, Cell, List, MASK, Matrix, PAGE, Partial, Release, Row, Text, error_reason, readable,
+        short,
     };
 
     #[test]
@@ -738,12 +852,16 @@ mod tests {
         assert_eq!(readable(&members, &bound), vec!["a".to_owned()]);
     }
 
-    fn deployed(cluster: &str, chart: &str) -> Cell {
+    fn held(cluster: &str, status: &str, chart: &str, app: &str) -> Cell {
         let release = Release {
-            status: "deployed".into(),
-            versions: Some(Ok((chart.into(), "3.0".into()))),
+            status: Text::new(status),
+            versions: Some(Ok((Text::new(chart), Text::new(app)))),
         };
         Cell::new(cluster, Some(&release), "Not installed", false)
+    }
+
+    fn deployed(cluster: &str, chart: &str) -> Cell {
+        held(cluster, "deployed", chart, "3.0")
     }
 
     fn marks(row: &Row) -> Vec<Option<&'static str>> {
@@ -778,7 +896,14 @@ mod tests {
         let different = Some("Different");
         assert_eq!(
             marks(&web),
-            [different, different, different, different, different, None]
+            [
+                different,
+                different,
+                different,
+                different,
+                different,
+                Some("Missing")
+            ]
         );
     }
 
@@ -791,19 +916,18 @@ mod tests {
             Cell::new("d", None, "Unavailable", false),
             Cell::new("e", None, "Not installed", false),
         ]);
-        assert_eq!(marks(&web), [Some("Drift"), None, None, None, None]);
+        assert_eq!(
+            marks(&web),
+            [Some("Drift"), None, None, None, Some("Missing")]
+        );
     }
 
     #[test]
     fn app_or_status_alone_can_drift() {
-        let mut app = deployed("b", "1.0");
-        app.app = "3.1".into();
-        let mut failed = deployed("c", "1.0");
-        failed.status = "failed".into();
         let web = row(vec![
             deployed("a", "1.0"),
-            app,
-            failed,
+            held("b", "deployed", "1.0", "3.1"),
+            held("c", "failed", "1.0", "3.0"),
             deployed("d", "1.0"),
         ]);
         assert_eq!(marks(&web), [None, Some("Drift"), Some("Drift"), None]);
@@ -820,7 +944,7 @@ mod tests {
             let releases = (0..releases)
                 .map(|i| {
                     let release = Release {
-                        status: "deployed".into(),
+                        status: Text::new("deployed"),
                         versions: None,
                     };
                     ((format!("r{i:02}"), "apps".to_owned()), release)
@@ -878,8 +1002,8 @@ mod tests {
     fn a_masked_version_is_hidden_and_never_votes() {
         let masked = |cluster: &str| {
             let release = Release {
-                status: "deployed".into(),
-                versions: Some(Ok((format!("1.0-{MASK}"), "3.0".into()))),
+                status: Text::new("deployed"),
+                versions: Some(Ok((Text::new(&format!("1.0-{MASK}")), Text::new("3.0")))),
             };
             Cell::new(cluster, Some(&release), "Not installed", false)
         };
@@ -898,8 +1022,8 @@ mod tests {
 
     fn release(status: &str, chart: Option<&str>) -> Release {
         Release {
-            status: status.into(),
-            versions: chart.map(|chart| Ok((chart.into(), "3.0".into()))),
+            status: Text::new(status),
+            versions: chart.map(|chart| Ok((Text::new(chart), Text::new("3.0")))),
         }
     }
 
@@ -987,6 +1111,92 @@ mod tests {
             "None known to differ · 0 of 1 release compared · Partial list: b"
         );
         assert_eq!(matrix.rows()[0].cells[1].note, Some("Unknown"));
+    }
+
+    #[test]
+    fn a_member_that_may_hold_a_release_leaves_it_not_fully_compared() {
+        let one = [("web", "apps", "deployed", Some("1.0"))];
+        let unread = matrix_of(&[("a", Some(&one)), ("b", Some(&one)), ("c", None)]);
+        assert_eq!(
+            summary(&unread),
+            "None known to differ · 0 of 1 release compared · Not read: c"
+        );
+        let mut part = matrix_of(&[("a", Some(&one)), ("b", Some(&one)), ("c", Some(&[]))]);
+        part.lists.get_mut("c").unwrap().partial = Partial::of(true, false, &[]);
+        assert_eq!(
+            summary(&part),
+            "None known to differ · 0 of 1 release compared · Partial list: c"
+        );
+    }
+
+    #[test]
+    fn a_status_from_a_part_of_a_list_waits_for_the_record() {
+        let a = [("web", "apps", "deployed", None)];
+        let b = [("web", "apps", "failed", None)];
+        let mut matrix = matrix_of(&[("a", Some(&a)), ("b", Some(&b))]);
+        matrix.lists.get_mut("b").unwrap().partial = Partial::of(false, true, &[]);
+        assert!(summary(&matrix).starts_with("None known to differ · 0 of 1"));
+        let key = ("web".to_owned(), "apps".to_owned());
+        for (member, status) in [("a", "deployed"), ("b", "failed")] {
+            let held = matrix.lists.get_mut(member).unwrap().releases.get_mut(&key);
+            held.unwrap().versions = release(status, Some("1.0")).versions;
+        }
+        assert!(summary(&matrix).starts_with("1 differs · 1 of 1"));
+    }
+
+    #[test]
+    fn versions_that_differ_past_the_cut_still_differ() {
+        let long = "1".repeat(CAP);
+        let (one, two) = (format!("{long}a"), format!("{long}b"));
+        let a = [("web", "apps", "deployed", Some(one.as_str()))];
+        let b = [("web", "apps", "deployed", Some(two.as_str()))];
+        let matrix = matrix_of(&[("a", Some(&a)), ("b", Some(&b))]);
+        let row = &matrix.rows()[0];
+        assert_eq!(row.cells[0].chart, row.cells[1].chart, "drawn alike");
+        assert_eq!(marks(row), [Some("Different"), Some("Different")]);
+        assert_eq!(summary(&matrix), "1 differs · 1 of 1 release compared");
+    }
+
+    #[test]
+    fn a_member_without_a_release_another_has_is_marked() {
+        let one = [("web", "apps", "deployed", None)];
+        let mut matrix = matrix_of(&[("a", Some(&one)), ("b", Some(&[]))]);
+        assert_eq!(marks(&matrix.rows()[0]), [None, Some("Missing")]);
+        matrix.lists.get_mut("b").unwrap().partial = Partial::of(true, false, &[]);
+        assert_eq!(marks(&matrix.rows()[0]), [None, None]);
+    }
+
+    #[test]
+    fn the_read_time_is_that_of_the_oldest_list() {
+        let at = |s| jiff::Timestamp::from_second(s).unwrap();
+        for times in [[100, 200], [200, 100]] {
+            let mut matrix = Matrix::default();
+            for time in times {
+                matrix.listed_at(at(time));
+            }
+            assert_eq!(matrix.read_at, Some(at(100)));
+        }
+    }
+
+    #[test]
+    fn compare_versions_under_differences_reads_the_whole_page_too() {
+        let a = [
+            ("api", "apps", "deployed", None),
+            ("web", "apps", "deployed", None),
+        ];
+        let b = [
+            ("api", "apps", "deployed", None),
+            ("web", "apps", "failed", None),
+        ];
+        let mut matrix = matrix_of(&[("a", Some(&a)), ("b", Some(&b))]);
+        matrix.differences_only = true;
+        assert_eq!(matrix.rows().len(), 1);
+        assert_eq!(matrix.compare_reads().len(), 4);
+        // With nothing shown it still reads.
+        let mut matrix = matrix_of(&[("a", Some(&a)), ("b", Some(&a))]);
+        matrix.differences_only = true;
+        assert!(matrix.rows().is_empty());
+        assert_eq!(matrix.compare_reads().len(), 4);
     }
 
     #[test]
