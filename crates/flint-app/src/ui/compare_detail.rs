@@ -12,15 +12,15 @@ use flint_core::compare::{CompareRow, Comparison, FieldValue, SideState};
 use flint_core::display::single_line;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 use serde_json::Value;
 
 use super::super::registry;
 use super::super::tooltip_text::cap_width;
 use super::{
-    CollapseCompareRow, CompareView, CopyComparePath, CopyCompareValue, SideHeader, cell_text,
-    side_name,
+    CollapseCompareRow, CompareView, CopyComparePath, CopyCompareValue, READING, SideHeader,
+    cell_text, side_name,
 };
 
 /// The most characters of one value drawn in full. A longer one starts shortly before the first
@@ -101,6 +101,29 @@ fn first_difference(values: &[FieldValue]) -> Option<usize> {
         .min()
 }
 
+/// Where each value parts from the first set one: its own place, so a long value is drawn
+/// around the difference it has. The first value, and any like it, take the earliest.
+fn differences(values: &[FieldValue]) -> Vec<Option<usize>> {
+    let earliest = first_difference(values);
+    let reference = values.iter().find_map(value_text);
+    values
+        .iter()
+        .map(|value| {
+            let (text, reference) = (value_text(value)?, reference.as_ref()?);
+            if text == *reference {
+                return earliest;
+            }
+            Some(
+                reference
+                    .chars()
+                    .zip(text.chars())
+                    .take_while(|(a, b)| a == b)
+                    .count(),
+            )
+        })
+        .collect()
+}
+
 fn difference_note(values: &[FieldValue], at: Option<usize>) -> Option<String> {
     if let Some(at) = at {
         return Some(format!("First difference at character {}.", at + 1));
@@ -155,7 +178,8 @@ pub(super) fn detail(row: &CompareRow, headers: &[SideHeader], sides: &[SideStat
             .iter()
             .zip(headers)
             .zip(sides)
-            .map(|((value, header), side)| {
+            .zip(differences(&row.values))
+            .map(|(((value, header), side), at)| {
                 let text = value_text(value);
                 let (lines, before, after) = match &text {
                     Some(text) if !text.is_empty() => lines(text, at),
@@ -173,6 +197,26 @@ pub(super) fn detail(row: &CompareRow, headers: &[SideHeader], sides: &[SideStat
                 }
             })
             .collect(),
+    }
+}
+
+/// A field kept open while the clusters are read again, before its row is back.
+fn reading(path: &str, headers: &[SideHeader]) -> DetailModel {
+    let side = |header: &SideHeader| {
+        let (lines, before, after) = lines_of(READING);
+        DetailSide {
+            name: header.name.clone(),
+            status: header.status.clone(),
+            lines,
+            before,
+            after,
+            copy: false,
+        }
+    };
+    DetailModel {
+        path: path.to_owned(),
+        note: None,
+        sides: headers.iter().map(side).collect(),
     }
 }
 
@@ -217,9 +261,68 @@ pub(super) fn tooltip(text: String, window: &mut Window, cx: &mut App) -> AnyVie
     cap_width(Tooltip::new(text)).build(window, cx)
 }
 
+/// A cell's tooltip, read from the view each time it is drawn: an open one never keeps a value
+/// the view has dropped.
+pub(super) fn cell_tooltip(
+    view: WeakEntity<CompareView>,
+    path: String,
+    side: usize,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyView {
+    cap_width(Tooltip::element(move |_, cx| {
+        let text = view
+            .upgrade()
+            .map(|view| view.read(cx).cell_text_in_full(&path, side))
+            .unwrap_or_default();
+        div().child(text)
+    }))
+    .build(window, cx)
+}
+
 impl CompareView {
+    /// What the tooltip of the cell at `path` on cluster `side` says now.
+    pub(super) fn cell_text_in_full(&self, path: &str, side: usize) -> String {
+        let row = self
+            .model
+            .rows
+            .iter()
+            .find(|row| row.path == path)
+            .map(|row| row.source);
+        let cluster = self.model.headers.get(side).map(|h| h.name.as_str());
+        match (row, cluster) {
+            (Some(row), Some(cluster)) => tooltip_text(&self.comparison, row, side, cluster),
+            _ => String::new(),
+        }
+    }
+
+    /// Whether `path` is one of the rows shown.
+    pub(in crate::ui) fn shows_row(&self, path: &str) -> bool {
+        self.model.rows.iter().any(|row| row.path == path)
+    }
+
+    /// Whether the cursor is on a row shown.
+    pub(in crate::ui) fn has_cursor_row(&self) -> bool {
+        self.cursor_row().is_some()
+    }
+
+    /// Scrolls the opened field by `pages` of what shows of it.
+    pub(super) fn scroll_detail(&mut self, pages: f32, cx: &mut Context<Self>) {
+        let handle = &self.detail_scroll;
+        let page = handle.bounds().size.height * 0.9;
+        let mut offset = handle.offset();
+        offset.y = (offset.y - page * pages)
+            .min(px(0.))
+            .max(-handle.max_offset().y);
+        handle.set_offset(offset);
+        cx.notify();
+    }
+
     /// Opens the row at `path`, or closes it when it is the one open.
     pub(super) fn select_row(&mut self, path: &str, cx: &mut Context<Self>) {
+        if !self.shows_row(path) {
+            return;
+        }
         let again = self.cursor.as_deref() == Some(path);
         self.expanded = !(again && self.expanded);
         self.cursor = Some(path.to_owned());
@@ -245,10 +348,10 @@ impl CompareView {
     }
 
     pub(super) fn toggle_row(&mut self, cx: &mut Context<Self>) {
-        if self.cursor_at().is_some() {
+        if self.detail.is_some() || self.cursor_at().is_some() {
             self.expanded = !self.expanded;
             self.rebuild_detail(cx);
-        } else {
+        } else if !self.model.rows.is_empty() {
             self.expanded = true;
             self.step(0, cx);
         }
@@ -261,10 +364,18 @@ impl CompareView {
     }
 
     pub(super) fn rebuild_detail(&mut self, cx: &mut Context<Self>) {
-        let detail = self
-            .cursor_row()
-            .filter(|_| self.expanded)
-            .map(|row| detail(row, &self.model.headers, &self.comparison.sides));
+        let pending = self.comparison.sides.contains(&SideState::Reading);
+        let detail = match (self.expanded, self.cursor_row(), &self.cursor) {
+            (false, ..) => None,
+            (true, Some(row), _) => Some(detail(row, &self.model.headers, &self.comparison.sides)),
+            // Its row is on the way back: keep the field open rather than flash the table.
+            (true, None, Some(path)) if pending => Some(reading(path, &self.model.headers)),
+            // The row is gone, or hidden: it stays closed when it comes back.
+            (true, None, _) => {
+                self.expanded = false;
+                None
+            }
+        };
         if self.detail.as_ref().map(|d| &d.path) != detail.as_ref().map(|d| &d.path) {
             self.detail_scroll.set_offset(Point::default());
         }
@@ -376,6 +487,7 @@ impl CompareView {
                                 .xsmall()
                                 .ghost()
                                 .label("Copy Path")
+                                .disabled(self.cursor_row().is_none())
                                 .on_click(registry::on_click(CopyComparePath)),
                         )
                         .child(

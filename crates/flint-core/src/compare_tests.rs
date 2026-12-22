@@ -474,3 +474,17 @@ fn coverage_counts_what_an_incomplete_comparison_left_out() {
     );
     assert_eq!(reading.coverage(), None);
 }
+
+#[test]
+fn a_withdrawn_cluster_leaves_nothing_behind() {
+    let reads = [
+        detail(deployment("web:1", "a")),
+        detail(deployment("web:old", "b")),
+    ];
+    let mut result = compare(&deployments(), &reads, CompareOptions::default());
+    result.withdraw(1, "gone");
+    assert_eq!(result.sides[1], SideState::Unavailable("gone".into()));
+    assert_eq!(result.verdict(), Verdict::NotComparable);
+    assert!(!format!("{result:?}").contains("web:old"));
+    assert_eq!(row(&result, IMAGE).values[1], FieldValue::Unknown);
+}

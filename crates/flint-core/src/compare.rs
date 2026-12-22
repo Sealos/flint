@@ -192,6 +192,25 @@ pub struct Comparison {
 }
 
 impl Comparison {
+    /// Forgets what cluster `side` answered, saying why, without comparing again: what it sent
+    /// is gone from every row, so none of it can still be drawn or copied.
+    pub fn withdraw(&mut self, side: usize, why: &str) {
+        let Some(state) = self.sides.get_mut(side) else {
+            return;
+        };
+        *state = SideState::Unavailable(why.to_owned());
+        for row in &mut self.rows {
+            if let Some(value) = row.values.get_mut(side) {
+                *value = FieldValue::Unknown;
+            }
+            row.state = row_state(&row.path, &self.sides, &row.values);
+        }
+        self.rows.retain(|row| {
+            let set = |v: &FieldValue| matches!(v, FieldValue::Value(_) | FieldValue::Hidden);
+            row.values.iter().any(set) && is_row(row)
+        });
+    }
+
     /// What the verdict leaves out: `None` while a cluster is still being read, and when every
     /// cluster was compared.
     pub fn coverage(&self) -> Option<Coverage> {
@@ -244,6 +263,7 @@ pub fn compare(target: &CompareTarget, reads: &[SideRead], options: CompareOptio
         })
         .collect();
     let paths: BTreeSet<&String> = fields.iter().flatten().flat_map(BTreeMap::keys).collect();
+    let sides: Vec<SideState> = reads.iter().map(side_state).collect();
     let rows = paths
         .into_iter()
         .map(|path| {
@@ -252,20 +272,21 @@ pub fn compare(target: &CompareTarget, reads: &[SideRead], options: CompareOptio
                 .zip(&fields)
                 .map(|(read, fields)| value_at(read, fields.as_ref(), path))
                 .collect();
-            let state = row_state(path, reads, &values);
+            let state = row_state(path, &sides, &values);
             CompareRow {
                 path: path.clone(),
                 values,
                 state,
             }
         })
-        // An order row only exists to report a reorder.
-        .filter(|row| !row.path.ends_with(ORDER) || row.state == RowState::Differs)
+        .filter(is_row)
         .collect();
-    Comparison {
-        sides: reads.iter().map(side_state).collect(),
-        rows,
-    }
+    Comparison { sides, rows }
+}
+
+/// An order row only exists to report a reorder.
+fn is_row(row: &CompareRow) -> bool {
+    !row.path.ends_with(ORDER) || row.state == RowState::Differs
 }
 
 fn side_state(read: &SideRead) -> SideState {
@@ -289,11 +310,11 @@ fn value_at(read: &SideRead, fields: Option<&BTreeMap<String, Field>>, path: &st
     }
 }
 
-fn row_state(path: &str, reads: &[SideRead], values: &[FieldValue]) -> RowState {
-    let compared: Vec<&FieldValue> = reads
+fn row_state(path: &str, sides: &[SideState], values: &[FieldValue]) -> RowState {
+    let compared: Vec<&FieldValue> = sides
         .iter()
         .zip(values)
-        .filter(|(read, _)| matches!(read, SideRead::Present(_)))
+        .filter(|(side, _)| **side == SideState::Present)
         .map(|(_, value)| value)
         .collect();
     let Some(first) = compared.first() else {

@@ -469,6 +469,14 @@ impl Dock {
         }
     }
 
+    /// Every compare tab, shown or not.
+    pub fn compare_tabs(&self) -> impl Iterator<Item = &Entity<CompareView>> {
+        self.tabs.iter().filter_map(|t| match &t.tab {
+            DockTab::Compare(view) => Some(view),
+            _ => None,
+        })
+    }
+
     pub fn active_terminal(&self) -> Option<&Entity<TerminalView>> {
         match self.active_tab().filter(|_| self.visible)? {
             DockTab::Shell(view) => Some(view),

@@ -56,14 +56,14 @@ fn coverage_text(coverage: Coverage) -> String {
 }
 
 /// "Read 3 min ago", worded as Home words the age of a card. `old` columns were read before
-/// their cluster was paused or removed.
+/// their cluster was paused, disconnected or removed.
 pub(super) fn read_text(seconds: u64, old: usize) -> String {
     let age = age_text(seconds);
     let age = age.strip_prefix("updated ").unwrap_or(&age);
     match old {
         0 => format!("Read {age}"),
-        1 => format!("Read {age} · 1 cluster paused or removed since"),
-        _ => format!("Read {age} · {old} clusters paused or removed since"),
+        1 => format!("Read {age} · 1 cluster paused, disconnected or removed since"),
+        _ => format!("Read {age} · {old} clusters paused, disconnected or removed since"),
     }
 }
 

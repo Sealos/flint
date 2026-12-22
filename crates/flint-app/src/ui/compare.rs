@@ -65,7 +65,15 @@ actions!(
         /// Close the field read in full.
         CollapseCompareRow,
         /// Copy the selected field's full path.
-        CopyComparePath
+        CopyComparePath,
+        /// Scroll the field read in full up by a page.
+        PageUpCompareField,
+        /// Scroll the field read in full down by a page.
+        PageDownCompareField,
+        /// Scroll to the start of the field read in full.
+        ScrollToCompareFieldStart,
+        /// Scroll to the end of the field read in full.
+        ScrollToCompareFieldEnd
     ]
 );
 
@@ -119,6 +127,8 @@ pub const COMPARE_VIEW: &str = "Compare";
 pub const PAUSED: &str = "paused while its kubeconfig can't be confirmed";
 /// Why a cluster that left kubeconfig is not read.
 const REMOVED: &str = "no longer in kubeconfig";
+/// Marks a column whose cluster was disconnected after its read.
+const DISCONNECTED: &str = "disconnected";
 /// Why a column's cluster is not read, and what it read is dropped.
 pub const CHANGED: &str = "its connection changed since this comparison opened; open it again";
 /// Why there is nothing to compare with.
@@ -236,6 +246,7 @@ fn header(name: String, side: &SideState, held: Option<&str>) -> SideHeader {
     let old = match held {
         Some(PAUSED) => Some("before its cluster was paused"),
         Some(REMOVED) => Some("before its cluster left kubeconfig"),
+        Some(DISCONNECTED) => Some("before its cluster disconnected"),
         _ => None,
     };
     let (status, problem) = match (side, old) {
@@ -472,6 +483,8 @@ pub struct CompareView {
     pins: Vec<Option<ReadPin>>,
     /// The set members the columns were chosen among ([`CompareCandidates::scope`]).
     scope: Option<Vec<String>>,
+    /// The members a comparison opened now would be kept to, which the workspace keeps current.
+    members: Option<Vec<String>>,
     /// A problem's cluster beside its healthy peer, which is read through its kept feed alone.
     problem_pair: bool,
     names: ClusterNames,
@@ -490,8 +503,8 @@ pub struct CompareView {
     expanded: bool,
     detail: Option<DetailModel>,
     detail_scroll: ScrollHandle,
-    /// Why each column's cluster is not read now, as the columns mark it.
-    held: Vec<Option<&'static str>>,
+    /// Why each column's answer is from before now, as the columns mark it ([`Self::marks`]).
+    marked: Vec<Option<&'static str>>,
     /// When each column's object, or its absence, was read.
     read_at: Vec<Option<ReadAt>>,
     /// One per cluster, replaced on each refresh, which drops the reads still running.
@@ -505,6 +518,8 @@ pub struct CompareView {
 /// and the wall clock can be set back.
 #[derive(Debug, Clone, Copy)]
 struct ReadAt {
+    /// The cluster was connected when it answered. A kept feed answers for one that isn't.
+    connected: bool,
     ran: Instant,
     wall: Timestamp,
 }
@@ -549,6 +564,7 @@ impl CompareView {
             clusters,
             pins,
             scope: None,
+            members: None,
             problem_pair,
             names,
             options: CompareOptions::default(),
@@ -562,7 +578,7 @@ impl CompareView {
             expanded: false,
             detail: None,
             detail_scroll: ScrollHandle::new(),
-            held: Vec::new(),
+            marked: Vec::new(),
             read_at: Vec::new(),
             fetches: Vec::new(),
             rebuild: None,
@@ -581,8 +597,26 @@ impl CompareView {
 
     /// Records the scope the columns given to [`Self::new`] were chosen in.
     pub fn scoped(mut self, scope: Option<Vec<String>>) -> Self {
+        self.members.clone_from(&scope);
         self.scope = scope;
         self
+    }
+
+    /// The cluster the comparison was opened from.
+    pub(in crate::ui) fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    /// The members a comparison opened now would be kept to: what the left-out notice counts.
+    pub(in crate::ui) fn set_members(
+        &mut self,
+        members: Option<Vec<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.members != members {
+            self.members = members;
+            self.rebuild_model(cx);
+        }
     }
 
     /// The handlers of this view's registered actions.
@@ -607,16 +641,32 @@ impl CompareView {
                     view.toggle_row(cx);
                 }
             })
-            .bind::<CollapseCompareRow>(|view, _, _, cx| {
+            .bind::<CollapseCompareRow>(|view, _, window, cx| {
                 if view.detail.is_some() {
                     view.expanded = false;
                     view.rebuild_detail(cx);
+                    // The Close button that may have had focus is gone.
+                    view.focus.focus(window, cx);
                 } else {
                     cx.propagate();
                 }
             })
+            .bind::<PageUpCompareField>(|view, _, _, cx| view.page(-1., cx))
+            .bind::<PageDownCompareField>(|view, _, _, cx| view.page(1., cx))
+            // Past either end, where scrolling stops.
+            .bind::<ScrollToCompareFieldStart>(|view, _, _, cx| view.page(-f32::MAX, cx))
+            .bind::<ScrollToCompareFieldEnd>(|view, _, _, cx| view.page(f32::MAX, cx))
             .bind::<CopyComparePath>(|view, _, _, cx| view.copy_path(cx))
             .bind::<CopyCompareValue>(|view, action, _, cx| view.copy_value(action.side, cx))
+    }
+
+    /// Scrolls the opened field; with none open the key is not the tab's.
+    fn page(&mut self, pages: f32, cx: &mut Context<Self>) {
+        if self.detail.is_some() {
+            self.scroll_detail(pages, cx);
+        } else {
+            cx.propagate();
+        }
     }
 
     /// Reads every cluster again, except those held back ([`held_back`]).
@@ -630,7 +680,12 @@ impl CompareView {
                 .collect()
         };
         self.read_at = vec![None; self.clusters.len()];
-        self.held = held.clone();
+        self.marked = held.clone();
+        for (side, why) in held.iter().enumerate() {
+            if *why == Some(CHANGED) {
+                Arc::make_mut(&mut self.comparison).withdraw(side, CHANGED);
+            }
+        }
         self.reads = held
             .iter()
             .map(|why| {
@@ -673,7 +728,15 @@ impl CompareView {
     ) {
         self.reads[side] = SideRead::from_fetch(&self.target, fetched);
         if matches!(self.reads[side], SideRead::Present(_) | SideRead::Missing) {
+            let cluster = &self.clusters[side];
+            let connected = self
+                .source
+                .read(cx)
+                .clusters
+                .iter()
+                .any(|c| c.info.name == *cluster && is_connected(c));
             self.read_at[side] = Some(ReadAt {
+                connected,
                 ran: cx.background_executor().now(),
                 wall: Timestamp::now(),
             });
@@ -708,12 +771,16 @@ impl CompareView {
         if !stale && scope == self.scope && self.problem_pair == problem_pair && same {
             return;
         }
+        self.members.clone_from(&scope);
         self.scope = scope;
         self.problem_pair = problem_pair;
         self.clusters = clusters;
         self.pins = column_pins(&self.clusters, &self.source.read(cx).clusters);
         // The old columns' answers must not be drawn under the new ones.
-        self.comparison = Arc::default();
+        self.comparison = Arc::new(Comparison {
+            sides: vec![SideState::Reading; self.clusters.len()],
+            rows: Vec::new(),
+        });
         self.follow_names(cx);
         self.refresh(cx);
         self.rebuild_model(cx);
@@ -817,8 +884,6 @@ impl CompareView {
                 .map(|(cluster, pin)| column_held(cluster, pin.as_ref(), known))
                 .collect()
         };
-        let marked = self.held != held;
-        self.held = held.clone();
         let mut stopped = false;
         for (side, why) in held.into_iter().enumerate() {
             let Some(why) = why else { continue };
@@ -831,16 +896,40 @@ impl CompareView {
                 self.fetches[side] = Task::ready(());
                 self.reads[side] = SideRead::Unavailable(why.to_owned());
                 self.read_at[side] = None;
+                // At once: comparing again takes a moment, and what that cluster sent must not
+                // be drawn or copied meanwhile.
+                Arc::make_mut(&mut self.comparison).withdraw(side, why);
                 stopped = true;
             }
         }
         if stopped {
             self.recompare(cx);
         }
+        let marks = self.marks(cx);
         // Also when a cluster connected or disconnected, which changes what is left out.
-        if marked || self.model.left_out != self.left_out_text(cx) {
+        let left_out = self.model.left_out != self.left_out_text(cx);
+        if stopped || left_out || self.marked != marks {
+            self.marked = marks;
             self.rebuild_model(cx);
         }
+    }
+
+    /// Why each column's answer is from before now: its cluster was paused, removed or
+    /// disconnected since.
+    fn marks(&self, cx: &App) -> Vec<Option<&'static str>> {
+        let known = &self.source.read(cx).clusters;
+        self.clusters
+            .iter()
+            .enumerate()
+            .map(|(side, cluster)| {
+                let held = column_held(cluster, self.pins[side].as_ref(), known);
+                held.or_else(|| {
+                    let read = self.read_at.get(side).copied().flatten()?;
+                    let now = known.iter().find(|c| c.info.name == *cluster)?;
+                    (read.connected && !is_connected(now)).then_some(DISCONNECTED)
+                })
+            })
+            .collect()
     }
 
     /// Compares off the UI thread: objects can be large. A newer run replaces this one.
@@ -865,7 +954,7 @@ impl CompareView {
             &self.comparison,
             self.show_same,
         );
-        self.model.mark_old(&self.held, &self.comparison.sides);
+        self.model.mark_old(&self.marked, &self.comparison.sides);
         self.model.read = self.age_line(cx);
         self.model.left_out = self.left_out_text(cx);
         self.rebuild_detail(cx);
@@ -880,7 +969,7 @@ impl CompareView {
         let now = cx.background_executor().now();
         let oldest = self.read_at.iter().flatten().map(|at| at.age(now)).max()?;
         let old = self
-            .held
+            .marked
             .iter()
             .zip(&self.read_at)
             .filter(|(why, at)| why.is_some() && at.is_some())
@@ -910,7 +999,7 @@ impl CompareView {
             .filter(|c| !c.paused && is_connected(c))
             .filter(|c| !self.clusters.contains(&c.info.name))
             .filter(|c| {
-                self.scope
+                self.members
                     .as_ref()
                     .is_none_or(|members| members.contains(&c.info.name))
             })
@@ -925,6 +1014,7 @@ impl CompareView {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let theme = cx.theme().clone();
+        let view = cx.weak_entity();
         range
             .filter_map(|ix| {
                 let row = self.model.rows.get(ix)?;
@@ -937,13 +1027,7 @@ impl CompareView {
                 let selected = self.cursor.as_ref() == Some(&row.path);
                 let path = row.path.clone();
                 let cells = row.cells.iter().enumerate().map(|(side, cell)| {
-                    let (comparison, source) = (self.comparison.clone(), row.source);
-                    let cluster = self
-                        .model
-                        .headers
-                        .get(side)
-                        .map(|header| header.name.clone())
-                        .unwrap_or_default();
+                    let (view, path) = (view.clone(), path.clone());
                     div()
                         .id(("compare-cell", side))
                         .flex_1()
@@ -951,8 +1035,7 @@ impl CompareView {
                         .truncate()
                         .text_color(color)
                         .tooltip(move |window, cx| {
-                            let text = detail::tooltip_text(&comparison, source, side, &cluster);
-                            detail::tooltip(text, window, cx)
+                            detail::cell_tooltip(view.clone(), path.clone(), side, window, cx)
                         })
                         .child(cell.clone())
                         .test_support()
@@ -984,7 +1067,7 @@ impl CompareView {
                                     let path = path.clone();
                                     move |window, cx| detail::tooltip(path.clone(), window, cx)
                                 })
-                                .child(path),
+                                .child(path.clone()),
                         )
                         .child(self.columns(("compare-row-cells", ix), cells))
                         .test_support()
@@ -1196,20 +1279,25 @@ impl Render for CompareView {
                         .child(self.columns("compare-headers", headers)),
                 )
                 .child(
+                    div().flex_1().min_h_0().child(
+                        uniform_list("compare-rows", rows, cx.processor(Self::render_rows))
+                            .track_scroll(&self.scroll)
+                            .size_full(),
+                    ),
+                )
+                // The sideways scrollbar has its own room, so it covers no row.
+                .child(
                     div()
+                        .id("compare-scrollbar")
                         .relative()
-                        .flex_1()
-                        .min_h_0()
-                        .child(
-                            uniform_list("compare-rows", rows, cx.processor(Self::render_rows))
-                                .track_scroll(&self.scroll)
-                                .size_full(),
-                        )
+                        .flex_none()
+                        .w_full()
+                        .h(px(SCROLLBAR_HEIGHT))
                         .child(
                             div()
                                 .absolute()
+                                .top_0()
                                 .bottom_0()
-                                .h(px(SCROLLBAR_HEIGHT))
                                 // Under the cluster columns alone: past the field and its spacing.
                                 .left(at_base(PATH_WIDTH + 2. * CELL_GAP))
                                 .right(at_base(CELL_GAP))
@@ -1219,7 +1307,8 @@ impl Render for CompareView {
                                         .mode(ScrollbarMode::Always)
                                         .viewport_from_layout(),
                                 ),
-                        ),
+                        )
+                        .test_support(),
                 ),
         };
         Self::bind_actions(registry::OnView::new(element, cx)).into_element()
