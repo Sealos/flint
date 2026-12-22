@@ -528,6 +528,15 @@ async fn an_exited_shell_shows_its_code_and_keeps_its_screen(cx: &mut TestAppCon
 #[gpui_kit::test]
 async fn a_failed_shell_says_why_once_in_plain_words(cx: &mut TestAppContext) {
     let mut shell = open(cx);
+    // Its connection and pod are known, so a missing shell can offer the logs.
+    let read_on = flint_core::handle::ReadOn {
+        server: "https://10.0.0.1:6443".into(),
+        definition: 1,
+        fingerprint: 1,
+    };
+    shell.view.update(cx, |view, _| {
+        view.set_opened_on(Some((read_on, "uid-1".into())))
+    });
     let forbidden = format!(
         "Forbidden: pods \"web-1\" is forbidden: User \"system:serviceaccount:{}:viewer\" \
          cannot create resource \"pods/exec\" in API group \"\" in the namespace \"demo\"",
