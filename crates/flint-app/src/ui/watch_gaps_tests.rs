@@ -652,3 +652,22 @@ async fn a_refusal_before_a_restart_says_to_restart(cx: &mut TestAppContext) {
     let keep = super::super::home::keep_button(None, Some(SettingsProblem::RestartNeeded));
     assert!(keep.tip.contains("restarts"), "{}", keep.tip);
 }
+
+// covers UP-123: the core watches the first 32 saved clusters, whatever was stopped among them, so
+// the 33rd is not missing when a stop for this session leaves room.
+#[gpui_kit::test]
+async fn a_cluster_past_the_cap_is_not_missing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = fed(cx, dir.path()).await;
+    let gone: Vec<String> = (0..MAX_WATCHED_CLUSTERS).map(|i| format!("c{i:02}")).collect();
+    let saved: Vec<&str> = std::iter::once("kind-alpha")
+        .chain(gone.iter().map(String::as_str))
+        .collect();
+    let mut stopped = views(&[("kind-alpha", KeepWatching::Off)]);
+    stopped.get_mut("kind-alpha").unwrap().session = Some(false);
+    t.feed(cx, Event::KeepWatchingChanged(Arc::new(stopped)));
+    settings(cx, &t, &saved, None);
+    let missing = t.model.read_with(cx, |model, _| model.missing_watches());
+    let missing: Vec<&str> = missing.iter().map(|m| m.cluster.as_str()).collect();
+    assert_eq!(missing, gone[..MAX_WATCHED_CLUSTERS - 1]);
+}

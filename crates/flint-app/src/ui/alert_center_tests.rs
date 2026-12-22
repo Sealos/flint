@@ -1831,6 +1831,92 @@ async fn a_missing_cluster_behind_a_proxy_keeps_its_own_alert_choice(cx: &mut Te
     });
 }
 
+fn passes(cx: &mut TestAppContext, center: &gpui_kit::Entity<AlertCenter>) {
+    for _ in 0..3 {
+        center.update(cx, |center, cx| center.pass(cx));
+        cx.executor().advance_clock(super::PASS_GAP);
+        cx.run_until_parked();
+    }
+}
+
+/// The outages of `cluster` that nobody closed.
+fn open_outages(center: &AlertCenter, cluster: &str) -> Vec<String> {
+    (center.tracker.recent())
+        .filter(|r| {
+            &*r.notification.cluster == cluster
+                && !r.acknowledged
+                && matches!(r.event, AlertEvent::ClusterUnavailable { .. })
+        })
+        .map(|r| r.id.clone())
+        .collect()
+}
+
+// covers UP-124: after a restart with a kubeconfig file that can't be read, nothing is known of a
+// cluster that was gone: its alert stays open.
+#[gpui_kit::test]
+async fn a_restart_behind_a_broken_file_closes_no_outage(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, center) = told_by_hand(cx, dir.path()).await;
+    t.feed(cx, saved_watches(&[("prod", "https://prod.example")]));
+    pass_until(cx, &center, "it is told", |center| {
+        !outages(center, "prod").is_empty()
+    });
+    let first = center.read_with(cx, |center, _| outages(center, "prod"));
+    center.update(cx, |center, cx| center.save_on_quit(cx)).await;
+    drop(center);
+
+    list_without(cx, &t, "none", &["/k/broken.yaml"]);
+    let center = center_with_history(cx, &t, dir.path());
+    passes(cx, &center);
+    let open = |cx: &mut TestAppContext| {
+        center.read_with(cx, |center, _| {
+            (outages(center, "prod"), open_outages(center, "prod"))
+        })
+    };
+    assert_eq!(open(cx), (first.clone(), first.clone()));
+    // Repaired, it is still gone, and still told.
+    list_without(cx, &t, "none", &[]);
+    passes(cx, &center);
+    assert_eq!(open(cx), (first.clone(), first));
+}
+
+// covers UP-12, UP-124: while settings.toml can't be read nobody knows what is watched, so what was
+// told of a missing cluster stays, and the repair tells nothing twice.
+#[gpui_kit::test]
+async fn a_broken_settings_file_keeps_a_missing_clusters_alert(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, center) = told_by_hand(cx, dir.path()).await;
+    t.feed(cx, saved_watches(&[("kind-beta", t.server.as_str())]));
+    list_without(cx, &t, "kind-beta", &[]);
+    pass_until(cx, &center, "it is told", |center| {
+        !outages(center, "kind-beta").is_empty()
+    });
+    let first = center.read_with(cx, |center, _| outages(center, "kind-beta"));
+    let flint_core::Event::SettingsChanged { settings, .. } = saved_watches(&[]) else {
+        unreachable!()
+    };
+    let broken = flint_core::Event::SettingsChanged {
+        settings,
+        error: Some("bad".into()),
+        restart_needed: false,
+        trust_settled: 0,
+    };
+    for event in [
+        broken,
+        saved_watches(&[("kind-beta", t.server.as_str())]),
+    ] {
+        t.feed(cx, event);
+        passes(cx, &center);
+        let now = center.read_with(cx, |center, _| {
+            (
+                outages(center, "kind-beta"),
+                open_outages(center, "kind-beta"),
+            )
+        });
+        assert_eq!(now, (first.clone(), first.clone()));
+    }
+}
+
 // covers UP-124: while an unrelated file can't be read, what was told of a missing cluster stays,
 // and its repair tells nothing twice.
 #[gpui_kit::test]
