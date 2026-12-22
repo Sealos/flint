@@ -24,6 +24,10 @@
 //! | open | the same | nothing: no change and no close, except by a full check |
 //! | none | it is watched, and the grace is over while `settings.toml` can't be read | it waits, as that file says whether to notify; told once it reads again, if the outage lasts |
 //!
+//! Suppressions hide problems and never an outage. What one hides stays hidden through an outage, and
+//! one that is over by its end is told by the first check that shows it, as in
+//! `flint_core::alerts::hidden`.
+//!
 //! Open is an entry whose [`IncidentHistory::resolved_at`] is not set and that no later entry
 //! about the same cluster's availability follows.
 //!

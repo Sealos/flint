@@ -204,14 +204,16 @@ fn evaluate(
         problems.extend(classifier.helm_releases(&records));
     }
 
-    let mut suppressed = std::collections::BTreeSet::new();
-    let mut hidden_parents = std::collections::HashSet::new();
-    memory.suppressions.filter(&mut problems, now, |p| {
-        suppressed.insert(crate::alerts::key_of(p));
-        if let crate::problems::ProblemSubject::ExternalSecrets(parent) = &p.id.subject {
-            hidden_parents.insert(parent.clone());
-        }
-    });
+    let hidden = memory.suppressions.filter(&mut problems, now);
+    let mut suppressed: std::collections::BTreeSet<AlertKey> =
+        hidden.iter().map(crate::alerts::key_of).collect();
+    let hidden_parents: std::collections::HashSet<_> = hidden
+        .iter()
+        .filter_map(|hidden| match &hidden.id.subject {
+            crate::problems::ProblemSubject::ExternalSecrets(parent) => Some(parent.clone()),
+            _ => None,
+        })
+        .collect();
     let grouped_external_secrets: Vec<_> = grouped_external_secrets
         .into_iter()
         .filter_map(|(child, parent)| (!hidden_parents.contains(&parent)).then_some(child))
@@ -250,13 +252,14 @@ fn evaluate(
             _ => unchecked_categories.contains(&ProblemCategory::of_kind(*kind)),
         })
         .collect();
-    let mut objects = memory.summariser.tally(
+    let (mut objects, suppressed_count) = memory.summariser.tally_beside(
         &ProblemSnapshot {
             problems: &problems,
             unchecked: &unchecked_categories,
             warning_events: 0,
             pending_claims: 0,
         },
+        &hidden,
         now,
     );
     objects.add_grouped(&grouped_external_secrets);
@@ -340,6 +343,8 @@ fn evaluate(
         kinds,
         problems: problems.into(),
         suppressed: suppressed.into_iter().collect(),
+        hidden: hidden.into(),
+        suppressed_count,
         partial: partial
             .into_iter()
             .filter(|kind| unchecked.contains(kind))
@@ -742,13 +747,17 @@ mod tests {
                 at,
                 ProblemWaits::default(),
             );
-            engine.suppress(&cluster, &snapshot.suppressed);
             let events = engine
                 .observe(&cluster, at, snapshot.alert_snapshot())
                 .unwrap();
             assert_eq!(
                 snapshot.problem_badge().unwrap().total(),
                 snapshot.counts.known_total()
+            );
+            assert_eq!(
+                snapshot.counts.known_total() as usize + snapshot.suppressed_count,
+                1,
+                "a hidden problem is counted as hidden"
             );
             (snapshot.counts.known_total(), events)
         };
@@ -781,6 +790,97 @@ mod tests {
             )
             .unwrap();
         assert_eq!(observe(expiry), (0, vec![]), "no false recovery");
+    }
+
+    #[test]
+    fn a_hidden_problem_within_its_hold_down_is_not_counted_as_suppressed_yet() {
+        use crate::suppressions::{Scope, Store, Suppression};
+
+        let mut stores = all_current();
+        let short = serde_json::from_value(serde_json::json!({
+            "metadata": {"namespace": "ns", "name": "db", "uid": "db", "generation": 1},
+            "spec": {"replicas": 2},
+            "status": {"observedGeneration": 1, "replicas": 2, "readyReplicas": 1}
+        }))
+        .unwrap();
+        stores.stateful_sets.replace(vec![(short, ())]);
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::load(dir.path());
+        let rule = Suppression {
+            cluster: "one".into(),
+            server: "server".into(),
+            kind: ProblemKind::WorkloadShort,
+            scope: Scope::Namespace("ns".into()),
+            who: "operator".into(),
+            reason: "maintenance".into(),
+            expires_at: now() + jiff::SignedDuration::from_hours(24),
+        };
+        store.add(dir.path(), rule, now()).unwrap();
+        let mut memory = PassMemory {
+            suppressions: store.feed(Some("server")),
+            ..Default::default()
+        };
+        let mut counted = |minutes| {
+            let snapshot = evaluate(
+                &Arc::from("one"),
+                &stores,
+                &mut memory,
+                MetricsCheck::Waiting,
+                VersionCheck::Waiting,
+                now() + jiff::SignedDuration::from_mins(minutes),
+                ProblemWaits::default(),
+            );
+            (snapshot.hidden.len(), snapshot.suppressed_count)
+        };
+        assert_eq!(counted(0), (1, 0));
+        assert_eq!(counted(60), (1, 1));
+    }
+
+    #[test]
+    fn a_problem_past_its_hold_down_is_in_one_of_the_two_counts_all_the_time() {
+        use crate::suppressions::{Scope, Store, Suppression};
+
+        let mut stores = all_current();
+        let short = serde_json::from_value(serde_json::json!({
+            "metadata": {"namespace": "ns", "name": "db", "uid": "db", "generation": 1},
+            "spec": {"replicas": 2},
+            "status": {"observedGeneration": 1, "replicas": 2, "readyReplicas": 1}
+        }))
+        .unwrap();
+        stores.stateful_sets.replace(vec![(short, ())]);
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::load(dir.path());
+        let rule = Suppression {
+            cluster: "one".into(),
+            server: "server".into(),
+            kind: ProblemKind::WorkloadShort,
+            scope: Scope::Namespace("ns".into()),
+            who: "operator".into(),
+            reason: "maintenance".into(),
+            expires_at: now() + jiff::SignedDuration::from_hours(24),
+        };
+        let mut memory = PassMemory {
+            suppressions: store.feed(Some("server")),
+            ..Default::default()
+        };
+        let mut counted = |minutes| {
+            let snapshot = evaluate(
+                &Arc::from("one"),
+                &stores,
+                &mut memory,
+                MetricsCheck::Waiting,
+                VersionCheck::Waiting,
+                now() + jiff::SignedDuration::from_mins(minutes),
+                ProblemWaits::default(),
+            );
+            (snapshot.counts.known_total(), snapshot.suppressed_count)
+        };
+        assert_eq!(counted(0), (0, 0));
+        assert_eq!(counted(60), (1, 0));
+        store.add(dir.path(), rule.clone(), now()).unwrap();
+        assert_eq!(counted(61), (0, 1), "suppressed");
+        store.remove(dir.path(), &rule.id()).unwrap();
+        assert_eq!(counted(62), (1, 0), "ended");
     }
 
     #[test]
@@ -871,7 +971,10 @@ mod tests {
         assert_eq!(after.suppressed, vec![open[0].key.clone()]);
         // covers #1309: suppressed is not healthy, so Compare does not offer this cluster.
         assert!(!healthy(&after));
-        engine.suppress(&cluster, &after.suppressed);
+        assert_eq!(after.suppressed_count, 3, "each hidden pod counts");
+        engine
+            .observe(&cluster, now(), after.alert_snapshot())
+            .unwrap();
         assert!(engine.open(&cluster).is_empty());
         stores.pods.replace(Vec::new());
         assert!(healthy(&pass(&stores)), "healthy once its pods recovered");

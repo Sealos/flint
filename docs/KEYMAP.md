@@ -18,6 +18,8 @@ With an empty search, recent picks come first, followed by the remaining cluster
 
 Cmd-Shift-M (Ctrl-Shift-M on Linux) opens Go to Problem across watched clusters. Critical problems come before
 warnings, newest first within each severity. Type to filter and press Enter to open the selected object or Helm release.
+Below the rows it says how many watched clusters were checked and how many problems are suppressed, and names the
+clusters that could not be checked in full. Each of those has a row too, which opens the cluster.
 
 Cmd-Alt-] and Cmd-Alt-[ (Ctrl-Alt-] and Ctrl-Alt-[ on Linux) open the next and previous problem in that order.
 Both wrap around and return focus to the workspace. Separate container problems in one Pod are separate stops.
@@ -45,6 +47,13 @@ shell tab's shell never gets these keys. The size is remembered across restarts 
 The letters work in the window, but never in a text field (the list's filter, the log search, a settings field, the
 palette) and never in a shell tab: there they are typed or sent to the shell. Press Escape to leave a text field, or
 click the list, and the letters work again.
+
+The keys that move over the list or act on the selected object work only while that list and object are on screen. On
+Home, in Alerts, on Recordings or the Action Log, behind Settings, on an overview and with the dock maximized they do
+nothing, nor while a failed or paused connection is shown in their place, nor on an object whose row a filter hides in
+a narrow window that shows only the list. Flint never acts on an object that is not on screen. The menus, the command palette and Flint's own shortcuts
+follow the same rule. In the Helm releases and Port Forwards tabs `j`, `k`, `g` and `Shift-G` move over that tab's own
+rows, and `d`, `y`, `e`, `l`, `p`, `s` and `Ctrl-D` do nothing. `m` opens a forward's menu, or that of a problem on Home.
 
 ## Keys
 

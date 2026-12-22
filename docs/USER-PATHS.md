@@ -100,7 +100,10 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - **Given** an EKS, GKE or kubelogin context whose plugin is only on the `PATH` set in my shell rc files.
 - **When** I launch Flint from Finder or the Dock and select the cluster.
 - **Then** the plugin is found and the cluster connects.
-- Tests: unit (PATH parsing, fallback), manual (real cloud cluster).
+- **And** the window lists my clusters, and those without a plugin connect, while my shell still starts. A cluster with
+  a plugin waits for the shell, at most 3 seconds, and then searches the fallback `PATH`.
+- Tests: unit (PATH parsing, fallback, programs waiting for the PATH), ui (`flint-e2e/tests/app/exec_plugins.rs`),
+  manual (real cloud cluster).
 
 ### UP-06 Kubeconfig changes on disk
 - **When** a context is added, removed or re-pointed (for example by `aws eks update-kubeconfig`) while Flint runs.
@@ -493,14 +496,21 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - **When** I edit an object's YAML.
 - **Then** a syntax error is underlined as I type, at its line and column, and so are schema errors from the
   cluster's OpenAPI v3 schema for the object's kind: unknown fields, wrong types, missing required fields and values
-  outside a field's list. Hovering shows the message; the bar under the toolbar names the first problem and how many
-  more there are. Messages name fields and types, never a value. The check is advisory: the schema is read once per
-  edit by `GET`, Review still runs the server's dry run, which decides, and nothing is written while I type. Without
-  the schema (the cluster does not serve it, or it is over 16 MiB) only the syntax is checked. The text is checked
-  once typing pauses, and underlines below an edit move with their lines until then. YAML that parses but that the
-  checker reads more strictly than the server (a duplicate key, a second document) is a warning, not an error, and
-  numbers as keys are taken as the server takes them. Incremental tree-sitter parsing and a schema
-  cached per cluster stay in #31.
+  outside a field's list. Hovering shows the message. The bar under the toolbar says Error or Warning and names a
+  problem; clicking it, or Enter on it, puts the cursor on that line, opening a fold over it. With several, Next and
+  Previous (also Next YAML Problem and Previous YAML Problem in the palette) step through them. Messages name fields
+  and types, never a value. The check is advisory: Review still runs the server's dry run, which decides, and nothing
+  is written while I type.
+- **And** whenever fields are not checked, the edit bar says that only the syntax is, with why on hover: the schema is
+  still being read or could not be read (a document over 16 MiB is not), it has none for the kind or names no fields
+  for it, a field is named only by one of its alternatives, the text does not parse, the checker refuses it (a
+  duplicate key, a second document), or the text names another `apiVersion` or `kind` than the object opened.
+- **And** each edit reads the cluster's schema index by `GET`. The document it names is kept for that cluster's
+  connection and read again only when the index names other content, or on a new connection. An edit kept open while
+  its cluster reconnects to the same server reads the schema again, saying so until it has, and keeps its text.
+- The text is checked once typing pauses, and underlines below an edit move with their lines until then. YAML that
+  parses but that the checker reads more strictly than the server (a duplicate key, a second document) is a warning,
+  not an error, and numbers as keys are taken as the server takes them. Incremental tree-sitter parsing stays in #31.
 - Tests: unit (validator), cluster (the dev cluster's schema), ui.
 
 ### UP-51 Review and apply
@@ -637,8 +647,9 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
 - **Given** an identity whose RBAC allows it to work in namespace `demo` only, on a cluster that is not protected.
 - **When** I select an object and open its row menu or the detail pane.
 - **Then** each action the cluster clearly forbids (Edit, Delete, Scale, Rollout Restart, Cordon, Uncordon, Drain, Logs,
-  Shell) is disabled and names the missing permission, for example "your access does not allow delete on deployments
-  in demo". A check that fails or times out does not disable an action by itself, and the API server decides
+  Shell) is disabled and names the missing permission, with the resource's API group and the object's name when the
+  check had one, for example "your access does not allow delete on deployments.apps named web in demo". A workload's Logs refused for
+  several pods name none of them. A check that fails or times out does not disable an action by itself, and the API server decides
   any action left enabled. An answer never outlives the connection it came from: after a re-pointed context or a
   changed definition the actions are enabled until the cluster answers again. Port-forward joins this list when it is
   built (UP-70).
@@ -684,6 +695,9 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
 - **Then** the dashboard shows counts of failing pods, not-ready nodes, recent Warning events, pending PVCs, failed Jobs
   and workloads short of replicas, plus separate counts for HPA, KEDA, Karpenter and External Secrets problems when
   present (UP-133, UP-136, UP-137, UP-141). Clicking a count opens a list filtered to the relevant objects. Counts update live.
+- Under the counts, the problems are listed most severe first, those of one controller as one row with their number.
+  The top 20 rows show, and View all shows the rest. Suppressed problems are in neither, so the list says how many
+  there are and **Show Suppressed** opens them (UP-124).
 - Tests: unit (problem rules), ui, e2e (fake API server).
 
 ### UP-66 See how full the cluster is
@@ -1021,6 +1035,13 @@ Deferred until cluster sets are scheduled (#199).
   When the alert matches a live problem, its menu also offers the problem row's Logs, Previous Logs and Record actions where supported.
   Snoozing removes only that entry from the badge until the snooze ends. New problems still notify.
   **Acknowledge All** applies across clusters, including alerts hidden by filters.
+- Below the alerts, **Suppressed** lists every suppression in force with its cluster, target, reason, author, local
+  expiry time and the time left, and follows the filters, except Time. **End Suppression** ends one at once: its
+  problems are counted again. When I end a suppression and Flint sees that nothing else hid the problem, an alert
+  told before is open again as I left it, snoozed or acknowledged, with no new notification. If the cluster or that
+  kind of problem cannot be read at that moment, it is told again, once, at the next check that can. When one expires and the problem is still there, it is told again as a new
+  alert. A problem that started while suppressed, or that recovered and came back, is told in both cases. All of this
+  holds after a restart too. While suppressed, an alert is marked so and not counted as new.
 - Alert history includes clusters with alerts off and lasts up to 30 days, subject to limits of 4096 events
   and 4 MiB on disk. A problem that returns on the same object after resolution counts as a recurrence.
   Each entry says when it was raised. One from an earlier run says so too, keeps its acknowledgement and
@@ -1149,6 +1170,8 @@ Deferred until cluster sets are scheduled (#199).
 - On Home, View all shows the rows past the top 20, and Show only the top 20 goes back. An empty list says "No
   problems found." only when every watched cluster was fully checked; otherwise it says "No problems in the parts
   that could be checked." and names the clusters without data or read in part.
+- Suppressed problems are in no row or count. Home's health line and the list's status say how many there are, and
+  open the Suppressed list in Alerts (UP-124). A cluster with any is never folded among the healthy ones.
 - I can press Up and Down to reach problem rows and Enter to open the object in its cluster. A group opens its
   owner. A problem disappears when it clears.
 - Each row has a menu, from its button beside the row's text or Shift-F10 (the Menu key) on the focused row: Open,
@@ -1332,10 +1355,20 @@ Deferred until cluster sets are scheduled (#199).
   until I unlock or trust the cluster. Logs are read-only and open on a protected cluster.
 - A text field and a shell tab keep their letters: `j`, `l` and `Ctrl-D` there are typed or sent to the shell, never
   run as commands.
+- No action takes its target from the selection unless the object is on screen, as its details or as its row in a
+  list: not behind Home, Alerts, Settings, Recordings, the Action Log, an overview, External Secrets or a maximized
+  dock, not while a failed or paused connection is shown instead, and not for a row a filter hides in a narrow window
+  that shows only the list. The menus disable it, the command palette leaves it out and its keys do nothing, with
+  either keymap; the arrows and Escape leave a hidden selection alone too. It works again once the object is back on
+  screen. A Shell or Logs still waiting for its object is dropped when it leaves the screen, and so is a review or
+  a cluster-set preview that comes back then or once another row is selected; one asked for on Home is dropped once
+  Home is not in front. A line says so. An edit kept on screen over a failed or paused connection keeps its place: its
+  list is not shown, so nothing moves its selection. A dialog already open stays on the object it names. In the Helm releases
+  and Port Forwards tabs the keys move over the tab's own rows and never act on the object behind them.
 - The setting is one typed key, `keymap = "terminal"`, in `settings.toml`.
 - Tests: unit (`crates/flint-core/src/settings.rs`, `crates/flint-app/src/ui/keymap.rs`), ui
-  (`crates/flint-app/src/ui/keymap_tests.rs`, `crates/flint-app/src/ui/resource_actions_tests.rs`), e2e
-  (`crates/flint-e2e/tests/app/keymap.rs`).
+  (`crates/flint-app/src/ui/keymap_tests.rs`, `crates/flint-app/src/ui/hidden_object_tests.rs`,
+  `crates/flint-app/src/ui/resource_actions_tests.rs`), e2e (`crates/flint-e2e/tests/app/keymap.rs`).
 
 ### UP-137 See Karpenter NodePools and NodeClaims that cannot bring up nodes
 - **When** a Karpenter NodePool (`karpenter.sh/v1`) on a watched cluster has `Ready` false (its NodeClass is not ready

@@ -287,7 +287,7 @@ async fn forward_port_is_refused_when_rbac_forbids_it(cx: &mut TestAppContext) {
     let why = detail.read_with(cx, |d, _| d.forbidden(Gated::PortForward));
     assert_eq!(
         why.as_deref(),
-        Some("your access does not allow get on pods/portforward in demo")
+        Some("your access does not allow get on pods/portforward named web in demo")
     );
     assert!(t.dispatch(cx, "detail::ForwardPort", Value::Null).is_err());
     assert!(panel(cx, &t).is_none());

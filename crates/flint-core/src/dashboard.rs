@@ -347,10 +347,24 @@ impl ProblemSummariser {
     /// The objects of `snapshot` with a counted problem, taken at `now`, and the counts they add
     /// up to. A problem inside its hold-down is left out and listed as settling.
     pub fn tally(&mut self, snapshot: &ProblemSnapshot<'_>, now: Timestamp) -> ProblemObjects {
+        self.tally_beside(snapshot, &[], now).0
+    }
+
+    /// [`Self::tally`], and how many of `hidden`, the problems suppressions leave out of
+    /// `snapshot`, would be counted if nothing hid them. A hold-down goes on as a problem moves
+    /// between the two.
+    pub fn tally_beside(
+        &mut self,
+        snapshot: &ProblemSnapshot<'_>,
+        hidden: &[Problem],
+        now: Timestamp,
+    ) -> (ProblemObjects, usize) {
         let unchecked = |category: ProblemCategory| snapshot.unchecked.contains(&category);
         let mut objects = ObjectsBuilder::new();
         let mut held = HashSet::new();
-        for problem in snapshot.problems {
+        let mut suppressed = 0;
+        let shown = snapshot.problems.iter().map(|problem| (problem, true));
+        for (problem, shows) in shown.chain(hidden.iter().map(|problem| (problem, false))) {
             // The wait runs even while the category's total is unknown: another kind in it may be
             // unreadable, and that says nothing about how long this problem has lasted.
             if let Some(hold_down) = problem.hold_down() {
@@ -359,19 +373,26 @@ impl ProblemSummariser {
                 // A clock that moved back must not leave the wait longer than it should be.
                 *first = (*first).min(now);
                 if now.duration_since(*first) < hold_down {
-                    objects.settling(&problem.id);
+                    if shows {
+                        objects.settling(&problem.id);
+                    }
                     continue;
                 }
             }
-            objects.add(&problem.id.subject, problem.severity());
+            if shows {
+                objects.add(&problem.id.subject, problem.severity());
+            } else {
+                suppressed += 1;
+            }
         }
         self.first_seen
             .retain(|id, _| held.contains(id) || unchecked(ProblemCategory::of_kind(id.kind)));
-        objects.finish(
+        let objects = objects.finish(
             |category| !unchecked(category),
             snapshot.warning_events,
             snapshot.pending_claims,
-        )
+        );
+        (objects, suppressed)
     }
 
     /// Whether `problem`, from the pass just summarised, is not counted yet because its hold-down

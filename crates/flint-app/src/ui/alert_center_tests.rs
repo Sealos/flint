@@ -100,6 +100,8 @@ pub(super) fn snapshot(cluster: &str, problems: Vec<Problem>, now: Timestamp) ->
     let counts = ProblemSummariser::default().summarise(&ProblemSnapshot::unavailable(), now);
     let mut snapshot = TelemetrySnapshot {
         suppressed: Vec::new(),
+        hidden: Default::default(),
+        suppressed_count: 0,
         cluster: Arc::from(cluster),
         at: now,
         availability: Availability::Checked,
@@ -213,6 +215,19 @@ impl AlertTracker {
             grace: config.coverage_loss_after,
             earlier: Vec::new(),
         }
+    }
+
+    /// A person ends `rule`, with `others` in force and `seen` of its cluster.
+    pub(super) fn end(
+        &mut self,
+        rule: &Suppression,
+        others: &[Suppression],
+        seen: Option<&[Problem]>,
+        now: Timestamp,
+    ) {
+        let tags = self.inbox.hidden_by_alone(rule, others, seen, now);
+        let opened = self.inbox.open_again(&tags);
+        Arc::make_mut(&mut self.judge).open_again(&rule.cluster, &opened);
     }
 
     /// Applies one pass and returns what to send.
@@ -396,27 +411,28 @@ fn a_new_problem_notifies_once_and_names_the_cluster() {
 fn suppressing_an_open_group_clears_the_badge_without_notifying_recovery() {
     let prod = connected(PROD);
     let mut tracker = tracker();
-    let first = raised(&mut tracker, &prod, "n1");
+    raised(&mut tracker, &prod, "n1");
+    let n1 = bad_node(PROD, "n1");
     let mut hidden = snapshot(PROD, vec![], at(615));
-    let AlertEvent::Raised(alert) = &tracker.find(&first.tag).unwrap().event else {
-        panic!("expected a raised alert")
-    };
-    hidden.suppressed.push(alert.key.clone());
+    hidden.hidden = [n1.clone()].into();
     let discovery = complete();
-    let reading = Reading::Feed {
-        snapshot: &hidden,
-        discovery: Some(&discovery),
+    let with_rule = TrackerInput {
+        rules: vec![Suppression {
+            cluster: PROD.into(),
+            server: prod.info.server.clone().unwrap(),
+            kind: n1.kind(),
+            scope: flint_core::suppressions::Scope::Object(n1.id.subject.clone()),
+            reason: "planned".into(),
+            who: "operator".into(),
+            expires_at: at(100_000),
+        }],
+        ..input(&prod, feed_of(&hidden, &discovery))
     };
-    assert!(
-        tracker
-            .observe(&[input(&prod, reading)], at(615))
-            .is_empty()
-    );
+    assert!(tracker.observe(&[with_rule], at(615)).is_empty());
     assert_eq!(tracker.unacknowledged_count(), 0);
-    assert_eq!(
-        feed(&mut tracker, &prod, vec![bad_node(PROD, "n1")], at(630)).len(),
-        1
-    );
+    // It expired.
+    assert_eq!(feed(&mut tracker, &prod, vec![n1], at(630)).len(), 1);
+    assert_eq!(tracker.unacknowledged_count(), 1);
 }
 
 #[test]

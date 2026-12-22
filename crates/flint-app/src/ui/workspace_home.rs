@@ -122,7 +122,7 @@ pub(in crate::ui) struct HomePage {
     last_read: std::collections::HashMap<String, Timestamp>,
     /// The cards last read, in sidebar order.
     cards: Vec<HomeCard>,
-    problems: CrossClusterProblems,
+    pub(super) problems: CrossClusterProblems,
     /// Moves whenever `cards` are read again.
     cards_read: u64,
     /// The problem list of part of `cards`, such as a large set's members, kept until the
@@ -497,6 +497,12 @@ impl Workspace {
         }
     }
 
+    pub(in crate::ui) fn alert_filters_mut(
+        &mut self,
+    ) -> Option<&mut crate::ui::alert_center::inbox::Filters> {
+        self.home.alerts.as_mut()
+    }
+
     /// Initializes the "Since you last looked" cutoff from `state.toml` and current window focus.
     pub(super) fn init_home_last_looked(&mut self, window: &Window) {
         self.home.since_last_looked = self.ui_state.last_looked_at();
@@ -547,6 +553,7 @@ impl Workspace {
         let cutoff = self.home.since_last_looked;
         alerts.0.read(cx).recent_alerts().any(|alert| {
             !alert.acknowledged
+                && !alert.suppressed
                 && alert.snoozed_until.is_none()
                 && cutoff.is_none_or(|since| alert.at >= since)
         })
@@ -793,6 +800,7 @@ impl Workspace {
             self.refresh_home_recordings(cx);
         }
         self.show_home_target(window, cx);
+        self.reveal_suppressed(window, cx);
     }
 
     /// Whether the main area shows the home screen: opened from the Home entry, or in place of

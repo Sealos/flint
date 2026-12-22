@@ -656,6 +656,8 @@ fn side_missing<T>(read: &SideRead<T>) -> Missing {
 fn waiting_snapshot(cluster: &str, now: Timestamp) -> TelemetrySnapshot {
     TelemetrySnapshot {
         suppressed: Vec::new(),
+        hidden: Default::default(),
+        suppressed_count: 0,
         cluster: cluster.into(),
         at: now,
         availability: Availability::Starting,

@@ -112,6 +112,8 @@ pub enum DetailEvent {
     OpenLogs(LogRequest, TakeFocus),
     /// Open (or show) a shell tab in a container of the pod, or of a workload's ready pod.
     OpenShell(ShellRequest, TakeFocus),
+    /// The Logs or Shell that waited for its object can open now.
+    WaitEnded(Opened, TakeFocus),
     /// Logs or Shell was refused, or could not be done once what it waited for loaded: one
     /// sentence saying what and why ([`refused`]), for the window to say.
     Refused(String),
@@ -234,6 +236,8 @@ pub struct DetailView {
     /// Why no session can open on the object's cluster (it is not connected), as the workspace
     /// says it (`Workspace::sessions_blocked`): Logs and Shell are disabled, saying so.
     sessions_blocked: Option<String>,
+    /// How many times the object's cluster has connected, as the workspace says it.
+    connections: u64,
     /// What the Record button offers, as the workspace says it; `None` for an object that
     /// cannot be recorded.
     record_button: Option<RecordButton>,
@@ -397,6 +401,7 @@ impl DetailView {
             current_wanted: false,
             pending: None,
             sessions_blocked: None,
+            connections: 0,
             record_button: None,
             record_moved: None,
             protected: false,
@@ -1726,6 +1731,7 @@ impl DetailView {
                         "metadata.managedFields is hidden."
                     }),
             )
+            .children(self.render_syntax_only())
             .when(has_managed && self.edit.is_none(), |el| {
                 el.child(
                     Button::new("toggle-managed-fields")
@@ -2481,6 +2487,7 @@ mod usage;
 #[path = "detail_usage_ring.rs"]
 mod ring;
 
+pub use actions::Opened;
 pub(in crate::ui) use actions::{
     Opening, PROTECTED_NOTE, PickedPod, ShellPod, protected_reason, reason, refused,
 };

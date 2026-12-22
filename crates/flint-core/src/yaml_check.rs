@@ -36,52 +36,125 @@ pub struct Problem {
     pub message: String,
 }
 
+/// What the schema was read for, to check an edit's fields against.
+#[derive(Debug, Clone)]
+pub struct ReadFor {
+    pub schemas: std::sync::Arc<ObjectSchemas>,
+    pub api_version: String,
+    pub kind: String,
+}
+
+/// Why a check looked at no fields, or could not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unchecked {
+    /// There was no schema to check with.
+    NoSchema,
+    /// The text does not parse.
+    Unparsed,
+    /// The text parses, but the deserializer refuses it: a duplicate key, a second document, a
+    /// number as a key, or a text past its budget.
+    Refused,
+    /// The text's `apiVersion` or `kind` is not the one the schema was read for.
+    OtherKind,
+    /// The document read has no schema for the kind.
+    UnknownKind,
+    /// The kind's schema says nothing about its fields.
+    Untyped,
+    /// Some fields are named only by a branch of a `oneOf`, and were not checked.
+    SomeFields,
+}
+
+/// A check's problems, and why fields were not checked if they were not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Checked {
+    pub problems: Vec<Problem>,
+    pub unchecked: Option<Unchecked>,
+}
+
+impl Checked {
+    fn unchecked(problems: Vec<Problem>, why: Unchecked) -> Self {
+        Checked {
+            problems,
+            unchecked: Some(why),
+        }
+    }
+}
+
 /// The stack a check runs on. Deserializing a deeply nested object recurses per level (up to the
 /// deserializer's depth budget of 64, at tens of KiB a level in a debug build), more than a
 /// background pool thread's 512 KiB holds.
 pub const STACK_BYTES: usize = 16 * 1024 * 1024;
 
-/// [`check`] of the text `text` makes, both on a thread of its own with [`STACK_BYTES`] of stack,
-/// so neither the caller's thread nor its stack carry the work. No problems if the thread cannot
-/// start: the check is advisory.
+/// [`check_read`] of the text `text` makes, both on a thread of its own with [`STACK_BYTES`] of
+/// stack, so neither the caller's thread nor its stack carry the work. No problems, and no
+/// fields checked, if the thread cannot start: the check is advisory.
 pub fn check_on_own_thread(
     text: impl FnOnce() -> String + Send + 'static,
-    schemas: Option<std::sync::Arc<ObjectSchemas>>,
-) -> impl Future<Output = Vec<Problem>> + Send + 'static {
+    read: Option<ReadFor>,
+) -> impl Future<Output = Checked> + Send + 'static {
     let (tx, rx) = futures::channel::oneshot::channel();
     let started = std::thread::Builder::new()
         .name("yaml-check".to_owned())
         .stack_size(STACK_BYTES)
         .spawn(move || {
             // A receiver dropped meanwhile (the text changed again) just discards the answer.
-            let _ = tx.send(check(&text(), schemas.as_deref()));
+            let _ = tx.send(check_read(&text(), read.as_ref()));
         });
     if let Err(why) = &started {
         tracing::debug!("cannot start the YAML check: {why}");
     }
-    async move { rx.await.unwrap_or_default() }
+    async move {
+        rx.await
+            .unwrap_or_else(|_| Checked::unchecked(Vec::new(), Unchecked::NoSchema))
+    }
 }
 
 /// The problems in `yaml`, earliest first: its first syntax error, or else what `schemas` find
 /// in the object. With no schema (the cluster's could not be read, or the object's kind is not in
 /// it) only the syntax is checked.
 pub fn check(yaml: &str, schemas: Option<&ObjectSchemas>) -> Vec<Problem> {
+    inspect(yaml, schemas, None).problems
+}
+
+/// [`check`] against the schema read for one kind, saying when fields were not checked: a text
+/// that names another `apiVersion` or `kind` is not checked against that schema.
+pub fn check_read(yaml: &str, read: Option<&ReadFor>) -> Checked {
+    let of = read.map(|read| (read.api_version.as_str(), read.kind.as_str()));
+    inspect(yaml, read.map(|read| &*read.schemas), of)
+}
+
+fn inspect(yaml: &str, schemas: Option<&ObjectSchemas>, of: Option<(&str, &str)>) -> Checked {
     let index = match Index::build(yaml) {
         Ok(index) => index,
-        Err(problem) => return vec![problem],
+        Err(problem) => return Checked::unchecked(vec![problem], Unchecked::Unparsed),
     };
     // The text parses. What the deserializer still refuses (a duplicate key, a number as a
     // key, more than one document, an alias expanding past its budget) the server may take,
     // so it is a warning, and the schema is not checked.
     let object = match serde_saphyr::from_str_with_options::<Value>(yaml, deserializer_options()) {
         Ok(object) => object,
-        Err(error) => return vec![parse_problem(yaml, &error)],
+        Err(error) => {
+            let problem = parse_problem(yaml, &error);
+            return Checked::unchecked(vec![problem], Unchecked::Refused);
+        }
     };
     let Some(schemas) = schemas else {
-        return Vec::new();
+        return Checked::unchecked(Vec::new(), Unchecked::NoSchema);
     };
-    let mut problems: Vec<Problem> = schemas
-        .check(&object)
+    let mut unchecked = None;
+    if let Some((api_version, kind)) = of {
+        let field = |name| object.get(name).and_then(Value::as_str);
+        if field("apiVersion") != Some(api_version) || field("kind") != Some(kind) {
+            return Checked::unchecked(Vec::new(), Unchecked::OtherKind);
+        }
+        if !schemas.covers(api_version, kind) {
+            return Checked::unchecked(Vec::new(), Unchecked::UnknownKind);
+        }
+        unchecked = (!schemas.types_fields(api_version, kind)).then_some(Unchecked::Untyped);
+    }
+    let (issues, skipped) = schemas.check_fields(&object);
+    let unchecked = unchecked.or(skipped.then_some(Unchecked::SomeFields));
+    let mut problems: Vec<Problem> = issues
         .into_iter()
         .map(|issue| {
             let spot = index.spot(&issue.path, issue.anchor, yaml);
@@ -95,7 +168,10 @@ pub fn check(yaml: &str, schemas: Option<&ObjectSchemas>) -> Vec<Problem> {
         })
         .collect();
     problems.sort_by_key(|p| (p.line, p.start));
-    problems
+    Checked {
+        problems,
+        unchecked,
+    }
 }
 
 /// A problem from the deserializer, in text that parses: a warning.

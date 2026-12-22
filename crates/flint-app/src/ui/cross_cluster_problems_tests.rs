@@ -209,6 +209,36 @@ fn caps_rows_shows_the_total_and_excludes_settling_problems() {
     }
 }
 
+// covers UP-128
+#[gpui_kit::test]
+fn a_list_with_everything_suppressed_says_so_and_offers_to_show_it(cx: &mut TestAppContext) {
+    let mut west = card("west", vec![], vec![]);
+    let clear = CrossClusterProblems::build([("west", Some(&west))], at(180));
+    assert_eq!(clear.status(), "No problems found.");
+    west.suppressed = 2;
+    let mut east = card("east", vec![], vec![]);
+    east.suppressed = 1;
+    let cards = [("west", Some(&west)), ("east", Some(&east))];
+    let hidden = CrossClusterProblems::build(cards, at(180));
+    assert_eq!(hidden.status(), "No problems found (3 suppressed).");
+    assert_eq!(hidden.suppressed(), 3);
+
+    let mut mixed = card("mixed", vec![crash("mixed", "solo", 60, None)], vec![]);
+    mixed.suppressed = 1;
+    let mixed = CrossClusterProblems::build([("mixed", Some(&mixed))], at(180));
+    assert_eq!(mixed.status(), "1 problem row (1 suppressed).");
+
+    const BUTTON: &str = "cross-cluster-problems-suppressed";
+    for (problems, offered) in [(clear, false), (hidden, true)] {
+        let (window, _) = open(cx, problems);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.try_find(BUTTON).is_some(), offered);
+        })
+        .unwrap();
+    }
+}
+
 #[test]
 fn home_explains_why_no_watched_cluster_has_problem_data() {
     use crate::ui::home::FleetCoverage as Coverage;

@@ -284,6 +284,26 @@ fn row_focused(cx: &mut TestAppContext, t: &TestWorkspace) -> bool {
     .unwrap()
 }
 
+// The palette offers Show Row Menu from a problem's row, with a list open behind Home or none.
+#[gpui_kit::test]
+async fn a_problem_row_offers_its_menu_in_the_palette(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, id) = home_with_beta_crash(cx, dir.path(), ReadOn::Now).await;
+    let menu = "resource_list::ShowRowMenu";
+    t.focus_workspace(cx);
+    assert!(!t.available(cx).contains(&menu), "nothing has a menu there");
+    let workspace = t.workspace.clone();
+    cx.update_window(t.window, |_, window, cx| {
+        let handle = workspace.read(cx).home_problems(cx).handle_for_test(0);
+        window.focus(&handle, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(t.available(cx).contains(&menu));
+    t.dispatch(cx, menu, json!(null)).unwrap();
+    assert!(menu_open(cx, &t, &id));
+}
+
 // The issue's check: the keyboard reaches the problem row, and its menu opens Logs for that object
 // without switching the active cluster. Escape gives focus back to the row.
 #[gpui_kit::test]

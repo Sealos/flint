@@ -53,6 +53,8 @@ fn snapshot(availability: Availability, metrics: MetricsCheck) -> TelemetrySnaps
     };
     TelemetrySnapshot {
         suppressed: Vec::new(),
+        hidden: Default::default(),
+        suppressed_count: 0,
         cluster: Arc::from(CLUSTER),
         at: now(),
         availability,
@@ -191,7 +193,7 @@ fn no_metrics_model() -> DashboardModel {
     build(&snapshot, &TrendStore::new(), Some(&[]), Some(&[]))
 }
 
-fn full_model() -> DashboardModel {
+pub(super) fn full_model() -> DashboardModel {
     let events = [warning("web-0", ago(30)), warning("web-1", ago(300))];
     let claims = [pending_claim()];
     build(

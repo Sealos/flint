@@ -40,6 +40,7 @@ use serde_json::Value;
 
 use super::alert_center::inbox::{
     ClearAlertFilters, CloseAlertHistory, SetAlertFilter, ShowAlertHistory,
+    suppressions::{EndSuppression, ShowSuppressed, ToggleSuppressed},
 };
 pub use super::alert_center::{
     AcknowledgeAlert, AcknowledgeAlerts, AcknowledgeAllAlerts, InvestigateAlert, OpenAlert,
@@ -322,7 +323,13 @@ actions!(
         /// Go back from the diff to the editor.
         BackToYamlEdit,
         /// Discard the edit, asking first if it has changes.
-        CancelYamlEdit
+        CancelYamlEdit,
+        /// Put the cursor on the problem the YAML editor's bar names.
+        GoToYamlProblem,
+        /// Name the next problem in the edited YAML and put the cursor on it.
+        NextYamlProblem,
+        /// Name the previous problem in the edited YAML and put the cursor on it.
+        PreviousYamlProblem
     ]
 );
 
@@ -2720,27 +2727,24 @@ impl<E: InteractiveElement, V: 'static> Bind<V> for Forward<E, V> {
 /// [`Forward`] to the view `current` finds on `owner` when an action comes, rather than the
 /// one drawn: an action that follows a change of view before the next frame (a key, or an
 /// automation step, right after selecting another row) reaches the new view. Without a view
-/// when drawn, the actions are not handled here.
+/// open when drawn, the actions are not handled here.
 pub struct ForwardCurrent<E, W: 'static, V: 'static> {
     element: E,
     owner: WeakEntity<W>,
-    current: fn(&W) -> Option<&Entity<V>>,
-    shown: bool,
+    current: CurrentView<W, V>,
+    open: bool,
 }
 
+/// The view of `W` an action goes to now, if it may act.
+type CurrentView<W, V> = for<'a> fn(&'a W, &App) -> Option<&'a Entity<V>>;
+
 impl<E: InteractiveElement, W: 'static, V: 'static> ForwardCurrent<E, W, V> {
-    pub fn new(
-        element: E,
-        owner: &W,
-        cx: &Context<W>,
-        current: fn(&W) -> Option<&Entity<V>>,
-    ) -> Self {
-        let shown = current(owner).is_some();
+    pub fn new(element: E, open: bool, cx: &Context<W>, current: CurrentView<W, V>) -> Self {
         Self {
             element,
             owner: cx.weak_entity(),
             current,
-            shown,
+            open,
         }
     }
 
@@ -2751,7 +2755,7 @@ impl<E: InteractiveElement, W: 'static, V: 'static> ForwardCurrent<E, W, V> {
 
 impl<E: InteractiveElement, W: 'static, V: 'static> Bind<V> for ForwardCurrent<E, W, V> {
     fn bind<A: Action>(self, handler: Handler<V, A>) -> Self {
-        if !self.shown {
+        if !self.open {
             return self;
         }
         let owner = self.owner.clone();
@@ -2762,8 +2766,8 @@ impl<E: InteractiveElement, W: 'static, V: 'static> Bind<V> for ForwardCurrent<E
                     let Some(owner) = owner.upgrade() else {
                         return;
                     };
-                    // The view closed since this frame was drawn: nothing to do.
-                    let Some(view) = current(owner.read(cx)).cloned() else {
+                    // The view closed since this frame was drawn, or is covered: nothing to do.
+                    let Some(view) = current(owner.read(cx), cx).cloned() else {
                         return;
                     };
                     view.update(cx, |view, cx| handler(view, action, window, cx));
@@ -3210,6 +3214,7 @@ const HOME_FLEET: &[Arg] = &[
         ArgKind::List,
     ),
 ];
+const SUPPRESSION: &[Arg] = &[arg("suppression", "the suppression's id", ArgKind::Text)];
 const EXTERNAL_SECRETS_ROW: &[Arg] =
     &[arg("row", "the root cause row's element id", ArgKind::Text)];
 const EXTERNAL_SECRETS_LIST: &[Arg] = &[arg(
@@ -3733,6 +3738,24 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<CloseAlertHistory>(
             "Close Alert History",
             "Return to the filtered alerts list.",
+        )
+        .of(C::Flint, S::Workspace)
+        .hidden(),
+        Spec::unit::<ShowSuppressed>(
+            "Show Suppressed Problems",
+            "Open Alerts at the list of what is suppressed, until when, and by whom.",
+        )
+        .of(C::View, S::Workspace),
+        Spec::unit::<ToggleSuppressed>(
+            "Toggle All Suppressed",
+            "Show every suppression in Alerts, or only the first ones.",
+        )
+        .of(C::Flint, S::Workspace)
+        .hidden(),
+        Spec::with_args::<EndSuppression>(
+            "End Suppression…",
+            "End a suppression before it expires, so its problems count and alert again.",
+            SUPPRESSION,
         )
         .of(C::Flint, S::Workspace)
         .hidden(),
@@ -4737,6 +4760,11 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::View, S::Dashboard)
         .hidden(),
+        Spec::unit::<super::dashboard::ToggleOverviewProblems>(
+            "Toggle All Overview Problems",
+            "Show every problem row of the cluster overview, or only its top rows.",
+        )
+        .of(C::View, S::Dashboard),
         // Tab moves between panes, so the arrows move between the overview's links.
         Spec::unit::<super::dashboard::FocusNextLink>(
             "Focus Next Overview Link",
@@ -5332,6 +5360,21 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<CancelYamlEdit>(
             "Cancel YAML Edit",
             "Discard the edit, asking first if it has changes.",
+        )
+        .of(C::Detail, S::Detail),
+        Spec::unit::<GoToYamlProblem>(
+            "Go to YAML Problem",
+            "Put the cursor on the line of the problem named above the editor.",
+        )
+        .of(C::Detail, S::Detail),
+        Spec::unit::<NextYamlProblem>(
+            "Next YAML Problem",
+            "Go to the next problem in the edited YAML.",
+        )
+        .of(C::Detail, S::Detail),
+        Spec::unit::<PreviousYamlProblem>(
+            "Previous YAML Problem",
+            "Go to the previous problem in the edited YAML.",
         )
         .of(C::Detail, S::Detail),
         Spec::unit::<ToggleLabels>("Toggle Labels", "Expand or collapse the labels.")
@@ -6291,6 +6334,8 @@ pub mod tests {
             "workspace::ClearAlertFilters",
             "workspace::ShowAlertHistory",
             "workspace::CloseAlertHistory",
+            "workspace::ToggleSuppressed",
+            "workspace::EndSuppression",
             "workspace::SetPaneWidth",
             "workspace::SetClusterPinned",
             "resource_list::SelectRow",

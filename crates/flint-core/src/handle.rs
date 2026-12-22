@@ -778,6 +778,21 @@ pub(crate) enum Request {
 }
 
 impl Request {
+    /// Whether answering it binds a sign-in to the program its command runs now, which takes
+    /// knowing the `PATH` it is found on ([`crate::env_path`]).
+    pub(crate) fn seals_a_program(&self) -> bool {
+        matches!(
+            self,
+            Request::OfferKeepWatching { .. }
+                | Request::OfferSettingsSignIn { .. }
+                | Request::SignInMember { .. }
+                | Request::SignInWatched { .. }
+                | Request::StartSignIns { .. }
+                | Request::AllowSignIns { .. }
+                | Request::SignInFleet { .. }
+        )
+    }
+
     /// Whether it selects a cluster or opens a cluster set, which may take over a slot connected
     /// for a fleet action. None of these is answered with a client.
     pub(crate) fn chooses_clusters(&self) -> bool {
@@ -1332,6 +1347,13 @@ impl CoreHandle {
         self.telemetry
             .suppressions
             .add(&self.config_dir, rule, jiff::Timestamp::now())
+    }
+
+    /// Ends the suppression [`Suppression::id`](crate::suppressions::Suppression::id) names before
+    /// it expires. `false` if it is not in force any more. Blocks on the config lock. Running
+    /// feeds wake after the atomic write, and count its problems again.
+    pub fn end_suppression(&self, id: &str) -> Result<bool, crate::settings::SettingsError> {
+        self.telemetry.suppressions.remove(&self.config_dir, id)
     }
 
     /// [`Command::RevokeBackgroundSignIn`], and the consent saved for `cluster` (#1016) removed

@@ -3,13 +3,15 @@
 
 use flint_core::alerts::{AlertEvent, CoverageLoss};
 use flint_core::handle::ClusterSummary;
+use flint_core::problems::Problem;
+use flint_core::suppressions::{Scope, Suppression};
 use jiff::tz::TimeZone;
 
-use super::super::Reading;
 use super::super::tests::{
-    AlertTracker, PROD, TrackerInput, at, complete, connected, feed_of, input, kept, snapshot,
-    tracker,
+    AlertTracker, PROD, TrackerInput, at, bad_node, complete, connected, feed_of, input, kept,
+    snapshot, tracker,
 };
+use super::super::{Delivery, Reading};
 use CoverageLoss::{NotInKubeconfig, SignIn, Unreachable};
 
 /// The grace of [`tracker`], in seconds.
@@ -399,5 +401,156 @@ fn an_outage_waits_while_nobody_knows_whether_to_notify() {
         }
         over.check(2 * GRACE);
         assert_eq!((over.state(), over.recoveries()), ((vec![], 0, 0), 0));
+    }
+}
+
+/// A watched cluster whose node `n1` was told and then suppressed, for the cases where an outage
+/// and a suppression meet.
+struct Suppressed {
+    outage: Outage,
+    n1: Problem,
+    ruled: bool,
+}
+
+/// When [`Suppressed::told`] is over.
+const SUPPRESSED: i64 = 700;
+
+impl Suppressed {
+    fn told(way: Way) -> Self {
+        let mut run = Self {
+            outage: Outage::new(way),
+            n1: bad_node(PROD, "n1"),
+            ruled: false,
+        };
+        run.outage.check(0);
+        assert_eq!(run.read(600), ["Critical alert"], "{way:?}");
+        run.ruled = true;
+        assert!(run.read(SUPPRESSED).is_empty(), "{way:?}");
+        run
+    }
+
+    fn rule(&self) -> Suppression {
+        Suppression {
+            cluster: PROD.into(),
+            server: self.outage.prod.info.server.clone().unwrap(),
+            kind: self.n1.kind(),
+            scope: Scope::Object(self.n1.id.subject.clone()),
+            reason: "planned".into(),
+            who: "operator".into(),
+            expires_at: at(1_000_000),
+        }
+    }
+
+    /// One step, with the rule while it holds. Returns the headings of what it sends.
+    fn step(&mut self, second: i64, reading: Reading<'_>) -> Vec<String> {
+        let before = self.outage.sent;
+        let step = TrackerInput {
+            rules: self.ruled.then(|| self.rule()).into_iter().collect(),
+            ..kept(&self.outage.prod.clone(), reading)
+        };
+        self.outage.step(second, step);
+        let sent = self.outage.sent - before;
+        for recent in self.outage.tracker.recent() {
+            let outage = !matches!(recent.event, AlertEvent::Raised(_));
+            assert!(!(outage && recent.suppressed), "an outage is never hidden");
+        }
+        let newest = self.outage.tracker.recent().filter(|r| r.at == at(second));
+        let told = newest.filter(|r| r.delivery == Delivery::Sending);
+        let heading = |title: &str| title.split(':').next().unwrap_or_default().to_owned();
+        let mut told: Vec<_> = told.map(|r| heading(&r.notification.title)).collect();
+        assert_eq!(told.len(), sent, "{told:?}");
+        told.sort();
+        told
+    }
+
+    /// A full check that finds `n1`, hidden while the rule holds.
+    fn read(&mut self, second: i64) -> Vec<String> {
+        let found = |there: bool| {
+            there
+                .then(|| self.n1.clone())
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        let mut read = snapshot(PROD, found(!self.ruled), at(second));
+        read.hidden = found(self.ruled).into();
+        let discovery = complete();
+        self.step(second, feed_of(&read, &discovery))
+    }
+
+    /// The outage from here on, told at the end of it. Returns when that was.
+    fn lose(&mut self) -> i64 {
+        let start = SUPPRESSED + 100;
+        assert!(self.step(start, Reading::Lost).is_empty());
+        let told = self.step(start + GRACE, Reading::Lost);
+        assert_eq!(told, ["Cluster unavailable"], "{:?}", self.outage.way);
+        start + GRACE
+    }
+}
+
+/// The ways an outage that has a problem before it can go: the grace of an outage not told yet
+/// does not outlive a restart, so that one restarts only once it is told.
+const MEETING_WAYS: [Way; 2] = [Way::Plain, Way::Drops];
+
+// The outage of a cluster whose problems are suppressed is told, and neither it nor its end tells
+// what is hidden.
+#[test]
+fn an_outage_tells_nothing_a_suppression_hides() {
+    for way in MEETING_WAYS {
+        let mut run = Suppressed::told(way);
+        let told = run.lose();
+        for restarts in [false, true] {
+            if restarts {
+                run.outage.way = Way::Restarts;
+            }
+            assert!(run.step(told + 100, Reading::SignIn).is_empty(), "{way:?}");
+        }
+        assert_eq!(run.read(told + 200), ["Cluster available"], "{way:?}");
+        assert!(run.read(told + 300).is_empty(), "{way:?}");
+        let mut problems = run.outage.tracker.recent().filter(|r| r.suppressed);
+        assert!(problems.next().is_some(), "still hidden");
+    }
+}
+
+// Whether it expired or was ended by a person, nobody saw what it hid during the outage: the problem
+// is told once, by the first check that shows it.
+#[test]
+fn a_suppression_over_during_an_outage_is_told_once_afterwards() {
+    for way in MEETING_WAYS {
+        for ended in [false, true] {
+            for restarts in [false, true] {
+                let case = format!("{way:?}, ended: {ended}, restarts: {restarts}");
+                let mut run = Suppressed::told(way);
+                let told = run.lose();
+                if ended {
+                    let rule = run.rule();
+                    (run.outage.tracker).end(&rule, &[], None, at(told + 50));
+                }
+                run.ruled = false;
+                if restarts {
+                    run.outage.way = Way::Restarts;
+                }
+                assert!(run.step(told + 100, Reading::Lost).is_empty(), "{case}");
+                assert_eq!(
+                    run.read(told + 200),
+                    ["Cluster available", "Critical alert"],
+                    "{case}"
+                );
+                run.outage.way = way;
+                assert!(run.read(told + 300).is_empty(), "{case}");
+            }
+        }
+    }
+}
+
+// Back in a new slot, what was hidden is known from the inbox alone.
+#[test]
+fn a_new_slot_after_an_outage_keeps_what_is_hidden() {
+    for way in MEETING_WAYS {
+        let mut run = Suppressed::told(way);
+        let told = run.lose();
+        run.outage.new_slot();
+        assert_eq!(run.read(told + 100), ["Cluster available"], "{way:?}");
+        run.ruled = false;
+        assert_eq!(run.read(told + 200), ["Critical alert"], "{way:?}");
     }
 }
