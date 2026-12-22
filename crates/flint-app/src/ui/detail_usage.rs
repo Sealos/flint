@@ -145,7 +145,7 @@ impl DetailUsage {
             UsageSource::NoFeed | UsageSource::NotInstalled => {
                 self.source.hint().map(UsagePanel::Hint)
             }
-            UsageSource::Unknown => Some(unknown_rings()),
+            UsageSource::Unknown | UsageSource::Unread(_) => Some(unknown_rings()),
             UsageSource::Workloads(..) => Some(match self.workload {
                 WorkloadReading::Totals(totals) => workload_rings(totals, &self.thresholds),
                 WorkloadReading::Idle => idle_rings(),

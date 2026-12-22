@@ -15,10 +15,11 @@ impl Workspace {
     /// Tells the dock what each tab's cluster shows now, as the workspace draws, so a changed tag
     /// or selection shows in the same frame.
     pub(super) fn follow_dock_clusters(&mut self, cx: &mut Context<Self>) {
-        let dock = self.dock.read(cx);
-        if dock.tab_count() == 0 {
+        if self.dock.read(cx).tab_count() == 0 {
             return;
         }
+        self.follow_forward_clusters(cx);
+        let dock = self.dock.read(cx);
         let model = self.model.read(cx);
         let marks: Vec<(u64, TabMark)> = dock
             .clusters()
@@ -34,6 +35,32 @@ impl Workspace {
             return;
         }
         self.dock.update(cx, |dock, cx| dock.set_marks(marks, cx));
+    }
+
+    /// [`Self::follow_dock_clusters`] for the clusters the forwards panel names.
+    fn follow_forward_clusters(&mut self, cx: &mut Context<Self>) {
+        let clusters = self.dock.read(cx).forward_clusters(cx);
+        if clusters.is_empty() {
+            return;
+        }
+        let model = self.model.read(cx);
+        let marks = clusters
+            .into_iter()
+            .map(|cluster| {
+                let mut known = model.clusters.iter();
+                let now = known.find(|c| c.info.name == cluster.context);
+                // A server the core has not confirmed may be a fallback: it moved nothing.
+                let repointed =
+                    now.is_some_and(|c| c.confirmed && !cluster.is_at(c.info.server.as_deref()));
+                let mark = TabMark {
+                    mark: Some(ClusterMark::of_session(model, &cluster, false)),
+                    elsewhere: None,
+                };
+                (cluster, repointed, mark)
+            })
+            .collect();
+        self.dock
+            .update(cx, |dock, cx| dock.set_forward_marks(marks, cx));
     }
 
     /// The marks of `clusters`, one for each server a context is on, in that order: what a
@@ -67,7 +94,7 @@ impl Workspace {
         ends: &BTreeSet<u64>,
         cx: &App,
     ) -> impl Fn(&App) -> Vec<ClusterMark> + use<> {
-        self.ending_marks(self.dock.read(cx).forward_clusters(ends, cx))
+        self.ending_marks(self.dock.read(cx).ending_forward_clusters(ends, cx))
     }
 
     /// [`Self::ending_marks`] of disconnecting `cluster`: itself first, on its server now, then
@@ -82,7 +109,7 @@ impl Workspace {
         let now = TabCluster::new(cluster, self.shown_server(cluster, cx).as_deref());
         let mut clusters = vec![now];
         clusters.extend(dock.live_clusters_on(cluster, cx));
-        clusters.extend(dock.forward_clusters(ends, cx));
+        clusters.extend(dock.ending_forward_clusters(ends, cx));
         self.ending_marks(clusters)
     }
 
@@ -108,6 +135,7 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
+    use flint_core::port_forward::{FakeForward, ForwardRequest, ForwardTarget};
     use flint_core::settings::ClusterTag;
     use gpui_kit::component::Theme;
     use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
@@ -170,9 +198,9 @@ mod tests {
         .unwrap()
     }
 
-    // covers UP-42, UP-83: a tag set, changed and cleared while a shell and a forwards tab are
-    // open shows at once on the tabs, in the shell's toolbar, on its strip and in the form, in
-    // both themes.
+    // covers UP-42, UP-83: a tag set, changed and cleared while a shell and a forward are open
+    // shows at once on the shell's tab, in its toolbar, on its strip and over the forward, in
+    // both themes. The forwards tab holds several clusters, so it wears no one's.
     #[gpui_kit::test]
     async fn open_tabs_follow_their_clusters_tag(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
@@ -180,13 +208,30 @@ mod tests {
         t.activate(cx, "kind-alpha").await;
         t.dispatch(cx, "port_forward::ShowPortForwards", json!(null))
             .unwrap();
-        let forwards = t
-            .workspace
-            .read_with(cx, |ws, cx| ws.dock.read(cx).active_id().unwrap());
+        let (forwards, view) = t.workspace.read_with(cx, |ws, cx| {
+            let dock = ws.dock.read(cx);
+            (dock.active_id().unwrap(), dock.forwards().unwrap().clone())
+        });
+        let (forward, _running) = FakeForward::new(ForwardRequest {
+            cluster: "kind-alpha".into(),
+            namespace: "demo".into(),
+            target: ForwardTarget::Pod("web".into()),
+            remote_port: 8080,
+            local_port: None,
+            server: Some(Some(t.server.clone())),
+            uid: None,
+            on: None,
+        });
+        let row = cx
+            .update_window(t.window, |_, window, cx| {
+                view.update(cx, |view, cx| view.adopt_for_tests(forward, window, cx))
+            })
+            .unwrap();
+        let group = ("forward-group-cluster", row);
         draw(cx, &t);
         let tab = |id: u64| ("dock-tab-cluster", id as usize);
-        assert_eq!(chip_tag(cx, &t, tab(forwards)), None);
-        assert_eq!(chip_tag(cx, &t, "forward-cluster"), None);
+        assert!(t.find(cx, tab(forwards)).is_none());
+        assert_eq!(chip_tag(cx, &t, group), None);
         for mode in [
             gpui_kit::component::ThemeMode::Light,
             gpui_kit::component::ThemeMode::Dark,
@@ -194,8 +239,9 @@ mod tests {
             cx.update(|cx| Theme::change(mode, None, cx));
             tag_alpha(cx, &t, Some("red")).await;
             let red = Some("Colour tag: Red".to_owned());
-            assert_eq!(chip_tag(cx, &t, tab(forwards)), red);
-            assert_eq!(chip_tag(cx, &t, "forward-cluster"), red);
+            assert_eq!(chip_tag(cx, &t, group), red);
+            let heading = t.label(cx, ("forward-group", row)).unwrap();
+            assert_eq!(heading, "kind-alpha: 1 starting, colour tag Red");
         }
 
         let (shell, _fake) = open_fake_shell(cx, &t);
@@ -210,7 +256,12 @@ mod tests {
         tag_alpha(cx, &t, Some("blue")).await;
         let blue = Some("Colour tag: Blue".to_owned());
         assert_eq!(chip_tag(cx, &t, "terminal-cluster"), blue);
-        assert_eq!(chip_tag(cx, &t, tab(forwards)), blue);
+        t.dispatch(cx, "dock::ActivateTab", json!({"tab": forwards}))
+            .unwrap();
+        draw(cx, &t);
+        assert_eq!(chip_tag(cx, &t, group), blue);
+        t.dispatch(cx, "dock::ActivateTab", json!({"tab": shell}))
+            .unwrap();
 
         tag_alpha(cx, &t, None).await;
         assert_eq!(chip_tag(cx, &t, tab(shell)), None);

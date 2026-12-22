@@ -23,13 +23,13 @@ fn short_name(manager: &str) -> &'static str {
 }
 
 /// The row's marker, with the full manager in its tooltip. A Secret list shows none: what it would
-/// read comes from annotations that are masked there.
-pub(super) fn marker(row: &Row, secret_list: bool, theme: &Theme) -> Option<AnyElement> {
+/// read comes from annotations that are masked there. `id` tells the row from any other of the list.
+pub(super) fn marker(id: &str, row: &Row, secret_list: bool, theme: &Theme) -> Option<AnyElement> {
     let manager = row.managed_by().filter(|_| !secret_list)?;
     let tip = SharedString::from(format!("Managed by {manager}"));
     Some(
         div()
-            .id(SharedString::from(format!("managed-{}", row.uid)))
+            .id(SharedString::from(format!("managed-{id}")))
             .ml(px(MARKER_GAP))
             .w(crate::ui::text_size::at_base(
                 MARKER_CHARS as f32 * CHAR_WIDTH - MARKER_GAP,

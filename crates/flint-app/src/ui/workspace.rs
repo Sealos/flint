@@ -467,6 +467,10 @@ pub struct Workspace {
     _list_subscriptions: Vec<Subscription>,
     _detail_subscriptions: Vec<Subscription>,
     _subscriptions: Vec<Subscription>,
+    /// Draws the window again when a forward changes ([`Workspace::open_forwards`]).
+    _forwards: Option<Subscription>,
+    /// Around the controls of the failed forwards' notice, for Tab.
+    forward_notice_focus: FocusHandle,
 }
 
 impl Workspace {
@@ -711,6 +715,8 @@ impl Workspace {
             _tick: tick,
             _list_subscriptions: Vec::new(),
             _detail_subscriptions: Vec::new(),
+            _forwards: None,
+            forward_notice_focus: cx.focus_handle(),
             _subscriptions: vec![
                 // A write that starts or ends, in any window, changes what the menu offers.
                 cx.observe_global::<resource_actions::RunningWrites>(|_, cx| cx.notify()),
@@ -747,9 +753,12 @@ impl Workspace {
     /// it: its text and tooltip ([`super::dock_model::live_badge`]).
     fn live_badge(&self, cluster: &str, cx: &App) -> Option<LiveBadge> {
         let dock = self.dock.read(cx);
+        // Forwards of the server the context is on now: one it has left keeps its own group in
+        // the panel, and says nothing of this cluster.
+        let now = TabCluster::new(cluster, self.shown_server(cluster, cx).as_deref());
         super::dock_model::live_badge(
             dock.open_sessions_on(cluster, cx),
-            dock.live_forwards_on(cluster, cx),
+            dock.forward_counts_on(&now, cx),
         )
     }
 
@@ -1030,7 +1039,7 @@ impl Workspace {
         let opening = match &key {
             TabKey::Logs(_) => Opening::ReconnectLogs,
             TabKey::Shell(_) => Opening::RestartShell,
-            TabKey::Compare(..) | TabKey::Forwards(_) | TabKey::Helm(_) | TabKey::SetLogs(_) => {
+            TabKey::Compare(..) | TabKey::Forwards | TabKey::Helm(_) | TabKey::SetLogs(_) => {
                 return;
             }
         };
@@ -1062,7 +1071,7 @@ impl Workspace {
             TabKey::Logs(_) => Opening::ReconnectLogs,
             TabKey::Shell(_) => Opening::RestartShell,
             // Runs no session to start again, or (merged logs) one per cluster, each retrying.
-            TabKey::Compare(..) | TabKey::Forwards(_) | TabKey::Helm(_) | TabKey::SetLogs(_) => {
+            TabKey::Compare(..) | TabKey::Forwards | TabKey::Helm(_) | TabKey::SetLogs(_) => {
                 return;
             }
         };
@@ -1117,7 +1126,7 @@ impl Workspace {
                     }
                     // It returned above: these tabs have no session to start again.
                     TabKey::Compare(..)
-                    | TabKey::Forwards(_)
+                    | TabKey::Forwards
                     | TabKey::Helm(_)
                     | TabKey::SetLogs(_) => {
                         unreachable!("these tabs do not restart")
@@ -1239,10 +1248,8 @@ impl Workspace {
             // the endpoint changes. A comparison depends on neither.
             TabKey::Shell(_) | TabKey::Helm(_) => summary.map_or(0, |c| c.definition),
             TabKey::Logs(_) => summary.map_or(0, |c| c.endpoint),
-            // Each member's session is bound on its own, to what that member was read on.
-            TabKey::Compare(..) | TabKey::SetLogs(_) => 0,
-            // Pinned like a shell: the core ends a forward on the same changes.
-            TabKey::Forwards(_) => summary.map_or(0, |c| c.definition),
+            // Each member's session, and each forward, is bound on its own.
+            TabKey::Compare(..) | TabKey::SetLogs(_) | TabKey::Forwards => 0,
         };
         TabCluster::new(context, self.shown_server(context, cx).as_deref()).defined_by(definition)
     }
@@ -2932,14 +2939,18 @@ impl Workspace {
                             .into_any_element(),
                     })
                     // The sessions open on this cluster: what disconnecting it would end.
-                    .when_some(live, |col, LiveBadge { label, tip }| {
+                    .when_some(live, |col, LiveBadge { label, tip, failed }| {
                         col.child(
                             div()
                                 .id(SharedString::from(format!("cluster-live-{name}")))
                                 .aria_label(format!("{label}: {tip}"))
                                 .pt_0p5()
                                 .flex()
-                                .child(Tag::secondary().outline().xsmall().child(label))
+                                .child(if failed {
+                                    Tag::danger().outline().xsmall().child(label)
+                                } else {
+                                    Tag::secondary().outline().xsmall().child(label)
+                                })
                                 .tooltip(move |window, cx| {
                                     Tooltip::new(tip.clone()).build(window, cx)
                                 })
@@ -5428,6 +5439,7 @@ impl Render for Workspace {
                         cx,
                     ))
                     .children(super::fleet_view::run_strip(self, theme, cx))
+                    .children(self.render_forward_failures(theme, cx))
                     .when_some(self.action_error.clone(), |el, why| {
                         el.child(refusal_strip(why, theme))
                     })
@@ -5563,6 +5575,9 @@ mod action_log_entry;
 
 #[path = "workspace_es_refresh.rs"]
 mod es_refresh;
+
+#[path = "workspace_forward_notices.rs"]
+mod forward_notices;
 
 #[path = "workspace_forwards.rs"]
 pub(in crate::ui) mod forwards;
