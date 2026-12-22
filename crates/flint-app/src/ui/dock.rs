@@ -979,8 +979,8 @@ impl Dock {
     }
 
     /// Closes tab `id` (its close button, Close Tab, Cmd-W and the File menu's Close Dock Tab
-    /// all come here), asking first if it holds a shell still running: closing ends it, and
-    /// whatever runs in it, in the pod. Enter cancels that question; only its OK closes the tab.
+    /// all come here), asking first if it holds a shell still running: closing ends
+    /// Flint's connection to it, and what runs in the pod may go on. Enter cancels that question; only its OK closes the tab.
     fn close(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         // Read before the question takes focus: confirming hands it on as closing at once does.
         let had_focus = self.focus.contains_focused(window, cx);
@@ -1025,7 +1025,7 @@ impl Dock {
         Some(DialogText {
             title,
             text,
-            ok: "End Shell".into(),
+            ok: "Close Shell".into(),
             cancel: "Cancel".into(),
             id: "close-shell-description",
             default_cancel: true,

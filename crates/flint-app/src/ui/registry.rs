@@ -482,8 +482,8 @@ actions!(
         ToggleGrouped,
         /// Show only the lines matching the search (with context), or every line.
         ToggleMatchingOnly,
-        /// Show only warnings and errors, or every line.
-        ToggleErrorsOnly,
+        /// Step through all levels, Warn+ (warnings and errors) and errors only.
+        CycleLogLevels,
         /// Read the log search as a regular expression, or as plain text.
         ToggleLogRegex,
         /// Move focus to the log search field.
@@ -681,6 +681,10 @@ actions!(
     [
         /// Read the releases in the Helm releases tab again.
         RefreshHelmReleases,
+        /// Show only the failed and stuck releases in the Helm releases tab, or all again.
+        ToggleHelmProblemsOnly,
+        /// Move focus to the filter over the Helm releases.
+        FocusHelmFilter,
         /// Start each failed pod stream of the merged log tab shown again.
         RetrySetLogStreams,
         /// Show the selected Helm release's details.
@@ -1579,6 +1583,15 @@ pub struct SetLogRange {
 #[serde(deny_unknown_fields)]
 pub struct SetLogSince {
     pub since: String,
+}
+
+/// Choose which severities the active log tab shows, by the words of its menu
+/// ([`flint_core::LevelChoice::label`]).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = logs, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct ChooseLogLevels {
+    pub levels: String,
 }
 
 /// Choose one of the ranges the range menu offers for the active log tab, by its word
@@ -2731,6 +2744,10 @@ const LIST_FILTER: &str = "ResourceList > Input";
 /// The bottom dock's key context.
 pub const DOCK: &str = "Dock";
 pub const HELM_TEXT: &str = "HelmText";
+/// The Helm releases tab, and the same while it shows text to find in and copy.
+pub const HELM_TAB: &str = "HelmReleases";
+pub const HELM_TAB_TEXT: &str = "HelmReleases HelmText";
+const HELM_LIST: &str = "HelmReleases && !Input";
 /// The set dashboard's Helm matrix.
 const SET_HELM: &str = "SetHelm";
 const HELM_FIND_INPUT: &str = "HelmText > Input";
@@ -3395,6 +3412,11 @@ const LOG_RANGE: &[Arg] = &[
         kind: ArgKind::Text,
     },
 ];
+const LOG_LEVELS: &[Arg] = &[arg(
+    "levels",
+    "which levels to show",
+    ArgKind::Choice(&["All Levels", "Warn+", "Errors Only"]),
+)];
 const LOG_RANGE_CHOICE: &[Arg] = &[arg(
     "range",
     "how far back to read",
@@ -4250,6 +4272,17 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Read the releases in the Helm releases tab again.",
         )
         .of(C::Cluster, S::Workspace),
+        Spec::unit::<FocusHelmFilter>(
+            "Filter Helm Releases",
+            "Move focus to the filter over the Helm releases.",
+        )
+        .of(C::Cluster, S::Workspace)
+        .keys(&["/"], Some(HELM_LIST)),
+        Spec::unit::<ToggleHelmProblemsOnly>(
+            "Show Only Helm Problems",
+            "Show only the failed and stuck releases in the Helm releases tab, or all again.",
+        )
+        .of(C::Cluster, S::Workspace),
         Spec::unit::<ShowHelmDetails>("Show Helm Details", "Show the selected release's details.")
             .of(C::Cluster, S::Workspace),
         Spec::unit::<ShowHelmHistory>("Show Helm History", "Show the selected release's history.")
@@ -4273,7 +4306,7 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<PreviousMatchInHelm>("Previous Helm Match", "Go to the previous occurrence.")
             .of(C::Cluster, S::Helm)
             .keys(&["secondary-shift-g"], Some(HELM_TEXT)),
-        Spec::unit::<CopyHelmText>("Copy Helm Text", "Copy the displayed manifest or values with secrets masked.")
+        Spec::unit::<CopyHelmText>("Copy Helm Text", "Copy the displayed manifest or values with secrets masked, or the command for more of a failure reason.")
             .of(C::Cluster, S::Helm)
             .keys(&["secondary-c"], Some("HelmText && !Input")),
         Spec::unit::<CloseHelmFind>("Close Helm Find", "Close the find field and return to the Helm tab.")
@@ -5578,12 +5611,18 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::Logs, S::Logs)
         .keys(&["m"], Some(LOG_PLAIN)),
-        Spec::unit::<ToggleErrorsOnly>(
-            "Toggle Errors Only",
-            "Show only warnings and errors, or every line.",
+        Spec::unit::<CycleLogLevels>(
+            "Cycle Log Levels",
+            "Step through All Levels, Warn+ (warnings and errors) and Errors Only.",
         )
         .of(C::Logs, S::Logs)
         .keys(&["e"], Some(LOG_PLAIN)),
+        Spec::with_args::<ChooseLogLevels>(
+            "Set Log Levels…",
+            "Which lines the log tab shows: All Levels, Warn+ (warnings and errors) or Errors Only.",
+            LOG_LEVELS,
+        )
+        .of(C::Logs, S::Logs),
         Spec::unit::<ToggleLogRegex>(
             "Toggle Regex Search",
             "Read the log search as a regular expression, or as plain text.",

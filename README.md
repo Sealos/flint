@@ -80,7 +80,7 @@ metrics-server, lists show CPU and memory as bars against the row's request and 
 and overviews show sparklines over 1 to 24 hours of history kept in memory.
 
 **Logs and shells.** A bottom dock with pod and workload logs (follow, search, regex, timestamps, previous logs, a
-time range, Matching Lines Only and Errors Only filters, save to a file) and interactive shells into containers.
+time range, Matching Lines Only and severity (Warn+, Errors Only) filters, save to a file) and interactive shells into containers.
 
 **Recordings.** Choose **Record** on a workload or pod from its row menu, its detail pane or the command palette
 (**Record Selected Object**) to keep every pod's logs, the workload's events and its pods' CPU and memory on this
@@ -104,8 +104,8 @@ local activity, not a team audit log.
 manage them. **Show Helm Releases…** reads releases, with history, masked values and manifest, read-only, straight
 from Helm's records in the cluster with no `helm` needed. Clusters behind an HTTP CONNECT or SOCKS5
 proxy connect through it (a kubeconfig `proxy-url`, the
-`[proxy]` setting or `HTTPS_PROXY`). **Disconnect Cluster…** ends what you opened on a cluster (views, shells, log
-follows, port forwards, edits). A cluster saved as kept watching stays watched in the background after a disconnect;
+`[proxy]` setting or `HTTPS_PROXY`). **Disconnect Cluster…** closes what you opened on a cluster (views, shells, log
+follows, port forwards, edits); a command running in a shell may go on in its pod. A cluster saved as kept watching stays watched in the background after a disconnect;
 **Stop Watching** is the way to stop that.
 
 **Stay light on memory.** In [one measured run](docs/BENCHMARK.md#release-build-an-open-live-list) of the bare arm64
@@ -306,7 +306,7 @@ choosing a row opens that pod's logs in a tab of its own.
 | ⌘J, ⇧⌘J | Toggle Dock, Show Dock Tabs | anywhere |
 | ⌃⇥, ⌃⇧⇥ | Next, Previous Dock Tab | the dock |
 | ⌘W, ⇧⌘W | Close Dock Tab (the window when no tab is shown), Close Window | anywhere |
-| ␣, T, P, W, M, E | Toggle Pause, Timestamps, Pod Prefix, Line Wrap, Matching Lines Only, Errors Only | a log tab outside the search field |
+| ␣, T, P, W, M, E | Toggle Pause, Timestamps, Pod Prefix, Line Wrap, Matching Lines Only, Cycle Log Levels | a log tab outside the search field |
 | ⌘F, ⌘G, ⇧⌘G | Search Logs, Next Match, Previous Match | a log tab |
 | ⌥⌘R | Toggle Regex Search | a log tab |
 | ⌘S, ⇧⌘S, ⌥⌘S | Save Logs, Save Matching Lines, Save Selected Lines | a log tab |

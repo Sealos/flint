@@ -173,6 +173,7 @@ async fn list(core: CoreHandle, cluster: &str) -> Result<(HelmPin, List), HelmEr
         truncated,
         timed_out,
         limited,
+        ..
     } = core.helm_read(cluster, &pin, HelmQuery::List).await?
     else {
         return Err(HelmError::BadOutput);
