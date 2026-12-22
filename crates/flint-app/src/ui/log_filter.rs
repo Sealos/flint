@@ -110,11 +110,17 @@ pub(super) fn catch_up_fits_ui(
 impl LogView {
     /// What the filter shows now: matching lines only when that is on and there is a search.
     pub(super) fn filter_spec(&self) -> FilterSpec {
-        FilterSpec {
+        let mut spec = FilterSpec {
             query: (self.matching_only && !self.query.text.is_empty()).then(|| self.query.clone()),
             levels: self.levels,
+            exclude: self.exclude_query(),
             context: self.context.min(MAX_CONTEXT),
+        };
+        // With every other line shown, there is nothing around a line to add.
+        if !spec.picks_lines() {
+            spec.context = 0;
         }
+        spec
     }
 
     /// Lines the severity filter left out that state no level.
@@ -318,10 +324,12 @@ impl LogView {
         };
         // Budgeted by the filter installed here, not one still on its way.
         let pending = filter.pending(&self.snapshot.lines);
-        let fits = match &filter.spec().query {
-            Some(query) => catch_up_fits_ui(query, pending, &self.snapshot.lines, budget),
-            None => pending <= super::CATCH_UP_ON_UI,
-        };
+        let spec = filter.spec();
+        let fits = pending <= super::CATCH_UP_ON_UI
+            && [&spec.query, &spec.exclude]
+                .into_iter()
+                .flatten()
+                .all(|query| catch_up_fits_ui(query, pending, &self.snapshot.lines, budget));
         if fits {
             let was_empty = self.row_count() == 0;
             let anchor = self.scroll_anchor();
