@@ -2550,6 +2550,11 @@ fn a_recovery_with_no_event_of_its_own_is_still_named() {
     assert_eq!(pass(8, &[]), (0, vec![]), "clear for too short a time");
     let (told, named) = pass(18, &[]);
     assert_eq!((told, named.len()), (3, 2), "{named:?}");
-    assert!(named.contains(&key_of(&node("old"))));
+    let old = Recovery {
+        key: key_of(&node("old")),
+        in_summary: false,
+    };
+    assert!(named.contains(&old), "{named:?}");
+    assert_eq!(named.iter().filter(|r| r.in_summary).count(), 1);
     assert_eq!(pass(19, &[]), (0, vec![]), "each once");
 }

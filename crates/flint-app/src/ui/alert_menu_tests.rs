@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use flint_core::cluster_status::{FeedSource, Presence};
+use flint_core::discovery::ClusterDiscovery;
 use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
 use flint_core::settings::ClusterAlerts;
 use gpui_kit::test::{TestAppContextExt as _, TestQueryExt as _, TestWindowExt as _};
@@ -15,6 +16,7 @@ use super::super::{ClusterAlertChoice, SetClusterAlerts, install_with};
 use super::after_leaving;
 use crate::notifications::{DeliveryError, Notification, NotificationSender};
 use crate::ui::alert_reach::Reach;
+use crate::ui::clusters::{ClustersModel, Discovered};
 use crate::ui::shown_server::ShownServer;
 use crate::ui::support_tests::{TestWorkspace, WAIT, open_workspace, standard_sections};
 
@@ -50,6 +52,17 @@ pub(in crate::ui) fn view(status: KeepWatching) -> KeepWatchView {
         grant_route: None,
         credential: None,
     }
+}
+
+/// Discovers `cluster`'s whole API, or fails to with `error`.
+pub(in crate::ui) fn discover(model: &mut ClustersModel, cluster: &str, error: Option<&str>) {
+    let found = (model.clusters.iter()).find(|c| c.info.name == cluster);
+    let found = Discovered {
+        discovery: Some(Arc::new(ClusterDiscovery::new(Vec::new()))),
+        error: error.map(str::to_owned),
+        generation: found.expect("a listed cluster").generation,
+    };
+    model.discovery.insert(cluster.to_owned(), found);
 }
 
 /// Sets the global alert setting, the clusters' own ones and which clusters are watched.
@@ -95,6 +108,7 @@ pub(in crate::ui) fn configure(
             );
             if read {
                 model.publish_first_read_for_test(cluster);
+                discover(model, cluster, None);
             }
         }
         cx.notify();

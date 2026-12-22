@@ -879,7 +879,7 @@ impl RateWindow {
 struct ClusterState {
     tracked: HashMap<Arc<AlertKey>, Tracked>,
     /// The groups that recovered with no event of their own and were not taken yet.
-    recovered: Vec<AlertKey>,
+    recovered: Vec<Recovery>,
     /// The kinds of problem that have had their first check.
     baselined: HashSet<ProblemKind>,
     /// Targets that could not be verified when their kind had its first check: a problem found
@@ -1140,6 +1140,14 @@ impl ClusterState {
     }
 }
 
+/// A recovery with no [`AlertEvent::Resolved`] of its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Recovery {
+    pub key: AlertKey,
+    /// The cluster's next summary counts it, unless what waits for one is dropped before.
+    pub in_summary: bool,
+}
+
 /// One cluster's incident state, moved from one engine to another by
 /// [`AlertEngine::take_history`] and [`AlertEngine::adopt_history`].
 #[derive(Debug)]
@@ -1349,7 +1357,7 @@ impl AlertEngine {
     /// [`AlertEvent::Resolved`]: told only in a summary, or present since the first check. An
     /// earlier alert about one, of this run or another, is over. It comes before the events of the
     /// same pass.
-    pub fn take_recovered(&mut self, cluster: &str) -> Vec<AlertKey> {
+    pub fn take_recovered(&mut self, cluster: &str) -> Vec<Recovery> {
         self.clusters
             .get_mut(cluster)
             .map(|state| std::mem::take(&mut state.recovered))
@@ -1470,7 +1478,8 @@ impl AlertEngine {
         let resolved = update_tracked(state, &seen, &coverage, &unverified, now, config.cooldown);
         for (key, entry) in resolved {
             if !entry.raised {
-                state.recovered.push(key);
+                let in_summary = false;
+                state.recovered.push(Recovery { key, in_summary });
                 continue;
             }
             if state.window.resolved < config.burst_limit && self.fleet.take_resolved(&config) {
@@ -1478,7 +1487,8 @@ impl AlertEngine {
                 events.push(AlertEvent::Resolved(alert(cluster, key, &entry)));
             } else {
                 state.window.pending_resolved += 1;
-                state.recovered.push(key);
+                let in_summary = true;
+                state.recovered.push(Recovery { key, in_summary });
             }
         }
 

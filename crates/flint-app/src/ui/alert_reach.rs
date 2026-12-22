@@ -13,7 +13,7 @@ use flint_core::keep_watching::KeepWatching;
 use flint_core::settings::Settings;
 use gpui_kit::App;
 
-use super::alert_center::Alerts;
+use super::alert_center::{Alerts, Reading, read_now};
 use super::clusters::{ClustersModel, Coverage};
 use super::dashboard::cluster_card::ReadPhase;
 
@@ -64,6 +64,25 @@ pub(super) enum Silence {
     Blocked(&'static str),
 }
 
+/// Why the alert engine would check nothing of `cluster`, if so: it is asked the same as a pass
+/// asks ([`read_now`]), so what is said here is what alerts do.
+fn unchecked(model: &ClustersModel, cluster: &ClusterSummary) -> Option<Silence> {
+    let (checks, on_slot) = read_now(model, cluster, |now| {
+        let on_slot = matches!(now.reading, Reading::Feed { .. });
+        (now.reading.checks_anything(), on_slot)
+    });
+    let discovered = (model.discovery.get(&cluster.info.name))
+        .is_some_and(|found| found.generation == cluster.generation);
+    if checks {
+        None
+    } else if on_slot && !discovered {
+        // Its API is still being read for the first time.
+        Some(Silence::Starting)
+    } else {
+        Some(Silence::Unavailable)
+    }
+}
+
 impl Silence {
     /// Why nothing reads a cluster in `coverage` at `phase` now, if so: the states Home counts as
     /// sign-in needed, starting and unavailable.
@@ -71,10 +90,12 @@ impl Silence {
         match coverage {
             Coverage::NeedsSignIn { .. } => Some(Self::SignIn),
             Coverage::Paused { .. } => Some(Self::Paused),
-            Coverage::Failed(_) | Coverage::Unreachable { .. } | Coverage::WaitingTurn => {
-                Some(Self::Unavailable)
-            }
-            Coverage::Watching { .. } | Coverage::Reconnecting { .. } => match phase {
+            // None of a reconnecting cluster's watches is current.
+            Coverage::Failed(_)
+            | Coverage::Unreachable { .. }
+            | Coverage::WaitingTurn
+            | Coverage::Reconnecting { .. } => Some(Self::Unavailable),
+            Coverage::Watching { .. } => match phase {
                 ReadPhase::Current => None,
                 ReadPhase::Starting => Some(Self::Starting),
                 ReadPhase::TimedOut | ReadPhase::Unavailable => Some(Self::Unavailable),
@@ -137,6 +158,7 @@ impl Alerting {
             };
         }
         Silence::unread(coverage, phase)
+            .or_else(|| unchecked(model, cluster))
             .or(model.alerts_blocked.map(Silence::Blocked))
             .map_or(Self::On, Self::But)
     }

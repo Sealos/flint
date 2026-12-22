@@ -14,7 +14,7 @@
 //! listed. "Earlier run" is said once in the header when every incident is from an earlier run,
 //! and on a row only when it differs from the others.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use flint_core::alerts::{AlertEvent, AlertSubject};
 use flint_core::problems::ProblemSeverity;
@@ -222,40 +222,6 @@ impl SinceLastLooked {
     }
 }
 
-/// The tags of the recovered alerts whose recovery something else in `recent` counts: its own
-/// entry, or a later summary that tells of recoveries.
-fn told_recoveries(recent: &[&RecentAlert]) -> HashSet<String> {
-    let mut own: HashMap<Timestamp, Vec<&RecentAlert>> = HashMap::new();
-    // The latest summary of each cluster, and of several (`None`).
-    let mut summaries: HashMap<Option<&str>, Timestamp> = HashMap::new();
-    for alert in recent {
-        let cluster = match &alert.event {
-            AlertEvent::Resolved(_) | AlertEvent::ClusterAvailable { .. } => {
-                own.entry(alert.at).or_default().push(alert);
-                continue;
-            }
-            AlertEvent::Summary(s) if s.resolved > 0 => Some(&*alert.notification.cluster),
-            AlertEvent::FleetSummary(s) if s.resolved > 0 => None,
-            _ => continue,
-        };
-        let latest = summaries.entry(cluster).or_insert(alert.at);
-        *latest = alert.at.max(*latest);
-    }
-    let told = |alert: &RecentAlert, over: Timestamp| {
-        let by_itself =
-            (own.get(&over).into_iter().flatten()).any(|recovery| alert.ended_by_alert(recovery));
-        let cluster = Some(&*alert.notification.cluster);
-        by_itself
-            || [cluster, None]
-                .iter()
-                .any(|c| summaries.get(c).is_some_and(|at| *at >= over))
-    };
-    (recent.iter())
-        .filter(|alert| alert.recovered_at().is_some_and(|over| told(alert, over)))
-        .map(|alert| alert.notification.tag.clone())
-        .collect()
-}
-
 /// Builds the strip summary from `recent` (newest first). Returns `None` when there are no
 /// unacknowledged, unsnoozed incidents since `since`.
 pub(super) fn build<'a>(
@@ -278,17 +244,19 @@ pub(super) fn build<'a>(
                 && since.is_none_or(|cutoff| alert.at >= cutoff)
         })
         .collect();
-    let told = told_recoveries(&recent);
+    let listed: HashSet<&str> = recent.iter().map(|alert| alert.id()).collect();
+    // Each recovery counts once, however many entries tell of it.
+    let mut counted = HashSet::new();
     for alert in recent {
-        // A problem that recovered is no news to act on: it counts once, as resolved, with its
-        // recovery when that is listed too.
+        // A problem that recovered is no news to act on: it counts as resolved.
         let recovered = alert.recovered_at();
         let kind = match recovered {
             Some(_) => IncidentKind::Resolved,
             None => IncidentKind::of(&alert.event),
         };
-        let (new_count, resolved_count) = match recovered {
-            Some(_) => (0, usize::from(!told.contains(&alert.notification.tag))),
+        let (new_count, resolved_count) = match alert.recovery() {
+            Some(_) if alert.counted_in(&listed) => (0, 0),
+            Some(recovery) => (0, usize::from(counted.insert(recovery))),
             None => event_counts(&alert.event),
         };
         total_new += new_count;

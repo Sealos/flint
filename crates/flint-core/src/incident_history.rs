@@ -349,7 +349,7 @@ pub fn bounded_at(
     max_age: SignedDuration,
 ) -> Vec<Incident> {
     incidents.retain(|i| now.duration_since(i.at) <= max_age);
-    incidents.sort_by_key(|i| i.at);
+    incidents.sort_by_key(in_order);
     incidents.drain(..incidents.len().saturating_sub(MAX_INCIDENTS));
     track(&mut incidents);
     incidents
@@ -357,6 +357,17 @@ pub fn bounded_at(
 
 pub fn bounded(incidents: Vec<Incident>) -> Vec<Incident> {
     bounded_at(incidents, Timestamp::now(), DEFAULT_MAX_AGE)
+}
+
+/// What incidents are ordered by. One pass can find a problem recovered and there again: the
+/// recovery came first, as a problem is only over after a while. Files have been written the other
+/// way round.
+fn in_order(incident: &Incident) -> (Timestamp, bool) {
+    let recovery = matches!(
+        incident.event,
+        AlertEvent::Resolved(_) | AlertEvent::ClusterAvailable { .. }
+    );
+    (incident.at, !recovery)
 }
 
 fn alert_of(event: &AlertEvent) -> Option<&Alert> {
@@ -382,9 +393,7 @@ fn track(incidents: &mut [Incident]) {
     let groups: Vec<_> = groups.into_values().collect();
     for mut indices in groups {
         let raised = |i: &Incident| matches!(i.event, AlertEvent::Raised(_));
-        // One pass can find a problem recovered and there again: its recovery came first, as a
-        // problem is only over after a while.
-        indices.sort_by_key(|&index| (incidents[index].at, raised(&incidents[index])));
+        indices.sort_by_key(|&index| in_order(&incidents[index]));
         // The first retained record can carry information from before the cutoff.
         let mut history = incidents[indices[0]].history;
         history.resolved_at = None;
@@ -504,7 +513,7 @@ pub fn timeline<'a>(incidents: &'a [Incident], cluster: &ClusterPin) -> Vec<&'a 
     }
     .query(incidents);
     rows.retain(|i| cluster.matches(&i.cluster, &i.server));
-    rows.sort_by_key(|i| i.at);
+    rows.sort_by_key(|i| in_order(i));
     rows
 }
 
@@ -663,16 +672,11 @@ fn in_run(id: &str) -> (&str, u64, &str) {
         .unwrap_or((id, 0, id))
 }
 
-/// Of two copies of one incident, the one changed more often. Whether it is acknowledged is as the
-/// later change of that says. Without both times either copy's acknowledgement counts. A recovery
-/// is never taken back, so either copy's counts too.
+/// Of two copies of one incident, the one changed more often. A recovery is never taken back, so
+/// either copy's counts. Whether it is acknowledged and its snooze travel together: see
+/// [`later_acknowledgement`].
 fn newer(ours: Incident, theirs: Incident) -> Incident {
-    let either = ours.acknowledged || theirs.acknowledged;
-    let acknowledged = match (ours.ack_changed, theirs.ack_changed) {
-        (Some(a), Some(b)) if a > b => ours.acknowledged,
-        (Some(a), Some(b)) if a < b => theirs.acknowledged,
-        _ => either,
-    };
+    let (acknowledged, snoozed_until) = later_acknowledgement(&ours, &theirs);
     let ack_changed = ours.ack_changed.max(theirs.ack_changed);
     let recording = ours.recording.or(theirs.recording);
     let resolved_at = ours.history.resolved_at.or(theirs.history.resolved_at);
@@ -683,12 +687,35 @@ fn newer(ours: Incident, theirs: Incident) -> Incident {
     };
     newer.acknowledged = acknowledged;
     newer.ack_changed = ack_changed;
+    newer.snoozed_until = snoozed_until;
     newer.recording = newer.recording.or(recording);
     newer.history.resolved_at = newer.history.resolved_at.or(resolved_at);
-    if acknowledged {
-        newer.snoozed_until = None;
-    }
     newer
+}
+
+/// Whether the incident of these two copies is acknowledged, and until when it is snoozed: as the
+/// copy whose acknowledgement changed later says. One acknowledged at a time not noted, by an older
+/// Flint, stays acknowledged. The copy changed more often may have been snoozed since, so its snooze
+/// counts where the other has none.
+fn later_acknowledgement(ours: &Incident, theirs: &Incident) -> (bool, Option<Timestamp>) {
+    let latest = if theirs.revision > ours.revision {
+        theirs
+    } else {
+        ours
+    };
+    let later = match (ours.ack_changed, theirs.ack_changed) {
+        (Some(a), Some(b)) if a > b => Some(ours),
+        (Some(a), Some(b)) if a < b => Some(theirs),
+        (Some(_), None) if !theirs.acknowledged => Some(ours),
+        (None, Some(_)) if !ours.acknowledged => Some(theirs),
+        _ => None,
+    };
+    let acknowledged = match later {
+        Some(later) => later.acknowledged,
+        None => ours.acknowledged || theirs.acknowledged,
+    };
+    let snoozed_until = (later.unwrap_or(latest).snoozed_until).or(latest.snoozed_until);
+    (acknowledged, snoozed_until.filter(|_| !acknowledged))
 }
 
 /// The file's text for `incidents`, holding only what [`read`] takes back: an incident with a

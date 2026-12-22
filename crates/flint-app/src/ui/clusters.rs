@@ -933,6 +933,15 @@ impl ClustersModel {
             .telemetry
     }
 
+    /// The feed of the cluster called `cluster`, whichever slot it is of.
+    pub(in crate::ui) fn feed_of(&self, cluster: &str) -> Option<ClusterTelemetry> {
+        #[cfg(test)]
+        if let Some(feed) = self.feed_for_test.get(cluster) {
+            return Some(feed.clone());
+        }
+        self.core.telemetry(cluster)
+    }
+
     fn counts_for(
         &self,
         cluster: &ClusterSummary,

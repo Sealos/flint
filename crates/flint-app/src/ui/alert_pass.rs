@@ -33,7 +33,7 @@ use std::sync::Arc;
 
 use flint_core::alerts::{
     AlertConfig, AlertEngine, AlertEvent, AlertKey, ClusterLimitReached, ClusterSnapshot,
-    CoverageLoss,
+    CoverageLoss, Recovery,
 };
 use flint_core::discovery::ClusterDiscovery;
 use flint_core::problems::{Problem, ProblemKind};
@@ -44,8 +44,8 @@ use gpui_kit::Task;
 use jiff::{SignedDuration, Timestamp};
 
 use super::{
-    ALL_KINDS, AlertOrigin, AlertTracker, Delivery, Reading, UNWATCHED_GRACE, coverage_loss,
-    out_of_scope_kinds,
+    AlertOrigin, AlertTracker, Delivery, Reading, UNWATCHED_GRACE, Unjudged,
+    coverage_loss,
 };
 use crate::notifications::Notification;
 
@@ -264,7 +264,7 @@ enum Change {
     /// To enter and send.
     Tell(AlertEvent),
     /// Recovered with no event of its own: the inbox marks its alerts, and nothing is sent.
-    Recovered(AlertKey),
+    Recovered(Recovery),
 }
 
 /// What a pass found.
@@ -477,24 +477,7 @@ impl AlertJudge {
         checked: &mut BTreeSet<Arc<str>>,
         now: Timestamp,
     ) -> Result<Vec<AlertEvent>, ClusterLimitReached> {
-        let out_of_scope = match reading {
-            Reading::Kept { coverage, .. } => coverage.unchecked(),
-            Reading::Feed { discovery, .. } => out_of_scope_kinds(discovery),
-            _ => ALL_KINDS.to_vec(),
-        };
-        let mut unchecked = snapshot.unchecked.clone();
-        // A kind out of scope is not vouched for at all, even in part.
-        let partial: Vec<ProblemKind> = snapshot
-            .partial
-            .iter()
-            .filter(|kind| !out_of_scope.contains(kind))
-            .copied()
-            .collect();
-        for kind in out_of_scope {
-            if !unchecked.contains(&kind) {
-                unchecked.push(kind);
-            }
-        }
+        let Unjudged { unchecked, partial } = reading.unjudged();
         let full = snapshot.availability == Availability::Checked
             && unchecked.is_empty()
             && shown.unverified.is_empty();
@@ -724,9 +707,9 @@ impl AlertTracker {
             };
             let event = match change {
                 Change::Tell(event) => event,
-                Change::Recovered(key) => {
+                Change::Recovered(recovery) => {
                     let server = of.origin.pin.server.as_deref();
-                    self.recovered(&cluster, server, &key, now);
+                    self.recovered(&cluster, server, &recovery, now);
                     continue;
                 }
             };

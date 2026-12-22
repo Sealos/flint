@@ -35,7 +35,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use flint_core::alerts::{AlertConfig, AlertEvent, AlertKey, AlertSubject, CoverageLoss};
+use flint_core::alerts::{
+    AlertConfig, AlertEvent, AlertKey, AlertSubject, ClusterSnapshot, CoverageLoss, Recovery,
+};
 use flint_core::discovery::ClusterDiscovery;
 use flint_core::handle::{ActivationRefused, ClusterSummary, ConnectionState, ReadPin};
 use flint_core::incident_history::{
@@ -363,6 +365,54 @@ pub enum Reading<'a> {
     NotWatched,
 }
 
+/// The kinds of problem a pass cannot judge at all, and those it judges only in part.
+pub(super) struct Unjudged {
+    pub(super) unchecked: Vec<ProblemKind>,
+    pub(super) partial: Vec<ProblemKind>,
+}
+
+impl Reading<'_> {
+    pub(super) fn unjudged(&self) -> Unjudged {
+        let (snapshot, out_of_scope) = match self {
+            Self::Kept { snapshot, coverage } => (snapshot, coverage.unchecked()),
+            Self::Feed {
+                snapshot,
+                discovery,
+            } => (snapshot, out_of_scope_kinds(*discovery)),
+            Self::SignIn | Self::Lost | Self::NotWatched => {
+                return Unjudged {
+                    unchecked: ALL_KINDS.to_vec(),
+                    partial: Vec::new(),
+                };
+            }
+        };
+        // A kind out of scope is not vouched for at all, even in part.
+        let partial = (snapshot.partial.iter())
+            .filter(|kind| !out_of_scope.contains(kind))
+            .copied()
+            .collect();
+        let mut unchecked = snapshot.unchecked.clone();
+        for kind in out_of_scope {
+            if !unchecked.contains(&kind) {
+                unchecked.push(kind);
+            }
+        }
+        Unjudged { unchecked, partial }
+    }
+
+    /// Whether a pass over it can find a problem of any kind.
+    pub(super) fn checks_anything(&self) -> bool {
+        let read = match self {
+            Self::Feed { snapshot, .. } | Self::Kept { snapshot, .. } => {
+                !matches!(snapshot.alert_snapshot(), ClusterSnapshot::Unavailable)
+            }
+            Self::SignIn | Self::Lost | Self::NotWatched => false,
+        };
+        let Unjudged { unchecked, partial } = self.unjudged();
+        read && (ALL_KINDS.iter()).any(|kind| !unchecked.contains(kind) || partial.contains(kind))
+    }
+}
+
 /// What `summary`'s state and feed say about it.
 pub fn reading<'a>(
     summary: &ClusterSummary,
@@ -410,6 +460,40 @@ fn feed_reading<'a>(
         },
         (reading, _) => reading,
     }
+}
+
+/// What is known of a cluster now, as [`read_now`] found it.
+pub(super) struct ReadNow<'a> {
+    pub(super) reading: Reading<'a>,
+    /// It is kept watching ([`kept_watching`]).
+    watching: bool,
+    snapshot: Option<&'a Arc<TelemetrySnapshot>>,
+    discovery: Option<&'a Arc<ClusterDiscovery>>,
+}
+
+/// Gives `use_it` what a pass started now would read of `cluster`. Passes and every screen that
+/// says whether a cluster alerts ask this, so they cannot differ.
+pub(super) fn read_now<T>(
+    model: &ClustersModel,
+    cluster: &ClusterSummary,
+    use_it: impl FnOnce(ReadNow<'_>) -> T,
+) -> T {
+    let id = cluster.info.name.as_str();
+    let feed = model.feed_of(id);
+    let found = model.discovery.get(id);
+    let slot = verified_discovery(found, cluster.generation);
+    let view = model.keep_watching(id);
+    let watching = !cluster.paused && kept_watching(view);
+    use_it(ReadNow {
+        reading: kept_reading(
+            view.map(|view| view.status),
+            watching,
+            feed_reading(cluster, feed.as_ref(), slot),
+        ),
+        watching,
+        snapshot: feed.as_ref().map(|feed| &feed.snapshot),
+        discovery: found.and_then(|found| found.discovery.as_ref()),
+    })
 }
 
 /// A sign-in failure still leaves the watch enabled. A queued first attempt or
@@ -602,6 +686,17 @@ enum TestOutcome {
     Answered(Result<(), DeliveryError>),
 }
 
+/// Which summary counts a recovery that has no entry of its own.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum Counted {
+    #[default]
+    No,
+    /// The next summary of its cluster should.
+    Awaited,
+    /// The one of this ID does.
+    By(String),
+}
+
 /// An alert the app can still open.
 #[derive(Clone, Debug)]
 pub struct RecentAlert {
@@ -624,6 +719,8 @@ pub struct RecentAlert {
     id: String,
     /// How many times its saved state changed.
     revision: u32,
+    /// The summary that counts its recovery, if one does: for this run only.
+    counted: Counted,
     /// Read back from the history: [`Self::origin`] is the context as it was when it was listed,
     /// and only its server is the raising run's.
     pub earlier_run: bool,
@@ -679,10 +776,31 @@ impl RecentAlert {
         }
     }
 
-    /// Whether `recovery` tells the end of what it raised.
-    pub(super) fn ended_by_alert(&self, recovery: &RecentAlert) -> bool {
-        self.ended_by(&recovery.event)
-            && self.belongs(&recovery.notification.cluster, recovery.server())
+    /// The problem it is about, for an alert about one.
+    fn key(&self) -> Option<&AlertKey> {
+        match &self.event {
+            AlertEvent::Raised(alert) | AlertEvent::Resolved(alert) => Some(&alert.key),
+            _ => None,
+        }
+    }
+
+    /// The recovery it tells of or ended with: the cluster and server, the problem (`None` for an
+    /// outage) and the time. Every entry of one recovery gives the same.
+    pub(super) fn recovery(&self) -> Option<(&str, Option<&str>, Option<&AlertKey>, Timestamp)> {
+        let at = match &self.event {
+            AlertEvent::Resolved(_) | AlertEvent::ClusterAvailable { .. } => self.at,
+            _ => self.recovered_at()?,
+        };
+        Some((&self.notification.cluster, self.server(), self.key(), at))
+    }
+
+    /// Whether one of `listed`, by ID, is the summary that counts its recovery.
+    pub(super) fn counted_in(&self, listed: &HashSet<&str>) -> bool {
+        matches!(&self.counted, Counted::By(summary) if listed.contains(summary.as_str()))
+    }
+
+    pub(super) fn id(&self) -> &str {
+        &self.id
     }
 
     /// Whether it belongs to `cluster` on `server`.
@@ -739,6 +857,7 @@ impl RecentAlert {
             recording: None,
             id,
             revision: 0,
+            counted: Counted::No,
             earlier_run,
         }
     }
@@ -874,6 +993,12 @@ impl AlertTracker {
 
         let server = origin.pin.server.as_deref();
         self.end_raises(&notification.cluster, server, now, |r| r.ended_by(&event));
+        if let AlertEvent::Summary(summary) = &event
+            && summary.resolved > 0
+        {
+            let id = format!("{}-{}", self.run, self.next);
+            self.count_in_summary(&summary.cluster, server, &id, summary.resolved as usize);
+        }
         self.recent.push_back(RecentAlert {
             id: format!("{}-{}", self.run, self.next),
             revision: 0,
@@ -891,6 +1016,7 @@ impl AlertTracker {
             at: now,
             history: IncidentHistory::new(now),
             recording: None,
+            counted: Counted::No,
             earlier_run: false,
         });
         self.trim();
@@ -916,13 +1042,49 @@ impl AlertTracker {
 
     /// `key` of `cluster` recovered with no event of its own: only a summary tells it, or it was
     /// there since the first check. Its earlier alerts are over all the same.
-    fn recovered(&mut self, cluster: &str, server: Option<&str>, key: &AlertKey, now: Timestamp) {
-        self.end_raises(
-            cluster,
-            server,
-            now,
-            |r| matches!(&r.event, AlertEvent::Raised(alert) if alert.key == *key),
-        );
+    fn recovered(
+        &mut self,
+        cluster: &str,
+        server: Option<&str>,
+        recovery: &Recovery,
+        now: Timestamp,
+    ) {
+        let of_key = |r: &RecentAlert| matches!(&r.event, AlertEvent::Raised(alert) if alert.key == recovery.key);
+        self.end_raises(cluster, server, now, of_key);
+        if recovery.in_summary {
+            for raise in &mut self.recent {
+                if raise.history.resolved_at == Some(now)
+                    && raise.belongs(cluster, server)
+                    && of_key(raise)
+                {
+                    raise.counted = Counted::Awaited;
+                }
+            }
+        }
+    }
+
+    /// `summary`, just listed, tells of `resolved` recoveries of `cluster`. They are those that
+    /// waited for one, if they are as many. If not, which ones it counts is not known.
+    fn count_in_summary(
+        &mut self,
+        cluster: &str,
+        server: Option<&str>,
+        summary: &str,
+        resolved: usize,
+    ) {
+        let waits = |r: &RecentAlert| r.counted == Counted::Awaited && r.belongs(cluster, server);
+        let problems: HashSet<&AlertKey> = (self.recent.iter())
+            .filter(|r| waits(r))
+            .filter_map(RecentAlert::key)
+            .collect();
+        let known = problems.len() == resolved;
+        for raise in self.recent.iter_mut().filter(|r| waits(r)) {
+            raise.counted = if known {
+                Counted::By(summary.to_owned())
+            } else {
+                Counted::No
+            };
+        }
     }
 
     fn next_tag(&mut self) -> String {
@@ -937,8 +1099,10 @@ impl AlertTracker {
             // even when the resolution itself was acknowledged.
             // One whose acknowledgement can still be undone stays while anything else can go.
             let free = |r: &RecentAlert| !self.undoable.contains(&r.id);
+            // The newest has only just arrived: it is never the one to go.
+            let others = self.recent.len() - 1;
             let first = |wanted: &dyn Fn(&RecentAlert) -> bool| {
-                self.recent.iter().position(|r| free(r) && wanted(r))
+                (self.recent.iter().take(others)).position(|r| free(r) && wanted(r))
             };
             let oldest = first(&|r| r.acknowledged && !matches!(r.event, AlertEvent::Resolved(_)))
                 .or_else(|| {
@@ -1001,6 +1165,7 @@ impl AlertTracker {
                 recording: incident.recording,
                 id: incident.id,
                 revision: incident.revision,
+                counted: Counted::No,
                 earlier_run: true,
             };
             // A snooze that ran out while Flint was closed.
@@ -1792,22 +1957,11 @@ impl AlertCenter {
             .map(|(summary, label)| {
                 let id = summary.info.name.as_str();
                 let server = summary.info.server.as_deref();
-                let feed = core.telemetry(id);
-                let found = model.discovery.get(id);
-                let slot = verified_discovery(found, summary.generation);
                 let on = model.settings.alerts_on_while(id, server, any_watching);
-                let view = model.keep_watching(id);
-                let watching = !summary.paused && kept_watching(view);
-                let reading = kept_reading(
-                    view.map(|view| view.status),
-                    watching,
-                    feed_reading(summary, feed.as_ref(), slot),
-                );
-                let held = Held::of(
-                    reading,
-                    feed.as_ref().map(|feed| &feed.snapshot),
-                    found.and_then(|found| found.discovery.as_ref()),
-                );
+                let (held, watching) = read_now(model, summary, |now| {
+                    let held = Held::of(now.reading, now.snapshot, now.discovery);
+                    (held, now.watching)
+                });
                 let standing = Standing {
                     cluster: Arc::from(id),
                     origin: AlertOrigin::of(summary),
