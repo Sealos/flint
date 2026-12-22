@@ -153,14 +153,6 @@ impl ClusterMark {
         }
     }
 
-    /// This mark in a question about more than one tab, or about none's input.
-    pub fn of_any_session(self) -> Self {
-        Self {
-            session: Some(Session::Other),
-            ..self
-        }
-    }
-
     /// The access the mark shows, in words: as the cluster's header and lock say it. Of an open
     /// session, only that a lock did not stop it: never a lock alone, which would read as if the
     /// shell took no input.

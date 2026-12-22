@@ -23,7 +23,7 @@
 //!    [`Dock::active_log`] and [`Dock::active_terminal`]) and guard them, as for any view.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 use flint_core::ClusterId;
@@ -540,28 +540,45 @@ impl Dock {
         cx: &App,
     ) -> LiveSessions {
         let mut live = LiveSessions::default();
-        for t in &self.tabs {
-            // A merged log tab runs a session on each of its clusters, not only its own.
-            if let (DockTab::SetLogs(view), Some(context)) = (&t.tab, context) {
-                live.logs += usize::from(view.read(cx).live_on(context));
-                continue;
-            }
-            if context.is_some_and(|context| t.cluster.context != context) {
-                continue;
-            }
-            let item = t.tab.item(cx);
-            let (reads_to_end, count) = match item.tab_key() {
-                TabKey::Shell(_) => (false, &mut live.shells),
-                TabKey::Logs(request) => (request.previous, &mut live.logs),
-                TabKey::SetLogs(_) => (false, &mut live.logs),
-                // Runs no session: closing it ends nothing. Forwards say so in their tooltip.
-                TabKey::Compare(..) | TabKey::Forwards(_) | TabKey::Helm(_) => continue,
-            };
-            if dock_model::ends_a_session(item.tab_status(), reads_to_end && !loading_previous) {
-                *count += 1;
-            }
+        for (_, shell) in self.live_tabs(context, loading_previous, cx) {
+            *(if shell {
+                &mut live.shells
+            } else {
+                &mut live.logs
+            }) += 1;
         }
         live
+    }
+
+    /// The tabs with a session [`Self::live_sessions_where`] counts, and whether each is a shell.
+    fn live_tabs(
+        &self,
+        context: Option<&str>,
+        loading_previous: bool,
+        cx: &App,
+    ) -> Vec<(&Tab, bool)> {
+        let is_live = |t: &Tab| {
+            // A merged log tab runs a session on each of its clusters, not only its own.
+            if let (DockTab::SetLogs(view), Some(context)) = (&t.tab, context) {
+                return view.read(cx).live_on(context);
+            }
+            if context.is_some_and(|context| t.cluster.context != context) {
+                return false;
+            }
+            let item = t.tab.item(cx);
+            let reads_to_end = match item.tab_key() {
+                TabKey::Logs(request) => request.previous,
+                TabKey::Shell(_) | TabKey::SetLogs(_) => false,
+                // Runs no session: closing it ends nothing. Forwards say so in their tooltip.
+                TabKey::Compare(..) | TabKey::Forwards(_) | TabKey::Helm(_) => return false,
+            };
+            dock_model::ends_a_session(item.tab_status(), reads_to_end && !loading_previous)
+        };
+        self.tabs
+            .iter()
+            .filter(|t| is_live(t))
+            .map(|t| (t, matches!(t.tab, DockTab::Shell(_))))
+            .collect()
     }
 
     /// The id of the tab whose session `key` names on `cluster` (its context and server).
@@ -816,24 +833,39 @@ impl Dock {
             .map(|t| (t.id, &t.cluster, matches!(t.tab, DockTab::Shell(_))))
     }
 
-    /// The marks of the clusters among `contexts` that tabs with something running are on, for a
-    /// question that ends it.
-    pub fn running_marks(&self, contexts: &[String], cx: &App) -> Vec<ClusterMark> {
-        let mut marks: Vec<ClusterMark> = Vec::new();
+    /// The clusters of the running forwards in `ends`, each on the server that forward is for.
+    pub fn forward_clusters(&self, ends: &BTreeSet<u64>, cx: &App) -> Vec<TabCluster> {
+        let mut clusters = Vec::new();
         for tab in &self.tabs {
-            let running = match &tab.tab {
-                DockTab::Shell(view) => view.read(cx).is_live(),
-                DockTab::Forwards(view) => view.read(cx).has_running(),
-                DockTab::Logs(_) => true,
-                _ => false,
-            };
-            if !running || !contexts.contains(&tab.cluster.context.to_string()) {
+            let DockTab::Forwards(view) = &tab.tab else {
                 continue;
+            };
+            for (id, server) in view.read(cx).running_servers() {
+                if ends.contains(&id) {
+                    let server = server.unwrap_or_else(|| tab.cluster.server.clone());
+                    let context = tab.cluster.context.clone();
+                    clusters.push(TabCluster::new(context, server.as_deref()));
+                }
             }
-            let mark = tab.mark.mark.clone().map(ClusterMark::of_any_session);
-            marks.extend(mark.filter(|mark| !marks.contains(mark)));
         }
-        marks
+        clusters
+    }
+
+    /// The clusters of the sessions [`Self::live_sessions_on`] counts on `context`: one context
+    /// may have been on several servers since they opened.
+    pub fn live_clusters_on(&self, context: &str, cx: &App) -> Vec<TabCluster> {
+        self.live_tabs(Some(context), false, cx)
+            .into_iter()
+            .map(|(tab, _)| {
+                let server = match &tab.tab {
+                    DockTab::SetLogs(view) => view.read(cx).live_server(context),
+                    _ => Some(tab.cluster.server.clone()),
+                };
+                (context, server)
+            })
+            // Opened with no server of its own, it reads the one the context is on now.
+            .filter_map(|(context, server)| Some(TabCluster::new(context, server?.as_deref())))
+            .collect()
     }
 
     fn tag_of(&self, id: u64) -> Option<ClusterTag> {

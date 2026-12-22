@@ -2,6 +2,8 @@
 //! another cluster than the one the main area shows (UP-42). A session outlives navigation, so
 //! both can change while its tab stays open.
 
+use std::collections::BTreeSet;
+
 use gpui_kit::{App, Context};
 
 use super::super::cluster_chip::{Elsewhere, TabMark};
@@ -34,24 +36,54 @@ impl Workspace {
         self.dock.update(cx, |dock, cx| dock.set_marks(marks, cx));
     }
 
-    /// The marks a question about what runs on `contexts` shows, read as it is drawn.
-    pub(super) fn running_marks(
+    /// The marks of `clusters`, one for each server a context is on, in that order: what a
+    /// question that ends something on them shows, read as it is drawn. The caller lists what the
+    /// question's text names, never what happens to be open on a context of the same name.
+    pub(super) fn ending_marks(
         &self,
-        contexts: Vec<String>,
+        clusters: Vec<TabCluster>,
     ) -> impl Fn(&App) -> Vec<ClusterMark> + use<> {
-        let dock = self.dock.downgrade();
+        let mut each: Vec<TabCluster> = Vec::new();
+        for cluster in clusters {
+            if !each.contains(&cluster) {
+                each.push(cluster);
+            }
+        }
+        let model = self.model.downgrade();
         move |cx| {
-            dock.upgrade()
-                .map_or_else(Vec::new, |dock| dock.read(cx).running_marks(&contexts, cx))
+            let Some(model) = model.upgrade() else {
+                return Vec::new();
+            };
+            let model = model.read(cx);
+            each.iter()
+                .map(|cluster| ClusterMark::of_session(model, cluster, false))
+                .collect()
         }
     }
 
-    /// [`Self::running_marks`] of the port forwards in `groups`.
+    /// [`Self::ending_marks`] of the forwards `ends`, each on its own server.
     pub(super) fn forward_marks(
         &self,
-        groups: &[(String, Vec<String>)],
+        ends: &BTreeSet<u64>,
+        cx: &App,
     ) -> impl Fn(&App) -> Vec<ClusterMark> + use<> {
-        self.running_marks(groups.iter().map(|(cluster, _)| cluster.clone()).collect())
+        self.ending_marks(self.dock.read(cx).forward_clusters(ends, cx))
+    }
+
+    /// [`Self::ending_marks`] of disconnecting `cluster`: itself first, on its server now, then
+    /// what else ends, its own sessions and the forwards `ends`.
+    pub(super) fn disconnect_marks(
+        &self,
+        cluster: &str,
+        ends: &BTreeSet<u64>,
+        cx: &App,
+    ) -> impl Fn(&App) -> Vec<ClusterMark> + use<> {
+        let dock = self.dock.read(cx);
+        let now = TabCluster::new(cluster, self.shown_server(cluster, cx).as_deref());
+        let mut clusters = vec![now];
+        clusters.extend(dock.live_clusters_on(cluster, cx));
+        clusters.extend(dock.forward_clusters(ends, cx));
+        self.ending_marks(clusters)
     }
 
     /// How `cluster` differs from what is selected in the main area, if it does. In a set the

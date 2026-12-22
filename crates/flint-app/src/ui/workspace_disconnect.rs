@@ -174,9 +174,7 @@ impl Workspace {
             &port_forward_view::describe_forwards(&groups),
             watched,
         );
-        let mut contexts: Vec<String> = groups.iter().map(|(named, _)| named.clone()).collect();
-        contexts.push(cluster.clone());
-        let marks = self.running_marks(contexts);
+        let marks = self.disconnect_marks(&cluster, named.forwards(), cx);
         confirm::open_marked(window, cx, dialog, marks, move |window, cx| {
             let (cluster, named) = (cluster.clone(), named.clone());
             let _ = view.update(cx, |_, cx| {

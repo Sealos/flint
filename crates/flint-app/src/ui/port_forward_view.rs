@@ -751,6 +751,14 @@ impl PortForwardsView {
             .collect()
     }
 
+    /// Each running forward's id and the server it is for; `None` for whatever its context showed.
+    pub fn running_servers(&self) -> impl Iterator<Item = (u64, Option<Option<String>>)> {
+        self.rows
+            .iter()
+            .filter(|r| !r.shown.state.is_finished())
+            .map(|r| (r.id, r.forward.request().server.clone()))
+    }
+
     /// The connection forward `id` started on, if known.
     pub fn row_binding(&self, id: u64) -> Option<&FormBinding> {
         self.rows

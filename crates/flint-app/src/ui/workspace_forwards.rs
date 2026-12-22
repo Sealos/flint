@@ -240,6 +240,11 @@ impl Confirmed {
         }
     }
 
+    /// The running forwards the question named, by row.
+    pub(in crate::ui) fn forwards(&self) -> &BTreeSet<u64> {
+        &self.forwards
+    }
+
     /// Whether every forward in `ends` was named.
     fn covers(&self, ends: &Ends) -> bool {
         ends.iter()
@@ -458,7 +463,7 @@ impl Workspace {
             window,
             cx,
             dialog,
-            self.forward_marks(&groups),
+            self.forward_marks(named.forwards(), cx),
             move |window, cx| {
                 let (pending, named, cluster) = (pending.clone(), named.clone(), cluster.clone());
                 // Dropped unrun (its window gone), `pending` turns the sign-in off.
@@ -621,7 +626,7 @@ impl Workspace {
             window,
             cx,
             dialog,
-            self.forward_marks(&groups),
+            self.forward_marks(named.forwards(), cx),
             move |window, cx| {
                 let (again, named) = (again.clone(), named.clone());
                 let _ = view.update(cx, |_, cx| {
@@ -663,7 +668,7 @@ impl Workspace {
             window,
             cx,
             dialog,
-            self.forward_marks(&groups),
+            self.forward_marks(named.forwards(), cx),
             move |window, cx| {
                 let (then, named, context) = (then.clone(), named.clone(), context.clone());
                 let _ = view.update(cx, |_, cx| {
@@ -950,7 +955,13 @@ impl Workspace {
             &groups,
         );
         let view = cx.weak_entity();
-        let marks = self.forward_marks(&groups);
+        let running: BTreeSet<u64> = self
+            .forward_views(cx)
+            .iter()
+            .flat_map(|view| view.read(cx).running_rows())
+            .map(|(id, _)| id)
+            .collect();
+        let marks = self.forward_marks(&running, cx);
         confirm::open_marked(window, cx, dialog, marks, move |_, cx| {
             let _ = view.update(cx, |ws, cx| ws.stop_forwards(cx));
         });
