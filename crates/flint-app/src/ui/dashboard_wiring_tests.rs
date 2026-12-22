@@ -1717,7 +1717,7 @@ async fn an_overview_problem_row_has_the_menu_and_keeps_its_focus(cx: &mut TestA
     t.press(cx, "down");
     t.press(cx, "enter");
     t.workspace.read_with(cx, |ws, _| {
-        assert_eq!(ws.action_error, None);
+        assert_eq!(ws.action_error(), None);
         assert_eq!(ws.shown_cluster(), Some("kind-alpha"));
     });
 }

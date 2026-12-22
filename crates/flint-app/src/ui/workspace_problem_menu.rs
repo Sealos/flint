@@ -140,8 +140,9 @@ impl Workspace {
         } else if let Some(set) = self.set_dashboard() {
             Some(set.read(cx).model.problems.clone())
         } else {
-            self.dashboard_view()
-                .map(|view| view.read(cx).actions().clone())
+            self.dashboard
+                .as_ref()
+                .map(|(view, _)| view.read(cx).actions().clone())
         }
     }
 

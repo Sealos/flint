@@ -143,8 +143,12 @@ impl Workspace {
         let header = active_cluster.filter(|_| !covered).map(|cluster| {
             let name = &cluster.info.name;
             let filter = self.ui_state.namespace_filter(name).to_vec();
-            let controls =
-                header_controls(&model.coverage(cluster), list, self.external_secrets_open());
+            let controls = header_controls(
+                &model.coverage(cluster),
+                list,
+                self.external_secrets_open(),
+                self.dashboard.is_some(),
+            );
             let mut breadcrumb = vec![names.of(name)];
             if let Some(list) = list {
                 breadcrumb.push(list.label().to_owned());

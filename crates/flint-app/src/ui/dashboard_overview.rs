@@ -308,7 +308,7 @@ impl CapacityCard {
 }
 
 /// One row of the allocation table.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct NodeRow {
     pub name: String,
     /// The node's own name, which `name` is cleaned from.
@@ -341,7 +341,7 @@ impl NodeRow {
 }
 
 /// The capacity section.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum CapacityPanel {
     /// Nodes could not be read.
     Unknown,
