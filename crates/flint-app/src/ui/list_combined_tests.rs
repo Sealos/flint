@@ -2396,3 +2396,6 @@ async fn held_rows_carry_their_marker_in_a_set_list(cx: &mut TestAppContext) {
     );
     assert_eq!(label(cx, "held-ctx-c/uid-api"), None);
 }
+
+#[path = "list_combined_members_tests.rs"]
+mod members;

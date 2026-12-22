@@ -53,6 +53,8 @@ impl CombinedUsage {
         };
         let mut missing = Vec::new();
         let mut no_feed = Vec::new();
+        // The members of each reason, which one sentence names.
+        let mut unread: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for member in members {
             let Some((source, thresholds)) = sources.get(&member.snapshot.cluster) else {
                 continue;
@@ -70,6 +72,10 @@ impl CombinedUsage {
                     missing.push(member.display_name.as_str());
                 }
                 UsageSource::NoFeed => no_feed.push(member.display_name.as_str()),
+                UsageSource::Unread(gap) => unread
+                    .entry(gap.members_text())
+                    .or_default()
+                    .push(member.display_name.as_str()),
                 _ => {}
             }
             if source.shows_columns() && !member.snapshot.columns.is_empty() {
@@ -108,6 +114,10 @@ impl CombinedUsage {
                 no_feed.join(", ")
             ));
         }
+        for (reason, mut names) in unread {
+            names.sort();
+            hints.push(format!("{reason} {}.", names.join(", ")));
+        }
         usage.hint = (!hints.is_empty()).then(|| hints.join(" "));
         usage
     }
@@ -135,8 +145,11 @@ impl CombinedSource {
         if self.usage.not_installed.contains(member.cluster()) {
             return Some(NO_METRICS_SERVER.into());
         }
-        let (values, _) = self.usage_values(at)?;
-        values.hover(role, at.row(), member.snapshot())
+        let usage = self.usage.values.get(member.cluster())?;
+        if let Some(gap) = usage.source.gap() {
+            return Some(gap.text().into_owned());
+        }
+        usage.shown.0.hover(role, at.row(), member.snapshot())
     }
 
     pub(super) fn cell(&self, at: RowRef, col: usize, now: i64) -> CombinedCell<'_> {

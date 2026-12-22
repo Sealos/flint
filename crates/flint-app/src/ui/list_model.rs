@@ -387,15 +387,6 @@ pub fn text_width(column: &Column, row: &flint_core::Row, secret_list: bool, wid
     }
 }
 
-/// What a hold's marker takes from the name cell of `row` in a set's list, which draws no other.
-pub fn hold_chars(row: &flint_core::Row) -> usize {
-    if super::held::row_tip(row).is_some() {
-        MARKER_CHARS
-    } else {
-        0
-    }
-}
-
 /// The rows that set the column widths, in snapshot order: those in `namespaces` (all of them
 /// when the filter is empty or the kind is cluster-scoped), whatever the text filter hides.
 pub fn rows_to_measure(snapshot: &KindSnapshot, namespaces: &[String]) -> Vec<u32> {
@@ -1008,12 +999,14 @@ pub mod combined {
         CombinedMember, CombinedQuery, CombinedRowId, CombinedSort, CombinedView, RowRef,
     };
     use flint_core::redact::{is_masked_column, is_secret_list};
-    use flint_core::{ClusterId, Column, ColumnRole, Feed, KindId, NamespaceLimit, SyncState};
+    use flint_core::{ClusterId, Column, ColumnRole, Feed, KindId, NamespaceLimit};
 
     use crate::ui::list_combined_usage::{CombinedUsage, MemberSources};
     use crate::ui::list_usage;
 
-    use super::{hold_chars, listing_proves_gone, next_sort_direction};
+    use crate::ui::list_coverage::Gap;
+
+    use super::{MARKER_CHARS, listing_proves_gone, markers, next_sort_direction};
 
     /// What one member's rows cover, which the core keeps private to it.
     #[derive(Debug, Clone, Default)]
@@ -1142,6 +1135,12 @@ pub mod combined {
             })
         }
 
+        pub fn is_secret_list(&self) -> bool {
+            self.kind
+                .as_ref()
+                .is_some_and(|kind| is_secret_list(kind.as_str()))
+        }
+
         /// Whether some member has a colour tag.
         pub fn any_tag(&self) -> bool {
             self.list.members().iter().any(|m| m.tag().is_some())
@@ -1228,6 +1227,7 @@ pub mod combined {
     fn measure(source: &CombinedSource, rows: &[RowRef], now: i64) -> Vec<usize> {
         // One tagged cluster sets every name in by its dot's room, as they are cut alike.
         let tag = if source.any_tag() { 2 } else { 0 };
+        let secrets = source.is_secret_list();
         source
             .columns
             .iter()
@@ -1245,7 +1245,7 @@ pub mod combined {
                         CombinedCell::Value(text) => {
                             let marker = if column.role == ColumnRole::Name {
                                 let snapshot = source.list.members()[at.member()].snapshot();
-                                hold_chars(&snapshot.rows[at.row()])
+                                markers(&snapshot.rows[at.row()], secrets) * MARKER_CHARS
                             } else {
                                 0
                             };
@@ -1372,9 +1372,10 @@ pub mod combined {
             .list
             .sample_scope(&query.namespaces, super::SAMPLE_ROWS);
         let widths = measure(source, &sample, now);
+        let secrets = source.is_secret_list();
         let marks = |at: &RowRef| {
-            hold_chars(&source.list.members()[at.member()].snapshot().rows[at.row()])
-                / super::MARKER_CHARS
+            let rows = &source.list.members()[at.member()].snapshot().rows;
+            markers(&rows[at.row()], secrets)
         };
         let markers = sample.iter().map(marks).max().unwrap_or(0);
         MeasuredWidths {
@@ -1429,16 +1430,20 @@ pub mod combined {
         /// No rows, but a chosen cluster lists only some namespaces: others may hold some.
         NoRowsListed,
         NoMatch,
+        /// No row passes, but a chosen cluster was not read in full or currently: a match may
+        /// be on it.
+        NoMatchInPart,
         /// A chosen cluster holds no rows and is not current, so its contents are unknown.
         Unresolved,
     }
 
-    /// `None` while any row passes. Judged over the clusters `chosen` (empty: all); each
-    /// member's own problem stays on its note.
+    /// `None` while any row passes. Judged over the clusters `chosen` (empty: all), with each
+    /// member's gap in `gaps`.
     pub fn empty_state(
         source: &CombinedSource,
         view: &CombinedView,
         chosen: &[ClusterId],
+        gaps: &[Option<Gap>],
     ) -> Option<EmptyState> {
         if view.matched() > 0 {
             return None;
@@ -1447,19 +1452,21 @@ pub mod combined {
             .list
             .members()
             .iter()
-            .zip(source.coverage.iter())
+            .zip(gaps)
             .filter(|(m, _)| chosen.is_empty() || chosen.iter().any(|c| c == m.cluster()))
             .collect();
+        let has_gap = |test: fn(Gap) -> bool| members.iter().any(|(_, gap)| gap.is_some_and(test));
         Some(if members.iter().any(|(m, _)| m.row_count() > 0) {
-            EmptyState::NoMatch
-        } else if members
-            .iter()
-            .any(|(m, _)| matches!(m.state(), SyncState::Idle | SyncState::Loading))
-        {
+            if has_gap(|_| true) {
+                EmptyState::NoMatchInPart
+            } else {
+                EmptyState::NoMatch
+            }
+        } else if has_gap(Gap::is_loading) {
             EmptyState::Loading
-        } else if members.iter().any(|(m, _)| !m.state().is_current()) {
+        } else if has_gap(|gap| gap != Gap::SomeNamespaces) {
             EmptyState::Unresolved
-        } else if members.iter().any(|(_, c)| c.limit.is_some()) {
+        } else if has_gap(|_| true) {
             EmptyState::NoRowsListed
         } else {
             EmptyState::NoRows

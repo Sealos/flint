@@ -972,7 +972,8 @@ pub struct ListState {
     /// The Problems toggle is on.
     pub problems_only: bool,
     /// What replaces the rows, if anything: `loading`, `unavailable`, `failed`,
-    /// `reconnecting`, `empty` or `no_match`.
+    /// `reconnecting`, `empty`, `no_match`, or `no_match_in_part` when a cluster of a set was
+    /// not read in full.
     pub placeholder: Option<&'static str>,
     pub banners: Vec<Banner>,
 }

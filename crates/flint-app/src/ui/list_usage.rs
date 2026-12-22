@@ -6,6 +6,7 @@
 //! rows they belong to. A value the poll did not report is [`MISSING_TEXT`], never zero, and
 //! sorts last in both directions.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -15,7 +16,9 @@ use flint_core::telemetry::{
     ClusterCapacity, ClusterTelemetry, PodIndex, PodKey, SideNeed, UsageRead,
 };
 use flint_core::thresholds::{ThresholdMetric, Thresholds};
-use flint_core::{Column, ColumnRole, ColumnType, KindId, KindSnapshot, MetricsError, Row};
+use flint_core::{
+    Column, ColumnRole, ColumnType, KindId, KindSnapshot, MetricsError, Row, SafeErrorText,
+};
 
 use super::list_usage_bar::{self, Bar, NODE_LABELS, POD_LABELS, Scale};
 use super::list_usage_workloads::{OwnerChain, Totals, WorkloadTotals};
@@ -237,6 +240,50 @@ impl UsageInterest {
     }
 }
 
+/// Why the metrics API, though the cluster serves it, gives no current values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::ui) enum MetricsGap {
+    Forbidden,
+    Failed(SafeErrorText),
+    /// More entries than a feed holds.
+    TooLarge,
+    /// The feed ended: its last values are no longer current.
+    Stopped,
+}
+
+impl MetricsGap {
+    /// What the list and its CPU and Memory cells say on one cluster.
+    pub(in crate::ui) fn text(&self) -> Cow<'static, str> {
+        match self {
+            Self::Forbidden => {
+                "CPU and memory are unknown: your access does not allow reading metrics on this \
+                 cluster."
+                    .into()
+            }
+            Self::Failed(error) => {
+                format!("CPU and memory are unknown: the last metrics read failed: {error}").into()
+            }
+            Self::TooLarge => {
+                "CPU and memory are unknown: this cluster reports more metrics than Flint reads."
+                    .into()
+            }
+            Self::Stopped => {
+                "CPU and memory are unknown: Flint stopped reading this cluster's metrics.".into()
+            }
+        }
+    }
+
+    /// The same for a list over several clusters, before the names of those it is true of.
+    pub(in crate::ui) fn members_text(&self) -> &'static str {
+        match self {
+            Self::Forbidden => "No permission to read metrics on",
+            Self::Failed(_) => "The last metrics read failed on",
+            Self::TooLarge => "More metrics than Flint reads on",
+            Self::Stopped => "Flint stopped reading metrics on",
+        }
+    }
+}
+
 /// What the cluster's metrics poll says for one kind.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(in crate::ui) enum UsageSource {
@@ -247,8 +294,10 @@ pub(in crate::ui) enum UsageSource {
     NoFeed,
     /// The cluster does not serve the metrics API: no columns, and a hint.
     NotInstalled,
-    /// The API exists but gives no current values: the columns stay, every value unknown.
+    /// Read, but not whose use it is: the columns stay, every value unknown.
     Unknown,
+    /// The API exists but gives no current values: the columns stay, every value unknown.
+    Unread(MetricsGap),
     /// Pods' use, and what each requests and is limited to while the feed can say.
     Pods(Arc<BTreeMap<PodKey, PodSample>>, Option<PodIndex>),
     /// Nodes' use, and what each offers and its pods request while the feed can say.
@@ -355,8 +404,13 @@ impl UsageSource {
             UsageRead::Waiting => Self::Hidden,
             UsageRead::Unavailable(MetricsError::NotInstalled) => Self::NotInstalled,
             UsageRead::Current(values) if current => known(Arc::clone(values)),
-            UsageRead::Current(_) | UsageRead::TooLarge | UsageRead::Unavailable(_) => {
-                Self::Unknown
+            UsageRead::Current(_) => Self::Unread(MetricsGap::Stopped),
+            UsageRead::TooLarge => Self::Unread(MetricsGap::TooLarge),
+            UsageRead::Unavailable(MetricsError::Forbidden(_)) => {
+                Self::Unread(MetricsGap::Forbidden)
+            }
+            UsageRead::Unavailable(MetricsError::Failed(error)) => {
+                Self::Unread(MetricsGap::Failed(error.clone()))
             }
         }
     }
@@ -376,9 +430,18 @@ impl UsageSource {
             Self::NotInstalled => Some(NOT_INSTALLED_HINT),
             Self::Hidden
             | Self::Unknown
+            | Self::Unread(_)
             | Self::Pods(..)
             | Self::Nodes(..)
             | Self::Workloads(..) => None,
+        }
+    }
+
+    /// Why the columns show but hold no value.
+    pub(in crate::ui) fn gap(&self) -> Option<&MetricsGap> {
+        match self {
+            Self::Unread(gap) => Some(gap),
+            _ => None,
         }
     }
 
@@ -386,7 +449,9 @@ impl UsageSource {
     pub(in crate::ui) fn values(&self, rows: &[Arc<Row>]) -> UsageValues {
         match self {
             Self::Hidden | Self::NoFeed | Self::NotInstalled => UsageValues::default(),
-            Self::Unknown => UsageValues::collect(rows.iter().map(|_| RowUsage::unknown()), false),
+            Self::Unknown | Self::Unread(_) => {
+                UsageValues::collect(rows.iter().map(|_| RowUsage::unknown()), false)
+            }
             Self::Nodes(usage, capacity) => UsageValues::collect(
                 rows.iter().map(|row| {
                     let Some(&used) = usage.get(&*row.name) else {
@@ -844,6 +909,9 @@ impl ListUsage {
         if self.source == UsageSource::Hidden {
             return None;
         }
+        if let Some(gap) = self.source.gap().filter(|_| is_usage(role)) {
+            return Some(gap.text().into_owned());
+        }
         self.values.hover(role, row, snapshot)
     }
 
@@ -855,8 +923,12 @@ impl ListUsage {
         self.generation
     }
 
-    pub(in crate::ui) fn hint(&self) -> Option<&'static str> {
-        self.source.hint()
+    /// Why the columns are missing or hold no value, when that needs saying.
+    pub(in crate::ui) fn hint(&self) -> Option<Cow<'static, str>> {
+        self.source
+            .hint()
+            .map(Cow::Borrowed)
+            .or_else(|| self.source.gap().map(MetricsGap::text))
     }
 
     /// Whether the columns are missing only because nothing polls the cluster. An ordinary
@@ -1040,7 +1112,64 @@ mod tests {
         };
         let values = source(false).values(&[row(Some("a"), "web")]);
         assert_eq!(values.text(ColumnRole::CpuUsage, 0).unwrap(), "5m");
-        assert_eq!(source(true), UsageSource::Unknown);
+        assert_eq!(source(true), UsageSource::Unread(MetricsGap::Stopped));
+    }
+
+    // #1454: each reason the metrics API gives no values reads differently, on the list and on a
+    // cell, and the values stay unknown.
+    #[test]
+    fn each_reason_for_no_readings_is_said_on_the_list_and_its_cells() {
+        let read = |pod_usage: UsageRead<PodKey, PodSample>, stopped| {
+            let reads = flint_core::telemetry::SideReads {
+                pod_usage,
+                ..Default::default()
+            };
+            let telemetry = ClusterTelemetry::for_tests(Availability::Checked, reads, stopped);
+            UsageSource::of(UsageSubject::Pods, Some(&telemetry))
+        };
+        let snapshot = KindSnapshot {
+            kind: KindId::pods(),
+            rows: vec![row(Some("a"), "web")],
+            ..Default::default()
+        };
+        let mut said = std::collections::HashSet::new();
+        for (source, words) in [
+            (
+                read(
+                    UsageRead::Unavailable(MetricsError::Forbidden(SafeErrorText::reduced("no"))),
+                    false,
+                ),
+                "access does not allow",
+            ),
+            (
+                read(
+                    UsageRead::Unavailable(MetricsError::Failed(SafeErrorText::reduced(
+                        "timed out",
+                    ))),
+                    false,
+                ),
+                "timed out",
+            ),
+            (read(UsageRead::TooLarge, false), "more metrics than"),
+            (
+                read(UsageRead::Current(Arc::default()), true),
+                "stopped reading",
+            ),
+        ] {
+            assert!(source.shows_columns(), "{source:?}");
+            let mut usage = ListUsage::default();
+            usage.set_source(source);
+            let values = usage.source().values(&snapshot.rows);
+            assert_eq!(values.amount(ColumnRole::CpuUsage, 0), None);
+            let hint = usage.hint().expect("the list says why").into_owned();
+            assert!(hint.contains(words), "{hint}");
+            assert_eq!(
+                usage.hover(ColumnRole::CpuUsage, 0, &snapshot),
+                Some(hint.clone())
+            );
+            said.insert(hint);
+        }
+        assert_eq!(said.len(), 4);
     }
 
     #[test]
@@ -1622,7 +1751,7 @@ mod tests {
         assert!(Arc::ptr_eq(&usage.columns_for(&server), &server));
 
         assert!(usage.set_source(UsageSource::NotInstalled));
-        assert_eq!(usage.hint(), Some(NOT_INSTALLED_HINT));
+        assert_eq!(usage.hint().as_deref(), Some(NOT_INSTALLED_HINT));
         assert!(Arc::ptr_eq(&usage.columns_for(&server), &server));
 
         assert!(usage.set_source(UsageSource::Unknown));
@@ -1643,7 +1772,7 @@ mod tests {
         let mut usage = ListUsage::default();
         assert_eq!(usage.hint(), None);
         usage.set_source(UsageSource::NoFeed);
-        assert_eq!(usage.hint(), Some(NO_FEED_HINT));
+        assert_eq!(usage.hint().as_deref(), Some(NO_FEED_HINT));
         assert_ne!(NO_FEED_HINT, NOT_INSTALLED_HINT);
         let server: Arc<[Column]> = vec![Column::synthetic(
             "Name",

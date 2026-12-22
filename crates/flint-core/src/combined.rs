@@ -217,6 +217,9 @@ pub struct CombinedQuery {
     pub clusters: Vec<ClusterId>,
     pub sort: Option<CombinedSort>,
     pub group_by_cluster: bool,
+    /// Clusters, by id, in the order their groups come; any other follows by name. A sort by the
+    /// Cluster column wins over it.
+    pub group_order: Vec<ClusterId>,
     /// Clusters, by id, whose group shows its header only.
     pub collapsed: Vec<ClusterId>,
     /// Only these objects, when set.
@@ -659,8 +662,14 @@ impl CombinedList {
             };
         }
 
-        if sort.is_some_and(|s| s.column == CLUSTER_COLUMN && s.descending) {
-            picked.reverse();
+        match sort.filter(|s| s.column == CLUSTER_COLUMN) {
+            Some(by_name) if by_name.descending => picked.reverse(),
+            Some(_) => {}
+            None => picked.sort_by_key(|(m, _)| {
+                let cluster = &*self.members[*m].cluster;
+                let place = query.group_order.iter().position(|c| c == cluster);
+                place.unwrap_or(usize::MAX)
+            }),
         }
         let mut view = CombinedView {
             matched,

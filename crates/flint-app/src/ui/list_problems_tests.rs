@@ -129,6 +129,11 @@ pub(super) fn checked_with_pod(name: &str, uid: &str, healthy: &[&str]) -> Clust
     )))
 }
 
+/// A cluster checked in full, without a problem.
+pub(super) fn healthy() -> TelemetrySnapshot {
+    snapshot(Vec::new(), Availability::Checked, KindCheck::Current)
+}
+
 fn crash_loop(name: &str, uid: &str) -> Problem {
     Problem {
         id: ProblemId {

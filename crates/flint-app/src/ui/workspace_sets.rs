@@ -1886,6 +1886,7 @@ impl Workspace {
                 .iter()
                 .filter_map(|(cluster, cause)| Some((cluster.clone(), cause.action()?)))
                 .collect(),
+            causes: causes.into_iter().collect(),
             waits: run
                 .members
                 .iter()

@@ -222,16 +222,15 @@ impl ResourceList {
     /// Says when the toggle is on and this kind could not be checked.
     pub(super) fn problems_note(&self) -> Option<String> {
         let cluster = self.cluster.as_str();
-        self.problems
-            .hidden_pick_note()
-            .or_else(|| {
-                self.problems.unchecked_note(
-                    &self.kind,
-                    &self.label,
-                    std::iter::once((cluster, cluster)),
-                )
-            })
-            .or_else(|| self.problems.awaiting_note())
+        super::problems::joined([
+            self.problems.hidden_pick_note(),
+            self.problems.unchecked_note(
+                &self.kind,
+                &self.label,
+                std::iter::once((cluster, cluster)),
+            ),
+            self.problems.awaiting_note(),
+        ])
     }
 
     fn focus_filter(&mut self, _: &FocusFilter, window: &mut Window, cx: &mut Context<Self>) {
