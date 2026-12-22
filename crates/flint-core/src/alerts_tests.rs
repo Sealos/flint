@@ -2287,35 +2287,26 @@ fn overflow_is_reported_while_part_of_a_kind_is_deferred() {
     assert!(!again.iter().any(|e| e.contains("untracked=")), "{again:?}");
 }
 
-/// A large cluster during a mass incident: 10,000 ExternalSecrets whose targets cannot be
-/// verified, 10,000 crash-looping pods over 2,000 Deployments, 2,000 short StatefulSets inside
-/// their hold-down, and pods of unknown owner in 500 namespaces. Every lookup a pass makes is
-/// constant time, so it stays linear in what the cluster holds.
-#[test]
-fn a_pass_over_ten_thousand_unverified_external_secrets_and_problems_is_linear() {
-    const SECRETS: usize = 10_000;
-    const CRASHES: usize = 10_000;
-    const STATEFUL_SETS: usize = 2_000;
-    const NAMESPACES: usize = 500;
-    const PASSES: i64 = 5;
-    // Far above the 0.2 s these passes take in a debug build, so a loaded CI runner cannot fail
-    // it, but well below the 7 s they took while each lookup scanned the unverified targets.
-    const LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
-
-    let unverified: Vec<AlertKey> = (0..SECRETS)
+/// A large cluster during a mass incident, a quarter of its full size for each of `quarters`. In
+/// full: 10,000 ExternalSecrets whose targets cannot be verified, 10,000 crash-looping pods over
+/// 2,000 Deployments, 2,000 short StatefulSets inside their hold-down, and pods of unknown owner in
+/// 500 namespaces.
+fn mass_incident(quarters: usize) -> (Vec<Problem>, Vec<AlertKey>) {
+    let unverified = (0..2_500 * quarters)
         .map(|i| target_missing(&format!("es-{i}")).1)
         .collect();
-    let mut problems: Vec<Problem> = (0..CRASHES)
-        .map(|i| crash(&format!("web-{}", i % 2_000), &format!("p-{i}")))
+    let deployments = 500 * quarters;
+    let mut problems: Vec<Problem> = (0..2_500 * quarters)
+        .map(|i| crash(&format!("web-{}", i % deployments), &format!("p-{i}")))
         .collect();
-    problems.extend((0..STATEFUL_SETS).map(|i| {
+    problems.extend((0..500 * quarters).map(|i| {
         shortfall(
             WorkloadKind::StatefulSet,
             &format!("db-{i}"),
             &format!("uid-db-{i}"),
         )
     }));
-    problems.extend((0..NAMESPACES).map(|i| {
+    problems.extend((0..125 * quarters).map(|i| {
         let mut problem = crash("unknown", &format!("orphan-{i}"));
         if let ProblemSubject::Container { namespace, .. } = &mut problem.id.subject {
             *namespace = format!("ns-{i}");
@@ -2323,21 +2314,43 @@ fn a_pass_over_ten_thousand_unverified_external_secrets_and_problems_is_linear()
         problem.owner_known = false;
         problem
     }));
+    (problems, unverified)
+}
 
-    let mut engine = AlertEngine::new(config());
-    // A first check with nothing wrong, so every kind is baselined: the crash loops are grouped
-    // and the unknown owners fill their index instead of leaving the kind unchecked.
-    observe_unverified(&mut engine, 0, &[], &unverified);
-    let started = std::time::Instant::now();
+/// Every lookup a pass makes is constant time, so a pass stays linear in what the cluster holds.
+/// Two sizes are compared instead of setting a time limit, which a slow runner or a sanitizer
+/// build would exceed.
+#[test]
+fn a_pass_over_ten_thousand_unverified_external_secrets_and_problems_is_linear() {
+    const PASSES: i64 = 5;
+    // Four times the cluster takes about 4 times as long, and took about 15 times as long while
+    // each lookup scanned the unverified targets.
+    const MOST: f64 = 9.0;
+
+    let mut runs = [1, 4].map(|quarters| {
+        let (problems, unverified) = mass_incident(quarters);
+        let mut engine = AlertEngine::new(config());
+        // A first check with nothing wrong, so every kind is baselined: the crash loops are grouped
+        // and the unknown owners fill their index instead of leaving the kind unchecked.
+        observe_unverified(&mut engine, 0, &[], &unverified);
+        (engine, problems, unverified, std::time::Duration::MAX)
+    });
+    // The sizes take turns and each keeps its fastest pass, so other load on the machine does not
+    // count against one of them.
     for minute in 1..=PASSES {
-        observe_unverified(&mut engine, minute, &problems, &unverified);
+        for (engine, problems, unverified, fastest) in &mut runs {
+            let started = std::time::Instant::now();
+            observe_unverified(engine, minute, problems, unverified);
+            *fastest = started.elapsed().min(*fastest);
+        }
     }
-    let elapsed = started.elapsed();
-    eprintln!(
-        "{PASSES} passes over {SECRETS} unverified targets and {} problems: {elapsed:?}",
-        problems.len()
+    let [(_, _, _, small), (engine, _, _, large)] = &runs;
+    let growth = large.as_secs_f64() / small.as_secs_f64();
+    eprintln!("a pass: {small:?}, over four times as much: {large:?}, {growth:.1} times as long");
+    assert!(
+        growth < MOST,
+        "{small:?} grew to {large:?}, {growth:.1} times"
     );
-    assert!(elapsed < LIMIT, "took {elapsed:?}");
     let open = engine.open(&cluster());
     assert!(
         open.iter()
