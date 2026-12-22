@@ -44,7 +44,7 @@ pub fn populate(server: &FakeApiServer) {
     crashing["spec"]["containers"][0]["resources"] = resources("100m", "32Mi");
     crashing["spec"]["resources"] = resources("200m", "64Mi");
     crashing["spec"]["overhead"] = json!({"cpu": "25m", "memory": "8Mi"});
-    server.add_pod(FakePod::from_json(aged(crashing)));
+    add_aged(server, crashing);
 
     let mut healthy = requested_pod(DEMO, HEALTHY, "150m", "96Mi");
     // CPU peaks during init at 50m + 225m. Memory peaks in steady state at 96Mi + 16Mi.
@@ -52,10 +52,8 @@ pub fn populate(server: &FakeApiServer) {
         {"name": "sidecar", "restartPolicy": "Always", "resources": resources("50m", "16Mi")},
         {"name": "setup", "resources": resources("225m", "32Mi")},
     ]);
-    server.add_pod(FakePod::from_json(aged(healthy)));
-    server.add_pod(FakePod::from_json(aged(requested_pod(
-        OTHER, "worker", "100m", "32Mi",
-    ))));
+    add_aged(server, healthy);
+    add_aged(server, requested_pod(OTHER, "worker", "100m", "32Mi"));
 
     server.set_object(
         &Gvr::new("apps", "v1", "deployments"),
@@ -96,10 +94,9 @@ pub fn set_metrics(server: &FakeApiServer) {
     server.set_metrics(&MetricsTarget::pod(OTHER, "worker"), "15m", "8Mi");
 }
 
-/// A pod created before the metrics windows open, so that its samples can be its own.
-pub fn aged(mut pod: Value) -> Value {
-    pod["metadata"]["creationTimestamp"] = ago(600).into();
-    pod
+/// Adds a pod created before the metrics windows open, so that its samples can be its own.
+pub fn add_aged(server: &FakeApiServer, pod: Value) {
+    server.add_pod_created(FakePod::from_json(pod), &ago(600));
 }
 
 pub fn requested_pod(namespace: &str, name: &str, cpu: &str, memory: &str) -> Value {

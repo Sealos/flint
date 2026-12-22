@@ -14,7 +14,7 @@ mod namespace_columns_support;
 
 use core_support::{Core, WAIT};
 use namespace_columns_support::{
-    DEMO, HEALTHY, OTHER, SHORT_DB, aged, populate, requested_pod, set_metrics,
+    DEMO, HEALTHY, OTHER, SHORT_DB, add_aged, populate, requested_pod, set_metrics,
 };
 
 async fn open_watch(core: &Core) -> NamespaceWatch {
@@ -107,8 +107,7 @@ async fn up_69_sums_effective_requests_and_current_usage() {
     assert_eq!(demo.usage, NamespaceUsage::Current(usage("60m", "48Mi")));
 
     // A running pod without a sample leaves the sum partial.
-    let silent = aged(requested_pod(DEMO, "silent", "1m", "1Mi"));
-    server.add_pod(FakePod::from_json(silent));
+    add_aged(&server, requested_pod(DEMO, "silent", "1m", "1Mi"));
     until_row(&mut watch, DEMO, |row| {
         row.usage
             == NamespaceUsage::Partial {
