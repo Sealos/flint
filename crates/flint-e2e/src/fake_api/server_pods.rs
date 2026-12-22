@@ -152,6 +152,13 @@ impl FakeApiServer {
     /// pod watches were open. Panics if a pod of that name exists (see
     /// [`FakeApiServer::replace_pod`]).
     pub fn add_pod(&self, pod: FakePod) -> usize {
+        let now = self.inner.clock.fixture_now();
+        self.add_pod_created(pod, &now)
+    }
+
+    /// [`FakeApiServer::add_pod`] for a pod that has existed since `created` (fixture time), so
+    /// that a metrics window which opened after it can hold its samples.
+    pub fn add_pod_created(&self, pod: FakePod, created: &str) -> usize {
         let mut state = lock(&self.inner.state);
         let gvr = pods_gvr();
         assert!(
@@ -161,7 +168,7 @@ impl FakeApiServer {
             pod.name()
         );
         let mut pod = pod;
-        pod.created_at(&self.inner.clock.fixture_now());
+        pod.created_at(created);
         lock(&self.inner.logs).start_pod(pod.namespace(), pod.name(), &pod.container_names());
         self.apply_pod(&mut state, "ADDED", pod)
     }

@@ -23,7 +23,8 @@ decodes itself. The list, a release's details, history, values and manifest need
   fetches each revision's to show its chart and time: a history row keeps only its status, time and chart name and
   version (#1158).
   The set dashboard's version matrix reads records only for its visible page, and only after an explicit Compare
-  versions action (#1346).
+  versions action (#1346). While it shows only differences, that action also reads the page of the whole list, where
+  a difference in versions alone is found (#1446).
 - A list that is not all answered within the read's time limit shows the releases found by then and says it is
   incomplete; with none found it says the cluster did not answer in time.
 - Sizes are bounded: an error answer's body is never read, a response is read to 8 MiB, a record's JSON to 32 MiB
