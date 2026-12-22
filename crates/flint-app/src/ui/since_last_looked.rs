@@ -777,6 +777,7 @@ mod tests {
             server: Some(format!("https://{context}.example")),
             object: None,
             abandoned: false,
+            uncaptured: Default::default(),
         }
     }
 
