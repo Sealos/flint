@@ -2607,6 +2607,8 @@ async fn a_forward_that_would_end_at_once_is_refused(cx: &mut TestAppContext) {
     fake.listen(18099);
     let id = adopt_bound(cx, &t, &view, forward);
     fake.end(ForwardState::Stopped);
+    // Seen as ended, so the switch asks nothing about it.
+    cx.run_until_parked();
     t.activate(cx, "kind-beta").await;
     t.stop_core_events(cx);
     change_alpha(cx, &t, |c| {
