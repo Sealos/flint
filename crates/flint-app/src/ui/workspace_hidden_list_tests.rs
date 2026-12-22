@@ -61,7 +61,11 @@ fn cover(cx: &mut TestAppContext, t: &TestWorkspace, with: Cover) {
         Cover::Home => t.dispatch(cx, "workspace::OpenHome", Value::Null).unwrap(),
         Cover::Alerts => cx.update(|cx| cx.dispatch_action(&alert_center::ShowAlerts)),
         Cover::MaximizedDock => {
-            t.dispatch(cx, "dock::ToggleDock", Value::Null).unwrap();
+            // Still open from an earlier time.
+            let visible = (t.workspace).read_with(cx, |ws, cx| ws.dock.read(cx).is_visible());
+            if !visible {
+                t.dispatch(cx, "dock::ToggleDock", Value::Null).unwrap();
+            }
             t.dispatch(cx, "workspace::MaximizeDock", Value::Null)
                 .unwrap();
         }
