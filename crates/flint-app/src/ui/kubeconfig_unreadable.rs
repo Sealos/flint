@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use flint_core::display;
 use flint_core::redact::safe_error_summary;
 
 use super::workspace::NoContextsText;
@@ -17,7 +18,8 @@ pub(super) fn unreadable_text(errors: &[(PathBuf, String)], home: Option<&Path>)
                 Some(rest) => Path::new("~").join(rest),
                 None => path.clone(),
             };
-            format!("{}: {}", shown.display(), safe_error_summary(error))
+            let shown = display::single_line(&shown.display().to_string());
+            format!("{shown}: {}", safe_error_summary(error))
         })
         .collect();
     let file = if errors.len() == 1 {

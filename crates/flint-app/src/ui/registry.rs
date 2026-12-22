@@ -76,9 +76,9 @@ pub use super::settings_thresholds::{
     EditThreshold, ResetClusterOverrides, TypeThreshold,
 };
 pub use super::settings_view::{
-    ActivateSettingsControl, CloseSettings, EditAppearance, EditDesktopNotifications, EditKeymap,
-    EditWatchMode, NextSettingsControl, OpenSettings, PreviousSettingsControl, RevertSettings,
-    SaveSettings, ShowSettingsSection,
+    ActivateSettingsControl, CloseSettings, CopySettingsPath, EditAppearance,
+    EditDesktopNotifications, EditKeymap, EditWatchMode, NextSettingsControl, OpenSettings,
+    PreviousSettingsControl, RevealSettingsFile, RevertSettings, SaveSettings, ShowSettingsSection,
 };
 pub use super::settings_webhook::{
     AddWebhook, EditWebhookPreset, EditWebhookUrl, RemoveWebhook, SendTestWebhook,
@@ -122,6 +122,10 @@ actions!(
 actions!(
     workspace,
     [
+        /// Dismiss the notice about kubeconfig files whose clusters are not listed.
+        DismissKubeconfigNotice,
+        /// Dismiss the notice that the selected cluster was removed from kubeconfig.
+        DismissRemovedCluster,
         /// Open the active cluster's overview.
         OpenClusterOverview,
         /// Open the active cluster's External Secrets screen.
@@ -617,6 +621,14 @@ pub struct ShowHomeProblems {
 #[serde(deny_unknown_fields)]
 pub struct ToggleSinceLastLookedCluster {
     /// The cluster's context name, or `*` for the fleet-wide summaries.
+    pub cluster: String,
+}
+
+/// Forget the saved watch of a cluster that is no longer in kubeconfig.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct StopWatchingMissingCluster {
     pub cluster: String,
 }
 
@@ -3877,6 +3889,16 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Drop the unsaved edits in Settings and show settings.toml as it is.",
         )
         .of(C::Flint, S::Settings),
+        Spec::unit::<RevealSettingsFile>(
+            "Reveal Settings File",
+            "Show settings.toml in the file manager.",
+        )
+        .of(C::Flint, S::Settings),
+        Spec::unit::<CopySettingsPath>(
+            "Copy Settings File Path",
+            "Copy the path of settings.toml to the clipboard.",
+        )
+        .of(C::Flint, S::Settings),
         Spec::with_args::<ShowSettingsSection>(
             "Show Settings Section…",
             "Show one section of Settings.",
@@ -4355,6 +4377,23 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::Cluster, S::Sidebar)
         .keys(&["space"], Some(SIDEBAR_ROW_KEYS)),
+        Spec::with_args::<StopWatchingMissingCluster>(
+            "Stop Watching Missing Cluster…",
+            "Forget the saved watch of a cluster that is no longer in kubeconfig.",
+            CLUSTER,
+        )
+        .of(C::Cluster, S::Workspace)
+        .hidden(),
+        Spec::unit::<DismissKubeconfigNotice>(
+            "Dismiss Kubeconfig Notice",
+            "Hide the notice about kubeconfig files whose clusters are not listed, until they change.",
+        )
+        .of(C::Cluster, S::Workspace),
+        Spec::unit::<DismissRemovedCluster>(
+            "Dismiss Removed Cluster Notice",
+            "Hide the notice that the selected cluster was removed from kubeconfig.",
+        )
+        .of(C::Cluster, S::Workspace),
         Spec::with_args::<ToggleKeepWatching>(
             "Keep Watching Cluster…",
             "Gather overview data and alerts for a cluster while it is not selected, or stop.",

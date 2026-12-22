@@ -328,7 +328,7 @@ fn up_06_kubeconfig_changes_on_disk() -> Result<()> {
     })?;
     let state = app.wait_for("/active_cluster", Equals(Value::Null))?;
     assert_eq!(cluster_names(&state), [TwoClusters::B]);
-    let state = app.wait_for("/banners", Any(json!({"id": "last-error"})))?;
+    let state = app.wait_for("/banners", Any(json!({"id": "cluster-removed"})))?;
     assert!(
         state["banners"].to_string().contains("was removed"),
         "{state}"

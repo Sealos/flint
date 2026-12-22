@@ -873,3 +873,17 @@ async fn a_socks5_name_that_does_not_resolve_says_so() {
         Some(crate::api_error::Transport::Unresolved)
     );
 }
+
+#[test]
+fn a_grant_gives_back_its_api_server() {
+    for (server, proxy) in [
+        ("https://prod.example:6443", None),
+        (
+            "https://prod.example:6443",
+            Some("http://proxy.example:3128"),
+        ),
+        ("https://prod.example/k8s", Some("a proxy via another")),
+    ] {
+        assert_eq!(server_of_grant(&grant_endpoint(server, proxy)), server);
+    }
+}
