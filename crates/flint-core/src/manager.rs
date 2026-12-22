@@ -606,6 +606,8 @@ pub(crate) struct ClusterManager {
     settle_armed: bool,
     settings: Arc<Settings>,
     settings_error: Option<String>,
+    /// [`Self::settings_error`] is only that a readable file waits for a restart.
+    settings_restart_needed: bool,
     /// The newest Trust or Stop Trusting request whose write has finished.
     trust_settled: u64,
     /// In kubeconfig order.
@@ -714,6 +716,7 @@ impl ClusterManager {
         Self {
             settings: Arc::new(config.settings.clone()),
             settings_error: config.settings_error.clone(),
+            settings_restart_needed: false,
             trust_settled: 0,
             config,
             events,
@@ -836,6 +839,7 @@ impl ClusterManager {
         self.emit(Event::SettingsChanged {
             settings: self.settings.clone(),
             error: self.settings_error.clone(),
+            restart_needed: self.settings_restart_needed,
             trust_settled: self.trust_settled,
         });
     }
@@ -1831,11 +1835,9 @@ impl ClusterManager {
     /// Takes new settings (or the error loading them, which means nothing is trusted), emits them
     /// if they changed, and reloads kubeconfig if the file list changed.
     async fn apply_settings(&mut self, result: Result<Settings, String>) {
-        let (settings, error) = settings_in_force(
-            result,
-            &self.settings,
-            crate::connection::proxy::setting_unreadable_at_startup(),
-        );
+        let unreadable_at_startup = crate::connection::proxy::setting_unreadable_at_startup();
+        let restart_needed = result.is_ok() && unreadable_at_startup;
+        let (settings, error) = settings_in_force(result, &self.settings, unreadable_at_startup);
         // The same settings from a file edited since are new too: a confirmation asked over the
         // file as it was would not hold for it.
         if *self.settings == settings
@@ -1846,6 +1848,7 @@ impl ClusterManager {
         }
         self.settings = Arc::new(settings);
         self.settings_error = error;
+        self.settings_restart_needed = restart_needed;
         self.log_budget.set_limit(self.settings.log_total_bytes());
         self.apply_problem_waits();
         self.apply_history_windows();
@@ -3724,9 +3727,7 @@ impl ClusterManager {
                 // The active cluster was removed from kubeconfig.
                 self.active = None;
                 self.emit(Event::ActiveChanged(None));
-                self.emit(Event::Error(format!(
-                    "\"{active}\" was removed from your kubeconfig files."
-                )));
+                self.emit(Event::ActiveRemoved(active));
             } else if changed_active && !self.cluster(&active).is_some_and(|s| s.awaits_selection) {
                 self.reconnect_active(&active);
             }

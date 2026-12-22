@@ -2796,6 +2796,11 @@ mod watched_sign_in_tests;
 #[path = "keep_watching_settings_tests.rs"]
 mod settings_tests;
 
+// A watched cluster whose context leaves kubeconfig (#1397).
+#[cfg(test)]
+#[path = "missing_watch_tests.rs"]
+mod missing_watch_tests;
+
 // Keep watching for the running session only (#962).
 #[cfg(test)]
 #[path = "keep_watching_session_tests.rs"]

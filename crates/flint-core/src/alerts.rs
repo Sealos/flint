@@ -640,6 +640,8 @@ pub enum CoverageLoss {
     Unreachable,
     Forbidden,
     Incomplete,
+    /// Its context left the kubeconfig files.
+    NotInKubeconfig,
 }
 
 impl CoverageLoss {
@@ -650,6 +652,10 @@ impl CoverageLoss {
             Self::Forbidden => "Permission denied. Restore list and watch access.",
             Self::Incomplete => {
                 "Checks incomplete. Open the cluster overview to review failed checks."
+            }
+            Self::NotInKubeconfig => {
+                "No longer in kubeconfig, so it is not watched. Restore its context or stop \
+                 watching it on Home."
             }
         }
     }

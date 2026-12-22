@@ -1082,6 +1082,8 @@ pub enum Event {
     /// stopped or dismissed.
     SignInQueueChanged(Option<Arc<crate::keep_watching::SignInQueueView>>),
     ActiveChanged(Option<ClusterId>),
+    /// The active cluster left the kubeconfig files, so nothing is active any more.
+    ActiveRemoved(ClusterId),
     /// Some cluster's state changed ([`CoreHandle::cluster_status`]).
     ClusterStatusChanged,
     ConnectionChanged {
@@ -1105,6 +1107,9 @@ pub enum Event {
     SettingsChanged {
         settings: Arc<Settings>,
         error: Option<String>,
+        /// The file reads again, and only a restart applies it: `error` then says so, and nothing
+        /// in the file needs fixing.
+        restart_needed: bool,
         /// The newest Trust or Stop Trusting request whose write has finished: settings events
         /// can be merged, so a front end tells by this that one it asked for is done.
         trust_settled: u64,
