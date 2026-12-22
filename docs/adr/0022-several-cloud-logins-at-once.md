@@ -18,8 +18,9 @@ share the machine.
   - The selected cluster's slot runs it in the foreground (`ForegroundOnly`).
   - A cluster kept watching runs it for its feed, under its consent (`KeptInBackground`).
   - A running-set member with that consent also runs it for its own slot (`KeptMember`).
-  - A member or home card signed in once runs it once (`SignedInOnce`). The click is good for 60 s
-    (`SIGN_IN_WINDOW`), and the person who clicked is there, so that run may open a browser. It still gets no stdin.
+  - A member or home card signed in once runs it once (`SignedInOnce`). The click is good for 60 s,
+    time the computer sleeps included (`SignInClick`), and the person who clicked is there, so that run may open a
+    browser. It still gets no stdin.
 
   - A cluster only kept watching, connected for a fleet action from Home, runs it once for that connection
     (`SignedInOnce`), after a click naming it in the action's connect step
