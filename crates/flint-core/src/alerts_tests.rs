@@ -2298,9 +2298,10 @@ fn a_pass_over_ten_thousand_unverified_external_secrets_and_problems_is_linear()
     const STATEFUL_SETS: usize = 2_000;
     const NAMESPACES: usize = 500;
     const PASSES: i64 = 5;
-    // Far above the 0.2 s these passes take in a debug build, so a loaded CI runner cannot fail
-    // it, but well below the 7 s they took while each lookup scanned the unverified targets.
-    const LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+    // Far above the 0.2 s these passes take in a debug build, and the 2.1 s seen under
+    // AddressSanitizer on a CI runner, but below the 7 s they took in a debug build while each
+    // lookup scanned the unverified targets.
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
     let unverified: Vec<AlertKey> = (0..SECRETS)
         .map(|i| target_missing(&format!("es-{i}")).1)
