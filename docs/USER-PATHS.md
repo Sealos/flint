@@ -761,7 +761,14 @@ M4 used every number in the 6x block, so its later paths continue at UP-120.
   suppressed. Long lines scroll sideways, also with Shift-Left and Shift-Right.
 - A release that is selected or asked for is never swapped for another: once it is gone from the list, nothing is
   selected and the tab says so.
-- Tests: cluster, app (order, filter, missing release).
+- The pane names the revision it read, and says when the list shows an older or newer one; a newer one also reads the
+  list again. A list read again keeps the pane, its place and its Find: the text stays until the new one is in, and
+  stays, saying why, when it could not be read. Page Up and Page Down go on from what is on screen and skip no line.
+- A list or pane that could not be read says so in the colour of failures. On a cluster that is not connected, which
+  one only kept watching is not, the button is **Connect**: it selects the cluster as the sidebar does, and the
+  releases are read once it is connected. After a kubeconfig change it is **Reopen**, which opens another tab on the
+  new definition; the old tab keeps its list and never reads the new cluster.
+- Tests: cluster, app (order, filter, missing release, place kept, paging, Connect, Reopen).
 
 ### UP-162 See failed and stuck Helm releases
 - **When** a watched cluster has a Helm release whose latest revision failed, or has been `pending-install`,
@@ -771,6 +778,7 @@ M4 used every number in the 6x block, so its later paths continue at UP-120.
   upgrade fixed by a later one is not a problem, and nor is a release being uninstalled. Clicking its row opens the
   cluster's Helm releases on the server it was read from with that release selected, or nothing if the cluster now
   points elsewhere. Clicking the count opens them with **Problems Only** on and a problem release selected.
+- A problem that appears or clears while the tab is open reads its list again without moving the release being read.
 - Watching reads only the labels and times of Helm's Secrets and ConfigMaps, never a release's contents. A server
   that answers with whole objects is refused, and the count shows as cannot be checked. A cluster where either kind
   cannot be listed shows the count as cannot be checked, never as zero; while only the ConfigMaps cannot be read,

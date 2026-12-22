@@ -479,6 +479,7 @@ impl Workspace {
         // is `system`, and re-applied whenever the settings change.
         // A set's members can change while a comparison of it is open.
         cx.observe_self(Self::sync_compare_members).detach();
+        cx.observe_self(Self::sync_helm_links).detach();
         let appearance = cx.observe_window_appearance(window, |this, window, cx| {
             this.show_appearance(window, cx);
         });

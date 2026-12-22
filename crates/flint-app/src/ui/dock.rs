@@ -483,6 +483,14 @@ impl Dock {
         })
     }
 
+    /// Every Helm tab, shown or not.
+    pub fn helm_tabs(&self) -> impl Iterator<Item = &Entity<HelmView>> {
+        self.tabs.iter().filter_map(|t| match &t.tab {
+            DockTab::Helm(view) => Some(view),
+            _ => None,
+        })
+    }
+
     pub fn active_terminal(&self) -> Option<&Entity<TerminalView>> {
         match self.active_tab().filter(|_| self.visible)? {
             DockTab::Shell(view) => Some(view),

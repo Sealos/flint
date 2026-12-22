@@ -33,12 +33,16 @@ mod details;
 #[path = "helm_measure.rs"]
 mod measure;
 
+#[path = "helm_link.rs"]
+mod link;
+
+pub(super) use link::Link;
 use marks::{Feed, Mark};
 
 use super::dock::{DockItem, TabKey, TabStatus};
 use super::registry::{
-    self, RefreshHelmReleases, SelectFirst, SelectHelmRelease, SelectLast, SelectNext, SelectPrev,
-    ShowHelmDetails, ShowHelmHistory, ShowHelmManifest, ShowHelmValues, ToggleHelmProblemsOnly,
+    self, SelectFirst, SelectHelmRelease, SelectLast, SelectNext, SelectPrev, ShowHelmDetails,
+    ShowHelmHistory, ShowHelmManifest, ShowHelmValues, ToggleHelmProblemsOnly,
 };
 
 const ROW_HEIGHT: f32 = 24.;
@@ -47,8 +51,6 @@ const LINE_HEIGHT: f32 = 18.;
 #[cfg(any(test, feature = "automation"))]
 const STATE_MAX_LINES: usize = 2000;
 const PANE_LOADING: &str = "Loading…";
-/// Lines moved by Page Up and Page Down.
-const PAGE: usize = 20;
 pub const EMPTY: &str = "No Helm releases on this cluster.";
 /// Above a list the read ran out of time for.
 pub const TIMED_OUT_NOTE: &str = "The cluster did not answer in time, so this list is \
@@ -380,6 +382,15 @@ enum Load<T> {
     Failed(HelmError),
 }
 
+impl<T> Load<T> {
+    fn error(&self) -> Option<&HelmError> {
+        match self {
+            Load::Failed(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
 struct Find {
     window: AnyWindowHandle,
     input: Entity<InputState>,
@@ -434,6 +445,13 @@ pub struct HelmView {
     clear_input: bool,
     /// The revision the pane's content was read from.
     read_revision: Option<u64>,
+    /// Why the latest read of the pane failed while `content` still holds the one before it.
+    pane_error: Option<HelmError>,
+    /// The release and newer revision a pane read found and the list was read again for: once
+    /// each, as a list cut short may never show it.
+    list_read_for: Option<((String, String), u64)>,
+    /// The cluster's connection, as the workspace last told it.
+    link: Link,
     /// A Find match (line, byte in it) to scroll sideways to on the next frame.
     reveal_column: Option<(usize, usize)>,
     details_scroll: ScrollHandle,
@@ -442,7 +460,6 @@ pub struct HelmView {
     find: Option<Find>,
     list_scroll: UniformListScrollHandle,
     pane_scroll: UniformListScrollHandle,
-    pane_line: usize,
     /// Dropped to end the run in flight.
     list_task: Option<Task<()>>,
     pane_task: Option<Task<()>>,
@@ -499,6 +516,9 @@ impl HelmView {
             asked: false,
             clear_input: false,
             read_revision: None,
+            pane_error: None,
+            list_read_for: None,
+            link: Link::default(),
             reveal_column: None,
             details_scroll: ScrollHandle::new(),
             pane: Pane::Details,
@@ -506,7 +526,6 @@ impl HelmView {
             find: None,
             list_scroll: UniformListScrollHandle::new(),
             pane_scroll: UniformListScrollHandle::new(),
-            pane_line: 0,
             list_task: None,
             pane_task: None,
         }
@@ -623,7 +642,7 @@ impl HelmView {
 
     /// Whether this view's pin can no longer read, so only a new view can.
     fn needs_reopen(&self) -> bool {
-        matches!(self.pin, Some(Err(_))) || matches!(self.read_error, Some(HelmError::Changed))
+        matches!(self.pin, Some(Err(_))) || self.failed_with(&HelmError::Changed)
     }
 
     fn selected_release(&self) -> Option<&HelmRelease> {
@@ -658,8 +677,15 @@ impl HelmView {
         cx.notify();
     }
 
+    /// The selected release, as (namespace, name).
+    fn selected_name(&self) -> Option<(String, String)> {
+        let release = self.selected_release()?;
+        Some((release.namespace.clone(), release.name.clone()))
+    }
+
     fn list_loaded(&mut self, result: Result<HelmOutput, HelmError>, cx: &mut Context<Self>) {
         self.refreshing = false;
+        let before = self.selected_name();
         let kept = matches!(self.releases, Load::Ready(_));
         // A list is not given up for a shorter part of one, whether or not it was part of one
         // itself: that read failed.
@@ -714,7 +740,12 @@ impl HelmView {
                     self.reveal_selected();
                 }
                 self.scroll_to_selected();
-                self.load_pane(cx);
+                let same = before.is_some() && before == self.selected_name();
+                if same && matches!(self.content, Load::Ready(_)) {
+                    self.reread_pane(cx);
+                } else {
+                    self.load_pane(cx);
+                }
             }
             Ok(_) if kept => {
                 self.pick_problem = false;
@@ -919,6 +950,7 @@ impl HelmView {
         }
     }
 
+    /// Reads the selected release's pane from the top, dropping what was shown.
     fn load_pane(&mut self, cx: &mut Context<Self>) {
         if let Some(find) = self.find.take() {
             // A list read can finish without a Window. Keep the input's focus handle alive
@@ -935,35 +967,42 @@ impl HelmView {
                 });
             });
         }
-        self.pane_line = 0;
         self.read_revision = None;
+        self.pane_error = None;
         self.reveal_column = None;
         self.pane_scroll.scroll_to_item(0, ScrollStrategy::Top);
         let pane_offset = self.pane_scroll.0.borrow().base_handle.clone();
         pane_offset.set_offset(point(px(0.), pane_offset.offset().y));
         self.details_scroll.set_offset(point(px(0.), px(0.)));
-        let Some(Ok(pin)) = self.pin.clone() else {
-            self.pane_task = None;
-            return;
+        match self.start_pane_read(cx) {
+            Ok(true) => self.content = Load::Loading,
+            Ok(false) => return,
+            Err(error) => self.content = Load::Failed(error),
+        }
+        cx.notify();
+    }
+
+    /// Reads the pane shown again, keeping its content, place and Find until the answer is in,
+    /// and also when that fails.
+    fn reread_pane(&mut self, cx: &mut Context<Self>) {
+        if let Err(error) = self.start_pane_read(cx) {
+            self.pane_error = Some(error);
+        }
+        cx.notify();
+    }
+
+    /// Starts the read of the selected release's pane, in place of the one in flight. `false`
+    /// when there is nothing to read, or nothing to read it with.
+    fn start_pane_read(&mut self, cx: &mut Context<Self>) -> Result<bool, HelmError> {
+        self.pane_task = None;
+        let (Some(Ok(pin)), Some(release)) = (&self.pin, self.selected_release()) else {
+            return Ok(false);
         };
-        let Some(release) = self.selected_release() else {
-            self.pane_task = None;
-            return;
-        };
-        let reference = match ReleaseRef::new(&release.name, &release.namespace) {
-            Ok(reference) => reference,
-            Err(error) => {
-                self.pane_task = None;
-                self.content = Load::Failed(error);
-                cx.notify();
-                return;
-            }
-        };
+        let reference = ReleaseRef::new(&release.name, &release.namespace)?;
         let pane = self.pane;
-        self.content = Load::Loading;
         let read = self
             .core
-            .helm_read(&self.cluster, &pin, pane.query(reference));
+            .helm_read(&self.cluster, pin, pane.query(reference));
         self.pane_task = Some(cx.spawn(async move |this, cx| {
             let result = read.await;
             let lines = match result {
@@ -977,7 +1016,7 @@ impl HelmView {
             };
             let _ = this.update(cx, |view, cx| view.pane_loaded(lines, cx));
         }));
-        cx.notify();
+        Ok(true)
     }
 
     fn pane_loaded(
@@ -985,14 +1024,51 @@ impl HelmView {
         result: Result<(Option<u64>, Lines), HelmError>,
         cx: &mut Context<Self>,
     ) {
-        self.content = match result {
+        match result {
             Ok((revision, lines)) => {
                 self.read_revision = revision;
-                Load::Ready(lines)
+                self.pane_error = None;
+                self.show_lines(lines);
+                self.list_catches_up(cx);
             }
-            Err(error) => Load::Failed(error),
-        };
+            Err(error) if matches!(self.content, Load::Ready(_)) => self.pane_error = Some(error),
+            Err(error) => self.content = Load::Failed(error),
+        }
         cx.notify();
+    }
+
+    /// Puts `lines` in place of the pane's content, where the reader is: an open Find goes on at
+    /// the match nearest the one it was at.
+    fn show_lines(&mut self, lines: Lines) {
+        if matches!(&self.content, Load::Ready(shown) if shown.text == lines.text) {
+            return;
+        }
+        if let Some(Find { matcher, .. }) = &mut self.find {
+            let at = matcher
+                .current()
+                .map(|ix| matcher.matched_ranges()[ix].start);
+            matcher.update(&Rope::from(&*lines.text));
+            if let Some(at) = at {
+                matcher.update_cursor_by_offset(at);
+            }
+        }
+        self.reveal_column = None;
+        self.content = Load::Ready(lines);
+    }
+
+    /// Reads the list again when the pane read a newer revision than the list shows.
+    fn list_catches_up(&mut self, cx: &mut Context<Self>) {
+        let (Some(read), Some(release)) = (self.read_revision, self.selected_release()) else {
+            return;
+        };
+        if read <= release.revision {
+            return;
+        }
+        let found = self.selected_name().map(|name| (name, read));
+        if self.list_read_for != found {
+            self.list_read_for = found;
+            self.refresh(cx);
+        }
     }
 
     fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
@@ -1094,28 +1170,25 @@ impl HelmView {
         }
     }
 
-    fn page(&mut self, down: bool, cx: &mut Context<Self>) {
-        let Load::Ready(lines) = &self.content else {
-            return;
-        };
-        if self.pane == Pane::Details {
-            let scroll = &self.details_scroll;
-            let page = scroll.bounds().size.height * 0.8;
-            let offset = scroll.offset();
-            let y = offset.y + if down { -page } else { page };
-            let least = -scroll.max_offset().y;
-            scroll.set_offset(point(offset.x, y.max(least).min(px(0.))));
-            cx.notify();
+    /// Scrolls the pane a page from where it is, however it got there.
+    fn page(&mut self, down: bool, window: &Window, cx: &mut Context<Self>) {
+        if !matches!(self.content, Load::Ready(_)) {
             return;
         }
-        let last = lines.len().saturating_sub(1);
-        self.pane_line = if down {
-            (self.pane_line + PAGE).min(last)
+        let (scroll, page) = if self.pane == Pane::Details {
+            let scroll = self.details_scroll.clone();
+            let page = scroll.bounds().size.height * 0.8;
+            (scroll, page)
         } else {
-            self.pane_line.saturating_sub(PAGE)
+            let scroll = self.pane_scroll.0.borrow().base_handle.clone();
+            let line = crate::ui::text_size::at_base(LINE_HEIGHT).to_pixels(window.rem_size());
+            let page = measure::page(scroll.bounds().size.height, line);
+            (scroll, page)
         };
-        self.pane_scroll
-            .scroll_to_item(self.pane_line, ScrollStrategy::Top);
+        let offset = scroll.offset();
+        let y = offset.y + if down { -page } else { page };
+        let least = -scroll.max_offset().y;
+        scroll.set_offset(point(offset.x, y.max(least).min(px(0.))));
         cx.notify();
     }
 
@@ -1218,14 +1291,14 @@ impl HelmView {
             && let Some(index) = find.matcher.current()
         {
             let start = find.matcher.matched_ranges()[index].start;
-            self.pane_line = lines
+            let line = lines
                 .starts
                 .partition_point(|&offset| offset as usize <= start)
                 - 1;
             self.pane_scroll
-                .scroll_to_item(self.pane_line, ScrollStrategy::Center);
-            let in_line = start - lines.starts[self.pane_line] as usize;
-            self.reveal_column = Some((self.pane_line, in_line));
+                .scroll_to_item(line, ScrollStrategy::Center);
+            let in_line = start - lines.starts[line] as usize;
+            self.reveal_column = Some((line, in_line));
         }
         cx.notify();
     }
@@ -1324,8 +1397,8 @@ impl HelmView {
         match keys.key.as_str() {
             "left" => self.set_pane(self.pane.moved(-1), cx),
             "right" => self.set_pane(self.pane.moved(1), cx),
-            "pagedown" => self.page(true, cx),
-            "pageup" => self.page(false, cx),
+            "pagedown" => self.page(true, window, cx),
+            "pageup" => self.page(false, window, cx),
             "r" => self.refresh(cx),
             _ => return,
         }
@@ -1443,11 +1516,15 @@ impl HelmView {
     }
 
     fn message(&self, id: &'static str, text: String, cx: &App) -> AnyElement {
+        self.colored_message(id, text, cx.theme().muted_foreground)
+    }
+
+    fn colored_message(&self, id: &'static str, text: String, color: Hsla) -> AnyElement {
         div()
             .id(id)
             .p_3()
             .text_xs()
-            .text_color(cx.theme().muted_foreground)
+            .text_color(color)
             .aria_label(text.clone())
             .child(text)
             .test_support()
@@ -1465,7 +1542,7 @@ impl HelmView {
             }
             _ if self.selected.is_none() => div().into_any_element(),
             Load::Loading => self.message("helm-pane-loading", PANE_LOADING.to_owned(), cx),
-            Load::Failed(error) => self.message("helm-pane-error", error.to_string(), cx),
+            Load::Failed(error) => self.failure("helm-pane-error", error, cx),
             Load::Ready(lines) if self.pane == Pane::Details => self.render_details(lines, cx),
             Load::Ready(lines) => {
                 uniform_list("helm-lines", lines.len(), cx.processor(Self::render_lines))
@@ -1486,18 +1563,34 @@ impl HelmView {
             one_line(&release.namespace),
             one_line(&release.name)
         );
-        // The revision read, which may be newer than the one the list shows.
+        // The revision read, which the list may not show yet, or no more.
         if let Some(revision) = self.read_revision {
             text.push_str(&format!(", revision {revision}"));
+            let listed = release.revision;
+            if revision > listed {
+                text.push_str(&format!(", newer than the list's revision {listed}"));
+            } else if revision < listed {
+                text.push_str(&format!(", older than the list's revision {listed}"));
+            }
         }
+        // The errors end in a period already.
+        if let Some(error) = &self.pane_error {
+            text.push_str(&format!(". Could not read it again: {error}"));
+        }
+        let color = if self.pane_error.is_some() {
+            cx.theme().danger
+        } else {
+            cx.theme().muted_foreground
+        };
         Some(
             div()
                 .id("helm-pane-release")
                 .px_2()
                 .py_1()
                 .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .truncate()
+                .text_color(color)
+                // What went wrong is not cut.
+                .when(self.pane_error.is_none(), |el| el.truncate())
                 .aria_label(text.clone())
                 .child(text)
                 .test_support(),
@@ -1669,9 +1762,7 @@ impl Render for HelmView {
                 Load::Loading => self
                     .message("helm-loading", "Loading…".to_owned(), cx)
                     .into_any_element(),
-                Load::Failed(error) => self
-                    .message("helm-error", error.to_string(), cx)
-                    .into_any_element(),
+                Load::Failed(error) => self.render_failed_list(error, cx),
                 Load::Ready(_) if count == 0 => v_flex()
                     .children(
                         self.missing()
@@ -1848,14 +1939,7 @@ impl Render for HelmView {
                                 )),
                         )
                     })
-                    .child(
-                        Button::new("helm-refresh")
-                            .ghost()
-                            .xsmall()
-                            .label("Refresh")
-                            .tooltip("Read the releases again (R)")
-                            .on_click(registry::on_click(RefreshHelmReleases)),
-                    ),
+                    .children(self.render_header_step()),
             )
             .when_some(self.limited.clone(), |el, note| {
                 el.child(
@@ -2237,6 +2321,16 @@ mod tests {
         });
     }
 
+    /// The first and last line the pane shows whole, at the default text size.
+    fn whole_lines(view: &HelmView) -> (usize, usize) {
+        let scroll = view.pane_scroll.0.borrow().base_handle.clone();
+        let top = f32::from(-scroll.offset().y);
+        let bottom = top + f32::from(scroll.bounds().size.height);
+        let line = super::LINE_HEIGHT;
+        let last = (bottom / line + 0.01).floor() as usize;
+        ((top / line - 0.01).ceil() as usize, last.saturating_sub(1))
+    }
+
     fn show_text(
         cx: &mut TestAppContext,
         t: &TestWorkspace,
@@ -2246,6 +2340,7 @@ mod tests {
         let view = open_helm(cx, t);
         let focus = view.update(cx, |view, cx| {
             view._pinning = gpui_kit::Task::ready(());
+            view.pin = None;
             view.list_task = None;
             view.pane_task = None;
             view.releases = Load::Ready([release("web", "demo")].into());
@@ -2290,14 +2385,9 @@ mod tests {
         assert_helm_focused(cx, &t, &view);
     }
 
+    /// A list read that leaves another release selected, so the pane starts over.
     fn finish_refresh(cx: &mut TestAppContext, view: &Entity<HelmView>) {
-        let list = HelmOutput::Releases {
-            releases: [release("web", "demo")].into(),
-            truncated: false,
-            timed_out: false,
-            stopped: false,
-            limited: Vec::new(),
-        };
+        let list = listed(vec![release_with("api", "deployed")]);
         view.update(cx, |view, cx| view.list_loaded(Ok(list), cx));
     }
 
@@ -2367,7 +2457,8 @@ mod tests {
         t.type_text(cx, "web");
         let check = |cx: &mut TestAppContext, count: &str, line| {
             assert_eq!(t.label(cx, "helm-matches").as_deref(), Some(count));
-            assert_eq!(view.read_with(cx, |view, _| view.pane_line), line);
+            let (first, last) = view.read_with(cx, |view, _| whole_lines(view));
+            assert!((first..=last).contains(&line), "{line} in {first}..={last}");
         };
         check(cx, "1 of 3", 0);
         t.press(cx, "enter");
@@ -2649,17 +2740,7 @@ mod tests {
         use flint_core::helm::{Driver, LimitedView};
         let dir = tempfile::tempdir().unwrap();
         let t = open_workspace(cx, dir.path()).await;
-        t.dispatch(
-            cx,
-            "workspace::ShowHelmReleases",
-            json!({"cluster": "kind-beta"}),
-        )
-        .unwrap();
-        t.wait_for_element(cx, "helm-releases-view").await;
-        let view = t
-            .workspace
-            .read_with(cx, |ws, cx| ws.dock_view().read(cx).active_helm().cloned())
-            .unwrap();
+        let view = seeded(cx, &t, Vec::new());
         let secrets = LimitedView {
             driver: Driver::Secrets,
             read: vec!["demo".to_owned()],
@@ -2932,7 +3013,7 @@ mod tests {
     }
 
     /// A tab that reads nothing, holding `releases` as if it had read them.
-    fn seeded(
+    pub(super) fn seeded(
         cx: &mut TestAppContext,
         t: &TestWorkspace,
         releases: Vec<HelmRelease>,
@@ -2949,7 +3030,7 @@ mod tests {
         view
     }
 
-    fn listed(releases: Vec<HelmRelease>) -> HelmOutput {
+    pub(super) fn listed(releases: Vec<HelmRelease>) -> HelmOutput {
         HelmOutput::Releases {
             releases: releases.into(),
             truncated: false,
@@ -3136,8 +3217,204 @@ mod tests {
         t.wait_for_element(cx, "helm-pane-release").await;
         assert_eq!(
             t.label(cx, "helm-pane-release").as_deref(),
-            Some("demo/web, revision 3")
+            Some("demo/web, revision 3, newer than the list's revision 2")
         );
+    }
+
+    // covers #1466: a revision stored after the list was read is named by the pane that shows it,
+    // and the list is read again to catch up.
+    #[gpui_kit::test]
+    async fn a_revision_newer_than_the_list_is_named_and_listed(cx: &mut TestAppContext) {
+        use crate::ui::support_tests::{WAIT, open_workspace_with};
+        use flint_core::ConnectionState;
+        use flint_e2e::fake_api::{CONTEXT, FakeApiServer, Gvr, Options, helm_release_secret};
+        use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
+
+        cx.executor().allow_parking();
+        let server = FakeApiServer::start_blocking(Options::default()).unwrap();
+        let revision = |version: u64| {
+            let record = json!({
+                "name": "shop", "namespace": "demo", "version": version,
+                "info": {"status": "deployed"}, "config": {"replicas": version},
+            });
+            server.set_object(
+                &Gvr::core("secrets"),
+                helm_release_secret("demo", "shop", version, "deployed", &record),
+            );
+        };
+        revision(1);
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace_with(cx, dir.path(), |dir, _| {
+            let path = dir.join("kubeconfig");
+            server.write_kubeconfig(&path, Some("demo")).unwrap();
+            vec![path]
+        })
+        .await;
+        t.activate(cx, CONTEXT).await;
+        t.wait_for_state(cx, CONTEXT, |s| matches!(s, ConnectionState::Connected(_)))
+            .await;
+        t.dispatch(
+            cx,
+            "workspace::ShowHelmReleases",
+            json!({"cluster": CONTEXT, "namespace": "demo", "name": "shop"}),
+        )
+        .unwrap();
+        let wait_for_header = async |cx: &mut TestAppContext, expected: &str| {
+            cx.wait_for(t.window, WAIT, |window, _| {
+                window
+                    .try_find("helm-pane-release")
+                    .is_some_and(|e| e.label() == Some(expected))
+            })
+            .await;
+        };
+        wait_for_header(cx, "demo/shop, revision 1").await;
+
+        // No watch event tells of it: only the pane's read finds it.
+        revision(2);
+        t.dispatch(cx, "workspace::ShowHelmValues", json!(null))
+            .unwrap();
+        cx.wait_for(t.window, WAIT, |window, _| {
+            (0usize..)
+                .map_while(|i| window.try_find(("helm-release", i)))
+                .any(|row| row.label() == Some("shop in demo, revision 2, deployed"))
+        })
+        .await;
+        wait_for_header(cx, "demo/shop, revision 2").await;
+        let view = t
+            .workspace
+            .read_with(cx, |ws, cx| ws.dock_view().read(cx).active_helm().cloned())
+            .unwrap();
+        let lines = view.read_with(cx, |view, _| view.view_state().lines);
+        assert_eq!(lines, ["replicas: 2"]);
+    }
+
+    fn numbered(lines: usize) -> String {
+        (0..lines).map(|n| format!("line: {n}\n")).collect()
+    }
+
+    // covers #1466: another release's problem reads the list again, and the reader stays where
+    // they are, with their Find, whatever that read brings.
+    #[gpui_kit::test]
+    async fn a_list_read_again_keeps_the_pane_and_its_place(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        let view = show_text(cx, &t, Pane::Manifest, &numbered(200));
+        view.update(cx, |view, _| view.read_revision = Some(2));
+        t.press(cx, "secondary-f");
+        t.type_text(cx, "line: 150");
+        assert_eq!(t.label(cx, "helm-matches").as_deref(), Some("1 of 1"));
+        let place = view.read_with(cx, |view, _| whole_lines(view));
+        assert!(place.0 > 100, "{place:?}");
+        let header = |cx: &mut TestAppContext| t.label(cx, "helm-pane-release").unwrap();
+        let first_line = |cx: &mut TestAppContext| {
+            view.read_with(cx, |view, _| view.view_state().lines[0].clone())
+        };
+
+        let same = listed(vec![release_with("web", "deployed")]);
+        view.update(cx, |view, cx| view.list_loaded(Ok(same), cx));
+        assert_eq!(header(cx), "demo/web, revision 2");
+        assert_eq!(first_line(cx), "line: 0");
+        assert_eq!(view.read_with(cx, |view, _| whole_lines(view)), place);
+        assert_eq!(t.label(cx, "helm-matches").as_deref(), Some("1 of 1"));
+
+        // A new revision: the old text stays, named, until the new one is in.
+        let mut next = release_with("web", "deployed");
+        next.revision = 3;
+        view.update(cx, |view, cx| view.list_loaded(Ok(listed(vec![next])), cx));
+        assert_eq!(
+            header(cx),
+            "demo/web, revision 2, older than the list's revision 3"
+        );
+        assert_eq!(first_line(cx), "line: 0");
+
+        view.update(cx, |view, cx| {
+            view.pane_loaded(Err(HelmError::TimedOut), cx);
+        });
+        assert_eq!(first_line(cx), "line: 0");
+        assert_eq!(
+            header(cx),
+            "demo/web, revision 2, older than the list's revision 3. Could not read it again: \
+             The cluster did not answer in time."
+        );
+
+        view.update(cx, |view, cx| {
+            let text = format!("new: 1\n{}", numbered(200));
+            view.pane_loaded(Ok((Some(3), Lines::new(text))), cx);
+        });
+        assert_eq!(header(cx), "demo/web, revision 3");
+        assert_eq!(first_line(cx), "new: 1");
+        assert_eq!(view.read_with(cx, |view, _| whole_lines(view)), place);
+        assert_eq!(t.label(cx, "helm-matches").as_deref(), Some("1 of 1"));
+        // The match is a line further down, and Find knows.
+        view.read_with(cx, |view, _| {
+            let Load::Ready(lines) = &view.content else {
+                panic!("no content");
+            };
+            let found = view.find.as_ref().unwrap().matcher.matched_ranges()[0].start;
+            assert_eq!(found, lines.starts[151] as usize);
+        });
+    }
+
+    // covers #1466: a list that never shows the newer revision is not read for it for ever.
+    #[gpui_kit::test]
+    async fn the_list_is_read_once_for_a_newer_revision(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        let view = seeded(cx, &t, vec![release_with("web", "deployed")]);
+        view.update(cx, |view, cx| {
+            // Any pin will do: what it reads is not waited for.
+            view.pin = Some(Err(HelmError::Stopped));
+            let mut read = |revision| {
+                view.refreshing = false;
+                view.pane_loaded(Ok((Some(revision), Lines::new("a: 1"))), cx);
+                view.refreshing
+            };
+            assert!(!read(2));
+            assert!(read(3));
+            assert!(!read(3));
+            assert!(read(4));
+            view.list_task = None;
+        });
+    }
+
+    // covers #1466: a page goes on from what is on screen, a line of it kept.
+    #[gpui_kit::test]
+    async fn paging_shows_every_line_from_where_the_pane_is(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        let view = show_text(cx, &t, Pane::Manifest, &numbered(120));
+        let place = |cx: &mut TestAppContext| {
+            assert!(t.find(cx, "helm-releases-view").is_some());
+            view.read_with(cx, |view, _| whole_lines(view))
+        };
+        let (first, mut last) = place(cx);
+        assert_eq!(first, 0);
+        assert!(last < 20, "the default dock shows {last} lines");
+        let mut pages = 0;
+        while last < 119 {
+            t.press(cx, "pagedown");
+            let (top, bottom) = place(cx);
+            assert!(
+                top <= last && bottom > last,
+                "{top}..={bottom} after {last}"
+            );
+            last = bottom;
+            pages += 1;
+            assert!(pages < 100);
+        }
+
+        // As the mouse leaves it.
+        view.update(cx, |view, cx| {
+            let scroll = view.pane_scroll.0.borrow().base_handle.clone();
+            scroll.set_offset(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(-900.)));
+            cx.notify();
+        });
+        assert_eq!(place(cx).0, 50);
+        let (_, last) = place(cx);
+        t.press(cx, "pagedown");
+        assert_eq!(place(cx).0, last);
+        t.press(cx, "pageup");
+        assert_eq!(place(cx).0, 50);
     }
 
     // Only a whole list, read now, says a release may be uninstalled.

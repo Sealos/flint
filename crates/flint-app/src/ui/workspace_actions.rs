@@ -17,7 +17,7 @@ use gpui_kit::*;
 
 use std::rc::Rc;
 
-use super::super::helm_view::{HelmView, Pane as HelmPane};
+use super::super::helm_view::{HelmView, Link as HelmLink, Pane as HelmPane};
 use super::super::registry::{
     FocusHelmFilter, RefreshHelmReleases, SelectHelmRelease, ShowHelmDetails, ShowHelmHistory,
     ShowHelmManifest, ShowHelmValues, ToggleHelmProblemsOnly,
@@ -2228,6 +2228,15 @@ impl Workspace {
     fn compare_row_selected(&self, cx: &App) -> bool {
         let shown = self.dock.read(cx).active_compare();
         shown.is_some_and(|view| view.read(cx).has_cursor_row())
+    }
+
+    /// Tells each Helm tab how its cluster's connection is, so it reads once that is up.
+    pub(in crate::ui) fn sync_helm_links(&mut self, cx: &mut Context<Self>) {
+        let views: Vec<_> = self.dock.read(cx).helm_tabs().cloned().collect();
+        for view in views {
+            let link = HelmLink::of(self.cluster_summary(view.read(cx).cluster(), cx));
+            view.update(cx, |view, cx| view.set_link(link, cx));
+        }
     }
 
     /// Tells each open comparison which members one opened now would be kept to.

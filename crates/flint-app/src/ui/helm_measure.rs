@@ -1,5 +1,5 @@
 //! How wide a pane's lines are, as they are drawn: what sizes the sideways scroll and places a
-//! Find match in it.
+//! Find match in it. And how far a page goes down them.
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::*;
@@ -23,6 +23,15 @@ pub(super) fn text_width(text: &str, window: &mut Window, cx: &App) -> Pixels {
         .text_system()
         .shape_line(text.to_owned().into(), size, &[run], None)
         .width
+}
+
+/// How far Page Up and Page Down go in a pane `height` high with lines of `line`: the whole lines
+/// it shows less one, so the last of them is still there after it, and one that was cut shows
+/// whole. At least one line.
+pub(super) fn page(height: Pixels, line: Pixels) -> Pixels {
+    // A line that fits but for a rounding error counts.
+    let whole = (height / line + 0.01).floor();
+    line * (whole - 1.).max(1.)
 }
 
 /// The most columns `line` can take: a character outside ASCII may be drawn by another font,
@@ -65,7 +74,36 @@ pub(super) fn widest<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{most_columns, widest};
+    use gpui_kit::px;
+
+    use super::{most_columns, page, widest};
+
+    // covers #1466: whatever the pane's height, and wherever a scroll left it, every line below
+    // is seen whole on the way down.
+    #[test]
+    fn a_page_skips_no_line() {
+        const LINE: f32 = 18.;
+        for height in (18..700).map(|h| h as f32) {
+            for start in [0., 7.5, 17.] {
+                let step = f32::from(page(px(height), px(LINE)));
+                let mut top = start;
+                let mut next = (top / LINE).ceil() as usize;
+                for _ in 0..50 {
+                    let last = ((top + height) / LINE + 0.001).floor() as usize;
+                    let first = (top / LINE - 0.001).ceil() as usize;
+                    // A pane of one line and a bit shows none whole between two.
+                    assert!(
+                        first <= next || height < 2. * LINE,
+                        "{height} from {start}: {next} skipped"
+                    );
+                    next = next.max(last);
+                    top += step;
+                }
+                assert!(next > 45, "{height} from {start}: only to {next}");
+            }
+        }
+        assert_eq!(page(px(0.), px(LINE)), px(LINE));
+    }
 
     #[test]
     fn the_widest_line_is_the_one_measured_widest() {

@@ -687,11 +687,17 @@ fn seed_many(server: &FakeApiServer) {
 }
 
 // A thousand large releases a quarter of a second away: the list comes from the records' labels,
-// so every row shows well within the read's limit, and no record is fetched.
+// so every row shows well within the read's limit, and no record is fetched. The cut keeps the
+// failed release, last by name.
 #[tokio::test]
 async fn many_releases_on_a_slow_cluster_list_without_their_records() {
     let server = FakeApiServer::start().await.unwrap();
     seed_many(&server);
+    let failed = record("zz-last", "apps", 1, "failed", "");
+    server.set_object(
+        &secrets(),
+        helm_release_secret("apps", "zz-last", 1, "failed", &failed),
+    );
     let core = started(&server).await;
     server.inject(Fault::delay(Duration::from_millis(250)).on(&secrets()));
     let from = server.requests().len();
@@ -713,6 +719,7 @@ async fn many_releases_on_a_slow_cluster_list_without_their_records() {
     );
     assert_eq!(releases.len(), 1000);
     assert!(releases.iter().any(|r| r.name == "r0000"));
+    assert!(releases.iter().any(|r| r.name == "zz-last"));
     let records_read = secret_requests(&server, from)
         .iter()
         .filter(|r| r.verb == Verb::Get)
