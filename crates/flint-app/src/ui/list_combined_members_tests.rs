@@ -10,7 +10,7 @@ use super::super::super::super::list_combined_usage::MemberSources;
 use super::super::super::super::list_usage::{MetricsGap, UsageSource};
 use super::super::super::super::set_members::{MemberCause, MemberHelp};
 use super::super::super::problems::ClusterProblems;
-use super::super::super::problems_tests::checked_with_pod;
+use super::super::super::problems_tests::{checked_with_pod, healthy as no_problems};
 use super::*;
 
 fn failed(cause: RefusalCause) -> SyncState {
@@ -178,7 +178,7 @@ async fn an_empty_list_says_why_a_member_could_not_be_read(cx: &mut TestAppConte
 #[gpui_kit::test]
 async fn no_problems_are_claimed_only_where_they_were_checked(cx: &mut TestAppContext) {
     let (window, list) = open(cx, with_staging(&[], SyncState::Synced));
-    let healthy = || checked_with_pod("other", "uid-other", &["uid-api", "uid-web"]);
+    let healthy = || no_problems(&["uid-api", "uid-web"]);
     set_problems(
         cx,
         &list,
@@ -367,7 +367,7 @@ async fn groups_can_come_worst_first(cx: &mut TestAppContext) {
     list.update(cx, |list, cx| list.set_group_by_cluster(true, cx));
     assert_eq!(groups(cx), ["a-healthy", "b-unchecked", "c-failing"]);
     click(cx, window, "toggle-groups-worst-first");
-    let healthy = ClusterProblems::read(Some(&super::super::super::problems_tests::healthy()));
+    let healthy = no_problems(&[]);
     set_problems(
         cx,
         &list,
@@ -475,7 +475,7 @@ async fn the_message_names_each_state_and_cause(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 async fn a_problem_without_its_row_is_not_called_no_problem(cx: &mut TestAppContext) {
     let (window, list) = open(cx, with_staging(&[], SyncState::Synced));
-    let healthy = ClusterProblems::read(Some(&super::super::super::problems_tests::healthy()));
+    let healthy = no_problems(&[]);
     set_problems(
         cx,
         &list,
@@ -503,7 +503,7 @@ async fn a_problem_without_its_row_is_not_called_no_problem(cx: &mut TestAppCont
 #[gpui_kit::test]
 async fn the_message_keeps_to_the_settings_its_rows_were_computed_with(cx: &mut TestAppContext) {
     let (_window, list) = open(cx, with_staging(&[], SyncState::Synced));
-    let healthy = || ClusterProblems::read(Some(&super::super::super::problems_tests::healthy()));
+    let healthy = || no_problems(&[]);
     let judged = checked_with_pod("web", "uid-web", &["uid-api"]);
     search(cx, &list, "api");
     set_problems(
@@ -547,7 +547,7 @@ async fn the_selected_row_stays_on_screen_when_its_group_moves(cx: &mut TestAppC
     .unwrap();
     let (window, list) = open(cx, source);
     list.update(cx, |list, cx| list.set_group_by_cluster(true, cx));
-    let healthy = || ClusterProblems::read(Some(&super::super::super::problems_tests::healthy()));
+    let healthy = || no_problems(&[]);
     let failing = || checked_with_pod("pod-00", "uid-pod-00", &[]);
     set_problems(
         cx,

@@ -148,8 +148,14 @@ impl CombinedResourceList {
         }
     }
 
+    /// The kind's name, without the set's that the title ends with: a sentence that counts
+    /// clusters would name them twice.
+    fn kind_label(&self) -> &str {
+        self.label.split(" · ").next().unwrap_or(&self.label)
+    }
+
     pub(super) fn empty_text(&self, empty: EmptyState) -> EmptyText {
-        let label = &self.label;
+        let label = self.kind_label();
         let (title, detail) = match empty {
             EmptyState::Loading => (format!("Loading {label}…"), None),
             EmptyState::NoRows => (format!("No {label}"), None),
@@ -181,7 +187,7 @@ impl CombinedResourceList {
     }
 
     fn no_match_text(&self) -> EmptyText {
-        let label = &self.label;
+        let label = self.kind_label();
         let hidden = self.hidden();
         let gaps = self.message_gaps();
         let chosen = || (0..gaps.len()).filter(|&at| self.applied.tally(at).is_some());

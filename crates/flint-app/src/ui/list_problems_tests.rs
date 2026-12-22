@@ -129,9 +129,15 @@ pub(super) fn checked_with_pod(name: &str, uid: &str, healthy: &[&str]) -> Clust
     )))
 }
 
-/// A cluster checked in full, without a problem.
-pub(super) fn healthy() -> TelemetrySnapshot {
-    snapshot(Vec::new(), Availability::Checked, KindCheck::Current)
+/// A cluster checked in full without a problem, whose pass judged the pods `judged`.
+pub(super) fn healthy(judged: &[&str]) -> ClusterProblems {
+    let judged = judged.iter().map(|uid| (*uid).to_owned()).collect();
+    ClusterProblems::read(Some(&snapshot_judging(
+        Vec::new(),
+        Availability::Checked,
+        KindCheck::Current,
+        judged,
+    )))
 }
 
 fn crash_loop(name: &str, uid: &str) -> Problem {
