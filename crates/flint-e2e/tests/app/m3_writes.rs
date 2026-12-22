@@ -278,8 +278,9 @@ fn up_53_destructive_actions_confirm() -> Result<()> {
     Ok(())
 }
 
-/// Longer than a write's confirmation takes no key for once it is drawn (half a second).
-const KEYS_WAIT: std::time::Duration = std::time::Duration::from_millis(700);
+/// Longer than a write's confirmation takes no key for once it is drawn: half a second and a few
+/// frames.
+const KEYS_WAIT: std::time::Duration = std::time::Duration::from_millis(1_200);
 
 // covers UP-53
 #[test]

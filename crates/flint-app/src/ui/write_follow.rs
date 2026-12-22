@@ -262,7 +262,8 @@ enum Heard {
 
 /// Follows `follow`'s rollout of the write that answered `outcome`, on `followed`'s line, then
 /// says how it ended. Stop, a newer write of the object, or closing `window` stops it: its reads
-/// stop with it, and nothing more is said.
+/// stop with it, and nothing more is said. Only an end already heard while a newer write was on
+/// its way is still told if that write does not go through ([`not_written`]), in the windows left.
 pub(in crate::ui) async fn follow_rollout(
     cx: &mut AsyncApp,
     follow: RolloutFollow,

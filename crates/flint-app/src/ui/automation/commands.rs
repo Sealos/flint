@@ -80,6 +80,8 @@ async fn run(command: Command, target: &Target, cx: &mut AsyncApp) -> Result<Val
             let handled = in_window(target, cx, |window, cx| {
                 Keystroke::parse_with_os(&key, cx.platform_info().os).map(|k| {
                     let name = k.key.clone();
+                    // No one holds it down elsewhere, whatever became active just now.
+                    crate::ui::confirm_keys::released(&name, cx);
                     let handled = window.dispatch_keystroke(keys::with_shift(k), cx);
                     // Pressed and let go: the next one is no repeat.
                     crate::ui::confirm_keys::released(&name, cx);
@@ -166,6 +168,7 @@ async fn type_text(target: &Target, cx: &mut AsyncApp, text: &str) -> Result<Val
             chunk
                 .iter()
                 .filter(|k| {
+                    crate::ui::confirm_keys::released(&k.key, cx);
                     let handled = window.dispatch_keystroke((*k).clone(), cx);
                     crate::ui::confirm_keys::released(&k.key, cx);
                     handled

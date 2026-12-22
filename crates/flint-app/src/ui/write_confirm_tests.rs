@@ -1104,6 +1104,7 @@ async fn a_key_meant_for_a_terminal_confirms_no_write(cx: &mut TestAppContext) {
         assert_eq!(api.patches(), sent);
 
         // Pressed for this dialog.
+        crate::ui::confirm_keys::settle(cx, t.window);
         key_event(cx, &t, key, "down");
         key_event(cx, &t, key, "up");
         wait_done(cx, &flow);

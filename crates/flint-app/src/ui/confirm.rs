@@ -8,7 +8,7 @@ use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher as _;
 use std::rc::{Rc, Weak};
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::Duration;
 
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::dialog::DialogEntrance;
@@ -175,8 +175,8 @@ struct Guards {
     cancelled: Option<Rc<dyn Fn()>>,
     /// A third answer, which no key may give too early either.
     has_alternative: bool,
-    /// When it was first drawn on top, for [`confirm_keys`].
-    drawn: Cell<Option<Instant>>,
+    /// Since when it is on screen, for the keys that may answer it.
+    shown: Rc<confirm_keys::Shown>,
 }
 
 /// [`open_with`] for a dialog whose content must stop at once when it is answered or dismissed
@@ -405,7 +405,7 @@ fn open_dialog(
         let cancelled = cancelled.clone();
         let gate = gate.clone();
         let (live_ok, live_cancel) = (live.clone(), live.clone());
-        live.drawn(cx);
+        live.drawn(window, cx);
         let gated = gate.as_ref().map(|gate| gate(cx));
         let marks: Vec<ClusterMark> = match (&marked, &named) {
             (Some(guard), _) => guard.marks(cx),
@@ -572,7 +572,7 @@ pub fn open_with_alternative(
     };
     let live = LiveDialog::open(window, guards, cx);
     window.open_alert_dialog(cx, move |alert, window, cx| {
-        live.drawn(cx);
+        live.drawn(window, cx);
         let (on_ok, on_alternative) = (on_ok.clone(), on_alternative.clone());
         let (live_ok, live_cancel, live_alternative) = (live.clone(), live.clone(), live.clone());
         modal(alert)
@@ -662,9 +662,9 @@ impl LiveDialog {
     }
 
     /// It is being drawn: the first time counts, for keys.
-    fn drawn(&self, cx: &App) {
-        if self.0.drawn.get().is_none() {
-            self.0.drawn.set(Some(cx.background_executor().now()));
+    fn drawn(&self, window: &Window, cx: &App) {
+        if self.minds_keys() {
+            self.0.shown.draw(entrance_time(cx), window, cx);
         }
     }
 
@@ -674,18 +674,15 @@ impl LiveDialog {
         self.0.connection.is_some() || self.0.has_alternative
     }
 
-    /// Whether a key asks for an answer now that was pressed before this dialog could be read
-    /// ([`confirm_keys`]). Not while a text field has focus, where the keys typed are its own.
+    /// Whether a key asks for an answer now that may not confirm this dialog ([`confirm_keys`]). Not while a text field has focus, where the keys typed are its own.
     fn key_too_early(&self, window: &mut Window, cx: &mut App) -> bool {
-        self.minds_keys()
-            && window.focused_input(cx).is_none()
-            && confirm_keys::too_early(self.0.drawn.get(), cx)
+        self.minds_keys() && window.focused_input(cx).is_none() && self.0.shown.refuses_confirm(cx)
     }
 
     /// Whether a key asks to cancel now that was down before this dialog was drawn: held on from
     /// answering the one before it, say.
     fn key_held_over(&self, cx: &App) -> bool {
-        self.minds_keys() && confirm_keys::held_over(self.0.drawn.get(), cx)
+        self.minds_keys() && self.0.shown.refuses_cancel(cx)
     }
 
     /// Whether the connection this dialog is about has changed since it opened.
@@ -720,19 +717,7 @@ impl LiveDialog {
 /// must not answer it too.
 fn draw_again(stack: &[Weak<Guards>]) {
     if let Some(top) = stack.iter().rev().find_map(Weak::upgrade) {
-        top.drawn.set(None);
-    }
-}
-
-/// The dialogs open in `window` count as drawn anew: it was not active, so a key held down in
-/// another application may reach them now.
-pub(super) fn draw_all_again(window: &Window, cx: &App) {
-    let id = window.window_handle().window_id();
-    let open = cx
-        .try_global::<LiveDialogs>()
-        .and_then(|live| live.0.get(&id));
-    for dialog in open.into_iter().flatten().filter_map(Weak::upgrade) {
-        dialog.drawn.set(None);
+        top.shown.again();
     }
 }
 
@@ -1038,6 +1023,15 @@ pub(super) fn dialog_entrance() -> DialogEntrance {
         DialogEntrance::None
     } else {
         DialogEntrance::Fade
+    }
+}
+
+/// How long after it is first drawn a dialog is fully visible.
+fn entrance_time(cx: &App) -> Duration {
+    if dialog_entrance() == DialogEntrance::None || cx.reduce_motion() {
+        Duration::ZERO
+    } else {
+        cx.theme().motion_tokens().duration_normal
     }
 }
 
@@ -2010,7 +2004,7 @@ mod tests {
             })
             .unwrap();
             ringed(cx, window);
-            cx.executor().advance_clock(confirm_keys::SETTLE);
+            confirm_keys::settle(cx, window);
             // The Enter before was let go with nothing focused in this empty window.
             cx.update(|cx| confirm_keys::released("enter", cx));
             for _ in 0..tabs {
