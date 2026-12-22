@@ -436,7 +436,7 @@ const STORE_COLUMNS: [Column; 5] = [
     column("Name", None, 90.),
     column("Namespace", Some(130.), 0.),
     column("Provider", Some(110.), 0.),
-    column("Status", Some(115.), 80.),
+    column("Status", Some(115.), 96.),
 ];
 
 /// The stores table.
@@ -449,7 +449,7 @@ pub fn stores_table(
     let room = Room {
         // Wider while a button says that it takes only part.
         button: if takes().any(|(takes, _)| takes.is_part()) {
-            170.
+            196.
         } else if takes().next().is_some() {
             96.
         } else {
