@@ -5316,6 +5316,7 @@ impl Render for Workspace {
         self.sync_narrow_layout(window_width, window, cx);
         self.sync_usage_visibility(cx);
         self.follow_set_list(cx);
+        self.follow_list(cx);
         self.follow_screen(cx);
         self.follow_dock_clusters(cx);
         self.two_row_header = self.header_has_two_rows(window_width, cx);

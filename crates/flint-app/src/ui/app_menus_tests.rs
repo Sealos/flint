@@ -13,7 +13,7 @@ use super::alert_center::{self, ShowAlerts};
 use super::all_menus;
 use super::app_menus::{
     Given, MenuInputs, PaneMenu, Unavailable, build_with, cluster_menu, file_menu, installed,
-    probe_states, resource_menu, set_probing, sets, update_for, walks,
+    resource_menu, sets, update_for, walks,
 };
 use super::registry::{
     self, CloseActiveTab, CloseWindow, DeleteAcrossSet, DeleteObject, DrainNode,
@@ -216,32 +216,22 @@ fn every_item_is_a_registered_action() {
     all.iter().for_each(check);
 }
 
-#[test]
-fn an_unchanged_menu_bar_is_not_built_again() {
-    use super::app_menus::needs_rebuild;
+#[gpui_kit::test]
+fn the_menu_bar_is_built_again_only_for_other_inputs(cx: &mut TestAppContext) {
+    use super::app_menus::update;
+    let set = |cx: &mut TestAppContext, to: MenuInputs| {
+        let before = sets();
+        cx.update(|cx| update(cx, |inputs| *inputs = to));
+        sets() - before
+    };
     let a = inputs(Some("a"), &["a", "b"]);
-    let states = [true, false, true];
-    assert!(needs_rebuild(None, &a, &states), "the first bar is built");
-    assert!(!needs_rebuild(Some((&a, &states)), &a.clone(), &states));
-}
-
-#[test]
-fn a_changed_input_or_enabled_state_builds_the_menu_bar_again() {
-    use super::app_menus::needs_rebuild;
-    let a = inputs(Some("a"), &["a", "b"]);
-    let states = [true, false, true];
-    let shown = Some((&a, states.as_slice()));
-    assert!(needs_rebuild(
-        shown,
-        &inputs(Some("b"), &["a", "b"]),
-        &states
-    ));
-    assert!(needs_rebuild(shown, &inputs(Some("a"), &["a"]), &states));
-    let mut dark = a.clone();
+    assert_eq!(set(cx, a.clone()), 1, "the first bar is built");
+    assert_eq!(set(cx, a.clone()), 0);
+    assert_eq!(set(cx, inputs(Some("b"), &["a", "b"])), 1);
+    assert_eq!(set(cx, inputs(Some("b"), &["b"])), 1);
+    let mut dark = inputs(Some("b"), &["b"]);
     dark.appearance = Appearance::Dark;
-    assert!(needs_rebuild(shown, &dark, &states));
-    assert!(needs_rebuild(shown, &a, &[true, true, true]));
-    assert!(needs_rebuild(shown, &a, &[true, false]));
+    assert_eq!(set(cx, dark), 1);
 }
 
 #[test]
@@ -538,17 +528,4 @@ async fn a_draw_writes_the_inputs_again_after_another_writer_changed_them(cx: &m
         redraw(cx, &t);
         assert_eq!(installed_inputs(cx), mine);
     }
-}
-
-// A probe inside a probe leaves the outer one running.
-#[gpui_kit::test]
-async fn a_probe_puts_the_previous_flag_back(cx: &mut TestAppContext) {
-    let probe = |cx: &mut TestAppContext| {
-        cx.update(|cx| probe_states(&inputs(None, &[]), cx));
-    };
-    assert!(!set_probing(true), "no probe was running");
-    probe(cx);
-    assert!(set_probing(false), "the outer probe was ended");
-    probe(cx);
-    assert!(!set_probing(false));
 }

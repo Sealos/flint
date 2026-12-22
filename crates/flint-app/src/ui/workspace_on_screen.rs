@@ -199,6 +199,17 @@ impl Workspace {
         }
     }
 
+    /// As the workspace draws: tells the cluster's list whether another view covers it. Settings
+    /// does not: its modal leaves the list in view around it.
+    pub(super) fn follow_list(&mut self, cx: &mut Context<Self>) {
+        let shown = !self.usage_panes_covered(cx);
+        if let Some(list) = &self.list
+            && list.read(cx).is_shown() != shown
+        {
+            list.update(cx, |list, cx| list.set_shown(shown, cx));
+        }
+    }
+
     /// As the workspace draws: a Logs or Shell still waiting for an object that left the screen
     /// is dropped, and the list learns whether the details it speaks of are shown.
     pub(super) fn follow_screen(&mut self, cx: &mut Context<Self>) {

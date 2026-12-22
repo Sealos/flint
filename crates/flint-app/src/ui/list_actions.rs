@@ -261,7 +261,7 @@ impl ResourceList {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus, cx);
-        if self.computing {
+        if self.computing || self.is_stale() {
             self.select_first_in = Some(window.window_handle());
         } else {
             self.select_first_if_none(window, cx);

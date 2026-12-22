@@ -308,6 +308,9 @@ impl ResourceList {
     /// Which message replaces the rows; the same cases as `placeholder`.
     fn placeholder_kind(&self) -> Option<&'static str> {
         let snapshot = &self.shown;
+        if self.is_stale() {
+            return Some("loading");
+        }
         match self.displayed_sync() {
             SyncState::Idle | SyncState::Loading if snapshot.rows.is_empty() => Some("loading"),
             SyncState::Unavailable => Some("unavailable"),

@@ -19,7 +19,7 @@ use gpui_kit::*;
 
 use super::alert_center::{self, ShowAlerts};
 use super::registry::{
-    self, ActivateSelectedCluster, ApplyAcrossSet, CancelConnection, ClearClusterTag,
+    self, ActionSpec, ActivateSelectedCluster, ApplyAcrossSet, CancelConnection, ClearClusterTag,
     CloseActiveTab, CloseClusterSet, CloseWindow, CordonNode, DeleteAcrossSet, DeleteObject,
     DisconnectCluster, DrainNode, EditYaml, FocusClusterFilter, ForwardPort, HoldReplicas,
     LockCluster, MaximizeDock, OpenClusterOverview, OpenClusterSetDashboard, OpenLogs,
@@ -140,11 +140,36 @@ pub(super) fn pane_items(panes: PaneMenu, enabled: Enabled) -> Vec<MenuItem> {
 struct Shown {
     inputs: MenuInputs,
     enabled: Vec<bool>,
+    /// The action [`Self::enabled`] was asked about, for each item.
+    asked: Vec<Asked>,
     /// What the window that wrote the inputs showed, if one did.
     given: Option<Given>,
 }
 
 impl Global for Shown {}
+
+/// An item's action, and what the registry says of it.
+struct Asked {
+    action: Box<dyn Action>,
+    spec: Option<&'static ActionSpec>,
+}
+
+impl Asked {
+    fn new(action: &dyn Action) -> Self {
+        Self {
+            action: action.boxed_clone(),
+            spec: registry::spec_of(action),
+        }
+    }
+
+    /// Whether the item would do something now. `alerts`: Show Alerts would
+    /// ([`alert_center::can_show`]), which is asked of the window the registry's guards cannot see.
+    fn is_enabled(&self, alerts: bool, cx: &App) -> bool {
+        let action = &*self.action;
+        (alerts || !action.as_any().is::<ShowAlerts>())
+            && (self.spec).is_none_or(|spec| spec.validate(action, cx).is_ok())
+    }
+}
 
 /// What the menu bar was last built from, and its items' enabled state.
 #[cfg(test)]
@@ -164,25 +189,15 @@ actions!(
 );
 
 thread_local! {
-    /// Set while only the items' enabled states are read: [`named`] then asks the question and
-    /// makes no item (the menu functions around it still run).
-    static PROBING: Cell<bool> = const { Cell::new(false) };
     /// How many times the menu bar was handed to the app, for tests of what a redraw costs.
     #[cfg(test)]
     static SETS: Cell<usize> = const { Cell::new(0) };
-    /// How many times the menu functions ran, building or not.
+    /// How many times the menu functions ran.
     #[cfg(test)]
     static WALKS: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Sets whether a probe is running on this thread, and returns whether one was.
-#[cfg(test)]
-pub(super) fn set_probing(on: bool) -> bool {
-    PROBING.replace(on)
-}
-
 /// How many times the menu bar was set (built, kept and given to the platform) on this thread.
-/// Asking the items' enabled states is not counted: it still runs the menu functions.
 #[cfg(test)]
 pub(super) fn sets() -> usize {
     SETS.get()
@@ -210,9 +225,6 @@ fn named(
     checked: bool,
 ) -> MenuItem {
     let ok = enabled(&action);
-    if PROBING.get() {
-        return MenuItem::separator();
-    }
     // The native menu asks only whether the action has a handler, not the registry's guards, and
     // enables the item then whatever `disabled` says.
     let action: Box<dyn Action> = if ok {
@@ -409,91 +421,71 @@ fn update_given(cx: &mut App, given: Option<Given>, change: impl FnOnce(&mut Men
     install(inputs, given, cx);
 }
 
-/// The enabled state of every item built by `build`, in menu order, with the menus.
+/// The menus, with the enabled state of each item, in menu order.
+#[cfg(test)]
 pub(super) fn build_with(inputs: &MenuInputs, cx: &mut App) -> (Vec<Menu>, Vec<bool>) {
+    let (menus, enabled, _) = build(inputs, cx);
+    (menus, enabled)
+}
+
+/// The menus, with the enabled state of each item and what it was asked of, in menu order.
+fn build(inputs: &MenuInputs, cx: &mut App) -> (Vec<Menu>, Vec<bool>, Vec<Asked>) {
     #[cfg(test)]
     WALKS.set(WALKS.get() + 1);
-    // Asked of the window, which the registry's guards cannot see.
     let alerts = alert_center::can_show(cx);
-    let mut states = Vec::new();
+    let (mut states, mut asked) = (Vec::new(), Vec::new());
     let menus = {
         let mut enabled = |action: &dyn Action| {
-            let ok = (alerts || !action.as_any().is::<ShowAlerts>())
-                && registry::spec_of(action).is_none_or(|spec| spec.validate(action, cx).is_ok());
+            let item = Asked::new(action);
+            let ok = item.is_enabled(alerts, cx);
+            asked.push(item);
             states.push(ok);
             ok
         };
         super::all_menus(inputs, &mut enabled)
     };
-    (menus, states)
+    (menus, states, asked)
 }
 
-/// The enabled state of every item, in menu order: what [`build_with`] reports. It walks the
-/// same menu functions, so the menu order cannot drift, and builds and drops their vectors,
-/// submenus and strings; while it runs, [`named`] makes no item. What an unchanged redraw
-/// saves is the native menu being set and its copy of every action being kept (#831), and the
-/// retained model being replaced.
-pub(super) fn probe_states(inputs: &MenuInputs, cx: &mut App) -> Vec<bool> {
-    /// Puts the flag back as it was, even if a guard panics: a probe inside a probe leaves the
-    /// outer one running.
-    struct Probing(bool);
-    impl Drop for Probing {
-        fn drop(&mut self) {
-            PROBING.set(self.0);
-        }
-    }
-    let _probing = Probing(PROBING.replace(true));
-    build_with(inputs, cx).1
-}
-
-/// Whether the menu bar must be built again: nothing was shown yet, or its inputs or an item's
-/// enabled state differ from what the bar shows. The inputs and the states determine the whole
-/// model, so comparing them is comparing the menus.
-pub(super) fn needs_rebuild(
-    shown: Option<(&MenuInputs, &[bool])>,
-    inputs: &MenuInputs,
-    enabled: &[bool],
-) -> bool {
-    shown.is_none_or(|(old_inputs, old_enabled)| old_inputs != inputs || old_enabled != enabled)
-}
-
-/// Sets the menu bar when it differs from the last one set. The enabled states are read first
-/// (the menu functions run, but no item is made): an unchanged bar is not set again, as the
-/// macOS backend keeps a copy of every action it is given (#831).
+/// Sets the menu bar from `inputs` if they or an item's enabled state differ from what it shows:
+/// they determine the whole bar. An unchanged one is not set again, as the macOS backend keeps a
+/// copy of every action it is given (#831).
 fn install(inputs: MenuInputs, given: Option<Given>, cx: &mut App) {
-    let states = probe_states(&inputs, cx);
-    let shown = cx
-        .try_global::<Shown>()
-        .map(|shown| (&shown.inputs, shown.enabled.as_slice()));
-    if !needs_rebuild(shown, &inputs, &states) {
-        if cx.has_global::<Shown>() {
-            cx.global_mut::<Shown>().given = given;
-        }
+    if (cx.try_global::<Shown>()).is_some_and(|shown| shown.inputs == inputs) {
+        cx.global_mut::<Shown>().given = given;
+        refresh(cx);
         return;
     }
-    let (menus, enabled) = build_with(&inputs, cx);
+    set(inputs, given, cx);
+}
+
+/// Builds the menu bar and gives it to the app.
+fn set(inputs: MenuInputs, given: Option<Given>, cx: &mut App) {
+    let (menus, enabled, asked) = build(&inputs, cx);
     #[cfg(test)]
     SETS.set(SETS.get() + 1);
     cx.set_menus(menus);
     cx.set_global(Shown {
         inputs,
         enabled,
+        asked,
         given,
     });
 }
 
 /// Builds the menu bar again if an item's enabled state changed since it was set, its inputs
-/// being the same. While no state changed, only the states are asked: nothing is set or kept.
+/// being the same. The items' actions are kept from when it was built, so this asks their guards
+/// alone and walks no menu: it runs after every draw.
 pub(super) fn refresh(cx: &mut App) {
     if !cx.has_global::<Shown>() {
         return;
     }
-    // Taken out while the guards are asked, which need the app.
-    let shown = cx.remove_global::<Shown>();
-    let unchanged = probe_states(&shown.inputs, cx) == shown.enabled;
-    let again = (!unchanged).then(|| (shown.inputs.clone(), shown.given.clone()));
-    cx.set_global(shown);
-    if let Some((inputs, given)) = again {
-        install(inputs, given, cx);
+    let alerts = alert_center::can_show(cx);
+    let shown = cx.global::<Shown>();
+    let unchanged = (shown.asked.iter().zip(&shown.enabled))
+        .all(|(asked, &was)| asked.is_enabled(alerts, cx) == was);
+    if !unchanged {
+        let (inputs, given) = (shown.inputs.clone(), shown.given.clone());
+        set(inputs, given, cx);
     }
 }

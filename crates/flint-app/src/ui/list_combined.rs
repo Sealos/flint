@@ -321,6 +321,7 @@ impl CombinedResourceList {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let alive = this.update_in(cx, |list, window, cx| {
                     if window.is_window_active()
+                        && list.visible
                         && list.view.line_count() > 0
                         && list_model::has_ticking_columns(&list.shown.columns)
                     {
