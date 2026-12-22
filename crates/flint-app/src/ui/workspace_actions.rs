@@ -19,8 +19,8 @@ use std::rc::Rc;
 
 use super::super::helm_view::{HelmView, Link as HelmLink, Pane as HelmPane};
 use super::super::registry::{
-    FocusHelmFilter, RefreshHelmReleases, SelectHelmRelease, ShowHelmDetails, ShowHelmHistory,
-    ShowHelmManifest, ShowHelmValues, ToggleHelmProblemsOnly,
+    ConnectHelmCluster, FocusHelmFilter, RefreshHelmReleases, SelectHelmRelease, ShowHelmDetails,
+    ShowHelmHistory, ShowHelmManifest, ShowHelmValues, ToggleHelmProblemsOnly,
 };
 use flint_core::compare::CompareTarget;
 use flint_core::keep_watching::SessionKeepWatching;
@@ -232,8 +232,16 @@ impl Workspace {
         .bind::<RefreshHelmReleases>(|ws, _, window, cx| {
             ws.on_helm(cx, |view, cx| {
                 view.refocus_from_find(window, cx);
-                view.refresh(cx);
+                view.read_again(cx);
             });
+        })
+        .bind::<ConnectHelmCluster>(|ws, _, window, cx| {
+            let Some(view) = ws.dock.read(cx).active_helm().cloned() else {
+                return;
+            };
+            let cluster = view.read(cx).cluster().to_owned();
+            view.update(cx, HelmView::read_again);
+            ws.select_cluster(&SelectCluster { cluster }, window, cx);
         })
         .bind::<FocusHelmFilter>(|ws, _, window, cx| {
             ws.on_helm(cx, |view, cx| view.focus_filter(window, cx));
@@ -860,6 +868,10 @@ impl Workspace {
                 },
             )
             .when::<RefreshHelmReleases>(|ws, cx| ws.dock.read(cx).active_helm().is_some())
+            .when::<ConnectHelmCluster>(|ws, cx| {
+                let tab = ws.dock.read(cx).active_helm();
+                tab.is_some_and(|view| view.read(cx).offers_connect())
+            })
             .when::<SelectHelmRelease>(|ws, cx| ws.dock.read(cx).active_helm().is_some())
             .when::<FocusHelmFilter>(|ws, cx| ws.dock.read(cx).active_helm().is_some())
             .when::<ToggleHelmProblemsOnly>(|ws, cx| ws.dock.read(cx).active_helm().is_some())

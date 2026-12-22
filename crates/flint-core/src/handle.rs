@@ -768,6 +768,13 @@ pub(crate) enum Request {
         cluster: ClusterId,
         reply: oneshot::Sender<HelmPin>,
     },
+    /// A new pin for the Helm view on `cluster` whose pin `old` a disconnect ended.
+    HelmPinAgain {
+        cluster: ClusterId,
+        old: HelmPin,
+        member: Option<AdmittedMember>,
+        reply: oneshot::Sender<Result<HelmPin, HelmError>>,
+    },
     /// The read client a Helm read on `cluster` at `pin` uses, if it may go on.
     HelmClient {
         cluster: ClusterId,
@@ -2921,6 +2928,30 @@ impl CoreHandle {
                 return Err(HelmError::Stopped);
             }
             rx.await.map_err(|_| HelmError::Stopped)
+        }
+    }
+
+    /// A new pin for a Helm view on `cluster` whose reads at `old` say [`HelmError::Ended`], for
+    /// when a person asks to go on after a disconnect. Refused, saying why, unless the cluster
+    /// still has the very definition `old` was taken on, with no change or fallback since. Reads
+    /// nothing; every read at the new pin is checked as any other.
+    pub fn helm_pin_again(
+        &self,
+        cluster: &str,
+        old: &HelmPin,
+    ) -> impl Future<Output = Result<HelmPin, HelmError>> + Send + 'static {
+        let (reply, rx) = oneshot::channel();
+        let sent = self.requests.push(Request::HelmPinAgain {
+            cluster: cluster.to_owned(),
+            old: old.clone(),
+            member: self.bound.as_deref().cloned(),
+            reply,
+        });
+        async move {
+            if sent.is_err() {
+                return Err(HelmError::Stopped);
+            }
+            rx.await.unwrap_or(Err(HelmError::Stopped))
         }
     }
 

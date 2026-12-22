@@ -11,7 +11,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{HelmView, Load};
-use crate::ui::registry::{self, RefreshHelmReleases, SelectCluster, ShowHelmReleases};
+use crate::ui::registry::{self, ConnectHelmCluster, RefreshHelmReleases, ShowHelmReleases};
 
 /// Instead of the "not connected" error while that is being put right.
 const CONNECTING: &str = "Connecting… The releases are read once the cluster is connected.";
@@ -70,6 +70,31 @@ impl HelmView {
         cx.notify();
     }
 
+    /// Reads again because a person asked, which also takes a new pin after a disconnect ended
+    /// this one. Core gives it only for the definition this tab opened on; any other answer
+    /// leaves the old pin, whose read then says why. Nothing else renews a pin.
+    pub(in crate::ui) fn read_again(&mut self, cx: &mut Context<Self>) {
+        let old = match &self.pin {
+            Some(Ok(pin)) if self.failed_with(&HelmError::Ended) => pin,
+            _ => return self.refresh(cx),
+        };
+        let renewed = self.core.helm_pin_again(&self.cluster, old);
+        self._pinning = cx.spawn(async move |this, cx| {
+            let renewed = renewed.await;
+            let _ = this.update(cx, |view, cx| {
+                if let Ok(pin) = renewed {
+                    view.pin = Some(Ok(pin));
+                }
+                view.refresh(cx);
+            });
+        });
+    }
+
+    /// Whether `error` is only that the cluster is not connected, and it is connecting now.
+    pub(super) fn is_connecting(&self, error: &HelmError) -> bool {
+        self.link == Link::Connecting && matches!(error, HelmError::NotConnected | HelmError::Ended)
+    }
+
     /// Whether the last read of the list or the pane failed, or has yet to answer.
     fn lacks_a_read(&self) -> bool {
         self.refreshing
@@ -91,11 +116,17 @@ impl HelmView {
     fn next_step(&self) -> Step {
         if self.needs_reopen() && self.link != Link::Gone {
             Step::Reopen
-        } else if self.link == Link::Down && self.failed_with(&HelmError::NotConnected) {
+        } else if self.link == Link::Down
+            && (self.failed_with(&HelmError::NotConnected) || self.failed_with(&HelmError::Ended))
+        {
             Step::Connect
         } else {
             Step::Refresh
         }
+    }
+
+    pub(in crate::ui) fn offers_connect(&self) -> bool {
+        self.next_step() == Step::Connect
     }
 
     /// Whether the button is drawn under the failure that fills the tab, not in the header.
@@ -104,7 +135,6 @@ impl HelmView {
     }
 
     fn step_button(&self) -> Button {
-        let cluster = self.cluster.clone();
         match self.next_step() {
             Step::Refresh => Button::new("helm-refresh")
                 .label("Refresh")
@@ -113,11 +143,13 @@ impl HelmView {
             Step::Connect => Button::new("helm-connect")
                 .label("Connect")
                 .tooltip("Select this cluster and connect to it")
-                .on_click(registry::on_click(SelectCluster { cluster })),
+                .on_click(registry::on_click(ConnectHelmCluster)),
             Step::Reopen => Button::new("helm-reopen")
                 .label("Reopen")
                 .tooltip("Open the releases of the cluster kubeconfig names now, in a new tab")
-                .on_click(registry::on_click(ShowHelmReleases::of(cluster))),
+                .on_click(registry::on_click(ShowHelmReleases::of(
+                    self.cluster.clone(),
+                ))),
         }
         .xsmall()
     }
@@ -129,9 +161,6 @@ impl HelmView {
 
     /// The tab when no list could be read.
     pub(super) fn render_failed_list(&self, error: &HelmError, cx: &App) -> AnyElement {
-        if *error == HelmError::NotConnected && self.link == Link::Connecting {
-            return self.message("helm-connecting", CONNECTING.to_owned(), cx);
-        }
         v_flex()
             .items_start()
             .child(self.failure("helm-error", error, cx))
@@ -143,6 +172,9 @@ impl HelmView {
 
     /// Why a read failed, in the colour of failures: not to be taken for loading or empty.
     pub(super) fn failure(&self, id: &'static str, error: &HelmError, cx: &App) -> AnyElement {
+        if self.is_connecting(error) {
+            return self.message("helm-connecting", CONNECTING.to_owned(), cx);
+        }
         self.colored_message(id, error.to_string(), cx.theme().danger)
     }
 }
@@ -276,6 +308,141 @@ mod tests {
         assert!(t.find(cx, "helm-refresh").is_some());
     }
 
+    // covers UP-72: a disconnect is not a kubeconfig change. Connect goes on in the same tab, and
+    // so does Refresh when the cluster was connected again elsewhere. Only a click does.
+    #[gpui_kit::test]
+    async fn a_disconnected_cluster_goes_on_in_the_same_tab(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let server = serve("shop");
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace_with(cx, dir.path(), |dir, _| {
+            let path = dir.join("kubeconfig");
+            server.write_kubeconfig(&path, Some("demo")).unwrap();
+            vec![path]
+        })
+        .await;
+        let connected = |s: &ConnectionState| matches!(s, ConnectionState::Connected(_));
+        t.activate(cx, CONTEXT).await;
+        t.wait_for_state(cx, CONTEXT, connected).await;
+        show_releases(cx, &t);
+        wait_for_row(cx, &t, "shop in demo, revision 1, deployed").await;
+        let tab = active_helm(cx, &t);
+        let disconnect = async |cx: &mut TestAppContext| {
+            t.dispatch(
+                cx,
+                "workspace::DisconnectCluster",
+                json!({"cluster": CONTEXT}),
+            )
+            .unwrap();
+            t.wait_for_state(cx, CONTEXT, |s| matches!(s, ConnectionState::Disconnected))
+                .await;
+            t.dispatch(cx, "workspace::RefreshHelmReleases", json!({}))
+                .unwrap();
+            cx.wait_for(t.window, WAIT, |window, _| {
+                window.try_find("helm-read-status").is_some_and(|e| {
+                    e.label()
+                        .is_some_and(|l| l.ends_with("This cluster was disconnected."))
+                })
+            })
+            .await;
+        };
+        let wait_until_read = async |cx: &mut TestAppContext| {
+            cx.wait_for(t.window, WAIT, |window, _| {
+                window
+                    .try_find("helm-read-status")
+                    .is_some_and(|e| e.label().is_some_and(|l| l.starts_with("Read at ")))
+            })
+            .await;
+        };
+
+        disconnect(cx).await;
+        assert!(t.find(cx, "helm-reopen").is_none());
+        t.click(cx, "helm-connect");
+        t.wait_for_state(cx, CONTEXT, connected).await;
+        wait_until_read(cx).await;
+
+        disconnect(cx).await;
+        t.activate(cx, CONTEXT).await;
+        t.wait_for_state(cx, CONTEXT, connected).await;
+        // Read again once connected, but on the old pin.
+        t.wait_for_element(cx, "helm-refresh").await;
+        cx.wait_for(t.window, WAIT, |_, cx| !tab.read(cx).refreshing)
+            .await;
+        assert!(tab.read_with(cx, |view, _| view.failed_with(&HelmError::Ended)));
+        t.click(cx, "helm-refresh");
+        wait_until_read(cx).await;
+        assert_eq!(active_helm(cx, &t), tab);
+        assert_eq!(
+            t.workspace
+                .read_with(cx, |ws, cx| ws.dock_view().read(cx).tab_count()),
+            1
+        );
+    }
+
+    // covers UP-72: Reopen shows the tab it opened before, also while that one can't read.
+    #[gpui_kit::test]
+    async fn reopen_adds_one_tab_for_a_definition(cx: &mut TestAppContext) {
+        use crate::ui::support_tests::kubeconfig_yaml;
+        cx.executor().allow_parking();
+        let server = serve("shop");
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("kubeconfig");
+        let mut refused = String::new();
+        let t = open_workspace_with(cx, dir.path(), |_, servers| {
+            refused = servers.refused.clone();
+            server.write_kubeconfig(&file, Some("demo")).unwrap();
+            vec![file.clone()]
+        })
+        .await;
+        t.activate(cx, CONTEXT).await;
+        t.wait_for_state(cx, CONTEXT, |s| matches!(s, ConnectionState::Connected(_)))
+            .await;
+        show_releases(cx, &t);
+        wait_for_row(cx, &t, "shop in demo, revision 1, deployed").await;
+
+        std::fs::write(&file, kubeconfig_yaml(&[(CONTEXT, &refused)])).unwrap();
+        let core = t.model.read_with(cx, |model, _| model.core().clone());
+        core.reload_kubeconfig().await.unwrap();
+        t.dispatch(cx, "workspace::RefreshHelmReleases", json!({}))
+            .unwrap();
+        for _ in 0..2 {
+            t.wait_for_element(cx, "helm-reopen").await;
+            t.click(cx, "helm-reopen");
+            cx.wait_for(t.window, WAIT, |window, _| {
+                window.try_find("helm-error").is_some()
+                    || window.try_find("helm-connecting").is_some()
+            })
+            .await;
+            let tabs = t
+                .workspace
+                .read_with(cx, |ws, cx| ws.dock_view().read(cx).tab_count());
+            assert_eq!(tabs, 2);
+            t.dispatch(cx, "dock::PrevTab", json!(null)).unwrap();
+        }
+    }
+
+    // covers UP-72: a list still shown says that its cluster is connecting too.
+    #[gpui_kit::test]
+    async fn connecting_is_said_above_a_list_kept(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        let view = seeded(cx, &t, vec![release_with("web", "deployed")]);
+        view.update(cx, |view, cx| {
+            view.list_loaded(Err(HelmError::NotConnected), cx)
+        });
+        assert!(t.find(cx, "helm-connect").is_some());
+        cx.update_window(t.window, |_, window, cx| {
+            view.update(cx, |view, cx| view.set_link(Link::Connecting, cx));
+            window.render_frame(cx);
+            let status = window.try_find("helm-read-status").expect("the status");
+            let status = status.label().unwrap();
+            assert!(status.starts_with("List from "), "{status}");
+            assert!(status.ends_with("Connecting…"), "{status}");
+            assert!(window.try_find("helm-connect").is_none());
+        })
+        .unwrap();
+    }
+
     #[gpui_kit::test]
     async fn the_button_follows_the_failure_and_the_connection(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
@@ -292,6 +459,9 @@ mod tests {
             assert_eq!(step(Link::Down, down.clone()), Step::Connect);
             assert_eq!(step(Link::Connecting, down.clone()), Step::Refresh);
             assert_eq!(step(Link::Up(1), down), Step::Refresh);
+            let ended = Some(HelmError::Ended);
+            assert_eq!(step(Link::Down, ended.clone()), Step::Connect);
+            assert_eq!(step(Link::Up(1), ended), Step::Refresh);
             assert_eq!(step(Link::Down, Some(HelmError::Forbidden)), Step::Refresh);
             assert_eq!(step(Link::Up(1), Some(HelmError::Changed)), Step::Reopen);
             // No definition to open.

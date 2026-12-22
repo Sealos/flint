@@ -691,6 +691,8 @@ actions!(
     [
         /// Read the releases in the Helm releases tab again.
         RefreshHelmReleases,
+        /// Select the cluster of the Helm releases tab and connect to it, to read its releases.
+        ConnectHelmCluster,
         /// Show only the failed and stuck releases in the Helm releases tab, or all again.
         ToggleHelmProblemsOnly,
         /// Move focus to the filter over the Helm releases.
@@ -4344,6 +4346,11 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<RefreshHelmReleases>(
             "Refresh Helm Releases",
             "Read the releases in the Helm releases tab again.",
+        )
+        .of(C::Cluster, S::Workspace),
+        Spec::unit::<ConnectHelmCluster>(
+            "Connect to Helm Releases' Cluster",
+            "Select the cluster of the Helm releases tab, connect to it and read its releases.",
         )
         .of(C::Cluster, S::Workspace),
         Spec::unit::<FocusHelmFilter>(

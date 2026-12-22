@@ -762,13 +762,17 @@ M4 used every number in the 6x block, so its later paths continue at UP-120.
 - A release that is selected or asked for is never swapped for another: once it is gone from the list, nothing is
   selected and the tab says so.
 - The pane names the revision it read, and says when the list shows an older or newer one; a newer one also reads the
-  list again. A list read again keeps the pane, its place and its Find: the text stays until the new one is in, and
-  stays, saying why, when it could not be read. Page Up and Page Down go on from what is on screen and skip no line.
+  list again. A list read again keeps the pane, its place and its Find: the text stays, marked "Reading again…", until
+  the new one is in, and stays, saying why, when it could not be read. Page Up and Page Down go on from what is on
+  screen and skip no line.
 - A list or pane that could not be read says so in the colour of failures. On a cluster that is not connected, which
   one only kept watching is not, the button is **Connect**: it selects the cluster as the sidebar does, and the
-  releases are read once it is connected. After a kubeconfig change it is **Reopen**, which opens another tab on the
-  new definition; the old tab keeps its list and never reads the new cluster.
-- Tests: cluster, app (order, filter, missing release, place kept, paging, Connect, Reopen).
+  releases are read once it is connected.
+- After a disconnect the tab says so and goes on, on the same definition, with **Connect**, or with **Refresh** when the
+  cluster is connected again: never without that click. After a kubeconfig change, also one that was put back, the
+  button is **Reopen**, which shows a tab on the new definition; the old tab keeps its list and never reads the new
+  cluster.
+- Tests: cluster, app (order, filter, missing release, place kept, paging, Connect, Reopen, disconnect).
 
 ### UP-162 See failed and stuck Helm releases
 - **When** a watched cluster has a Helm release whose latest revision failed, or has been `pending-install`,

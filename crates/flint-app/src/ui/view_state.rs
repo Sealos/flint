@@ -1165,6 +1165,9 @@ pub struct HelmTabState {
     pub pane: String,
     /// The selected release as `namespace/name`.
     pub release: Option<String>,
+    /// The line above the pane: the release, the revision read, and whether it is being read
+    /// again or could not be.
+    pub header: Option<String>,
     /// The lines shown in the pane, including any loading or error message.
     pub lines: Vec<String>,
     /// The pane has more lines than `lines` holds.

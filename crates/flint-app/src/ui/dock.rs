@@ -157,6 +157,11 @@ pub trait DockItem {
     fn answers_again(&self) -> bool {
         true
     }
+    /// Whether the tab, though it failed, tries again for the same key when asked: opening it
+    /// again shows it instead of adding another.
+    fn retries_when_opened(&self) -> bool {
+        false
+    }
     /// Whether Reconnect Logs or Restart Shell can start its session again: once it ended or
     /// failed.
     fn can_restart(&self) -> bool {
@@ -608,7 +613,8 @@ impl Dock {
                 let item = t.tab.item(cx);
                 let reads_to_end = matches!(key, TabKey::Logs(request) if request.previous);
                 item.tab_key() == *key
-                    && dock_model::reopens(item.tab_status(), reads_to_end)
+                    && (dock_model::reopens(item.tab_status(), reads_to_end)
+                        || item.retries_when_opened())
                     && item.answers_again()
             })
             .map(|t| t.id)

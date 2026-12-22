@@ -1386,6 +1386,14 @@ impl ClusterManager {
             Request::HelmPin { cluster, reply } => {
                 let _ = reply.send(self.helm_pin(&cluster));
             }
+            Request::HelmPinAgain {
+                cluster,
+                old,
+                member,
+                reply,
+            } => {
+                let _ = reply.send(self.helm_pin_again(&cluster, &old, member.as_ref()));
+            }
             Request::HelmClient {
                 cluster,
                 pin,

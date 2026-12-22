@@ -47,6 +47,8 @@ use super::registry::{
 
 const ROW_HEIGHT: f32 = 24.;
 const LINE_HEIGHT: f32 = 18.;
+/// At least a line of Details and the gap under it: what a page keeps of the one before.
+const DETAILS_LINE: f32 = 24.;
 /// Lines of a pane the automation state carries: every state read copies them.
 #[cfg(any(test, feature = "automation"))]
 const STATE_MAX_LINES: usize = 2000;
@@ -450,6 +452,10 @@ pub struct HelmView {
     /// The release and newer revision a pane read found and the list was read again for: once
     /// each, as a list cut short may never show it.
     list_read_for: Option<((String, String), u64)>,
+    /// [`Self::list_read_for`] of the list read in flight, which counts once it succeeded.
+    catching_up: Option<((String, String), u64)>,
+    /// The pane shown is being read again.
+    rereading: bool,
     /// The cluster's connection, as the workspace last told it.
     link: Link,
     /// A Find match (line, byte in it) to scroll sideways to on the next frame.
@@ -518,6 +524,8 @@ impl HelmView {
             read_revision: None,
             pane_error: None,
             list_read_for: None,
+            catching_up: None,
+            rereading: false,
             link: Link::default(),
             reveal_column: None,
             details_scroll: ScrollHandle::new(),
@@ -563,8 +571,12 @@ impl HelmView {
         use super::view_state::TabStatusState as S;
         match &self.releases {
             Load::Loading => (S::Connecting, "Loading…".to_owned()),
+            Load::Failed(error) if self.is_connecting(error) => {
+                (S::Connecting, "Connecting…".to_owned())
+            }
             Load::Ready(_) if self.refreshing => (S::Connecting, "Reading…".to_owned()),
             Load::Ready(_) => match &self.read_error {
+                Some(error) if self.is_connecting(error) => (S::Connecting, self.status_text()),
                 Some(error) => (
                     S::Failed {
                         reason: error.to_string(),
@@ -609,6 +621,9 @@ impl HelmView {
             (_, None) if self.refreshing => "Reading…".to_owned(),
             // The time comes first so a narrow dock that cuts the line keeps it. Errors end
             // in a period already.
+            (Some(error), Some(at)) if self.is_connecting(error) => {
+                format!("List from {at}. Connecting…")
+            }
             (Some(error), Some(at)) => format!("List from {at}. Could not read: {error}"),
             (Some(error), None) => format!("Could not read: {error}"),
             (None, Some(at)) => format!("Read at {at}"),
@@ -635,6 +650,7 @@ impl HelmView {
         super::view_state::HelmTabState {
             pane: self.pane.label().to_lowercase(),
             release,
+            header: self.pane_header(),
             lines,
             truncated,
         }
@@ -685,6 +701,7 @@ impl HelmView {
 
     fn list_loaded(&mut self, result: Result<HelmOutput, HelmError>, cx: &mut Context<Self>) {
         self.refreshing = false;
+        let caught_up = self.catching_up.take();
         let before = self.selected_name();
         let kept = matches!(self.releases, Load::Ready(_));
         // A list is not given up for a shorter part of one, whether or not it was part of one
@@ -720,6 +737,9 @@ impl HelmView {
                     .chain(limited.iter().map(|limited| limited.note()))
                     .collect();
                 self.limited = (!notes.is_empty()).then(|| notes.join(" "));
+                if caught_up.is_some() {
+                    self.list_read_for = caught_up;
+                }
                 self.read_at = Some(jiff::Timestamp::now());
                 self.read_error = None;
                 self.truncated = truncated;
@@ -969,6 +989,7 @@ impl HelmView {
         }
         self.read_revision = None;
         self.pane_error = None;
+        self.rereading = false;
         self.reveal_column = None;
         self.pane_scroll.scroll_to_item(0, ScrollStrategy::Top);
         let pane_offset = self.pane_scroll.0.borrow().base_handle.clone();
@@ -985,8 +1006,12 @@ impl HelmView {
     /// Reads the pane shown again, keeping its content, place and Find until the answer is in,
     /// and also when that fails.
     fn reread_pane(&mut self, cx: &mut Context<Self>) {
-        if let Err(error) = self.start_pane_read(cx) {
-            self.pane_error = Some(error);
+        match self.start_pane_read(cx) {
+            Ok(started) => self.rereading = started,
+            Err(error) => {
+                self.rereading = false;
+                self.pane_error = Some(error);
+            }
         }
         cx.notify();
     }
@@ -1024,6 +1049,7 @@ impl HelmView {
         result: Result<(Option<u64>, Lines), HelmError>,
         cx: &mut Context<Self>,
     ) {
+        self.rereading = false;
         match result {
             Ok((revision, lines)) => {
                 self.read_revision = revision;
@@ -1048,8 +1074,14 @@ impl HelmView {
                 .current()
                 .map(|ix| matcher.matched_ranges()[ix].start);
             matcher.update(&Rope::from(&*lines.text));
-            if let Some(at) = at {
-                matcher.update_cursor_by_offset(at);
+            let starts = matcher.matched_ranges();
+            let nearest = at.and_then(|at| {
+                let starts = starts.iter().map(|m| m.start);
+                starts.min_by_key(|start| start.abs_diff(at))
+            });
+            if let Some(start) = nearest {
+                // Just inside it: a match that ends where it starts would be taken otherwise.
+                matcher.update_cursor_by_offset(start + 1);
             }
         }
         self.reveal_column = None;
@@ -1066,7 +1098,7 @@ impl HelmView {
         }
         let found = self.selected_name().map(|name| (name, read));
         if self.list_read_for != found {
-            self.list_read_for = found;
+            self.catching_up = found;
             self.refresh(cx);
         }
     }
@@ -1175,13 +1207,16 @@ impl HelmView {
         if !matches!(self.content, Load::Ready(_)) {
             return;
         }
+        let in_pixels =
+            |at_base| crate::ui::text_size::at_base(at_base).to_pixels(window.rem_size());
         let (scroll, page) = if self.pane == Pane::Details {
             let scroll = self.details_scroll.clone();
-            let page = scroll.bounds().size.height * 0.8;
+            let line = in_pixels(DETAILS_LINE);
+            let page = (scroll.bounds().size.height - line).max(line);
             (scroll, page)
         } else {
             let scroll = self.pane_scroll.0.borrow().base_handle.clone();
-            let line = crate::ui::text_size::at_base(LINE_HEIGHT).to_pixels(window.rem_size());
+            let line = in_pixels(LINE_HEIGHT);
             let page = measure::page(scroll.bounds().size.height, line);
             (scroll, page)
         };
@@ -1399,7 +1434,7 @@ impl HelmView {
             "right" => self.set_pane(self.pane.moved(1), cx),
             "pagedown" => self.page(true, window, cx),
             "pageup" => self.page(false, window, cx),
-            "r" => self.refresh(cx),
+            "r" => self.read_again(cx),
             _ => return,
         }
         cx.stop_propagation();
@@ -1555,8 +1590,9 @@ impl HelmView {
         }
     }
 
-    /// Names the release the pane is about, whatever the list is filtered to.
-    fn render_pane_release(&self, cx: &App) -> Option<impl IntoElement> {
+    /// Names the release the pane is about, whatever the list is filtered to, and says how the
+    /// text under it stands.
+    fn pane_header(&self) -> Option<String> {
         let release = self.selected_release()?;
         let mut text = format!(
             "{}/{}",
@@ -1573,15 +1609,28 @@ impl HelmView {
                 text.push_str(&format!(", older than the list's revision {listed}"));
             }
         }
-        // The errors end in a period already.
-        if let Some(error) = &self.pane_error {
-            text.push_str(&format!(". Could not read it again: {error}"));
+        match &self.pane_error {
+            _ if self.rereading => text.push_str(". Reading again…"),
+            Some(error) if self.is_connecting(error) => text.push_str(". Connecting…"),
+            // The errors end in a period already.
+            Some(error) => text.push_str(&format!(". Could not read it again: {error}")),
+            None => {}
         }
-        let color = if self.pane_error.is_some() {
+        Some(text)
+    }
+
+    fn render_pane_release(&self, cx: &App) -> Option<impl IntoElement> {
+        let text = self.pane_header()?;
+        let failed = self
+            .pane_error
+            .as_ref()
+            .is_some_and(|error| !self.rereading && !self.is_connecting(error));
+        let color = if failed {
             cx.theme().danger
         } else {
             cx.theme().muted_foreground
         };
+        let full = text.clone();
         Some(
             div()
                 .id("helm-pane-release")
@@ -1589,8 +1638,9 @@ impl HelmView {
                 .py_1()
                 .text_xs()
                 .text_color(color)
-                // What went wrong is not cut.
-                .when(self.pane_error.is_none(), |el| el.truncate())
+                // One line, so an error takes no room from the text it is about.
+                .truncate()
+                .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
                 .aria_label(text.clone())
                 .child(text)
                 .test_support(),
@@ -1702,6 +1752,11 @@ impl DockItem for HelmView {
 
     fn can_restart(&self) -> bool {
         false
+    }
+
+    /// It reads again, on the definition it opened on, while that is still the cluster's.
+    fn retries_when_opened(&self) -> bool {
+        !self.needs_reopen()
     }
 }
 
@@ -1902,11 +1957,17 @@ impl Render for HelmView {
                             .min_w_0()
                             .truncate()
                             .text_right()
-                            .text_color(if self.read_error.is_some() {
-                                theme.danger
-                            } else {
-                                theme.muted_foreground
-                            })
+                            .text_color(
+                                if self
+                                    .read_error
+                                    .as_ref()
+                                    .is_some_and(|error| !self.is_connecting(error))
+                                {
+                                    theme.danger
+                                } else {
+                                    theme.muted_foreground
+                                },
+                            )
                             .aria_label(read_status.clone())
                             .when(!read_status.is_empty(), |el| {
                                 let full = read_status.clone();
@@ -3288,6 +3349,184 @@ mod tests {
         assert_eq!(lines, ["replicas: 2"]);
     }
 
+    // While a pane is read again, its text may be behind its row: it says so until the answer.
+    #[gpui_kit::test]
+    async fn a_pane_says_that_it_is_being_read_again(cx: &mut TestAppContext) {
+        use crate::ui::support_tests::{WAIT, open_workspace_with};
+        use flint_core::ConnectionState;
+        use flint_e2e::fake_api::{
+            CONTEXT, FakeApiServer, Fault, Gvr, Options, Verb, helm_release_secret,
+        };
+        use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
+
+        cx.executor().allow_parking();
+        let server = FakeApiServer::start_blocking(Options::default()).unwrap();
+        let secrets = Gvr::core("secrets");
+        let status = |status: &str| {
+            let record = json!({
+                "name": "shop", "namespace": "demo", "version": 1, "info": {"status": status},
+            });
+            let secret = helm_release_secret("demo", "shop", 1, status, &record);
+            server.set_object(&secrets, secret);
+        };
+        status("pending-upgrade");
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace_with(cx, dir.path(), |dir, _| {
+            let path = dir.join("kubeconfig");
+            server.write_kubeconfig(&path, Some("demo")).unwrap();
+            vec![path]
+        })
+        .await;
+        t.activate(cx, CONTEXT).await;
+        t.wait_for_state(cx, CONTEXT, |s| matches!(s, ConnectionState::Connected(_)))
+            .await;
+        t.dispatch(
+            cx,
+            "workspace::ShowHelmReleases",
+            json!({"cluster": CONTEXT, "namespace": "demo", "name": "shop"}),
+        )
+        .unwrap();
+        let wait_for = async |cx: &mut TestAppContext, id: &'static str, expected: &str| {
+            cx.wait_for(t.window, WAIT, |window, _| {
+                window
+                    .try_find(id)
+                    .is_some_and(|e| e.label() == Some(expected))
+            })
+            .await;
+        };
+        wait_for(cx, "helm-detail-status", "Status: pending-upgrade").await;
+
+        status("deployed");
+        let (hold, held) = Fault::hold();
+        server.inject(hold.on(&secrets).verb(Verb::Get));
+        t.dispatch(cx, "workspace::RefreshHelmReleases", json!({}))
+            .unwrap();
+        cx.wait_for(t.window, WAIT, |window, _| {
+            (0usize..)
+                .map_while(|i| window.try_find(("helm-release", i)))
+                .any(|row| row.label() == Some("shop in demo, revision 1, deployed"))
+        })
+        .await;
+        assert_eq!(
+            t.label(cx, "helm-detail-status").as_deref(),
+            Some("Status: pending-upgrade")
+        );
+        assert_eq!(
+            t.label(cx, "helm-pane-release").as_deref(),
+            Some("demo/shop, revision 1. Reading again…")
+        );
+        held.release();
+        wait_for(cx, "helm-detail-status", "Status: deployed").await;
+        wait_for(cx, "helm-pane-release", "demo/shop, revision 1").await;
+    }
+
+    // Text that goes or comes above leaves Find at the match nearest the one it was at.
+    #[gpui_kit::test]
+    async fn find_stays_at_the_nearest_match_of_a_new_text(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        let text =
+            |above: usize| format!("{}needle: 1\n{}needle: 2\n", numbered(above), numbered(100));
+        let view = show_text(cx, &t, Pane::Manifest, &text(50));
+        t.press(cx, "secondary-f");
+        t.type_text(cx, "needle");
+        let read = |cx: &mut TestAppContext, above| {
+            view.update(cx, |view, cx| {
+                view.pane_loaded(Ok((Some(2), Lines::new(text(above)))), cx);
+            });
+            t.label(cx, "helm-matches")
+        };
+        assert_eq!(t.label(cx, "helm-matches").as_deref(), Some("1 of 2"));
+        assert_eq!(read(cx, 40).as_deref(), Some("1 of 2"), "removed above");
+        assert_eq!(read(cx, 60).as_deref(), Some("1 of 2"), "inserted above");
+        t.press_key_of(cx, "helm::NextMatchInHelm");
+        assert_eq!(read(cx, 50).as_deref(), Some("2 of 2"), "removed above");
+        assert_eq!(read(cx, 60).as_deref(), Some("2 of 2"), "inserted above");
+    }
+
+    // The header of a pane that could not be read again keeps to one line, and the window's
+    // state says the same.
+    #[gpui_kit::test]
+    async fn a_failed_reread_is_one_line_and_in_the_state(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        let view = seeded(cx, &t, vec![release_with("web", "deployed")]);
+        cx.simulate_window_resize(
+            t.window,
+            gpui_kit::size(gpui_kit::px(700.), gpui_kit::px(500.)),
+        );
+        let height = |cx: &mut TestAppContext| {
+            let header = t.find(cx, "helm-pane-release").unwrap();
+            header.bounds().size.height
+        };
+        view.update(cx, |view, cx| {
+            view.pane_loaded(Ok((Some(2), Lines::new("Status: deployed\n"))), cx);
+        });
+        let one_line = height(cx);
+        view.update(cx, |view, cx| {
+            view.pane_loaded(Err(HelmError::Forbidden), cx);
+        });
+        assert_eq!(height(cx), one_line);
+        let header = t.label(cx, "helm-pane-release").unwrap();
+        assert!(
+            header.ends_with(&HelmError::Forbidden.to_string()),
+            "{header}"
+        );
+        let state = view.read_with(cx, |view, _| view.view_state());
+        assert_eq!(state.header, Some(header));
+    }
+
+    // covers UP-72: a page keeps a line of the one before at any height of the dock.
+    #[gpui_kit::test]
+    async fn paging_skips_nothing_at_the_least_and_most_dock_height(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        for pane in [Pane::Details, Pane::Manifest] {
+            for height in [1., 10_000.] {
+                let view = seeded(cx, &t, vec![release_with("web", "deployed")]);
+                view.update(cx, |view, cx| {
+                    view.pane = pane;
+                    let text = format!("Status: deployed\nDescription: x\n{}", numbered(200));
+                    view.pane_loaded(Ok((Some(2), Lines::new(text))), cx);
+                });
+                t.dispatch(cx, "workspace::SetDockHeight", json!({"height": height}))
+                    .unwrap();
+                let focus = view.read_with(cx, |view, _| view.focus.clone());
+                cx.update_window(t.window, |_, window, cx| window.focus(&focus, cx))
+                    .unwrap();
+                let place = |cx: &mut TestAppContext| {
+                    assert!(t.find(cx, "helm-releases-view").is_some());
+                    view.read_with(cx, |view, _| {
+                        let scroll = match pane {
+                            Pane::Details => view.details_scroll.clone(),
+                            _ => view.pane_scroll.0.borrow().base_handle.clone(),
+                        };
+                        let shown = f32::from(scroll.bounds().size.height);
+                        let max = f32::from(scroll.max_offset().y);
+                        (f32::from(-scroll.offset().y), shown, max)
+                    })
+                };
+                let (mut top, shown, max) = place(cx);
+                eprintln!("{pane:?} in a dock of {height}: {shown} px shown");
+                assert!(max > 0., "{pane:?} at {height}: nothing to scroll");
+                let line = super::LINE_HEIGHT;
+                while top < max {
+                    t.press(cx, "pagedown");
+                    let (next, ..) = place(cx);
+                    let step = next - top;
+                    assert!(step > 0., "{pane:?} at {height}: stuck at {top}");
+                    // A pane with no room for two lines still goes on, a line at a time.
+                    let most = (shown - line).max(super::DETAILS_LINE);
+                    assert!(
+                        step <= most + 0.1,
+                        "{pane:?} at {height}: {step} of {shown}"
+                    );
+                    top = next;
+                }
+            }
+        }
+    }
+
     fn numbered(lines: usize) -> String {
         (0..lines).map(|n| format!("line: {n}\n")).collect()
     }
@@ -3371,6 +3610,24 @@ mod tests {
             };
             assert!(!read(2));
             assert!(read(3));
+            // That read failed: the next pane read asks for it again.
+            view.list_loaded(Err(HelmError::TimedOut), cx);
+            let mut read = |view: &mut HelmView, revision| {
+                view.refreshing = false;
+                view.pane_loaded(Ok((Some(revision), Lines::new("a: 1"))), cx);
+                view.refreshing
+            };
+            assert!(read(view, 3), "asked again after a failure");
+            view.list_task = None;
+        });
+        view.update(cx, |view, cx| {
+            // This one is in, and shows revision 2 still.
+            view.list_loaded(Ok(listed(vec![release_with("web", "deployed")])), cx);
+            let mut read = |revision| {
+                view.refreshing = false;
+                view.pane_loaded(Ok((Some(revision), Lines::new("a: 1"))), cx);
+                view.refreshing
+            };
             assert!(!read(3));
             assert!(read(4));
             view.list_task = None;

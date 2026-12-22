@@ -6,8 +6,8 @@
 
 use std::time::Duration;
 
-use flint_core::Settings;
-use flint_core::helm::{Driver, HelmError, HelmOutput, HelmQuery, MASK, ReleaseRef};
+use flint_core::helm::{Driver, HelmError, HelmOutput, HelmPin, HelmQuery, MASK, ReleaseRef};
+use flint_core::{Command, Settings};
 use flint_e2e::fake_api::{
     CONTEXT, FakeApiServer, Fault, Gvr, Options, Verb, helm_release_config_map, helm_release_secret,
 };
@@ -658,6 +658,85 @@ async fn another_user_on_the_same_server_reads_nothing() {
         secret_requests(&server, from).is_empty(),
         "nothing was read"
     );
+}
+
+/// Disconnects the cluster, and waits until a list at `pin` no longer reads.
+async fn disconnect(core: &Core, pin: &HelmPin) -> HelmError {
+    core.handle
+        .send(Command::DisconnectCluster(CONTEXT.to_owned()));
+    tokio::time::timeout(core_support::WAIT, async {
+        loop {
+            if let Err(error) = core.handle.helm_read(CONTEXT, pin, HelmQuery::List).await {
+                return error;
+            }
+        }
+    })
+    .await
+    .expect("the reads end with the disconnect")
+}
+
+// covers UP-72: a disconnect ends a view's pin, for good, and says that and not that kubeconfig
+// changed. A person may ask for a new pin, on the same definition alone, connected or not.
+#[tokio::test]
+async fn a_disconnect_ends_the_pin_and_says_so() {
+    let server = FakeApiServer::start().await.unwrap();
+    seed(&server);
+    let core = started(&server).await;
+    let pin = core.handle.helm_pin(CONTEXT).await.unwrap();
+    let handle = &core.handle;
+    let list = |pin: HelmPin| async move {
+        handle
+            .helm_read(CONTEXT, &pin, HelmQuery::List)
+            .await
+            .map(drop)
+    };
+    assert_eq!(list(pin.clone()).await, Ok(()));
+    let ended = disconnect(&core, &pin).await;
+    assert_eq!(ended.to_string(), "This cluster was disconnected.");
+
+    let fresh = core.handle.helm_pin_again(CONTEXT, &pin).await.unwrap();
+    assert_eq!(list(fresh.clone()).await, Err(HelmError::NotConnected));
+    core.activate(CONTEXT).await;
+    assert_eq!(list(fresh.clone()).await, Ok(()));
+    assert_eq!(list(pin).await, Err(ended), "the old pin stays refused");
+
+    // Each disconnect ends the pin of the time.
+    let ended = disconnect(&core, &fresh).await;
+    assert_eq!(ended.to_string(), "This cluster was disconnected.");
+}
+
+// covers UP-72: a definition that changed while the cluster was disconnected gives no new pin,
+// nor does one that was put back.
+#[tokio::test]
+async fn a_change_while_disconnected_gives_no_new_pin() {
+    let server = FakeApiServer::start().await.unwrap();
+    seed(&server);
+    let core = started(&server).await;
+    let file = core.dir.path().join("kubeconfig");
+    let pin = core.handle.helm_pin(CONTEXT).await.unwrap();
+    disconnect(&core, &pin).await;
+
+    let mut config = serde_json::to_value(server.kubeconfig(Some("demo"))).unwrap();
+    config["users"][0]["user"]["token"] = "another-identity".into();
+    let another_user = config.to_string();
+    let elsewhere = FakeApiServer::start().await.unwrap();
+    let put_back = || server.write_kubeconfig(&file, Some("demo")).unwrap();
+    for change in [
+        Box::new(|| std::fs::write(&file, &another_user).unwrap()) as Box<dyn Fn()>,
+        Box::new(put_back),
+        Box::new(|| elsewhere.write_kubeconfig(&file, Some("demo")).unwrap()),
+        Box::new(put_back),
+    ] {
+        change();
+        core.handle.reload_kubeconfig().await.unwrap();
+        let read = core.handle.helm_read(CONTEXT, &pin, HelmQuery::List).await;
+        assert_eq!(read, Err(HelmError::Changed));
+        let again = core.handle.helm_pin_again(CONTEXT, &pin).await;
+        assert_eq!(again, Err(HelmError::Changed));
+    }
+    core.activate(CONTEXT).await;
+    let read = core.handle.helm_read(CONTEXT, &pin, HelmQuery::List).await;
+    assert_eq!(read, Err(HelmError::Changed));
 }
 
 /// How many releases the slow cluster of the tests below holds: four pages of a metadata list.
