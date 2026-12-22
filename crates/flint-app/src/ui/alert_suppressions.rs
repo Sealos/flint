@@ -200,12 +200,18 @@ pub(super) fn entries(
         .collect()
 }
 
-/// The list's heading: how many are in force, and how many of them the filters keep.
+/// The list's heading: how many suppressions are in force, each of which can hide any number of
+/// problems, and how many of them the filters keep.
 fn heading(kept: usize, all: usize) -> String {
-    if kept == all {
-        format!("Suppressed: {all}")
+    let noun = if all == 1 {
+        "suppression"
     } else {
-        format!("Suppressed: {kept} of {all} match these filters")
+        "suppressions"
+    };
+    if kept == all {
+        format!("{all} {noun} in force")
+    } else {
+        format!("{kept} of {all} {noun} in force match these filters")
     }
 }
 
@@ -230,7 +236,7 @@ pub(super) fn render(entries: &[Entry], filters: &Filters, theme: &Theme) -> Opt
             .label(if list.expanded {
                 format!("Show Only the First {FOLDED_ROWS}")
             } else {
-                format!("Show All {} Suppressed", kept.len())
+                format!("Show All {} Suppressions", kept.len())
             })
             .on_click(registry::on_click(ToggleSuppressed))
     });

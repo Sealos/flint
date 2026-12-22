@@ -76,18 +76,25 @@ impl AlertTracker {
         };
         match change {
             HiddenChange::Hid { alert, told } => {
-                // One not told that an entry of this run is about is a later one.
                 let entry = self
                     .open_entry(cluster, server, &alert.key)
-                    .map(|at| &mut self.recent[at])
-                    .filter(|entry| told || entry.suppressed || entry.earlier_run);
-                if let Some(entry) = entry {
+                    .map(|at| &mut self.recent[at]);
+                // Only one the engine raised, or was handed, is known to be about this incident.
+                // Another gets an entry of its own, which says it was not told.
+                if let Some(entry) = entry
+                    && (told || entry.suppressed)
+                {
                     entry.suppressed = true;
                     if entry.delivery == Delivery::AwaitingPermission {
                         entry.delivery = Delivery::Suppressed;
                     }
                     entry.changed();
                 } else {
+                    // An older one no longer needs anyone: the new one stands for what goes on.
+                    if let Some(at) = self.open_entry(cluster, server, &alert.key) {
+                        self.recent[at].acknowledged = true;
+                        self.recent[at].changed();
+                    }
                     let event = AlertEvent::Raised(alert);
                     quietly(self, event, |entry| entry.suppressed = true);
                 }
@@ -152,17 +159,22 @@ impl AlertTracker {
     }
 
     /// A person ended the suppression that alone hid the entries `tags`: their problems go on
-    /// without being told again. One that was never told keeps its mark, and is told.
-    pub(super) fn open_again(&mut self, tags: &[String]) {
+    /// without being told again. One that was never told keeps its mark, and is told. Returns the
+    /// alerts opened, for [`AlertJudge::open_again`](super::AlertJudge::open_again).
+    pub(super) fn open_again(&mut self, tags: &[String]) -> Vec<AlertKey> {
+        let mut opened = Vec::new();
         for entry in &mut self.recent {
-            if entry.suppressed
+            if let AlertEvent::Raised(alert) = &entry.event
+                && entry.suppressed
                 && entry.delivery != Delivery::Suppressed
                 && tags.contains(&entry.notification.tag)
             {
+                opened.push(alert.key.clone());
                 entry.suppressed = false;
                 entry.changed();
             }
         }
+        opened
     }
 
     /// Lets go of the suppressed entry `event` raises again. Returns it if it was never told: the

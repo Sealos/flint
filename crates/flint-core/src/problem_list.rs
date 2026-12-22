@@ -9,6 +9,7 @@ use std::collections::HashMap;
 
 use k8s_openapi::jiff::{SignedDuration, Timestamp};
 
+use crate::alerts::{AlertKey, key_of};
 use crate::cluster::ClusterId;
 use crate::problems::{
     Problem, ProblemDetail, ProblemKind, ProblemOwner, ProblemReason, ProblemSeverity,
@@ -38,6 +39,8 @@ pub struct ProblemRow {
     pub severity: ProblemSeverity,
     /// The affected object from the group's newest problem.
     pub subject: ProblemSubject,
+    /// The alert its problems raise. It can name an owner the row does not group under.
+    pub alert: AlertKey,
     /// The controller the row groups under, when known. Its namespace comes from `subject`.
     pub owner: Option<ProblemOwner>,
     /// Flint's wording for the problem represented by `subject`.
@@ -239,6 +242,7 @@ pub fn build_capped<'a>(
                 kind,
                 severity: problem.severity(),
                 subject: problem.id.subject.clone(),
+                alert: key_of(problem),
                 owner: grouping_owner(problem).cloned(),
                 summary: problem.summary(),
                 reason: problem.reason,
@@ -433,6 +437,10 @@ mod tests {
         let list = build([input], at(0));
         assert_eq!(list.rows.len(), 2);
         assert!(list.rows.iter().all(|row| row.owner.is_none()));
+        // The alert is still the one the engine raises for them.
+        for row in &list.rows {
+            assert_eq!(row.alert, key_of(&pods[0]));
+        }
     }
 
     fn unready_node(name: &str, since: Option<i64>) -> Problem {

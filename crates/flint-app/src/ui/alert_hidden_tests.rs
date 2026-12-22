@@ -1,6 +1,7 @@
 //! The rules for hidden problems as the inbox keeps them: through a dropped and repeated pass, and
 //! through a restart.
 
+use flint_core::alerts::AlertEvent;
 use flint_core::handle::ClusterSummary;
 use flint_core::problems::{Problem, ProblemKind, ProblemOwner, ProblemSubject, WorkloadKind};
 use flint_core::suppressions::{Scope, Suppression};
@@ -10,7 +11,7 @@ use super::super::tests::{
     AlertTracker, PROD, TrackerInput, at, bad_node, complete, connected, feed_of, input, raised,
     snapshot, tracker,
 };
-use super::super::{Delivery, Reading};
+use super::super::{Delivery, MAX_INCIDENTS, Reading, RecentAlert};
 use crate::notifications::Notification;
 
 /// One cluster with the node `n1`, and the inbox that follows it.
@@ -115,8 +116,7 @@ impl Run {
     }
 
     fn end_with(&mut self, rule: &Suppression, others: &[Suppression], seen: Option<&[Problem]>) {
-        let tags = self.tracker.hidden_by_alone(rule, others, seen, at(630));
-        self.tracker.open_again(&tags);
+        self.tracker.end(rule, others, seen, at(630));
     }
 
     /// The app is closed and started again: only what is saved is left.
@@ -124,6 +124,28 @@ impl Run {
         let saved = self.tracker.incidents();
         self.tracker = tracker();
         self.tracker.inbox.restore(saved);
+    }
+
+    /// How many notifications a check at `second` sends that finds the pods `shown`, and those of
+    /// `hidden` each under a rule of its own.
+    fn pods(&mut self, shown: &[&Problem], hidden: &[&Problem], second: i64) -> usize {
+        let own = |pods: &[&Problem]| pods.iter().map(|pod| (*pod).clone()).collect::<Vec<_>>();
+        let mut read = snapshot(PROD, own(shown), at(second));
+        read.hidden = own(hidden).into();
+        let discovery = complete();
+        let now = [TrackerInput {
+            rules: hidden.iter().map(|pod| self.rule_for(pod)).collect(),
+            ..input(&self.prod, feed_of(&read, &discovery))
+        }];
+        self.tracker.observe(&now, at(second)).len()
+    }
+
+    fn rule_for(&self, problem: &Problem) -> Suppression {
+        Suppression {
+            kind: problem.kind(),
+            scope: Scope::Object(problem.id.subject.clone()),
+            ..self.rule()
+        }
     }
 
     /// How many alerts need someone.
@@ -141,6 +163,20 @@ impl Run {
     fn listed(&self) -> usize {
         self.tracker.recent().filter(|r| !r.never_told()).count()
     }
+}
+
+/// A crash loop of the pod `name` of the Deployment `owner`: one alert for each Deployment.
+fn pod(name: &str, owner: &str) -> Problem {
+    let mut problem = bad_node(PROD, name);
+    problem.id.kind = ProblemKind::CrashLoop;
+    problem.id.subject = ProblemSubject::Container {
+        namespace: "shop".into(),
+        pod: name.into(),
+        pod_uid: None,
+        container: "app".into(),
+    };
+    problem.owner = Some(ProblemOwner::workload(WorkloadKind::Deployment, owner));
+    problem
 }
 
 const WAYS: [bool; 2] = [false, true];
@@ -261,53 +297,134 @@ fn ending_a_suppression_opens_only_what_it_is_seen_to_hide_alone() {
 /// Rule A about a pod of one Deployment never touches the alert of another, which rule B hides.
 #[test]
 fn ending_one_rule_leaves_the_alert_another_one_hides() {
-    let pod = |name: &str, owner: &str| {
-        let mut problem = bad_node(PROD, name);
-        problem.id.kind = ProblemKind::CrashLoop;
-        problem.id.subject = ProblemSubject::Container {
-            namespace: "shop".into(),
-            pod: name.into(),
-            pod_uid: None,
-            container: "app".into(),
-        };
-        problem.owner = Some(ProblemOwner::workload(WorkloadKind::Deployment, owner));
-        problem
-    };
     let (a, b) = (pod("web-1", "web"), pod("api-1", "api"));
     for seen in WAYS {
         let mut run = Run::calm(false);
-        let rule = |pod: &Problem| Suppression {
-            kind: pod.kind(),
-            scope: Scope::Object(pod.id.subject.clone()),
-            ..run.rule()
-        };
-        let (rule_a, rule_b) = (rule(&a), rule(&b));
-        let discovery = complete();
-        let check = |run: &mut Run, rules: Vec<Suppression>, second| {
-            let mut read = snapshot(PROD, vec![a.clone(), b.clone()], at(second));
-            if !rules.is_empty() {
-                read = snapshot(PROD, Vec::new(), at(second));
-                read.hidden = [a.clone(), b.clone()].into();
-            }
-            let now = [TrackerInput {
-                rules,
-                ..input(&run.prod, feed_of(&read, &discovery))
-            }];
-            run.tracker.observe(&now, at(second)).len()
-        };
-        assert_eq!(check(&mut run, vec![], 600), 2);
-        check(&mut run, vec![rule_a.clone(), rule_b.clone()], 620);
+        let (rule_a, rule_b) = (run.rule_for(&a), run.rule_for(&b));
+        assert_eq!(run.pods(&[&a, &b], &[], 600), 2);
+        run.pods(&[], &[&a, &b], 620);
         let problems = [a.clone(), b.clone()];
-        let seen = seen.then_some(&problems[..]);
-        run.end_with(&rule_a, std::slice::from_ref(&rule_b), seen);
+        run.end_with(&rule_a, &[rule_b], seen.then_some(&problems));
         let marked = run.tracker.recent().filter(|r| r.suppressed).count();
-        assert_eq!(marked, if seen.is_some() { 1 } else { 2 });
+        assert_eq!(marked, if seen { 1 } else { 2 });
         // Rule B expires before the next check: its alert is told, and not lost.
-        let told = check(&mut run, vec![], 700);
-        assert_eq!(told, marked);
-        assert_eq!(check(&mut run, vec![], 720), 0);
+        assert_eq!(run.pods(&[&a, &b], &[], 700), marked);
+        assert_eq!(run.pods(&[&a, &b], &[], 720), 0);
         assert_eq!(run.open(), 2);
     }
+}
+
+#[test]
+fn a_pod_back_after_one_check_beside_a_hidden_one_changes_nothing() {
+    let (a, b) = (pod("web-1", "web"), pod("web-2", "web"));
+    for snoozed in WAYS {
+        let mut run = Run::calm(false);
+        assert_eq!(run.pods(&[&a, &b], &[], 600), 1);
+        run.pods(&[&b], &[&a], 620);
+        let tag = run.tag();
+        let kept = if snoozed {
+            run.tracker.snooze(&tag, at(625), 4)
+        } else {
+            run.tracker.acknowledge(&tag)
+        };
+        assert!(kept);
+        assert_eq!(run.pods(&[], &[&a], 640), 0);
+        assert_eq!(run.pods(&[&b], &[&a], 660), 0, "it is the same alert");
+        let entry = run.tracker.find(&tag).unwrap();
+        assert_eq!(
+            (entry.snoozed_until.is_some(), entry.acknowledged),
+            (snoozed, !snoozed)
+        );
+        assert_eq!((run.listed(), run.open()), (1, 0));
+    }
+}
+
+#[test]
+fn another_pod_failing_while_a_rule_is_in_force_is_told() {
+    let (a, b) = (pod("web-1", "web"), pod("web-2", "web"));
+    let mut run = Run::calm(false);
+    assert_eq!(run.pods(&[&a], &[], 600), 1);
+    assert_eq!(run.pods(&[], &[&a], 620), 0);
+    assert_eq!((run.pods(&[&b], &[&a], 640), run.open()), (1, 1));
+}
+
+/// An entry of an earlier run says nothing of a failure that started while hidden in this one.
+#[test]
+fn an_older_entry_does_not_stand_for_a_new_failure() {
+    for repeated in WAYS {
+        let mut run = Run::told(repeated);
+        run.restart();
+        run.check(N1::Fine, 700);
+        assert_eq!(run.check(N1::Hidden, 2000), 0);
+        assert_eq!(run.open(), 0);
+        run.end(true);
+        assert_eq!((run.check(N1::Shown, 2020), run.open()), (1, 1));
+        assert_eq!(run.check(N1::Shown, 2040), 0);
+    }
+}
+
+#[test]
+fn a_problem_with_no_alert_of_its_own_is_told_however_its_suppression_ends() {
+    for by_person in WAYS {
+        // It started while hidden, was hidden at the first check, or showed at the first check.
+        for start in 0..3 {
+            let mut run = Run::with(tracker(), connected(PROD), false);
+            let first = [N1::Fine, N1::Hidden, N1::Shown][start];
+            assert_eq!(run.check(first, 0), 0, "{start}");
+            assert_eq!(run.check(N1::Hidden, 600), 0);
+            if by_person {
+                run.end(true);
+            }
+            assert_eq!((run.check(N1::Shown, 700), run.open()), (1, 1), "{start}");
+            assert_eq!(run.check(N1::Shown, 720), 0);
+        }
+    }
+}
+
+#[test]
+fn many_hidden_problems_due_at_once_are_all_open_and_the_rest_in_a_summary() {
+    let pods: Vec<Problem> = (0..7)
+        .map(|n| pod(&format!("p{n}"), &format!("d{n}")))
+        .collect();
+    let pods: Vec<&Problem> = pods.iter().collect();
+    let mut run = Run::calm(false);
+    run.pods(&[], &pods, 600);
+    let sent = run.pods(&pods, &[], 700);
+    assert!(sent < pods.len(), "{sent}");
+    let raised = |r: &&RecentAlert| matches!(r.event, AlertEvent::Raised(_));
+    let open = run
+        .tracker
+        .recent()
+        .filter(raised)
+        .filter(|r| !r.suppressed && !r.acknowledged);
+    assert_eq!(open.count(), pods.len());
+}
+
+#[test]
+fn a_suppressed_entry_is_kept_past_the_bounds_of_the_inbox() {
+    const LATER: i64 = 600 + 40 * 86_400;
+    for restart in WAYS {
+        let mut run = Run::told(false);
+        run.check(N1::Hidden, 620);
+        run.check(N1::Hidden, LATER);
+        if restart {
+            run.tracker.inbox.restore(run.tracker.incidents());
+            run.tracker.inbox.recent.clear();
+        }
+        assert_eq!((run.check(N1::Shown, LATER + 20), run.open()), (1, 1));
+    }
+    // Nor does a full inbox drop it.
+    let mut run = Run::told(false);
+    run.check(N1::Hidden, 620);
+    let tag = run.tag();
+    let of = [input(&run.prod, Reading::Lost)];
+    for _ in 0..MAX_INCIDENTS {
+        let event = AlertEvent::ClusterAvailable {
+            cluster: PROD.into(),
+        };
+        run.tracker.record(event, &of[0], at(630));
+    }
+    assert!(run.tracker.find(&tag).is_some());
 }
 
 #[test]

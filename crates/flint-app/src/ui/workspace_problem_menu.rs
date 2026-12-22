@@ -471,10 +471,10 @@ impl Workspace {
         };
         // Auto-record follows the owner. A manual recording can follow the pod itself.
         find(&row.alert.key.subject).or_else(|| {
-            if row.count != 1 || row.owner.is_none() {
+            let direct = flint_core::alerts::AlertKey::of(row.kind, &row.subject, None);
+            if row.count != 1 || direct == row.alert.key {
                 return None;
             }
-            let direct = flint_core::alerts::AlertKey::of(row.kind, &row.subject, None);
             find(&direct.subject)
         })
     }

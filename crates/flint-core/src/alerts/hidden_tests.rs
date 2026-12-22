@@ -65,7 +65,10 @@ impl Run {
 
     /// A person ends every suppression, and Flint sees what they hid: the inbox clears the mark of an alert that was told.
     fn end(&mut self) {
-        self.marked = self.marked.filter(|told| !told);
+        if self.marked == Some(true) {
+            self.engine.open_again("prod", &web());
+            self.marked = None;
+        }
     }
 
     /// The app is started again. Only the mark is left.
@@ -222,6 +225,80 @@ fn ending_one_of_two_suppressions_is_silent_also_after_a_check_of_other_kinds() 
     run.marked = marked;
     run.end();
     assert_eq!(run.pass(4, &["a"], &["b"]), NOTHING);
+}
+
+#[test]
+fn what_shows_beside_a_hidden_pod_keeps_its_own_cooldown() {
+    let mut run = Run::calm();
+    run.pass(1, &["a", "b"], &[]);
+    assert_eq!(run.pass(2, &["b"], &["a"]), NOTHING);
+    // It is fine for a check, or for a few.
+    for minute in [3, 5, 6, 9] {
+        let shown: &[&str] = if minute == 5 { &["b"] } else { &[] };
+        assert_eq!(run.pass(minute, shown, &["a"]), NOTHING, "{minute}");
+    }
+    assert_eq!(
+        run.pass(10, &["b"], &["a"]),
+        NOTHING,
+        "back within the cooldown"
+    );
+    // Fine for the whole cooldown: that is told, and what is left is only hidden.
+    assert_eq!(run.pass(11, &[], &["a"]), NOTHING);
+    assert_eq!(run.pass(21, &[], &["a"]), ["hid untold", "resolved"]);
+
+    // Suppressed as well: all of it is hidden at once.
+    let mut run = Run::calm();
+    run.pass(1, &["a", "b"], &[]);
+    run.pass(2, &["b"], &["a"]);
+    assert_eq!(run.pass(3, &[], &["a", "b"]), ["hid told"]);
+}
+
+/// The inbox can lose an entry, to its bounds or to another process.
+#[test]
+fn a_group_whose_mark_is_gone_is_told_and_not_taken_as_ended() {
+    let mut run = Run::calm();
+    run.pass(1, &["a"], &[]);
+    run.pass(2, &[], &["a"]);
+    run.marked = None;
+    assert_eq!(run.pass(3, &["a"], &[]), ["raised"]);
+}
+
+#[test]
+fn a_group_due_past_the_burst_limit_is_counted_in_a_summary() {
+    let config = AlertConfig {
+        burst_limit: 1,
+        ..AlertConfig::default()
+    };
+    let mut engine = AlertEngine::new(config);
+    let cluster: Arc<str> = "prod".into();
+    let two = ["web", "api"].map(|owner| Problem {
+        owner: Some(ProblemOwner::workload(WorkloadKind::Deployment, owner)),
+        ..crash(owner)
+    });
+    let mut pass = |minute, problems: &[Problem], hidden: &[Problem]| {
+        let snapshot = ClusterSnapshot::Available {
+            problems,
+            unchecked: &[],
+            unverified: &[],
+            partial: &[],
+            hidden,
+        };
+        let events = engine.observe(&cluster, at(minute), snapshot).unwrap();
+        (engine.take_hidden_changes("prod"), events)
+    };
+    pass(0, &[], &[]);
+    assert_eq!(pass(1, &[], &two).0.len(), 2);
+    let (changes, events) = pass(2, &two, &[]);
+    assert!(
+        matches!(changes[..], [HiddenChange::Summarised(_)]),
+        "{changes:?}"
+    );
+    let raised = events.iter().filter(|e| matches!(e, AlertEvent::Raised(_)));
+    assert_eq!(raised.count(), 1);
+    let summary = events
+        .iter()
+        .any(|e| matches!(e, AlertEvent::Summary(s) if s.new == 1));
+    assert!(summary, "{events:?}");
 }
 
 #[test]

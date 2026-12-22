@@ -322,6 +322,13 @@ impl AlertJudge {
         }
     }
 
+    /// Goes on with the alerts `keys` of `cluster` that a person just stopped hiding.
+    pub(super) fn open_again(&mut self, cluster: &str, keys: &[AlertKey]) {
+        for key in keys {
+            self.engine_of(cluster).open_again(cluster, key);
+        }
+    }
+
     fn set_coverage_loss_after(&mut self, grace: SignedDuration) {
         self.engine.set_coverage_loss_after(grace);
         self.quiet_engine.set_coverage_loss_after(grace);
@@ -467,7 +474,13 @@ impl AlertJudge {
                 .engine_of(&input.cluster)
                 .take_hidden_changes(&input.cluster);
             let hidden = hidden.into_iter().map(Change::Hidden);
-            let changes = hidden.chain(events.into_iter().map(Change::Tell));
+            // What is left of a group can be hidden once the part that showed has recovered.
+            let (over, events): (Vec<_>, Vec<_>) =
+                (events.into_iter()).partition(|event| matches!(event, AlertEvent::Resolved(_)));
+            let over = over.into_iter().map(Change::Tell);
+            let changes = over
+                .chain(hidden)
+                .chain(events.into_iter().map(Change::Tell));
             (found.changes).extend(changes.map(|change| (Arc::clone(&input.cluster), change, now)));
         }
         #[cfg(test)]

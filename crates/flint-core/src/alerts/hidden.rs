@@ -6,9 +6,10 @@
 //!
 //! The inbox marks the entry of a hidden group as suppressed, and saves that. An alert goes on in
 //! silence only if, at the moment a person ended the suppression, Flint saw that it hid the group
-//! and nothing else did: then the mark is cleared. In every other case the mark stays, and the
-//! first check that shows the group tells it again, once. That holds however late the check comes
-//! and after a restart, as [`AlertEngine::recall`] hands the marks over.
+//! and nothing else did: then the mark is cleared and the group shows ([`AlertEngine::open_again`]).
+//! In every other case it stays hidden, and the first check that shows it tells it again, once.
+//! That holds however late the check comes, and after a restart: [`AlertEngine::recall`] hands the
+//! marks over.
 //!
 //! | The group | While hidden | Shows again: a person ended the suppression and Flint saw what it hid | Shows again: it expired, or was ended unseen |
 //! |---|---|---|---|
@@ -16,6 +17,7 @@
 //! | the same, snoozed | the snooze runs on | snoozed until its time | raised as a new alert, not snoozed |
 //! | the same, acknowledged before or while hidden | stays acknowledged | stays acknowledged | raised as a new alert, not acknowledged |
 //! | had its own alert, and a problem nothing hides joins it | | raised when it joins | raised when it joins |
+//! | only a part of it is hidden | what shows has its own cooldown: back within it, nothing changes | the same | the same |
 //! | had no alert of its own: it started while hidden, waited for permission to notify, was there at the first check, or only a summary told it | its entry says it was not sent | raised | raised |
 //! | recovered for the whole cooldown | its entry is over, nothing is sent | a later one is raised | a later one is raised |
 //! | cannot be checked | unknown, no cooldown runs | as above, from the first check that can | as above |
@@ -26,16 +28,17 @@
 
 // module-tests: hidden_tests.rs
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::sync::Arc;
 
 use k8s_openapi::jiff::Timestamp;
 
 use super::{
-    Alert, AlertEngine, AlertKey, ClusterState, MAX_TRACKED_PER_CLUSTER, Seen, Status, Tracked,
-    alert,
+    Alert, AlertEngine, AlertKey, ClusterState, Coverage, KeyRef, MAX_TRACKED_PER_CLUSTER,
+    ReadPass, Seen, Status, Tracked, alert,
 };
-use crate::problems::summary_of;
+use crate::problems::{ProblemId, summary_of};
 
 /// What happened to a group a suppression hides, or hid until this pass.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,41 +65,46 @@ pub(super) enum Met {
 
 impl AlertEngine {
     /// Hands over what the inbox marks as suppressed on `cluster`, each with whether it had an
-    /// alert of its own. Call before a pass that can read the cluster is observed. A group hidden
-    /// here that is not `marked` had its suppression ended by a person.
+    /// alert of its own. Call before a pass that can read the cluster is observed.
     pub fn recall<'a>(
         &mut self,
         cluster: &Arc<str>,
         now: Timestamp,
         marked: impl IntoIterator<Item = (&'a AlertKey, bool)>,
     ) {
-        let marked: HashMap<&AlertKey, bool> = marked.into_iter().collect();
+        let mut marked = marked.into_iter().peekable();
         // Past the cluster limit, the pass itself reports it.
-        if !marked.is_empty() && self.admit(cluster, now).is_err() {
+        if marked.peek().is_none() || self.admit(cluster, now).is_err() {
             return;
         }
         let Some(state) = self.clusters.get_mut(cluster) else {
             return;
         };
-        let hidden = state.tracked.iter_mut().filter(|(_, entry)| entry.hidden);
-        for (key, entry) in hidden {
-            let told = marked.get(&**key);
-            entry.ended = told.is_none();
-            entry.raised = told.copied().unwrap_or(entry.raised);
-        }
         for (key, told) in marked {
-            if state.tracked.contains_key(key) || !state.has_room_to_hide() {
-                continue;
+            let has_room = state.has_room_to_hide();
+            match state.tracked.get_mut(key) {
+                Some(entry) if entry.hidden => entry.raised = told,
+                None if has_room => {
+                    let entry = Tracked {
+                        status: Status::Unknown,
+                        raised: told,
+                        hidden: true,
+                        affected: 1,
+                        summary: summary_of(key.kind, None),
+                    };
+                    state.tracked.insert(Arc::new(key.clone()), entry);
+                }
+                _ => {}
             }
-            let entry = Tracked {
-                status: Status::Unknown,
-                raised: told,
-                hidden: true,
-                ended: false,
-                affected: 1,
-                summary: summary_of(key.kind, None),
-            };
-            state.tracked.insert(Arc::new(key.clone()), entry);
+        }
+    }
+
+    /// A person ended the suppression that alone hid the group `key`: it goes on as one that
+    /// shows. If it had no alert of its own it stays hidden, and is told once it shows.
+    pub fn open_again(&mut self, cluster: &str, key: &AlertKey) {
+        let state = self.clusters.get_mut(cluster);
+        if let Some(entry) = state.and_then(|state| state.tracked.get_mut(key)) {
+            entry.hidden &= !entry.raised;
         }
     }
 
@@ -129,7 +137,6 @@ impl ClusterState {
             status: Status::Open,
             raised: false,
             hidden: true,
-            ended: false,
             affected: group.affected,
             summary: group.summary,
         };
@@ -150,19 +157,56 @@ pub(super) fn meet(
     changes: &mut Vec<HiddenChange>,
 ) -> Met {
     if group.visible && entry.hidden {
-        if !entry.raised || !entry.ended {
-            return Met::Raise;
-        }
-        entry.hidden = false;
-    } else if !group.visible && (!entry.hidden || entry.ended) {
-        // Also when another suppression hides what a person just stopped hiding.
-        (entry.hidden, entry.ended) = (true, false);
+        return Met::Raise;
+    }
+    if !group.visible && !entry.hidden {
+        entry.hidden = true;
         changes.push(HiddenChange::Hid {
             alert: alert(cluster, key.clone(), entry),
             told: entry.raised,
         });
     }
     Met::Known
+}
+
+/// Keeps [`ClusterState::beside`] in line with `pass`. A group leaves it when all of it shows, or
+/// when something that showed is hidden now: then all of it is.
+pub(super) fn keep_cooldowns(
+    state: &mut ClusterState,
+    cluster: &Arc<str>,
+    pass: &ReadPass<'_>,
+    coverage: &Coverage<'_>,
+) {
+    if state.beside.is_empty() && pass.hidden.is_empty() {
+        return;
+    }
+    let mut groups: HashMap<KeyRef<'_>, [HashSet<u64>; 2]> = HashMap::new();
+    for (problem, shows) in pass.all() {
+        if *problem.id.cluster == **cluster && problem.owner_known {
+            let group = groups.entry(KeyRef::of_problem(problem)).or_default();
+            group[usize::from(shows)].insert(mark(&problem.id));
+        }
+    }
+    let checked = |key: &AlertKey| !coverage.unchecked.contains(&key.kind);
+    state.beside.retain(|key, before| {
+        let tracked = state.tracked.get(key).is_some_and(|entry| !entry.hidden);
+        let now = groups.get(&key.borrowed());
+        tracked
+            && (!checked(key)
+                || now.is_none_or(|[hidden, shown]| shown.is_empty() && hidden.is_disjoint(before)))
+    });
+    for (key, [hidden, shown]) in groups {
+        if !hidden.is_empty() && !shown.is_empty() {
+            state.beside.insert(key.to_key(), shown);
+        }
+    }
+}
+
+/// Stands for a problem's identity without copying its names.
+fn mark(id: &ProblemId) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    id.hash(&mut hasher);
+    hasher.finish()
 }
 
 #[cfg(test)]

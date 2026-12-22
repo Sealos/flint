@@ -359,8 +359,7 @@ fn a_group_hidden_in_two_ways_at_once_is_not_told_again() {
             .filter(|other| *other != pod)
             .map(rule)
             .collect();
-        let tags = tracker.hidden_by_alone(&rule(pod), &others, Some(&hidden), at(650));
-        tracker.open_again(&tags);
+        tracker.end(&rule(pod), &others, Some(&hidden), at(650));
     }
     assert!(feed(&mut tracker, &prod, hidden, at(700)).is_empty());
     assert_eq!((raises(&tracker), tracker.unacknowledged_count()), (1, 1));
@@ -1397,6 +1396,26 @@ async fn ending_one_of_two_rules_keeps_an_acknowledged_alert_acknowledged(cx: &m
     center.read_with(cx, |center, _| {
         let entry = center.tracker.recent().next().unwrap();
         assert!(entry.acknowledged && !entry.suppressed);
+    });
+}
+
+#[gpui_kit::test]
+async fn a_card_does_not_name_a_problem_that_was_never_told(cx: &mut TestAppContext) {
+    let (_dir, center) = center(cx, None).await;
+    center.update(cx, |center, cx| {
+        let summary = center.model.read(cx).clusters[0].clone();
+        let context = summary.info.name.clone();
+        let origin = AlertOrigin::of(&summary);
+        let (_, change, now) = a_problem(Arc::from(context.as_str())).changes.remove(0);
+        let Change::Tell(event) = change else {
+            panic!("a problem is raised")
+        };
+        center.tracker.enter(event, &origin, &context, false, now);
+        assert!(center.latest_alert(&summary).is_some());
+        // It started while suppressed, and recovered.
+        let entry = center.tracker.recent.back_mut().unwrap();
+        (entry.delivery, entry.acknowledged) = (Delivery::Suppressed, true);
+        assert_eq!(center.latest_alert(&summary), None);
     });
 }
 

@@ -812,8 +812,6 @@ struct Tracked {
     raised: bool,
     /// A suppression hides all of it: see [`hidden`].
     hidden: bool,
-    /// While hidden: a person ended the suppression, so it goes on in silence once it shows.
-    ended: bool,
     affected: u32,
     summary: &'static str,
 }
@@ -889,6 +887,9 @@ impl RateWindow {
 #[derive(Clone, Debug)]
 struct ClusterState {
     tracked: HashMap<Arc<AlertKey>, Tracked>,
+    /// Of each group that shows while part of it is hidden: what shows, by [`hidden::mark`], as
+    /// last seen. So a problem that recovers beside a hidden one is told from one now hidden too.
+    beside: HashMap<AlertKey, HashSet<u64>>,
     /// What happened to hidden groups and was not taken yet.
     changes: Vec<HiddenChange>,
     /// The kinds of problem that have had their first check.
@@ -1107,6 +1108,7 @@ impl ClusterState {
     fn new(now: Timestamp) -> Self {
         Self {
             tracked: HashMap::new(),
+            beside: HashMap::new(),
             changes: Vec::new(),
             baselined: HashSet::new(),
             baseline_pending: HashSet::new(),
@@ -1459,6 +1461,7 @@ impl AlertEngine {
             });
         }
 
+        hidden::keep_cooldowns(state, cluster, pass, &coverage);
         let waiting = update_hold_downs(state, cluster, pass, &coverage, now, &config);
         let (seen, mut untracked) = group(cluster, pass, unchecked, &waiting);
         let Updated { resolved, shown } = update_tracked(
@@ -1471,8 +1474,7 @@ impl AlertEngine {
             config.cooldown,
         );
         for (key, entry) in resolved {
-            // One a person stopped hiding recovers like any other.
-            if entry.hidden && !entry.ended {
+            if entry.hidden {
                 state.changes.push(HiddenChange::Recovered(key));
                 continue;
             }
@@ -1541,7 +1543,6 @@ impl AlertEngine {
                 status: Status::Open,
                 raised,
                 hidden: false,
-                ended: false,
                 affected: group.affected,
                 summary: group.summary,
             };
@@ -1831,10 +1832,14 @@ fn update_tracked(
 ) -> Updated {
     let mut resolved = Vec::new();
     let mut shown = HashSet::new();
-    let changes = &mut state.changes;
+    let (changes, beside) = (&mut state.changes, &state.beside);
     // `Some(false)` lets go of a group that is to be raised as a new one.
     let mut follow = |key: &AlertKey, entry: &mut Tracked| {
         let group = seen.get(&key.borrowed())?;
+        // What showed of it is gone, and what is left was hidden before: its cooldown runs.
+        if !group.visible && !entry.hidden && beside.contains_key(key) {
+            return None;
+        }
         if let hidden::Met::Raise = hidden::meet(cluster, key, entry, group, changes) {
             shown.insert(key.clone());
             return Some(false);

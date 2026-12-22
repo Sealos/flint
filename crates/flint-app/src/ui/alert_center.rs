@@ -885,20 +885,15 @@ impl AlertTracker {
         while self.recent.len() > MAX_INCIDENTS {
             // Replay needs each resolution until the raises it closes have aged out,
             // even when the resolution itself was acknowledged.
-            let oldest = self
-                .recent
-                .iter()
-                .position(RecentAlert::never_told)
+            // One still marked is needed once its suppression ends.
+            let first = |wanted: fn(&RecentAlert) -> bool| {
+                self.recent.iter().position(|r| !r.suppressed && wanted(r))
+            };
+            let oldest = first(|r| r.acknowledged && !matches!(r.event, AlertEvent::Resolved(_)))
                 .or_else(|| {
-                    self.recent
-                        .iter()
-                        .position(|r| r.acknowledged && !matches!(r.event, AlertEvent::Resolved(_)))
+                    first(|r| !matches!(r.event, AlertEvent::Raised(_) | AlertEvent::Resolved(_)))
                 })
-                .or_else(|| {
-                    self.recent.iter().position(|r| {
-                        !matches!(r.event, AlertEvent::Raised(_) | AlertEvent::Resolved(_))
-                    })
-                })
+                .or_else(|| first(|_| true))
                 .unwrap_or(0);
             self.recent.remove(oldest);
         }
@@ -1863,13 +1858,15 @@ impl AlertCenter {
         let core = self.model.read(cx).core().clone();
         // Decided on what is hidden now: once the rule is gone, its feed shows it at any moment.
         let tags = self.hidden_by_alone(&rule, cx);
+        let cluster = rule.cluster.clone();
         let ended = cx.background_spawn(async move { core.end_suppression(&rule.id()) });
         cx.spawn(async move |this, cx| {
             let ended = ended.await;
             let _ = this.update(cx, |this, cx| {
                 this.ending -= 1;
                 if matches!(ended, Ok(true)) {
-                    this.tracker.open_again(&tags);
+                    let opened = this.tracker.open_again(&tags);
+                    Arc::make_mut(&mut this.judge).open_again(&cluster, &opened);
                 }
                 cx.notify();
                 this.pass(cx);
@@ -2616,8 +2613,7 @@ impl AlertCenter {
     /// What `cluster`'s newest alert of this run says, if it was raised by the cluster as it is
     /// defined now. A summary over several clusters belongs to none of them.
     pub(in crate::ui) fn latest_alert(&self, cluster: &ClusterSummary) -> Option<String> {
-        self.tracker
-            .recent()
+        self.recent_alerts()
             .filter(|r| {
                 !r.earlier_run && !r.suppressed && !matches!(r.event, AlertEvent::FleetSummary(_))
             })

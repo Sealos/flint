@@ -338,14 +338,15 @@ impl Record {
     }
 }
 
-/// Keep the newest events in the inclusive age window. Stable ordering preserves
+/// Keep the newest events in the inclusive age window, and those still suppressed. Stable ordering preserves
 /// the order of simultaneous alerts. Replay after merging so saves are idempotent.
 pub fn bounded_at(
     mut incidents: Vec<Incident>,
     now: Timestamp,
     max_age: SignedDuration,
 ) -> Vec<Incident> {
-    incidents.retain(|i| now.duration_since(i.at) <= max_age);
+    // One still marked is needed once its suppression ends.
+    incidents.retain(|i| i.suppressed || now.duration_since(i.at) <= max_age);
     incidents.sort_by_key(|i| i.at);
     incidents.drain(..incidents.len().saturating_sub(MAX_INCIDENTS));
     track(&mut incidents);

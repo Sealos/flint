@@ -89,8 +89,11 @@ fn filters_keep_only_the_suppressions_they_match() {
     assert_eq!(kept(FilterField::Severity, "Warning"), [false, false, true]);
     assert_eq!(kept(FilterField::Set, "all"), [false, false, false]);
     assert_eq!(kept(FilterField::Time, "Last hour"), [true, true, true]);
-    assert_eq!(heading(3, 3), "Suppressed: 3");
-    assert_eq!(heading(1, 3), "Suppressed: 1 of 3 match these filters");
+    assert_eq!(heading(3, 3), "3 suppressions in force");
+    assert_eq!(
+        heading(1, 3),
+        "1 of 3 suppressions in force match these filters"
+    );
 }
 
 #[test]
@@ -158,7 +161,7 @@ async fn ending_a_suppression_takes_it_off_the_list_and_out_of_the_file(cx: &mut
         .unwrap();
     assert_eq!(
         t.label(cx, "alerts-suppressed").as_deref(),
-        Some("Suppressed: 2")
+        Some("2 suppressions in force")
     );
     t.click(cx, format!("end-suppression-{}", rules[0].id()));
     let model = t.model.clone();
@@ -170,7 +173,7 @@ async fn ending_a_suppression_takes_it_off_the_list_and_out_of_the_file(cx: &mut
     cx.run_until_parked();
     assert_eq!(
         t.label(cx, "alerts-suppressed").as_deref(),
-        Some("Suppressed: 1")
+        Some("1 suppression in force")
     );
 
     let last = format!("end-suppression-{}", rules[1].id());
@@ -212,7 +215,7 @@ async fn a_long_list_folds_and_a_count_opens_it_whole_without_filters(cx: &mut T
     assert_eq!(shown(cx), 0);
     assert_eq!(
         t.label(cx, "alerts-suppressed").as_deref(),
-        Some("Suppressed: 0 of 7 match these filters")
+        Some("0 of 7 suppressions in force match these filters")
     );
 
     t.dispatch(cx, "workspace::OpenHome", Value::Null).unwrap();

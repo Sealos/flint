@@ -211,6 +211,19 @@ impl AlertTracker {
         }
     }
 
+    /// A person ends `rule`, with `others` in force and `seen` of its cluster.
+    pub(super) fn end(
+        &mut self,
+        rule: &Suppression,
+        others: &[Suppression],
+        seen: Option<&[Problem]>,
+        now: Timestamp,
+    ) {
+        let tags = self.inbox.hidden_by_alone(rule, others, seen, now);
+        let opened = self.inbox.open_again(&tags);
+        Arc::make_mut(&mut self.judge).open_again(&rule.cluster, &opened);
+    }
+
     /// Applies one pass and returns what to send.
     pub(super) fn observe(
         &mut self,

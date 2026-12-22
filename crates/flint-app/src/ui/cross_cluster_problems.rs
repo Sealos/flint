@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use flint_core::alerts::{Alert, AlertKey};
+use flint_core::alerts::Alert;
 use flint_core::display::ClusterNames;
 use flint_core::problem_list::{self, ClusterInput, MAX_PROBLEM_ROWS, ProblemEntry};
 use flint_core::problems::{
@@ -505,7 +505,7 @@ impl Row {
         let logs = logs_of(&row);
         let alert = Alert {
             cluster: Arc::from(row.cluster.as_str()),
-            key: AlertKey::of(row.kind, &row.subject, row.owner.as_ref()),
+            key: row.alert.clone(),
             affected: u32::try_from(row.count).unwrap_or(u32::MAX),
             summary: row.summary,
         };

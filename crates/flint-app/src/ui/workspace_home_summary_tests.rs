@@ -253,7 +253,7 @@ async fn the_suppressed_count_opens_the_suppressed_list(cx: &mut TestAppContext)
     click(cx, &t, SUPPRESSED);
     assert_eq!(
         t.label(cx, "alerts-suppressed").as_deref(),
-        Some("Suppressed: 1")
+        Some("1 suppression in force")
     );
     let end = format!("end-suppression-{}", rule.id());
     assert!(focused(cx, &t, SharedString::from(end)));
