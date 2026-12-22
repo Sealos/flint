@@ -42,8 +42,7 @@ use super::recordings_list::{
 };
 use super::recordings_model::{
     LinesRead, MAX_GAP_NOTES, TimeAxis, Timeline, bars, clock, event_text, gap_text, header_detail,
-    line_at, line_text, named_gaps, row_label, shown_name, shown_range, shown_state, state_text,
-    target_label,
+    line_at, line_text, named_gaps, row_label, shown_name, shown_range, shown_state, target_label,
 };
 use super::recordings_uncaptured::{
     self as uncaptured, incomplete_text, no_events_text, no_samples_text,
@@ -518,7 +517,7 @@ impl RecordingsView {
                 target: target_label(&r.target),
                 running: r.running(),
                 starred: r.starred,
-                state: state_text(r),
+                state: super::recordings_model::state_text(r),
                 incomplete: incomplete_text(r),
             })
             .collect()
