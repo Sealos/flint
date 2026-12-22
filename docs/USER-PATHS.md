@@ -953,18 +953,22 @@ Deferred until cluster sets are scheduled (#199).
 - **Then** one notification names the cluster, and opening the alert opens that cluster and no other.
 - Select **Alerts** in the sidebar, choose **Show Alerts** in View or the command palette, use the tray,
   or press Cmd-Shift-A (Ctrl-Shift-A on Linux). The active cluster stays connected.
+- Every screen says the same of whether a cluster alerts. One whose alerts are on and can't work now never reads as
+  plain "on": it says "on, but" with why (sign-in needed, watching paused, still starting, it can't be checked, checks
+  are failing, or the system does not show Flint's notifications). The last answer of the system, to a check, a
+  notification or a test, says whether it shows them. A cluster that is not watched never reads as alerting.
 - The header's Alerts button says what holds where it is drawn. On Home and in Alerts it counts watched clusters
-  ("Alerts on for 8 of 10 watched"), and its menu names those with alerts off and changes only what holds for every
+  ("Alerts on for 8 of 10 watched"), and its menu names the others with why and changes only what holds for every
   cluster. In one cluster's header it reads "Alerts: on here" or "Alerts: off here", its tooltip says whether problems are
   still found after I leave the cluster, and its menu has that cluster's choices under its name. In a set's header the
-  menu lists the members by name, each with its own choices. A choice is refused if the context moved to another server
-  since the menu was opened.
+  menu lists the members by name, each with its own choices. A choice, or a Pending Pods time for one cluster, is
+  refused if the context shows another server than when the menu was opened.
 - A cluster's choice is also in its sidebar row's menu (**Alerts**) and on its heading in Alerts. A watched cluster whose
   own setting turns alerts off has a muted bell in the sidebar, and one that posts none while others do says "alerts
   off" on its Home card or has the bell in its table row.
 - Settings > Alerts says how many watched clusters will alert ("9 of 12 watched clusters will alert.") and names each
   other one with why (alerts off, sign-in needed, paused, starting or unavailable, as Home counts them) and a button
-  that goes to its alert setting or to Home.
+  that goes to its row in Cluster overrides, given one if it has none, or to Home.
 - Filter by cluster, saved set, namespace, workload, problem, time, severity and state (**Active only**: problems not
   known to have recovered). The view groups alerts by cluster, with critical
   problems first. Each row shows how long ago it was raised. Snoozed and acknowledged alerts stay visible.
@@ -978,12 +982,17 @@ Deferred until cluster sets are scheduled (#199).
   When the alert matches a live problem, its menu also offers the problem row's Logs, Previous Logs and Record actions where supported.
   Snoozing removes only that entry from the badge until the snooze ends. New problems still notify.
 - When a problem recovers, its alert says "Recovered at" with the time and no longer counts in the sidebar or its
-  cluster's heading. The entry and its acknowledgement stay, and the same problem raised again is a new alert. Losing
-  sight of a cluster never marks a problem recovered.
+  cluster's heading, nor as new on Home. The entry and its acknowledgement stay, and the same problem raised again is a
+  new alert. Losing sight of a cluster never marks a problem recovered. A recovery told only in a summary, and that of a
+  problem already there when Flint started, mark the alert too. Not yet: a problem that cleared while Flint was closed
+  leaves its earlier alert open until I acknowledge it.
 - **Acknowledge All N** acknowledges every alert listed, and with a filter active **Acknowledge N Shown** acts only on the
   alerts shown: hidden ones stay new. On Home, "Since you last looked" has the same button for the incidents it covers,
-  and says how many of them, and how many critical ones, have no row there; "+N more" opens Alerts on the rest.
-  **Undo** is offered for 10 seconds and gives back exactly those alerts, with their snoozes.
+  and says how many of them, and how many critical ones, have no row there; "+N more" opens Alerts on the rest, those of
+  the context's earlier servers included.
+  **Undo** is offered for 10 seconds and gives back exactly those alerts, with their snoozes. If some left the list
+  meanwhile, as when their context was removed, it says how many. Of two running Flints, the later acknowledgement or
+  undo of an alert counts.
 - Alert history includes clusters with alerts off and lasts up to 30 days, subject to limits of 4096 events
   and 4 MiB on disk. A problem that returns on the same object after resolution counts as a recurrence.
   Each entry says when it was raised. One from an earlier run says so too, keeps its acknowledgement and
