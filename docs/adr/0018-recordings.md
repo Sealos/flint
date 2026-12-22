@@ -25,7 +25,17 @@ the background while the app runs, stored on disk.
   content cannot end this state: no PEM footer, delimiter, blank line, line count or timer does. Recordings accept
   these gaps.
 - **Retention:** typed settings with defaults of 7 days, 500 MB per recording and 2 GB in total. The oldest data goes
-  first; starred recordings are kept until deleted.
+  first; starred recordings are kept until deleted. A starred recording that reaches its own limit stops storing
+  altogether, so what it holds has one end and no holes, until it is unstarred. A line in the log says so for every
+  container. Lines refused only for want of room still go through redaction in their place in the stream, so what
+  follows them is known: once unstarred, the same streams record again after a marker with the count.
+- **Says what is missing:** a recording is evidence, so an empty stretch must not be mistaken for a quiet one. The store
+  keeps, in typed columns, the rows lost, when a starred recording became full, the pods left out at an automatic
+  recording's limit, and for events and for usage how many checks read them, how many did not, why and since when.
+  It also keeps the times over which every check read them whole. "No events" is said of a stretch only when one
+  unbroken run of checks covers it and nothing in it was removed since: a pause, a check missed, skipped or not
+  stored, pods that could not be listed or were left out, a full recording and an evicted event all break that.
+  Failing workloads that automatic recording left out are named on the Recordings screen.
 - **Credentials:** recordings never run exec-plugin sign-ins in the background
   ([ADR-0012](./0012-keep-recently-used-clusters-warm.md)). When a recorded cluster's credentials expire, the
   recording pauses with a "sign-in needed" badge and a notification; signing in resumes it, and the gap is marked.
