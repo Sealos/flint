@@ -1079,6 +1079,7 @@ async fn tab_reaches_an_ended_shells_buttons(cx: &mut TestAppContext) {
 async fn a_container_without_a_shell_offers_its_logs(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
+    t.open_pods(cx, &[("demo", "web", 0)]).await;
     let (id, mut fake) = open_fake_shell(cx, &t);
     let logs = "dock::OpenShellLogs";
     let unavailable = |action: &str| Err(ActionError::NotAvailable(action.into()));
@@ -1091,6 +1092,10 @@ async fn a_container_without_a_shell_offers_its_logs(cx: &mut TestAppContext) {
     );
     draw_now(cx, &t);
     t.click(cx, "terminal-logs");
+    let refused = t
+        .workspace
+        .read_with(cx, |ws, _| ws.action_error().map(str::to_owned));
+    assert_eq!(refused, None);
     assert_eq!(dock_tabs(cx, &t).1, ["demo/web · app", "web · app"]);
     let key = t.workspace.read_with(cx, |ws, cx| {
         let dock = ws.dock.read(cx);
