@@ -1718,8 +1718,42 @@ async fn an_overview_problem_row_has_the_menu_and_keeps_its_focus(cx: &mut TestA
     t.press(cx, "down");
     t.press(cx, "down");
     t.press(cx, "enter");
-    t.workspace.read_with(cx, |ws, _| {
+    t.workspace.read_with(cx, |ws, cx| {
         assert_eq!(ws.action_error(), None);
+        let tabs = ws.dock_view().read(cx).log_views().count();
+        assert_eq!(tabs, 1, "Logs ran: {row}");
         assert_eq!(ws.shown_cluster(), Some("kind-alpha"));
     });
+}
+
+// A read carried over from an earlier feed keeps its rows and their menu, which says why its
+// entries are off.
+#[gpui_kit::test]
+async fn a_carried_read_keeps_the_rows_and_refuses_their_actions(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let view = open_held(cx, &t).await;
+    let now = Timestamp::now();
+    let mut telemetry = crash_loops(&[("web-1", 190)], now);
+    telemetry.carried = true;
+    let summary = t.workspace.read_with(cx, |ws, cx| {
+        ws.cluster_summary("kind-alpha", cx)
+            .cloned()
+            .expect("a cluster")
+    });
+    let (model, lists) = overview_for_test(&telemetry, &summary, now);
+    view.update(cx, |view, cx| {
+        let feed = FeedId::for_test("kind-alpha");
+        view.set_running_feed_for_test(Some(feed.clone()));
+        view.finish_read_for_test(Some(feed), model, lists, cx);
+    });
+    cx.run_until_parked();
+    let row = view.read_with(cx, |view, _| view.actions().row_ids()[0].clone());
+    let refused = t
+        .dispatch(cx, "home::ShowProblemRowMenu", json!({ "row": row }))
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("reading this cluster again"),
+        "{refused}"
+    );
 }

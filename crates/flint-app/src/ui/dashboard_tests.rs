@@ -2229,3 +2229,111 @@ async fn the_install_command_can_be_copied(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(*copied.borrow(), [DashboardEvent::Copy(command)]);
 }
+
+// Usage from a feed that is not being read, or that stopped sampling, is not shown as current.
+#[test]
+fn old_usage_is_neither_said_nor_marked() {
+    let capacity = ClusterCapacity {
+        nodes: Arc::from([node_capacity("node-1", 4_000_000_000)]),
+    };
+    let used = Usage {
+        cpu: Cpu::from_nanos(3_800_000_000),
+        memory: Memory::from_bytes(1 << 30),
+    };
+    let read = UsageRead::Current(Arc::new([("node-1".to_owned(), used)].into()));
+    let snapshot = TelemetrySnapshot {
+        capacity: Some(capacity),
+        ..checked()
+    };
+    // The newest sample of the history is far older than the poll that may still be running.
+    let mut stale = TrendStore::new();
+    stale.record(
+        CLUSTER,
+        ago(3600),
+        &Ok(node_metrics_of(&["node-1"], 3_800_000_000)),
+    );
+    let model = DashboardModel::build(&DashboardInput {
+        snapshot: &snapshot,
+        trends: &stale,
+        thresholds: &Thresholds::default(),
+        warning_events: None,
+        pending_claims: None,
+        events_missing: Missing::Loading,
+        claims_missing: Missing::Loading,
+        node_usage: &read,
+        server: None,
+        now: now(),
+    });
+    let CapacityPanel::Known { cards, rows, .. } = &model.capacity else {
+        panic!("unknown");
+    };
+    assert_eq!(cards[0].used_percent, None);
+    assert_eq!(cards[0].used.as_deref(), Some("unavailable"));
+    assert_eq!(rows[0].cpu_used, "unavailable");
+}
+
+#[test]
+fn a_warning_row_keeps_its_key_as_events_age_out() {
+    let mut older = warning("web-0", ago(3000));
+    older.metadata.uid = Some("older".into());
+    let mut newer = warning("web-0", ago(10));
+    newer.metadata.uid = Some("newer".into());
+    newer.reason = Some("ErrImagePull".into());
+    let key = |events: &[KubeEvent]| {
+        let model = build(&checked(), &TrendStore::new(), Some(events), None);
+        rows_of(&model).0[0].key.clone()
+    };
+    assert_eq!(key(&[older, newer.clone()]), key(&[newer]));
+}
+
+#[gpui_kit::test]
+async fn a_focused_node_keeps_the_focus_as_it_moves_and_hands_it_on_when_it_goes(
+    cx: &mut TestAppContext,
+) {
+    let with = |nodes: &[(&str, u64)]| {
+        let nodes: Vec<NodeCapacity> = nodes
+            .iter()
+            .map(|&(name, cores)| NodeCapacity {
+                requests: flint_core::telemetry::Reserved {
+                    cpu: Some(Cpu::from_nanos(cores * 1_000_000_000)),
+                    memory: Some(Memory::from_bytes(0)),
+                },
+                ..node_capacity(name, 8_000_000_000)
+            })
+            .collect();
+        let snapshot = TelemetrySnapshot {
+            capacity: Some(ClusterCapacity {
+                nodes: nodes.into(),
+            }),
+            ..checked()
+        };
+        build(&snapshot, &TrendStore::new(), None, None)
+    };
+    let (window, view) = open(cx, with(&[]));
+    let show = |cx: &mut TestAppContext, model: DashboardModel| {
+        view.update(cx, |view, cx| view.set_model(model, cx));
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+    };
+    show(cx, with(&[("a", 3), ("b", 2), ("c", 1)]));
+    let handle = view
+        .read_with(cx, |view, _| view.row_focus_for_test("a"))
+        .expect("a node row has a handle");
+    cx.update_window(window, |_, window, cx| window.focus(&handle, cx))
+        .unwrap();
+    cx.run_until_parked();
+    let focused = |cx: &mut TestAppContext, node: &str| {
+        let handle = view.read_with(cx, |view, _| view.row_focus_for_test(node));
+        cx.update_window(window, |_, window, _| {
+            handle.is_some_and(|handle| handle.is_focused(window))
+        })
+        .unwrap()
+    };
+    // "b" ranks above it.
+    show(cx, with(&[("a", 1), ("b", 3), ("c", 2)]));
+    assert!(focused(cx, "a"));
+    // It goes: the row now in its place, the last, takes the focus.
+    show(cx, with(&[("b", 3), ("c", 2)]));
+    assert!(focused(cx, "c"));
+}

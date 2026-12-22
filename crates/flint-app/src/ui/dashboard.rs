@@ -1783,6 +1783,11 @@ impl DashboardView {
     }
 
     #[cfg(test)]
+    pub fn row_focus_for_test(&self, node: &str) -> Option<FocusHandle> {
+        self.row_focus.of(row_focus::Section::Nodes, node)
+    }
+
+    #[cfg(test)]
     pub fn model(&self) -> &DashboardModel {
         &self.model
     }

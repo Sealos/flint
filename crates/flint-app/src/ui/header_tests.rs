@@ -209,6 +209,24 @@ async fn the_overview_offers_no_namespace_filter(cx: &mut TestAppContext) {
     assert_eq!(button(cx).disabled(), Some(true));
 }
 
+// `0` would clear the lists' filter from a page that does not show it.
+#[gpui_kit::test]
+async fn the_overview_leaves_the_saved_filter_alone(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.connect_alpha(cx, standard_sections()).await;
+    t.open_kind(cx, "pods", pods(ROWS)).await;
+    let clear = "workspace::ShowAllNamespaces";
+    assert!(t.available(cx).contains(&clear));
+    t.dispatch(
+        cx,
+        "workspace::OpenClusterOverview",
+        serde_json::Value::Null,
+    )
+    .unwrap();
+    assert!(!t.available(cx).contains(&clear));
+}
+
 // covers UP-25: the watch mode switch sets this cluster's mode or the default, from its menu or
 // the registry. Its label shows the mode in effect, and the choice is written to
 // settings.toml.
