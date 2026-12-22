@@ -41,7 +41,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jiff::Timestamp;
 
-use super::external_secrets_rows::{ATTENTION_LIST, STORES_LIST, grouped};
+use super::external_secrets_rows::{ATTENTION_LIST, OPEN_GROUP_UP_TO, STORES_LIST, grouped};
 pub use super::external_secrets_rows::{MAX_ROWS, Opened};
 use super::registry::{
     self, OpenObject, RefreshExternalSecret, RefreshExternalSecretsBehindStore,
@@ -74,6 +74,11 @@ pub const NOTHING_TO_ATTEND: &str = "Nothing needs attention.";
 pub const NOTHING_FOUND: &str = "No failures found in what could be checked.";
 pub const NO_STORES: &str = "No secret stores.";
 pub const CHECKING_TARGETS: &str = "Checking target Secrets…";
+/// Said of rows read before a disconnect, until everything has been read again.
+pub const NOT_READ_SINCE: &str =
+    "Showing what was read before the connection was lost; not all of it has been read again yet.";
+/// Why a kind discovery has just added has no rows.
+const NOT_READ_YET: &str = "not read yet";
 pub const CHANGED: &str = "This cluster's kubeconfig entry changed since the screen opened, so \
                            nothing more is read from it. Open External Secrets again to read it \
                            as it is now.";
@@ -304,6 +309,12 @@ impl Group {
 }
 
 impl AttentionRow {
+    /// The rows behind this root cause that are not drawn.
+    pub(super) fn hidden_behind(&self) -> usize {
+        self.group
+            .map_or(0, |group| if group.open { group.more } else { group.total })
+    }
+
     pub fn description(&self) -> String {
         format!(
             "{} {} in {}: {}. {}",
@@ -415,6 +426,19 @@ impl ScreenModel {
             NOTHING_TO_ATTEND
         } else {
             NOTHING_FOUND
+        }
+    }
+
+    /// Says that `kinds` are served and have not been read, so nothing is known of them.
+    fn add_unread(&mut self, kinds: &[EsKind]) {
+        if kinds.is_empty() || !matches!(self.status, Status::Ready | Status::Empty) {
+            return;
+        }
+        self.status = Status::Ready;
+        for kind in kinds {
+            self.unreadable.push((*kind, NOT_READ_YET.to_owned()));
+            self.notes
+                .push(format!("{} have not been read yet.", kind_label(*kind)));
         }
     }
 
@@ -965,6 +989,12 @@ pub struct ExternalSecretsView {
     targets_error: Option<String>,
     /// How far the person has opened the lists.
     opened: Opened,
+    /// The root causes drawn open while few were behind them: they stay open as more fail.
+    held_open: BTreeSet<String>,
+    /// A disconnect happened since everything was last read.
+    outdated: bool,
+    /// Discovery added a kind the rows were not read for: read again at once.
+    kinds_added: bool,
     connected: bool,
     /// The main area shows the screen (not Home, a set or Settings over it).
     shown: bool,
@@ -1019,6 +1049,9 @@ impl ExternalSecretsView {
             targets_pending: false,
             targets_error: None,
             opened: Opened::default(),
+            held_open: BTreeSet::new(),
+            outdated: false,
+            kinds_added: false,
             connected,
             shown: true,
             focus: cx.focus_handle(),
@@ -1113,11 +1146,11 @@ impl ExternalSecretsView {
             .loaded
             .as_ref()
             .map(|loaded| loaded.inventory.secrets.clone());
-        self.apply(result, now, cx);
+        self.land(result, now, cx);
         if self.refused == Some(Refused::Changed) {
             return Next::Stop;
         }
-        match targets {
+        let next = match targets {
             Some(targets) if !targets.is_empty() => {
                 if let (Some(loaded), Some(before)) = (&mut self.loaded, before) {
                     loaded.set_secrets(before);
@@ -1126,7 +1159,9 @@ impl ExternalSecretsView {
                 Next::Targets(targets)
             }
             _ => Next::Wait,
-        }
+        };
+        self.hold_open();
+        next
     }
 
     /// What the target checks found.
@@ -1141,7 +1176,11 @@ impl ExternalSecretsView {
                 self.targets_error = None;
                 if let Some(loaded) = &mut self.loaded {
                     loaded.set_secrets(secrets);
+                    if loaded.kept.is_empty() {
+                        self.outdated = false;
+                    }
                 }
+                self.hold_open();
             }
             Err(PinnedReadError::Failed(why)) => self.targets_error = Some(why),
             Err(refused) => self.refuse_or_fail(refused),
@@ -1163,16 +1202,64 @@ impl ExternalSecretsView {
         now: Timestamp,
         cx: &mut Context<Self>,
     ) {
+        self.land(result, now, cx);
+        self.hold_open();
+    }
+
+    /// [`Self::apply`], before the groups it shows open are held.
+    fn land(
+        &mut self,
+        result: Result<Inventory, PinnedReadError>,
+        now: Timestamp,
+        cx: &mut Context<Self>,
+    ) {
         match result {
             Ok(_) if !self.connected => return,
             Ok(inventory) => {
-                self.loaded = Some(Loaded::merge(self.loaded.as_ref(), inventory, now));
+                let loaded = Loaded::merge(self.loaded.as_ref(), inventory, now);
+                let targets = targets_to_check(&loaded.inventory.external_secrets);
+                // Nothing left to check, so an earlier check's failure says nothing now.
+                if targets.is_empty() {
+                    self.targets_error = None;
+                }
+                let checked = targets.iter().all(|(namespace, name)| {
+                    loaded.inventory.secrets.exists(namespace, name).is_some()
+                });
+                if checked && loaded.kept.is_empty() {
+                    self.outdated = false;
+                }
+                self.loaded = Some(loaded);
                 self.read_error = None;
                 self.refused = None;
             }
             Err(error) => self.refuse_or_fail(error),
         }
         cx.notify();
+    }
+
+    /// Keeps open the groups small enough to be shown open now, and forgets those whose root
+    /// cause has nothing behind it any more.
+    fn hold_open(&mut self) {
+        let Some(loaded) = &self.loaded else {
+            return;
+        };
+        let mut held = BTreeSet::new();
+        for (root, behind) in grouped(&loaded.assessment.findings) {
+            if behind.is_empty() {
+                continue;
+            }
+            let subject = &root.subject;
+            let id = row_id(
+                "external-secrets-attention",
+                subject.kind,
+                subject.namespace.as_deref(),
+                &subject.name,
+            );
+            if behind.len() <= OPEN_GROUP_UP_TO || self.held_open.contains(&id) {
+                held.insert(id);
+            }
+        }
+        self.held_open = held;
     }
 
     fn refuse_or_fail(&mut self, error: PinnedReadError) {
@@ -1189,8 +1276,15 @@ impl ExternalSecretsView {
     /// Whether the cluster is connected. Going away stops the read in flight; coming back reads
     /// at once.
     pub fn set_connected(&mut self, connected: bool, cx: &mut Context<Self>) {
+        let kinds_added = std::mem::take(&mut self.kinds_added);
         if self.connected == connected {
+            if kinds_added && self.reading() {
+                self.restart(cx);
+            }
             return;
+        }
+        if !connected && self.loaded.is_some() {
+            self.outdated = true;
         }
         self.connected = connected;
         self.restart(cx);
@@ -1214,7 +1308,11 @@ impl ExternalSecretsView {
     }
 
     /// The kinds as discovery serves them now, for the next read (a new preferred version).
+    /// A kind added is read at once by the [`Self::set_connected`] that follows.
     pub fn set_kinds(&mut self, kinds: EsoKinds) {
+        self.kinds_added |= kinds
+            .served()
+            .any(|(kind, _)| self.kinds.get(kind).is_none());
         self.kinds = kinds;
     }
 
@@ -1303,17 +1401,36 @@ impl ExternalSecretsView {
 
     /// [`Self::model_at`] with the lists opened as `opened` says: the set screen's own.
     pub(in crate::ui) fn model_opened(&self, now: Timestamp, opened: &Opened) -> ScreenModel {
+        let mut opened = opened.clone();
+        for id in &self.held_open {
+            opened.groups.entry(id.clone()).or_insert(true);
+        }
         let mut model = ScreenModel::build(&Input {
             loaded: self.loaded.as_ref(),
             read_error: self.read_error.as_deref(),
             refused: self.refused,
             targets_pending: self.targets_pending,
             targets_error: self.targets_error.as_deref(),
-            opened,
+            opened: &opened,
             connected: self.connected,
             now,
             scope: &self.scope,
         });
+        if let Some(loaded) = &self.loaded {
+            if self.outdated
+                && model.stale.is_none()
+                && matches!(model.status, Status::Ready | Status::Empty)
+            {
+                model.stale = Some(NOT_READ_SINCE.to_owned());
+            }
+            let unread: Vec<EsKind> = self
+                .kinds
+                .served()
+                .map(|(kind, _)| kind)
+                .filter(|kind| matches!(loaded.inventory.read_state(*kind), KindRead::NotServed))
+                .collect();
+            model.add_unread(&unread);
+        }
         // A screen without a pin has nothing to review a refresh on.
         if self.pin.is_none() || self.refresh_on.is_none() {
             model
@@ -1509,6 +1626,12 @@ fn attention_section(model: &ScreenModel, theme: &Theme) -> impl IntoElement {
         .into_any_element()
     };
     section("Needs attention", theme)
+        .children(
+            model
+                .stale
+                .clone()
+                .map(|text| note("external-secrets-stale", text, theme.warning)),
+        )
         .children(
             model
                 .notes
@@ -1720,9 +1843,14 @@ impl Render for ExternalSecretsView {
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .child(div().text_lg().child("External Secrets"))
-            .when_some(model.stale.clone(), |el, text| {
-                el.child(note("external-secrets-stale", text, theme.warning))
-            })
+            // With rows, said among the notes under Needs attention.
+            .when_some(
+                model
+                    .stale
+                    .clone()
+                    .filter(|_| model.status != Status::Ready),
+                |el, text| el.child(note("external-secrets-stale", text, theme.warning)),
+            )
             .when_some(message, |el, (text, color)| {
                 el.child(note("external-secrets-status", text, color))
             })

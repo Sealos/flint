@@ -323,8 +323,7 @@ impl SetModel {
             let out_of_date = model.stale.is_some();
             attention_hidden.insert(index, model.attention_more);
             stores_hidden.insert(index, model.stores_more);
-            let mut ordinals = [0usize; 3];
-            let mut drawn = 0;
+            let mut fair = Fair::new(index);
             for row in &model.attention {
                 let item = SetAttention {
                     id: format!(
@@ -343,15 +342,10 @@ impl SetModel {
                     }
                     continue;
                 }
-                // Each member's first root cause before any member's second, then by kind.
-                let rank = kind_rank(row.kind);
-                let ordinal = ordinals[usize::from(rank)];
-                ordinals[usize::from(rank)] += 1;
-                let key = (drawn > 0, rank, ordinal, index);
-                drawn += 1;
-                roots.push((key, vec![item]));
+                roots.push((fair.key(kind_rank(row.kind)), vec![item]));
             }
-            rows.extend(model.stores.iter().enumerate().map(|(at, row)| {
+            let mut fair = Fair::new(index);
+            rows.extend(model.stores.iter().map(|row| {
                 let store = SetStore {
                     id: format!(
                         "external-secrets-set-store-{index}-{}",
@@ -362,7 +356,7 @@ impl SetModel {
                     out_of_date,
                     row: row.clone(),
                 };
-                ((row.ready.rank(), index, at), store)
+                (fair.key(row.ready.rank()), store)
             }));
             if let Some(stale) = &model.stale {
                 notes.push(format!("{}: {stale}", line.shown));
@@ -377,17 +371,8 @@ impl SetModel {
         if !not_read.is_empty() {
             notes.push(format!("Not read: {}.", not_read.join(", ")));
         }
-        // Cut by the fair order, then drawn with the kinds and members together.
-        roots.sort_by_key(|(key, _)| *key);
-        let mut left_out = roots.split_off(attention.min(roots.len()));
-        roots.sort_by_key(|((_, rank, ordinal, index), _)| (*rank, *index, *ordinal));
-        for ((_, _, _, index), _) in left_out.drain(..) {
-            *attention_hidden.entry(index).or_default() += 1;
-        }
-        rows.sort_by_key(|(key, _)| *key);
-        for ((_, index, _), _) in rows.split_off(stores.min(rows.len())) {
-            *stores_hidden.entry(index).or_default() += 1;
-        }
+        let roots = fair_cut(roots, attention, &mut attention_hidden);
+        let rows = fair_cut(rows, stores, &mut stores_hidden);
         let named = |hidden: &BTreeMap<usize, usize>| {
             hidden
                 .iter()
@@ -399,16 +384,69 @@ impl SetModel {
         let stores_left_out = named(&stores_hidden);
         SetModel {
             counts,
-            attention: roots.into_iter().flat_map(|(_, group)| group).collect(),
+            attention: roots.into_iter().flatten().collect(),
             attention_more: attention_hidden.values().sum(),
             attention_left_out,
-            stores: rows.into_iter().map(|(_, store)| store).collect(),
+            stores: rows,
             stores_more: stores_hidden.values().sum(),
             stores_left_out,
             notes,
             members: members.into_iter().map(|(line, _)| line).collect(),
         }
     }
+}
+
+/// Where a member's row comes in a set's cut: each member's first before any member's second.
+#[derive(Debug, Clone, Copy)]
+struct Place {
+    later: bool,
+    rank: u8,
+    ordinal: usize,
+    member: usize,
+}
+
+/// Places one member's rows, given in its own order.
+struct Fair {
+    member: usize,
+    drawn: bool,
+    ordinals: [usize; 3],
+}
+
+impl Fair {
+    fn new(member: usize) -> Self {
+        Fair {
+            member,
+            drawn: false,
+            ordinals: [0; 3],
+        }
+    }
+
+    /// The place of the member's next row of `rank` (below 3).
+    fn key(&mut self, rank: u8) -> Place {
+        let ordinal = self.ordinals[usize::from(rank)];
+        self.ordinals[usize::from(rank)] += 1;
+        Place {
+            later: std::mem::replace(&mut self.drawn, true),
+            rank,
+            ordinal,
+            member: self.member,
+        }
+    }
+}
+
+/// The `limit` rows the members share fairly, drawn by rank and then member. Those cut are
+/// added to their member's count in `hidden`.
+fn fair_cut<T>(
+    mut rows: Vec<(Place, T)>,
+    limit: usize,
+    hidden: &mut BTreeMap<usize, usize>,
+) -> Vec<T> {
+    rows.sort_by_key(|(at, _)| (at.later, at.rank, at.ordinal, at.member));
+    for (at, _) in rows.split_off(limit.min(rows.len())) {
+        *hidden.entry(at.member).or_default() += 1;
+    }
+    rows.sort_by_key(|(at, _)| (at.rank, at.member, at.ordinal));
+    rows.into_iter().map(|(_, row)| row).collect()
 }
 
 /// "And 12 more: 10 on alpha, 2 on beta."
@@ -905,31 +943,36 @@ fn attention_section(
                 .child(attention_row(row, theme));
             list = list.child(reveals.block(row.id.clone(), drawn, cx));
             if let Some(group) = row.row.group {
-                list = list.child(group_toggle(row, group));
+                let toggle = group_toggle(row, group);
+                list = list.child(reveals.block(format!("{}/toggle", row.id), toggle, cx));
                 open_group = (group.open && group.more > 0).then_some((&row.id, group.more));
             }
             if rows.peek().is_none_or(|next| !next.row.child)
                 && let Some((id, more)) = open_group.take()
             {
-                list = list.child(more_rows(
-                    format!("{id}/more"),
+                let key = format!("{id}/more");
+                let drawn = more_rows(
+                    key.clone(),
                     id.to_owned(),
                     more,
                     format!("And {more} more."),
                     theme,
-                ));
+                );
+                list = list.child(reveals.block(key, drawn, cx));
             }
         }
-        list.when(model.attention_more > 0, |el| {
-            el.child(more_rows(
-                "external-secrets-set-attention-more".to_owned(),
+        if model.attention_more > 0 {
+            let key = "external-secrets-set-attention-more";
+            let drawn = more_rows(
+                key.to_owned(),
                 ATTENTION_LIST.to_owned(),
                 model.attention_more,
                 left_out_text(model.attention_more, &model.attention_left_out),
                 theme,
-            ))
-        })
-        .into_any_element()
+            );
+            list = list.child(reveals.block(key, drawn, cx));
+        }
+        list.into_any_element()
     };
     section("Needs attention", theme)
         .children(model.notes.iter().enumerate().map(|(i, text)| {
@@ -1050,7 +1093,7 @@ fn stores_section(
         )
         .into_any_element()
     } else {
-        v_flex()
+        let mut list = v_flex()
             .id("external-secrets-set-stores")
             .w_full()
             .min_w_0()
@@ -1061,17 +1104,19 @@ fn stores_section(
                     .stores
                     .iter()
                     .map(|row| reveals.block(row.id.clone(), store_row(row, theme), cx)),
-            )
-            .when(model.stores_more > 0, |el| {
-                el.child(more_rows(
-                    "external-secrets-set-stores-more".to_owned(),
-                    STORES_LIST.to_owned(),
-                    model.stores_more,
-                    left_out_text(model.stores_more, &model.stores_left_out),
-                    theme,
-                ))
-            })
-            .into_any_element()
+            );
+        if model.stores_more > 0 {
+            let key = "external-secrets-set-stores-more";
+            let drawn = more_rows(
+                key.to_owned(),
+                STORES_LIST.to_owned(),
+                model.stores_more,
+                left_out_text(model.stores_more, &model.stores_left_out),
+                theme,
+            );
+            list = list.child(reveals.block(key, drawn, cx));
+        }
+        list.into_any_element()
     };
     section("Stores", theme).child(body)
 }
@@ -1225,6 +1270,7 @@ impl SetModel {
                     namespace: row.row.namespace.clone(),
                     failure: row.row.failure.clone(),
                     message: row.row.message.clone(),
+                    hidden_behind: row.row.hidden_behind(),
                 })
                 .collect(),
             attention_more: self.attention_more,

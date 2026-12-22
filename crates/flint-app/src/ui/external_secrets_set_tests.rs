@@ -518,7 +518,7 @@ fn broken_stores(count: usize) -> Inventory {
 
 // covers UP-129: one member's broken stores do not push out another's.
 #[test]
-fn a_noisy_members_stores_do_not_push_out_anothers() {
+fn a_noisy_members_stores_do_not_push_out_the_next() {
     let model = set_model(&[
         fact("one", read("one", broken_stores(150))),
         fact("two", read("two", broken_stores(1))),
