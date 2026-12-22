@@ -16,6 +16,7 @@ use flint_core::keep_watching::{
 };
 
 use super::clusters::Coverage;
+use super::set_members::MemberCause;
 
 /// What "Watch Set" asks for each member.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -256,6 +257,20 @@ pub(super) fn member_state(
     }
     parts.push(if alerts { "alerts on" } else { "alerts off" }.to_owned());
     parts.join(" · ")
+}
+
+/// What a member whose rows the set can't show says instead of being live, if `cause` keeps
+/// them off the screen. A member kept watching is still read in the background.
+pub(super) fn unread_word(cause: Option<MemberCause>) -> Option<&'static str> {
+    Some(match cause? {
+        MemberCause::SignIn => super::keep_watching::SIGN_IN_NEEDED,
+        MemberCause::Paused | MemberCause::Provisional => "paused",
+        MemberCause::Removed
+        | MemberCause::Moved
+        | MemberCause::Failed(_)
+        | MemberCause::Disconnected
+        | MemberCause::Changed => "unavailable",
+    })
 }
 
 /// What the set bar says beside "Watch Set" about the members, by shown name, that only the open

@@ -114,6 +114,7 @@ pub(super) fn snapshot(cluster: &str, problems: Vec<Problem>, now: Timestamp) ->
         objects: Arc::default(),
         counts,
         metrics: MetricsCheck::Waiting,
+        held: Default::default(),
         capacity: None,
         pods: None,
         inventory: Default::default(),
@@ -2905,6 +2906,7 @@ fn a_restored_alert_links_a_recording_when_its_context_arrives_late() {
         bytes: 2048,
         object: None,
         abandoned: false,
+        uncaptured: Default::default(),
     }]));
     assert_eq!(tracker.incidents()[0].recording, Some(id));
 }

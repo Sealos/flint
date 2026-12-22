@@ -289,6 +289,7 @@ async fn a_start_without_the_objects_uid_is_refused() {
 fn a_pod_is_bound_to_the_uid_it_was_read_with() {
     let mut expected = recordings::Expected {
         uid: Some("uid-a".into()),
+        must_bind: true,
     };
     let pin = crate::logs::PodPin::default();
     assert!(expected.pod("p", Some("uid-b".into()), &pin).is_err());
@@ -297,11 +298,20 @@ fn a_pod_is_bound_to_the_uid_it_was_read_with() {
     assert!(expected.pod("p", Some("uid-a".into()), &pin).is_ok());
     assert_eq!(pin.get(), Some(&Some("uid-a".to_owned())));
     // An automatic start is bound to the pod found when it starts.
-    let mut automatic = recordings::Expected { uid: None };
+    let mut automatic = recordings::Expected {
+        uid: None,
+        must_bind: false,
+    };
     let found = crate::logs::PodPin::default();
     assert!(automatic.pod("p", Some("uid-b".into()), &found).is_ok());
     assert_eq!(found.get(), Some(&Some("uid-b".to_owned())));
     assert_eq!(automatic.uid.as_deref(), Some("uid-b"));
+    // One that must be bound is refused when the pod says no uid.
+    let mut by_hand = recordings::Expected {
+        uid: None,
+        must_bind: true,
+    };
+    assert!(by_hand.pod("p", None, &Default::default()).is_err());
 }
 
 async fn recorded_earlier(dir: &std::path::Path) -> crate::recordings::RecordingId {
@@ -536,6 +546,7 @@ async fn closing_ends_running_recordings_first() {
         every: Duration::from_millis(20),
         max_pods: usize::MAX,
         pod_pin: Default::default(),
+        earlier_left_out: 0,
     };
     let running = shared.clone();
     tokio::spawn(async move { running.run(id, capture, Vec::new(), stopped, ended).await });
@@ -599,6 +610,7 @@ async fn a_recording_whose_core_is_gone_ends_as_interrupted() {
             every: Duration::from_millis(20),
             max_pods: usize::MAX,
             pod_pin: Default::default(),
+            earlier_left_out: 0,
         };
         let running = shared.clone();
         let task =
@@ -667,6 +679,7 @@ fn a_running_recording_answers_only_a_start_of_its_own_object() {
     ];
     let read_on = |uid: Option<&str>| recordings::Expected {
         uid: uid.map(Into::into),
+        must_bind: false,
     };
 
     assert!(
@@ -890,6 +903,7 @@ async fn running_recordings_are_published_as_they_start_and_end() {
         every: Duration::from_millis(20),
         max_pods: usize::MAX,
         pod_pin: Default::default(),
+        earlier_left_out: 0,
     };
     let _kept = stopped;
     let (_stop, never) = tokio::sync::oneshot::channel();
@@ -918,6 +932,7 @@ fn a_recording_whose_end_was_not_stored_lists_as_interrupted() {
         server: None,
         object: None,
         abandoned: false,
+        uncaptured: Default::default(),
     };
     let listed = |shared: &RecordingsShared| match shared
         .with_servers(crate::recordings::Answer::List(vec![open.clone()]))

@@ -332,6 +332,28 @@ fn a_member_read_only_by_the_set_is_never_said_to_be_watched() {
     );
 }
 
+// The set's list offers Retry or Sign In for these, so the bar must not call them live.
+#[test]
+fn a_member_with_no_rows_is_not_said_to_be_live() {
+    use super::super::set_members::MemberCause;
+    use super::Coverage;
+    use flint_core::cluster_status::FeedSource;
+    let slot = Coverage::Watching {
+        source: FeedSource::Slot,
+    };
+    assert_eq!(unread_word(None), None);
+    for (cause, word) in [
+        (MemberCause::SignIn, "sign-in needed"),
+        (MemberCause::Paused, "paused"),
+        (MemberCause::Removed, "unavailable"),
+    ] {
+        assert_eq!(
+            member_state(&slot, None, false, unread_word(Some(cause)), false, false),
+            format!("{word} · alerts off")
+        );
+    }
+}
+
 #[test]
 fn the_close_note_names_what_closing_the_set_stops_checking() {
     assert_eq!(close_note(&[]), None);

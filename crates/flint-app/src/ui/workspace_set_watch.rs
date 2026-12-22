@@ -222,10 +222,16 @@ impl Workspace {
             .iter()
             .find(|summary| summary.info.name == cluster)
             .and_then(|summary| model.sidebar_status(summary).phase.word());
+        let kept = self.set_member_kept(cluster, cx);
+        // The set's list and the bar must not disagree: no rows is not "live".
+        let cause = (!kept)
+            .then(|| self.set_member_cause(run, cluster, cx))
+            .flatten();
+        let unread = set_watch::unread_word(cause).or(unread);
         set_watch::member_state(
             &model.coverage_of(cluster),
             view.and_then(|view| view.session),
-            self.set_member_kept(cluster, cx),
+            kept,
             unread,
             view.is_some_and(|view| view.sign_in == BackgroundSignIn::On),
             alerts,

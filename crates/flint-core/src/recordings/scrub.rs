@@ -8,6 +8,9 @@
 //! of order, nothing can say what the following lines are, so the run stores no more text. Only a
 //! new [`LogSource`], made when the stream really restarts, stores text again. Nothing in a line
 //! can end that state.
+//!
+//! A line refused only because a starred recording is full is not such a loss: it went through
+//! here in its place in the stream like any other, so what the following lines are is known.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -219,6 +222,15 @@ impl LogSource {
         Some(text)
     }
 
+    /// The next loss gets a marker of its own: the stream stores text again. Rows no marker counts
+    /// yet keep the one there is.
+    pub(super) fn end_marker(&self) {
+        let mut state = self.state();
+        if self.0.lost.load(Ordering::Acquire) == 0 {
+            (state.marker, state.marked) = (None, 0);
+        }
+    }
+
     /// Takes the rows to add to the gap marker: its row, if any, and the count it will show.
     pub(super) fn take_for_marker(&self) -> Option<(Option<i64>, u64, u64)> {
         let state = self.state();
@@ -242,9 +254,15 @@ impl LogSource {
     }
 }
 
-/// The text of a gap marker.
-pub(super) fn gap_text(rows: u64) -> String {
-    format!("{CUT_MARKER} {rows} lines not recorded until this log stream restarts")
+/// The text of a gap marker: of a stream that stores nothing until it restarts (`closed`), or of
+/// one whose lines had no room.
+pub(super) fn gap_text(rows: u64, closed: bool) -> String {
+    let why = if closed {
+        "until this log stream restarts"
+    } else {
+        "while the recording was full"
+    };
+    format!("{CUT_MARKER} {rows} lines not recorded {why}")
 }
 
 #[cfg(test)]

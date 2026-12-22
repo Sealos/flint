@@ -223,10 +223,22 @@ pub enum MemberStatus {
     SignInNeeded {
         reason: crate::SafeErrorText,
     },
-    /// Retried after a backoff.
+    /// Retried after a backoff, unless `next` asks for the person.
     Failed {
         error: crate::SafeErrorText,
+        next: FailedNext,
     },
+}
+
+/// What brings back a member of the running set whose connection failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailedNext {
+    /// Trying again, which the backoff does by itself ([`CoreHandle::retry_member`]).
+    Retry,
+    /// Its sign-in runs a program that nothing the person agreed to lets run now.
+    SignIn,
+    /// Selecting it: its connection was ended until then.
+    Select,
 }
 
 /// One member of the running set.
@@ -419,6 +431,12 @@ pub(crate) enum Request {
         /// How many times each member's grant was ended when asked: an Off since refuses it.
         revoked: std::collections::HashMap<ClusterId, u64>,
         reply: oneshot::Sender<crate::keep_watching::SetWatchOutcome>,
+    },
+    /// Connects `member` again now if its connection failed ([`CoreHandle::retry_member`]).
+    RetryMember {
+        member: AdmittedMember,
+        definition: Option<u64>,
+        reply: oneshot::Sender<Result<(), String>>,
     },
     /// Signs `member` in once, now, if it is still on the definitions the view showed
     /// ([`CoreHandle::sign_in_member`]).
@@ -636,6 +654,15 @@ pub(crate) enum Request {
         cluster: ClusterId,
         /// What the caller read `target` on: anything else refuses the start.
         read: RecordingRead,
+        namespace: String,
+        target: crate::recordings::RecordingTarget,
+        reply: oneshot::Sender<Result<crate::recordings::RecordingId, String>>,
+    },
+    /// Record what automatic recording did not ([`crate::CoreHandle::record_unrecorded`]).
+    RecordUnrecorded {
+        cluster: ClusterId,
+        /// The whole definition it was found failing on: anything else refuses the start.
+        definition: u64,
         namespace: String,
         target: crate::recordings::RecordingTarget,
         reply: oneshot::Sender<Result<crate::recordings::RecordingId, String>>,
@@ -1457,6 +1484,16 @@ impl CoreHandle {
         self.telemetry.get_on(member.context(), &member.at)
     }
 
+    /// [`Self::telemetry`] for a Helm view, only from a feed on the endpoint the view's `pin`
+    /// reads, so a context pointed elsewhere says nothing of the releases listed before.
+    pub fn helm_telemetry(
+        &self,
+        cluster: &str,
+        pin: &HelmPin,
+    ) -> Option<crate::telemetry::ClusterTelemetry> {
+        self.telemetry.get_on(cluster, &pin.pin)
+    }
+
     /// [`Self::telemetry`] of every cluster with a running feed, by cluster name.
     pub fn all_telemetry(&self) -> Vec<crate::telemetry::ClusterTelemetry> {
         self.telemetry.all()
@@ -1778,6 +1815,36 @@ impl CoreHandle {
             }
             rx.await
                 .unwrap_or_else(|_| not_sent("the core stopped before answering"))
+        }
+    }
+
+    /// Connects a member of the running set again now, if its connection failed, rather than when
+    /// its backoff ends. It does no more than the backoff's own retry: the member stays in the
+    /// set, nothing is selected, and only one that says [`FailedNext::Retry`] is tried. Any other
+    /// is refused, and so is one that changed or is no longer on `definition`
+    /// ([`KeepWatchView::definition`](crate::keep_watching::KeepWatchView)), as the button was
+    /// drawn with. Resolves once the attempt is asked for; its result arrives as the member's
+    /// status.
+    ///
+    /// Like the backoff, it goes by the kubeconfig as last read: in the moment between an edit of
+    /// the file and its reload it can contact the server the file named before.
+    pub fn retry_member(
+        &self,
+        member: &AdmittedMember,
+        definition: Option<u64>,
+    ) -> impl Future<Output = Result<(), String>> + Send + 'static {
+        let (reply, rx) = oneshot::channel();
+        let sent = self.requests.push(Request::RetryMember {
+            member: member.clone(),
+            definition,
+            reply,
+        });
+        async move {
+            if sent.is_err() {
+                return Err("the core is not running".to_owned());
+            }
+            rx.await
+                .unwrap_or_else(|_| Err("the core stopped before answering".to_owned()))
         }
     }
 
@@ -2531,6 +2598,33 @@ impl CoreHandle {
         }
     }
 
+    /// Records by hand a failing workload that automatic recording told as not recorded
+    /// ([`Self::auto_recordings`]): its logs from the lead-up on and its failed instances'. It is
+    /// bound to the object found under the name now, as an automatic start is. Refused once it is
+    /// no longer told, or its cluster is on another definition than `definition`.
+    pub fn record_unrecorded(
+        &self,
+        cluster: &str,
+        definition: u64,
+        namespace: &str,
+        target: crate::recordings::RecordingTarget,
+    ) -> impl Future<Output = Result<crate::recordings::RecordingId, String>> + Send + 'static {
+        let (reply, answer) = oneshot::channel();
+        let sent = self.requests.push(Request::RecordUnrecorded {
+            cluster: cluster.to_owned(),
+            definition,
+            namespace: namespace.to_owned(),
+            target,
+            reply,
+        });
+        async move {
+            sent.map_err(|_| "the core is not running".to_owned())?;
+            answer
+                .await
+                .map_err(|_| "the core stopped before answering".to_owned())?
+        }
+    }
+
     /// Ends a running recording; resolves once it has ended. `false` if it was not running.
     pub fn stop_recording(
         &self,
@@ -2604,6 +2698,20 @@ impl CoreHandle {
         &self,
     ) -> tokio::sync::watch::Receiver<Arc<[crate::recordings::RunningRecording]>> {
         self._runtime.1.watch()
+    }
+
+    /// Counts up whenever what a recording did not capture has changed (rows lost, a starred
+    /// recording full, pods left out), so a list on screen can be read again.
+    pub fn recording_losses(&self) -> tokio::sync::watch::Receiver<u64> {
+        self._runtime.1.watch_losses()
+    }
+
+    /// How automatic recording stands, as it changes: how many of its recordings run, and the
+    /// workloads that fail now and are not recorded, with why.
+    pub fn auto_recordings(
+        &self,
+    ) -> tokio::sync::watch::Receiver<crate::recordings::AutoRecordings> {
+        self._runtime.1.watch_auto()
     }
 
     /// Every recording, newest first ([`Self::query_recordings`]).

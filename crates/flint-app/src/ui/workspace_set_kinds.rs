@@ -35,18 +35,8 @@ impl Workspace {
             .filter(|(m, found)| run.held.contains(m.context()) && found.vouches_for(&kind))
             .map(|(m, _)| m.clone())
             .collect();
-        let signed_out = self.signed_out_members(run, cx);
-        let sign_in = self.member_sign_in(run, cx);
-        let waits = {
-            let model = self.model.read(cx);
-            run.members
-                .iter()
-                .filter_map(|m| {
-                    let wait = model.sign_in_waits_for(m.context())?;
-                    Some((m.context().to_owned(), wait))
-                })
-                .collect()
-        };
+        let help = self.member_help(run, cx);
+        let dashboard = run.dashboard.clone();
         let note = self.nav.update(cx, |nav, cx| {
             nav.set_cluster_set(Some(members), selected, cx);
             nav.set_kinds().and_then(|set| set.note(&kind))
@@ -54,9 +44,12 @@ impl Workspace {
         self.load_nav_more(cx);
         self.refresh_folding(cx);
         list.update(cx, |list, cx| {
-            list.set_signed_out(signed_out, sign_in, waits, cx);
+            list.set_member_help(help.clone(), cx);
             list.set_kind_note(note, cx)
         });
+        if let Some(dashboard) = dashboard {
+            dashboard.update(cx, |view, cx| view.set_member_help(help, cx));
+        }
         self.release_held(ready, &kind, cx);
         self.refresh_set_external_secrets(cx);
         self.refresh_switcher_later(cx);

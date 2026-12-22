@@ -19,8 +19,8 @@ use std::rc::Rc;
 
 use super::super::helm_view::{HelmView, Pane as HelmPane};
 use super::super::registry::{
-    RefreshHelmReleases, SelectHelmRelease, ShowHelmDetails, ShowHelmHistory, ShowHelmManifest,
-    ShowHelmValues,
+    FocusHelmFilter, RefreshHelmReleases, SelectHelmRelease, ShowHelmDetails, ShowHelmHistory,
+    ShowHelmManifest, ShowHelmValues, ToggleHelmProblemsOnly,
 };
 use flint_core::compare::CompareTarget;
 use flint_core::keep_watching::SessionKeepWatching;
@@ -44,29 +44,30 @@ use super::super::palette::{
 };
 use super::super::registry::{
     About, ActionError, ActionSpec, ActivateTab, AddNamespace, ApplyYamlEdit, Arg, ArgKind,
-    BackToYamlEdit, Bind, CancelConnection, CancelYamlEdit, ChooseLogRange, ClearSelection, Close,
-    CloseActiveTab, CloseDetail, CloseTab, CopyLines, CopyTabError, CopyText, DefaultWatchAllKinds,
-    DefaultWatchOpenViewsOnly, DragSelection, EditYaml, ExtendSelectionDown, ExtendSelectionUp,
-    FocusClusterFilter, FocusFilter, FocusNextPane, FocusPreviousPane, FocusSearch, Forward,
-    ForwardCurrent, GoBack, GoForward, Guards, Hide, HideOthers, JumpToEnd, JumpToStart,
-    LeaveSearch, MaximizeDock, NextMatch, NextTab, OnView, OpenContainerLogs, OpenContainerShell,
-    OpenCrossClusterProblem, OpenHome, OpenHomeProblemList, OpenLogs, OpenObject, OpenPodLogs,
-    OpenPreviousLogs, OpenSelectedRow, OpenSelectorLogs, OpenShell, OpenShellWithCommand, OpenView,
-    PaneName, PasteText, PrevMatch, PrevTab, ReconnectLogs, Refresh, RefreshExternalSecret,
-    RefreshExternalSecretsBehindStore, ReloadYamlEdit, RestartShell, RetryConnection,
-    RetryPodStream, ReviewYamlEdit, RunShellCommand, SaveLines, SaveLogs, SaveMatchingLines,
-    SaveScope, SaveSelectedLines, ScrollPageDown, ScrollPageUp, ScrollTabsLeft, ScrollTabsRight,
-    ScrollToBottom, ScrollToTop, SelectAllLines, SelectCluster, SelectFirst, SelectLast,
-    SelectLine, SelectNext, SelectNextLine, SelectPrev, SelectPrevLine, SelectRow, SelectText,
-    SetDockHeight, SetLogContext, SetLogRange, SetLogSince, SetNamespaces, SetPaneWidth, ShowAll,
-    ShowAllNamespaces, ShowOverview, ShowTabList, ShowYaml, SortBy, SortByAscending,
-    SortByDescending, ToggleAnnotations, ToggleClusterSidebar, ToggleClusterSwitcher,
-    ToggleCommandPalette, ToggleErrorsOnly, ToggleGrouped, ToggleHomeHealthy, ToggleHomeLayout,
-    ToggleHomeOrder, ToggleHomeProblems, ToggleLabels, ToggleLogRegex, ToggleManagedFields,
-    ToggleMatchingOnly, ToggleNamespace, ToggleNavSection, ToggleNavigation, ToggleOldRevisions,
-    TogglePause, ToggleProblemGroup, ToggleProblemsOnly, ToggleResourceSwitcher, ToggleSecretValue,
-    ToggleSinceLastLookedCluster, ToggleSources, ToggleTabErrorDetails, ToggleTimestamps,
-    ToggleWide, ToggleWrap, UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
+    BackToYamlEdit, Bind, CancelConnection, CancelYamlEdit, ChooseLogLevels, ChooseLogRange,
+    ClearSelection, Close, CloseActiveTab, CloseDetail, CloseTab, CopyLines, CopyTabError,
+    CopyText, CycleLogLevels, DefaultWatchAllKinds, DefaultWatchOpenViewsOnly, DragSelection,
+    EditYaml, ExtendSelectionDown, ExtendSelectionUp, FocusClusterFilter, FocusFilter,
+    FocusNextPane, FocusPreviousPane, FocusSearch, Forward, ForwardCurrent, GoBack, GoForward,
+    Guards, Hide, HideOthers, JumpToEnd, JumpToStart, LeaveSearch, MaximizeDock, NextMatch,
+    NextTab, OnView, OpenContainerLogs, OpenContainerShell, OpenCrossClusterProblem, OpenHome,
+    OpenHomeProblemList, OpenLogs, OpenObject, OpenPodLogs, OpenPreviousLogs, OpenSelectedRow,
+    OpenSelectorLogs, OpenShell, OpenShellWithCommand, OpenView, PaneName, PasteText, PrevMatch,
+    PrevTab, ReconnectLogs, Refresh, RefreshExternalSecret, RefreshExternalSecretsBehindStore,
+    ReloadYamlEdit, RestartShell, RetryConnection, RetryPodStream, ReviewYamlEdit, RunShellCommand,
+    SaveLines, SaveLogs, SaveMatchingLines, SaveScope, SaveSelectedLines, ScrollPageDown,
+    ScrollPageUp, ScrollTabsLeft, ScrollTabsRight, ScrollToBottom, ScrollToTop, SelectAllLines,
+    SelectCluster, SelectFirst, SelectLast, SelectLine, SelectNext, SelectNextLine, SelectPrev,
+    SelectPrevLine, SelectRow, SelectText, SetDockHeight, SetLogContext, SetLogRange, SetLogSince,
+    SetNamespaces, SetPaneWidth, ShowAll, ShowAllNamespaces, ShowOverview, ShowTabList, ShowYaml,
+    SortBy, SortByAscending, SortByDescending, ToggleAnnotations, ToggleClusterSidebar,
+    ToggleClusterSwitcher, ToggleCommandPalette, ToggleGrouped, ToggleHomeHealthy,
+    ToggleHomeLayout, ToggleHomeOrder, ToggleHomeProblems, ToggleLabels, ToggleLogRegex,
+    ToggleManagedFields, ToggleMatchingOnly, ToggleNamespace, ToggleNavSection, ToggleNavigation,
+    ToggleOldRevisions, TogglePause, ToggleProblemGroup, ToggleProblemsOnly,
+    ToggleResourceSwitcher, ToggleSecretValue, ToggleSinceLastLookedCluster, ToggleSources,
+    ToggleTabErrorDetails, ToggleTimestamps, ToggleWide, ToggleWrap, UseDefaultWatchMode,
+    WatchAllKinds, WatchOpenViewsOnly,
 };
 use super::super::registry::{
     ApplyAcrossSet, ContinueFleetRun, DeleteAcrossSet, DismissFleetRun, FleetFromHomeProblem,
@@ -84,10 +85,13 @@ use super::super::registry::{
 use super::super::registry::{
     ClearHomeFilters, CycleHomeCoverageFilter, CycleHomeSetFilter, CycleHomeSeverityFilter,
     FilterHomeCoverage, FilterHomeVersion, FocusHomeCluster, ShowHomeProblems, SortHomeTable,
-    StopHomeSignIns,
+    StopHomeSignIns, ToggleHomeHeldFilter,
 };
 use super::super::registry::{
-    CompareObject, OpenCompare, RefreshCompare, ToggleCompareSame, ToggleCompareVolatile,
+    CollapseCompareRow, CompareObject, CopyComparePath, CopyCompareValue, OpenCompare,
+    PageDownCompareField, PageUpCompareField, RefreshCompare, ScrollToCompareFieldEnd,
+    ScrollToCompareFieldStart, SelectCompareRow, SelectNextCompareRow, SelectPreviousCompareRow,
+    ToggleCompareRow, ToggleCompareSame, ToggleCompareVolatile,
 };
 use super::super::registry::{
     CordonNode, DeleteObject, DrainNode, HoldReplicas, NamespacePickerNext,
@@ -101,6 +105,7 @@ use super::super::registry::{
     StopAllPortForwards, StopPortForward,
 };
 use super::super::registry::{NextProblem, PreviousProblem, SelectProblem, ToggleProblemSwitcher};
+use super::super::registry::{ShowMoreExternalSecrets, ToggleExternalSecretsGroup};
 use super::super::resource_actions::{self, ResourceAction};
 use super::super::shell_dialog;
 use super::super::terminal_view::TerminalView;
@@ -168,6 +173,10 @@ impl Workspace {
         .bind::<OpenObject>(Self::open_object)
         .bind::<RefreshExternalSecret>(Self::refresh_external_secret)
         .bind::<RefreshExternalSecretsBehindStore>(Self::refresh_behind_store)
+        .bind::<ToggleExternalSecretsGroup>(|ws, a, _, cx| ws.toggle_external_secrets(&a.row, cx))
+        .bind::<ShowMoreExternalSecrets>(|ws, a, _, cx| {
+            ws.show_more_external_secrets(&a.list, cx);
+        })
         .bind::<OpenHomeProblemList>(Self::open_home_problem_list)
         .bind::<OpenCrossClusterProblem>(Self::open_cross_cluster_problem)
         .bind::<FleetFromHomeProblem>(|this, action, window, cx| {
@@ -187,6 +196,7 @@ impl Workspace {
         .bind::<CycleHomeSeverityFilter>(|ws, _, _, cx| ws.cycle_home_severity_filter(cx))
         .bind::<CycleHomeCoverageFilter>(|ws, _, _, cx| ws.cycle_home_coverage_filter(cx))
         .bind::<CycleHomeSetFilter>(|ws, _, _, cx| ws.cycle_home_set_filter(cx))
+        .bind::<ToggleHomeHeldFilter>(|ws, _, _, cx| ws.toggle_home_held_filter(cx))
         .bind::<ClearHomeFilters>(|ws, _, _, cx| ws.clear_home_filters(cx))
         .bind::<StopHomeSignIns>(|ws, _, _, cx| ws.model.update(cx, |m, _| m.stop_sign_ins()))
         .bind::<SortHomeTable>(|ws, a, _, cx| ws.sort_home_table(&a.column, cx))
@@ -229,6 +239,12 @@ impl Workspace {
                 view.refocus_from_find(window, cx);
                 view.refresh(cx);
             });
+        })
+        .bind::<FocusHelmFilter>(|ws, _, window, cx| {
+            ws.on_helm(cx, |view, cx| view.focus_filter(window, cx));
+        })
+        .bind::<ToggleHelmProblemsOnly>(|ws, _, _, cx| {
+            ws.on_helm(cx, HelmView::toggle_problems);
         })
         .bind::<SelectHelmRelease>(|ws, a, _, cx| {
             ws.on_helm(cx, |view, cx| view.select_named(&a.namespace, &a.name, cx));
@@ -841,6 +857,8 @@ impl Workspace {
             )
             .when::<RefreshHelmReleases>(|ws, cx| ws.dock.read(cx).active_helm().is_some())
             .when::<SelectHelmRelease>(|ws, cx| ws.dock.read(cx).active_helm().is_some())
+            .when::<FocusHelmFilter>(|ws, cx| ws.dock.read(cx).active_helm().is_some())
+            .when::<ToggleHelmProblemsOnly>(|ws, cx| ws.dock.read(cx).active_helm().is_some())
             .when::<ShowHelmDetails>(|ws, cx| ws.dock.read(cx).active_helm().is_some())
             .when::<ShowHelmHistory>(|ws, cx| ws.dock.read(cx).active_helm().is_some())
             .when::<ShowHelmValues>(|ws, cx| ws.dock.read(cx).active_helm().is_some())
@@ -848,6 +866,44 @@ impl Workspace {
             .when::<RefreshCompare>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
             .when::<ToggleCompareSame>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
             .when::<ToggleCompareVolatile>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
+            .when::<SelectNextCompareRow>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
+            .when::<SelectPreviousCompareRow>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
+            .when::<ToggleCompareRow>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
+            .when::<CollapseCompareRow>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
+            .when::<PageUpCompareField>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
+            .when::<PageDownCompareField>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
+            .when::<ScrollToCompareFieldStart>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
+            .when::<ScrollToCompareFieldEnd>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
+            .when::<CopyComparePath>(|ws, cx| ws.compare_row_selected(cx))
+            .add::<SelectCompareRow>(
+                |ws, cx| ws.dock.read(cx).active_compare().is_some(),
+                |ws, a, cx| {
+                    let shown = ws.dock.read(cx).active_compare();
+                    match shown.is_some_and(|view| view.read(cx).shows_row(&a.path)) {
+                        true => Ok(()),
+                        false => Err(ActionError::rejected::<SelectCompareRow>(format!(
+                            "no field {:?} is shown",
+                            a.path
+                        ))),
+                    }
+                },
+            )
+            .add::<CopyCompareValue>(
+                |ws, cx| {
+                    let shown = ws.dock.read(cx).active_compare();
+                    shown.is_some_and(|view| view.read(cx).has_open_field())
+                },
+                |ws, a, cx| {
+                    let shown = ws.dock.read(cx).active_compare();
+                    match shown.is_some_and(|view| view.read(cx).can_copy_value(&a.cluster)) {
+                        true => Ok(()),
+                        false => Err(ActionError::rejected::<CopyCompareValue>(format!(
+                            "no value to copy from {:?} in the opened field",
+                            a.cluster
+                        ))),
+                    }
+                },
+            )
             .add::<OpenSelectorLogs>(
                 |ws, cx| ws.cluster.is_some() && ws.sessions_open_here(cx),
                 |_, a, _| check_selector(a),
@@ -926,7 +982,10 @@ impl Workspace {
             .when::<ToggleSources>(view_open!(log, LogView::is_workload))
             .when::<ToggleGrouped>(view_open!(log, LogView::is_workload))
             .when::<ToggleMatchingOnly>(view_open!(log))
-            .when::<ToggleErrorsOnly>(view_open!(log))
+            .when::<CycleLogLevels>(view_open!(log))
+            .add::<ChooseLogLevels>(view_open!(log), |_, a, _| {
+                LogView::check_levels(a).map(|_| ())
+            })
             .when::<ToggleLogRegex>(view_open!(log))
             .add::<SetLogContext>(view_open!(log), |_, a, _| LogView::check_context(a.lines))
             .add::<SetLogRange>(view_open!(log), |_, a, _| {
@@ -2210,6 +2269,22 @@ impl Workspace {
             view.update(cx, |view, cx| {
                 view.reopen(clusters, scope, problem_pair, cx)
             });
+        }
+    }
+
+    /// Whether the compare tab shown has a field selected.
+    fn compare_row_selected(&self, cx: &App) -> bool {
+        let shown = self.dock.read(cx).active_compare();
+        shown.is_some_and(|view| view.read(cx).has_cursor_row())
+    }
+
+    /// Tells each open comparison which members one opened now would be kept to.
+    pub(in crate::ui) fn sync_compare_members(&mut self, cx: &mut Context<Self>) {
+        let views: Vec<_> = self.dock.read(cx).compare_tabs().cloned().collect();
+        for view in views {
+            let origin = view.read(cx).origin().to_owned();
+            let members = self.compare_candidates(&origin, cx).scope;
+            view.update(cx, |view, cx| view.set_members(members, cx));
         }
     }
 
