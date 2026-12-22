@@ -145,8 +145,6 @@ fn quoted(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt as _;
-
     use kube::config::AuthProviderConfig;
 
     use super::*;
