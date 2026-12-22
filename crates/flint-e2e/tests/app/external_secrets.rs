@@ -87,11 +87,11 @@ fn up_129_external_secrets_of_one_cluster() -> Result<()> {
         json!({"kind": "SecretStore", "namespace": "demo", "name": "vault",
                "cluster": A, "server": two.a.url()}),
     )?;
-    app.wait_for_stable_bounds("external-secrets-refresh-description")?;
+    app.wait_for("/dialog/title", Exists(true))?;
     app.request("resize_window", json!({"width": 1440.0, "height": 800}))?;
     app.screenshot("up131-review")?;
     app.click("ok")?;
-    app.wait_for_stable_bounds("external-secrets-refresh-results")?;
+    app.wait_for("/dialog/title", Contains("Refresh requested".into()))?;
     app.click("ok")?;
     let state = app.wait_for("/external_secrets/refreshes", Test::at_least(1))?;
     let said = state["external_secrets"]["refreshes"][0].to_string();
@@ -114,6 +114,7 @@ fn up_129_external_secrets_of_a_set() -> Result<()> {
     app.dispatch("cluster_sets::ToggleClusterPicking", Value::Null)?;
     app.wait_for("/sets/picking", Equals(true.into()))?;
     for cluster in [A, B] {
+        app.mark_selected(cluster);
         app.dispatch(
             "cluster_sets::TogglePickedCluster",
             json!({ "cluster": cluster }),

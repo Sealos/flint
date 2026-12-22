@@ -936,14 +936,9 @@ fn members_section(model: &SetModel, theme: &Theme) -> impl IntoElement {
             .min_w_0()
             .gap_px()
             .children(model.members.iter().map(|line| {
-                h_flex()
-                    .id(SharedString::from(line.id.clone()))
-                    .aria_label(line.description())
-                    .w_full()
-                    .min_w_0()
+                let named = h_flex()
+                    .flex_none()
                     .gap_3()
-                    .px_2()
-                    .text_xs()
                     .child(
                         h_flex()
                             .w(px(180.))
@@ -961,20 +956,29 @@ fn members_section(model: &SetModel, theme: &Theme) -> impl IntoElement {
                                 theme.warning
                             })
                             .child(line.state.label()),
-                    )
-                    .children(
-                        line.failures().map(|failures| {
-                            div().flex_none().text_color(theme.danger).child(failures)
-                        }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(theme.muted_foreground)
-                            .child(line.detail.clone()),
-                    )
+                    );
+                let part = |text: String, color: Hsla| {
+                    div()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_color(color)
+                        .child(text)
+                };
+                h_flex()
+                    .id(SharedString::from(line.id.clone()))
+                    .aria_label(line.description())
+                    // In a narrow window what is wrong goes below the name.
+                    .flex_wrap()
+                    .w_full()
+                    .min_w_0()
+                    .gap_x_3()
+                    .px_2()
+                    .text_xs()
+                    .child(named)
+                    .children(line.failures().map(|text| part(text, theme.danger)))
+                    .when(!line.detail.is_empty(), |el| {
+                        el.child(part(line.detail.clone(), theme.muted_foreground))
+                    })
                     .tooltip({
                         let text = line.description();
                         move |window, cx| cap_width(Tooltip::new(text.clone())).build(window, cx)

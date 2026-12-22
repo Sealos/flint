@@ -1178,8 +1178,8 @@ Deferred until cluster sets are scheduled (#199).
   cluster that had nothing when it was last read says when that was, not that it has nothing.
 - The screen shows every namespace: the header names it, and the namespace filter is off, reads All namespaces and
   keeps its value for the lists.
-- What is wrong with a row can be read without opening it: in a narrow window the message has a line of its own below
-  the row, and hovering a row or a cluster's line shows all of its text.
+- What is wrong with a row can be read without opening it: the message has lines of its own below
+  the row's cells at any width, and hovering a row or a cluster's line shows all of its text.
 - Tab reaches the screen, Up and Down walk its rows and their Refresh buttons, scrolling to each, and Enter opens a row.
 - A resource is failing when a sync failed, a store is not ready, a `ClusterExternalSecret` has failing namespaces,
   or its target Secret is missing. A periodically refreshed `ExternalSecret` is also failing when it is stale: two

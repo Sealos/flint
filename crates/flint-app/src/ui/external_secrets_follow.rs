@@ -225,7 +225,10 @@ impl Follows {
                                 n => format!("{n} ExternalSecrets"),
                             },
                             store.kind().kind(),
-                            store.name
+                            match store.namespace() {
+                                Some(namespace) => format!("{namespace}/{}", store.name),
+                                None => store.name.clone(),
+                            }
                         )
                     }
                     (Subject::One, Some((asked, _))) => {

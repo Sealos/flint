@@ -1943,10 +1943,10 @@ async fn old_target_checks_stay_old_until_asked_again(cx: &mut TestAppContext) {
     assert_eq!(old(cx), (false, Vec::new()));
 }
 
-// covers UP-129: in a narrow window the reason has a line of its own, wide enough to read, and the
-// row says all of it to a screen reader.
+// covers UP-129: at the narrowest window the name and the reason of a failure can be read without
+// opening its row, and nothing of the row is outside the window.
 #[gpui_kit::test]
-async fn a_narrow_window_shows_the_reason_below_the_row(cx: &mut TestAppContext) {
+async fn a_narrow_window_shows_the_name_and_the_reason(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = crate::ui::support_tests::open_workspace(cx, dir.path()).await;
     t.connect_alpha(cx, sections_with_operator()).await;
@@ -1956,29 +1956,26 @@ async fn a_narrow_window_shows_the_reason_below_the_row(cx: &mut TestAppContext)
         .read_with(cx, |ws, _| ws.external_secrets_view())
         .unwrap();
     view.update(cx, |view, cx| view.apply(Ok(mixed()), now(), cx));
+    gpui_kit::VisualTestContext::from_window(t.window, cx)
+        .simulate_resize(size(px(760.), px(900.)));
+    draw(cx, &t);
+    draw(cx, &t);
+    let row = "external-secrets-attention-externalsecrets/shop/db";
     let bounds = |cx: &mut TestAppContext, id: String| {
         cx.update_window(t.window, |_, window, _| {
             window.find(ElementId::Name(id.into())).bounds()
         })
         .unwrap()
     };
-    let row = "external-secrets-attention-externalsecrets/shop/db";
-    let height = |cx: &mut TestAppContext, width: f32| {
-        gpui_kit::VisualTestContext::from_window(t.window, cx)
-            .simulate_resize(size(px(width), px(900.)));
-        draw(cx, &t);
-        draw(cx, &t);
-        let (at, message) = (
-            bounds(cx, row.to_owned()),
-            bounds(cx, format!("{row}/message")),
-        );
-        assert!(message.size.width >= px(240.), "{message:?} at {width}");
-        assert!(message.right() <= px(width) && message.bottom() <= at.bottom());
-        at.size.height
-    };
-    let wide = height(cx, 1900.);
-    let narrow = height(cx, 760.);
-    assert!(narrow > wide + px(8.), "{narrow:?} {wide:?}");
+    let at = bounds(cx, row.to_owned());
+    let message = bounds(cx, format!("{row}/message"));
+    let name = bounds(cx, format!("{row}/name"));
+    assert!(at.right() <= px(760.), "{at:?}");
+    assert!(name.size.width >= px(90.), "{name:?}");
+    assert!(message.origin.y >= name.bottom(), "{message:?} {name:?}");
+    // More than a line high: the message wraps and is not cut after the first words.
+    assert!(message.size.height > name.size.height, "{message:?}");
+    assert!(message.bottom() <= at.bottom() && message.right() <= at.right());
 }
 
 // covers UP-131: while the operator's answer to a refresh is waited for, the lists are read every

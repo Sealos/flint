@@ -819,7 +819,7 @@ async fn a_confirmed_refresh_is_remembered_and_runs_alone(cx: &mut TestAppContex
         })
     };
     let (hold, reviewing) = Fault::hold();
-    api.inject(hold.on(&secrets).verb(Verb::Other));
+    api.inject(hold.on(&secrets).verb(Verb::Other).times(1));
     t.dispatch(cx, STORE, args.clone()).unwrap();
     draw(cx, &t);
     assert_eq!(

@@ -38,20 +38,15 @@ impl Drawing<'_, '_> {
         self.reveals.block(key, child, self.cx)
     }
 
-    /// The columns' names.
-    fn heading(&self, columns: &[Column]) -> Div {
+    fn list(&self, name: &str, columns: &[Column], room: Room) -> Stateful<Div> {
         let cluster = self.set.then_some(CLUSTER_COLUMN);
         let columns: Vec<Column> = cluster.into_iter().chain(columns.iter().copied()).collect();
-        heading(&columns, self.theme)
-    }
-
-    fn list(&self, name: &str, heading: Div, width: f32) -> Stateful<Div> {
         v_flex()
             .id(SharedString::from(format!("{}-{name}", self.prefix)))
             .w_full()
             .min_w_0()
             .gap_px()
-            .child(with_refresh(heading, None, width))
+            .child(with_refresh(heading(&columns, self.theme), None, room))
     }
 }
 
@@ -102,7 +97,7 @@ pub fn note(id: impl Into<ElementId>, text: String, color: Hsla) -> AnyElement {
 }
 
 /// A table column. One with a `width` starts at it and shrinks, down to `min`, in a narrow
-/// window; one without takes what is left, down to `min` too. The columns that say most (name,
+/// window; one without starts at [`NAME_WIDTH`] and takes what is left as well. The columns that say most (name,
 /// status, read by) keep a readable minimum; the others give way first.
 #[derive(Clone, Copy)]
 struct Column {
@@ -115,9 +110,14 @@ const fn column(label: &'static str, width: Option<f32>, min: f32) -> Column {
     Column { label, width, min }
 }
 
+/// What a name wants: most show in full.
+const NAME_WIDTH: f32 = 240.;
+
 fn sized(el: Div, column: Column) -> Div {
     el.when_some(column.width, |el, width| el.w(px(width)))
-        .when(column.width.is_none(), |el| el.flex_1())
+        .when(column.width.is_none(), |el| {
+            el.flex_grow(1.).flex_shrink(1.).flex_basis(px(NAME_WIDTH))
+        })
         .min_w(px(column.min))
         .truncate()
 }
@@ -133,6 +133,7 @@ fn heading(columns: &[Column], theme: &Theme) -> Div {
         .w_full()
         .min_w_0()
         .gap_3()
+        .px_2()
         .text_xs()
         .text_color(theme.muted_foreground)
         .children(
@@ -184,21 +185,32 @@ pub fn member_name(
     tag.into_iter().chain([name.into_any_element()])
 }
 
-/// The width of the column of Refresh buttons, at the end of each table.
-const REFRESH_WIDTH: f32 = 96.;
-/// As [`REFRESH_WIDTH`], for the stores table while a button says it takes only part.
-const REFRESH_PART_WIDTH: f32 = 170.;
+/// The room beside a table's rows for their Refresh buttons.
+#[derive(Clone, Copy)]
+struct Room {
+    /// The buttons' width; zero where no row has one.
+    button: f32,
+    /// What a row needs to be read. With less beside its button, the button goes below it.
+    row: f32,
+}
 
-/// `row` with its Refresh button, or the room for one, `width` wide after it. No room is left
-/// where `width` is zero.
-fn with_refresh(row: impl IntoElement, refresh: Option<AnyElement>, width: f32) -> Div {
+/// `row` with its Refresh button, or the room for one, after it.
+fn with_refresh(row: impl IntoElement, refresh: Option<AnyElement>, room: Room) -> Div {
     h_flex()
+        .flex_wrap()
         .w_full()
         .min_w_0()
-        .gap_2()
-        .child(div().flex_1().min_w_0().child(row))
-        .when(width > 0., |el| {
-            el.child(div().flex_none().w(px(width)).children(refresh))
+        .gap_x_2()
+        .child(
+            div()
+                .flex_grow(1.)
+                .flex_shrink(1.)
+                .flex_basis(px(room.row))
+                .min_w_0()
+                .child(row),
+        )
+        .when(room.button > 0., |el| {
+            el.child(div().flex_none().w(px(room.button)).children(refresh))
         })
 }
 
@@ -227,40 +239,11 @@ fn refresh_button(
 
 const ATTENTION_COLUMNS: [Column; 5] = [
     column("Kind", Some(150.), 0.),
-    column("Name", None, 40.),
+    column("Name", None, 90.),
     column("Namespace", Some(130.), 0.),
     column("Type", Some(140.), 70.),
-    column("Last synced", Some(80.), 60.),
+    column("Last synced", Some(90.), 0.),
 ];
-
-/// The room the message wants beside the other cells. With less it has a line of its own below
-/// them, so the reason can be read in a narrow window without opening the row.
-const MESSAGE_WIDTH: f32 = 260.;
-
-/// `cells` with `message` beside them, or below where there is no room for both.
-fn with_message(cells: Div, message: Div, set: bool) -> Div {
-    let width = if set { 700. } else { 540. };
-    h_flex()
-        .flex_wrap()
-        .w_full()
-        .min_w_0()
-        .gap_x_3()
-        .child(
-            cells
-                .flex_grow(1.)
-                .flex_shrink(1.)
-                .flex_basis(px(width))
-                .min_w_0(),
-        )
-        .child(
-            message
-                .flex_grow(1.)
-                .flex_shrink(1.)
-                .flex_basis(px(MESSAGE_WIDTH))
-                .min_w_0()
-                .truncate(),
-        )
-}
 
 /// `row`, whose cells may be cut, with all of `text` on hover.
 fn with_full_text(row: Div, id: &str, text: String) -> Stateful<Div> {
@@ -276,17 +259,12 @@ pub fn attention_list(
     left: Option<Left>,
     on: &mut Drawing<'_, '_>,
 ) -> AnyElement {
-    let width = if items.iter().any(|item| item.row.refresh.is_some()) {
-        REFRESH_WIDTH
-    } else {
-        0.
+    let refreshes = items.iter().any(|item| item.row.refresh.is_some());
+    let room = Room {
+        button: if refreshes { 96. } else { 0. },
+        row: 220.,
     };
-    let message = div()
-        .text_xs()
-        .text_color(on.theme.muted_foreground)
-        .child("Message");
-    let heading = with_message(on.heading(&ATTENTION_COLUMNS), message, on.set).px_2();
-    let mut list = on.list("attention", heading, width);
+    let mut list = on.list("attention", &ATTENTION_COLUMNS, room);
     // The group whose "show more" comes after its last child.
     let mut open_group: Option<(&str, usize)> = None;
     let mut rows = items.iter().peekable();
@@ -305,7 +283,7 @@ pub fn attention_list(
                 on.read_only.or(row.refresh_off.as_deref()),
             )
         });
-        let drawn = with_refresh(attention_row(item, on.theme), refresh, width)
+        let drawn = with_refresh(attention_row(item, on.theme), refresh, room)
             .when(row.child, |el| el.pl_4());
         list = list.child(on.block(item.id.to_owned(), drawn));
         if let Some(group) = row.group {
@@ -329,6 +307,8 @@ fn attention_row(item: &Item<'_, AttentionRow>, theme: &Theme) -> impl IntoEleme
     let [kind, name, namespace, failure, synced] = ATTENTION_COLUMNS;
     let row = item.row;
     let cells = h_flex()
+        .w_full()
+        .min_w_0()
         .gap_3()
         .text_xs()
         .children(
@@ -336,7 +316,11 @@ fn attention_row(item: &Item<'_, AttentionRow>, theme: &Theme) -> impl IntoEleme
                 .map(|member| cluster_cell(item.id, member, theme)),
         )
         .child(cell(kind, row.kind.kind(), theme))
-        .child(cell(name, row.name.clone(), theme))
+        .child(
+            cell(name, row.name.clone(), theme)
+                .id(SharedString::from(format!("{}/name", item.id)))
+                .test_support(),
+        )
         .child(cell(
             namespace,
             row.namespace.clone().unwrap_or_else(|| NO_VALUE.to_owned()),
@@ -348,11 +332,14 @@ fn attention_row(item: &Item<'_, AttentionRow>, theme: &Theme) -> impl IntoEleme
         div()
             .id(SharedString::from(format!("{}/message", item.id)))
             .aria_label(row.message.clone())
-            .truncate()
+            .whitespace_normal()
+            .line_clamp(3)
             .child(row.message.clone())
             .test_support(),
     );
-    let shown = with_message(cells, message, item.member.is_some());
+    // The reason has lines of its own at any width: beside the cells it would be cut first, and it
+    // is what a person opens the row for.
+    let shown = v_flex().w_full().min_w_0().child(cells).child(message);
     Button::new(SharedString::from(item.id.to_owned()))
         .accessibility_label(format!("Open {}", item.description))
         .ghost()
@@ -420,7 +407,7 @@ fn more_rows(id: String, list: &str, left: Left, theme: &Theme) -> impl IntoElem
 
 const STORE_COLUMNS: [Column; 6] = [
     column("Kind", Some(150.), 0.),
-    column("Name", None, 40.),
+    column("Name", None, 90.),
     column("Namespace", Some(130.), 0.),
     column("Provider", Some(110.), 0.),
     column("Status", Some(115.), 80.),
@@ -434,14 +421,18 @@ pub fn stores_table(
     on: &mut Drawing<'_, '_>,
 ) -> AnyElement {
     let takes = || items.iter().filter_map(|item| item.row.refresh.as_ref());
-    let width = if takes().any(|(takes, _)| takes.is_part()) {
-        REFRESH_PART_WIDTH
-    } else if takes().next().is_some() {
-        REFRESH_WIDTH
-    } else {
-        0.
+    let room = Room {
+        // Wider while a button says that it takes only part.
+        button: if takes().any(|(takes, _)| takes.is_part()) {
+            170.
+        } else if takes().next().is_some() {
+            96.
+        } else {
+            0.
+        },
+        row: 300.,
     };
-    let mut list = on.list("stores", on.heading(&STORE_COLUMNS).px_2(), width);
+    let mut list = on.list("stores", &STORE_COLUMNS, room);
     for item in items {
         let row = item.row;
         let refresh = row.refresh.clone().map(|(takes, action)| {
@@ -458,7 +449,7 @@ pub fn stores_table(
                 on.read_only.or(row.refresh_off.as_deref()),
             )
         });
-        let drawn = with_refresh(store_row(item, on.theme), refresh, width);
+        let drawn = with_refresh(store_row(item, on.theme), refresh, room);
         list = list.child(on.block(item.id.to_owned(), drawn));
     }
     list.children(more_of_list("stores", STORES_LIST, left, on))
