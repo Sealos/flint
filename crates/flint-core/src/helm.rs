@@ -116,6 +116,13 @@ pub struct HelmPin {
     pub(crate) revision: u64,
 }
 
+impl HelmPin {
+    /// The API server the view reads, as suppressions are matched against it.
+    pub fn server(&self) -> Option<&str> {
+        self.pin.server()
+    }
+}
+
 /// One release, by a name and namespace safe to put in a request path.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ReleaseRef {
@@ -283,8 +290,11 @@ pub enum HelmOutput {
         /// Flint reads.
         truncated: bool,
     },
-    /// Values or a manifest, as YAML.
-    Text(Arc<str>),
+    /// Values or a manifest, as YAML, and the revision they were read from.
+    Text {
+        revision: u64,
+        text: Arc<str>,
+    },
 }
 
 /// Runs `query` with `client`, the cluster's read client, within `limit`. A list that runs out
@@ -324,13 +334,18 @@ async fn read(client: &kube::Client, query: &HelmQuery) -> Result<HelmOutput, He
 /// What details, values or a manifest show of one record, masked against its own values.
 fn shown(query: &HelmQuery, mut full: Full) -> Result<HelmOutput, HelmError> {
     let config = storage::config_values(full.config.take())?;
+    let revision = full.version;
     match query {
-        HelmQuery::Values(_) => Ok(HelmOutput::Text(mask_values(config)?.into())),
+        HelmQuery::Values(_) => Ok(HelmOutput::Text {
+            revision,
+            text: mask_values(config)?.into(),
+        }),
         HelmQuery::Manifest(_) => {
             let hidden = HiddenValues::from_values(config);
-            Ok(HelmOutput::Text(
-                hidden.mask_manifest(&full.manifest).into(),
-            ))
+            Ok(HelmOutput::Text {
+                revision,
+                text: hidden.mask_manifest(&full.manifest).into(),
+            })
         }
         HelmQuery::Details(release) => {
             let hidden = HiddenValues::from_values(config);
@@ -609,17 +624,35 @@ fn newest(stored: Vec<Stored>) -> Vec<Stored> {
     newest
 }
 
+/// `items` cut to `max`, keeping their order. Failed releases are kept before pending ones, and
+/// pending ones before the rest, so the cut does not lose a problem to its name.
+fn keeping_problems<T>(items: Vec<T>, max: usize, status: impl Fn(&T) -> &str) -> Vec<T> {
+    if items.len() <= max {
+        return items;
+    }
+    let mut ranked: Vec<(usize, T)> = items.into_iter().enumerate().collect();
+    // Stable, so releases of one rank are cut from the end of the list's order.
+    ranked.sort_by_key(|(_, item)| match status(item) {
+        "failed" => 0,
+        "pending-install" | "pending-upgrade" | "pending-rollback" => 1,
+        _ => 2,
+    });
+    ranked.truncate(max);
+    ranked.sort_by_key(|(at, _)| *at);
+    ranked.into_iter().map(|(_, item)| item).collect()
+}
+
 /// The releases, from their records' metadata alone: no record is fetched, so the list's work
 /// does not grow with their size. Cut short by `deadline`, it gives what it found and says so,
 /// and fails rather than show none.
 async fn list(client: &kube::Client, deadline: Instant) -> Result<HelmOutput, HelmError> {
     let listing = listing(client, deadline).await?;
-    let mut newest = newest(listing.stored);
+    let newest = newest(listing.stored);
     if listing.timed_out && newest.is_empty() {
         return Err(HelmError::TimedOut);
     }
     let truncated = listing.truncated || listing.timed_out || newest.len() > MAX_ROWS;
-    newest.truncate(MAX_ROWS);
+    let newest = keeping_problems(newest, MAX_ROWS, |s| &s.status);
     let releases = newest
         .into_iter()
         .map(|stored| HelmRelease {
@@ -637,8 +670,9 @@ async fn list(client: &kube::Client, deadline: Instant) -> Result<HelmOutput, He
     })
 }
 
-/// The most of a failure reason shown, after redaction.
-const REASON_CHARS: usize = 300;
+/// The most of a failure reason shown, after redaction: its lines and their characters.
+const REASON_LINES: usize = 20;
+const REASON_CHARS: usize = 2000;
 /// Follows a failure reason that redaction changed.
 pub const REASON_MASKED: &str = "(some values masked)";
 
@@ -668,20 +702,47 @@ fn status_text(status: &str, description: &str, hidden: Option<&HiddenValues>) -
     fixed.to_owned()
 }
 
-/// Helm's stored reason for a failed release, on one line and held to the rules for a server's
-/// error text ([`redact::hide_server_values`]): credentials, bearer values and every quoted value
-/// are hidden, then the revision's own values (`hidden`), and only then is the line
-/// cut. A reason redaction changed ends with [`REASON_MASKED`].
+/// Helm's stored reason for a failed release, held to the rules for a server's error text
+/// ([`redact::hide_server_values`]): credentials, bearer values and every quoted value are
+/// hidden, then the revision's own values (`hidden`), and only then is it cut
+/// ([`bounded_lines`]). A reason redaction changed ends with [`REASON_MASKED`].
 fn failure_reason(description: &str, hidden: &HiddenValues) -> String {
     let shown = hidden.scrub_text(&redact::hide_server_values(description));
-    let line = redact::first_line(&shown, REASON_CHARS);
-    if line.is_empty() {
+    let reason = bounded_lines(&shown);
+    if reason.is_empty() {
         "Failed. Helm stored no reason.".to_owned()
     } else if shown == description {
-        format!("Failed: {line}")
+        format!("Failed: {reason}")
     } else {
-        format!("Failed: {line} {REASON_MASKED}")
+        format!("Failed: {reason} {REASON_MASKED}")
     }
+}
+
+/// The lines of `text` that say something, up to [`REASON_LINES`] of them and [`REASON_CHARS`]
+/// characters. A cut ends with "…".
+fn bounded_lines(text: &str) -> String {
+    let mut lines = text.lines().map(str::trim_end).filter(|l| !l.is_empty());
+    let mut kept = String::new();
+    let mut left = REASON_CHARS;
+    for line in lines.by_ref().take(REASON_LINES) {
+        let line = if kept.is_empty() {
+            line.trim_start()
+        } else {
+            kept.push('\n');
+            line
+        };
+        if let Some((at, _)) = line.char_indices().nth(left) {
+            kept.push_str(&line[..at]);
+            kept.push('…');
+            return kept;
+        }
+        kept.push_str(line);
+        left -= line.chars().count();
+    }
+    if lines.next().is_some() {
+        kept.push('…');
+    }
+    kept
 }
 
 #[cfg(test)]

@@ -276,12 +276,18 @@ fn a_release_without_values_shows_none() {
     let record = json!({"name": "web", "version": 1, "config": null});
     assert_eq!(
         shown_for(&HelmQuery::Values(release()), &record),
-        HelmOutput::Text("".into())
+        HelmOutput::Text {
+            revision: 1,
+            text: "".into()
+        }
     );
     let record = json!({"name": "web", "version": 1});
     assert_eq!(
         shown_for(&HelmQuery::Values(release()), &record),
-        HelmOutput::Text("".into())
+        HelmOutput::Text {
+            revision: 1,
+            text: "".into()
+        }
     );
 }
 
@@ -374,7 +380,7 @@ fn a_masked_value_does_not_reappear_in_the_manifest() {
                              hunter-cross: x\nspec:\n  args: [\"--login=hunter-cross\", \
                              \"{encoded}\"]\n"),
     });
-    let HelmOutput::Text(text) = shown_for(&HelmQuery::Manifest(release()), &record) else {
+    let HelmOutput::Text { text, .. } = shown_for(&HelmQuery::Manifest(release()), &record) else {
         panic!("text");
     };
     assert!(!text.contains("hunter-cross"), "{text}");
@@ -440,7 +446,7 @@ fn a_failure_reason_is_shown_after_redaction() {
     );
 
     let secret = "Upgrade failed: Secret \"db-creds\" is invalid: data.password: Bearer \
-                  q9bearervalue, password=hunter2\nsecond line q9-second";
+                  q9bearervalue, password=hunter2\npassword: q9-second";
     let (shown, history) = failure_shown(secret);
     assert_eq!(history, REASON_IN_DETAILS);
     assert!(
@@ -459,8 +465,45 @@ fn a_failure_reason_is_shown_after_redaction() {
     let (details, history) = failure_shown("  ");
     assert_eq!(details, "Failed. Helm stored no reason.");
     assert_eq!(history, REASON_IN_DETAILS);
-    let (details, _) = failure_shown(&"x".repeat(1000));
-    assert!(details.chars().count() < 320, "{details}");
+    let (details, _) = failure_shown(&"x".repeat(5000));
+    assert!(details.chars().count() < REASON_CHARS + 20, "{details}");
+    assert!(details.ends_with('…'), "{details}");
+}
+
+// Helm often puts the cause below the first line: the lines are kept, up to a bound that says
+// it cut.
+#[test]
+fn a_failure_reason_keeps_the_lines_that_hold_the_cause() {
+    let (details, _) = failure_shown("UPGRADE FAILED:\n\ncannot patch web: field is immutable");
+    assert_eq!(
+        details,
+        "Failed: UPGRADE FAILED:\ncannot patch web: field is immutable"
+    );
+    let many: Vec<String> = (0..50).map(|n| format!("line {n}")).collect();
+    let (details, _) = failure_shown(&many.join("\n"));
+    assert_eq!(details.lines().count(), REASON_LINES, "{details}");
+    assert!(details.ends_with("line 19…"), "{details}");
+}
+
+// A list too long to show keeps the failed and pending releases, in the list's order.
+#[test]
+fn a_cut_list_keeps_its_problem_releases() {
+    let listed = vec![
+        ("a", "deployed"),
+        ("b", "deployed"),
+        ("c", "pending-upgrade"),
+        ("d", "deployed"),
+        ("e", "failed"),
+    ];
+    let names = |max| {
+        keeping_problems(listed.clone(), max, |r| r.1)
+            .into_iter()
+            .map(|r| r.0)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(3), ["a", "c", "e"]);
+    assert_eq!(names(1), ["e"]);
+    assert_eq!(names(5), ["a", "b", "c", "d", "e"]);
 }
 
 // A failure reason quoting one of the release's own values: Details hides it with that

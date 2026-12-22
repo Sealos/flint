@@ -1,8 +1,9 @@
 //! The Details pane of a release: its status and why first, then the rest as labels and values,
 //! all of it wrapped, so none of it is cut.
 
-use flint_core::problems::{HelmIssue, ProblemKind};
-use flint_core::suppressions::{Scope, Suppression};
+use flint_core::helm::HelmRelease;
+use flint_core::problems::{HelmIssue, Problem, ProblemId, ProblemKind, ProblemSubject};
+use flint_core::suppressions::Suppression;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -28,19 +29,55 @@ fn field(line: &str) -> (&str, &str) {
     line.split_once(": ").unwrap_or((line, ""))
 }
 
-/// Whether `rule` hides a Helm problem of the release named on `cluster`.
-fn hides(rule: &Suppression, cluster: &str, namespace: &str, name: &str) -> bool {
-    use flint_core::problems::ProblemSubject::HelmRelease;
-    matches!(rule.kind, ProblemKind::HelmRelease(_))
-        && rule.cluster == cluster
-        && match &rule.scope {
-            Scope::Object(HelmRelease {
-                namespace: ns,
-                name: release,
-            }) => ns == namespace && release == name,
-            Scope::Namespace(ns) => ns == namespace,
-            _ => false,
-        }
+/// The rule among `rules` that hides the problem of `release`, by core's own match, as the
+/// problem its status makes on `cluster` at `server`.
+fn rule_for(
+    rules: Vec<Suppression>,
+    cluster: &str,
+    server: &str,
+    release: &HelmRelease,
+) -> Option<Suppression> {
+    let issue = match release.status.as_str() {
+        "failed" => HelmIssue::Failed,
+        _ => HelmIssue::StuckPending,
+    };
+    let problem = Problem {
+        id: ProblemId {
+            cluster: cluster.into(),
+            kind: ProblemKind::HelmRelease(issue),
+            subject: ProblemSubject::HelmRelease {
+                namespace: release.namespace.clone(),
+                name: release.name.clone(),
+            },
+        },
+        owner: None,
+        owner_known: true,
+        configured_hold_down: None,
+        affected: 0,
+        reason: None,
+        since: None,
+        detail: None,
+    };
+    let now = jiff::Timestamp::now();
+    rules
+        .into_iter()
+        .find(|rule| rule.matches(server, &problem, now))
+}
+
+/// The reason's lines, the status it follows and how many lines both take.
+fn status_and_reason(lines: &Lines) -> (String, String, usize) {
+    let (_, status) = field(lines.line(0));
+    let mut reason = field(lines.line(1)).1.to_owned();
+    let mut next = 2;
+    while let Some(more) = (next < lines.len())
+        .then(|| lines.line(next))
+        .and_then(|line| line.strip_prefix("  "))
+    {
+        reason.push('\n');
+        reason.push_str(more);
+        next += 1;
+    }
+    (status.to_owned(), reason, next)
 }
 
 impl HelmView {
@@ -73,11 +110,13 @@ impl HelmView {
             }
         }
         if self.feed.is_suppressed(release) {
-            let rule = self
-                .core
-                .problem_suppressions()
-                .into_iter()
-                .find(|rule| hides(rule, &self.cluster, &release.namespace, &release.name));
+            let rule = match &self.pin {
+                Some(Ok(pin)) => pin.server().and_then(|server| {
+                    let rules = self.core.problem_suppressions();
+                    rule_for(rules, &self.cluster, server, release)
+                }),
+                _ => None,
+            };
             let mut text = "Hidden from Home and alerts".to_owned();
             if let Some(rule) = rule {
                 text.push_str(&format!(
@@ -93,8 +132,8 @@ impl HelmView {
 
     pub(super) fn render_details(&self, lines: &Lines, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let (_, status) = field(lines.line(0));
-        let (_, reason) = field(lines.line(1));
+        let (status, reason, first_field) = status_and_reason(lines);
+        let status = status.as_str();
         let color = match status {
             "deployed" | "superseded" | "uninstalled" => theme.foreground,
             status => status_color(status, theme),
@@ -146,8 +185,8 @@ impl HelmView {
                             div()
                                 .id("helm-detail-reason")
                                 .w_full()
-                                .aria_label(reason.to_owned())
-                                .child(reason.to_owned())
+                                .aria_label(reason.clone())
+                                .child(reason.clone())
                                 .test_support(),
                         )
                     }),
@@ -160,7 +199,7 @@ impl HelmView {
                         row(("helm-detail-problem", ix).into(), label, &value)
                     }),
             )
-            .children((2..lines.len()).map(|ix| {
+            .children((first_field..lines.len()).map(|ix| {
                 let (label, value) = field(lines.line(ix));
                 row(("helm-detail", ix).into(), label, value)
             }))
@@ -171,10 +210,12 @@ impl HelmView {
 
 #[cfg(test)]
 mod tests {
+    use flint_core::helm::HelmRelease;
     use flint_core::problems::{HelmIssue, ProblemKind, ProblemSubject};
     use flint_core::suppressions::{Scope, Suppression};
 
-    use super::{field, hides, span};
+    use super::{field, rule_for, span, status_and_reason};
+    use crate::ui::helm_view::{Lines, details_text};
 
     #[test]
     fn a_span_reads_in_its_two_largest_units() {
@@ -194,25 +235,52 @@ mod tests {
     }
 
     #[test]
-    fn a_suppression_is_matched_by_cluster_and_release_or_namespace() {
-        let mut rule = Suppression {
+    fn a_reason_of_several_lines_is_read_back_whole() {
+        let details = flint_core::helm::HelmDetails {
+            status: "failed".into(),
+            description: "Failed: UPGRADE FAILED:\n  cannot patch: web".into(),
+            ..Default::default()
+        };
+        let lines = Lines::new(details_text(&details));
+        let (status, reason, next) = status_and_reason(&lines);
+        assert_eq!(status, "failed");
+        assert_eq!(reason, "Failed: UPGRADE FAILED:\n  cannot patch: web");
+        assert_eq!(field(lines.line(next)).0, "Name");
+    }
+
+    #[test]
+    fn only_a_rule_for_this_server_and_issue_is_shown() {
+        const SERVER: &str = "https://a.example.invalid";
+        let release = HelmRelease {
+            name: "web".into(),
+            namespace: "demo".into(),
+            revision: 2,
+            status: "failed".into(),
+        };
+        let rule = |server: &str, issue, reason: &str| Suppression {
             cluster: "dev".into(),
-            server: "https://example.invalid".into(),
-            kind: ProblemKind::HelmRelease(HelmIssue::Failed),
+            server: server.into(),
+            kind: ProblemKind::HelmRelease(issue),
             scope: Scope::Object(ProblemSubject::HelmRelease {
                 namespace: "demo".into(),
                 name: "web".into(),
             }),
-            reason: "known".into(),
+            reason: reason.into(),
             who: "me".into(),
             expires_at: jiff::Timestamp::MAX,
         };
-        assert!(hides(&rule, "dev", "demo", "web"));
-        assert!(!hides(&rule, "prod", "demo", "web"));
-        assert!(!hides(&rule, "dev", "demo", "api"));
-        rule.scope = Scope::Namespace("demo".into());
-        assert!(hides(&rule, "dev", "demo", "api"));
-        rule.kind = ProblemKind::WorkloadShort;
-        assert!(!hides(&rule, "dev", "demo", "api"));
+        let rules = vec![
+            rule(
+                "https://b.example.invalid",
+                HelmIssue::Failed,
+                "other server",
+            ),
+            rule(SERVER, HelmIssue::StuckPending, "other issue"),
+            rule(SERVER, HelmIssue::Failed, "this one"),
+        ];
+        let found = rule_for(rules.clone(), "dev", SERVER, &release).unwrap();
+        assert_eq!(found.reason, "this one");
+        assert!(rule_for(rules.clone(), "prod", SERVER, &release).is_none());
+        assert!(rule_for(rules[..2].to_vec(), "dev", SERVER, &release).is_none());
     }
 }

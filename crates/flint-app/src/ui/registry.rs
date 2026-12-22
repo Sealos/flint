@@ -682,6 +682,8 @@ actions!(
         RefreshHelmReleases,
         /// Show only the failed and stuck releases in the Helm releases tab, or all again.
         ToggleHelmProblemsOnly,
+        /// Move focus to the filter over the Helm releases.
+        FocusHelmFilter,
         /// Start each failed pod stream of the merged log tab shown again.
         RetrySetLogStreams,
         /// Show the selected Helm release's details.
@@ -2726,6 +2728,10 @@ const LIST_FILTER: &str = "ResourceList > Input";
 /// The bottom dock's key context.
 pub const DOCK: &str = "Dock";
 pub const HELM_TEXT: &str = "HelmText";
+/// The Helm releases tab, and the same while it shows text to find in and copy.
+pub const HELM_RELEASES: &str = "HelmReleases";
+pub const HELM_RELEASES_TEXT: &str = "HelmReleases HelmText";
+const HELM_LIST: &str = "HelmReleases && !Input";
 const HELM_FIND_INPUT: &str = "HelmText > Input";
 /// A log tab's key context.
 pub const LOG_VIEW: &str = "LogView";
@@ -4238,6 +4244,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Read the releases in the Helm releases tab again.",
         )
         .of(C::Cluster, S::Workspace),
+        Spec::unit::<FocusHelmFilter>(
+            "Filter Helm Releases",
+            "Move focus to the filter over the Helm releases.",
+        )
+        .of(C::Cluster, S::Workspace)
+        .keys(&["/"], Some(HELM_LIST)),
         Spec::unit::<ToggleHelmProblemsOnly>(
             "Show Only Helm Problems",
             "Show only the failed and stuck releases in the Helm releases tab, or all again.",

@@ -4,6 +4,7 @@
 //! definition this tab opened on. Closing the tab or moving the selection drops the read in
 //! flight, which ends it.
 
+use std::cell::OnceCell;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -29,6 +30,9 @@ mod marks;
 
 #[path = "helm_details.rs"]
 mod details;
+
+#[path = "helm_measure.rs"]
+mod measure;
 
 use marks::{Feed, Mark};
 
@@ -58,6 +62,11 @@ pub const HISTORY_INCOMPLETE: &str =
 const FILTER_HINT: &str = "Filter by name or namespace";
 const NO_PROBLEM_RELEASES: &str = "No failed or stuck releases in this list.";
 const NO_MATCHING_RELEASES: &str = "No release in this list matches the filter.";
+const NO_MATCHING_PROBLEMS: &str =
+    "No failed or stuck release matches the filter. Turn off Problems Only to see the others.";
+/// Under a list cut to [`MAX_ROWS`].
+const CUT_NOTE: &str = "This list is cut to 1000 releases, keeping failed and pending ones first. \
+                        The counts are of the releases shown.";
 pub const MASK_NOTE: &str = "Secrets are masked by pattern, so one in an unusual format can get \
                              through. Chart notes are not shown.";
 
@@ -114,8 +123,8 @@ impl Pane {
 pub struct Lines {
     text: Arc<str>,
     starts: Vec<u32>,
-    /// The line that takes the most columns, which sizes the horizontal scroll.
-    widest: (usize, usize),
+    /// The widest line, which sizes the horizontal scroll: measured when first drawn.
+    widest: OnceCell<usize>,
 }
 
 impl Lines {
@@ -128,19 +137,20 @@ impl Lines {
                 .filter(|(ix, byte)| *byte == b'\n' && ix + 1 < text.len())
                 .map(|(ix, _)| ix as u32 + 1),
         );
-        let mut lines = Self {
+        Self {
             text,
             starts,
-            widest: (0, 0),
-        };
-        // A character outside ASCII may take two columns, so it counts as two: scrolling a
-        // little too far is better than cutting a line's end off.
-        let columns = |line: &str| line.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum();
-        lines.widest = (0..lines.len())
-            .map(|ix| (ix, columns(lines.line(ix))))
-            .max_by_key(|(_, width)| *width)
-            .unwrap_or_default();
-        lines
+            widest: OnceCell::new(),
+        }
+    }
+
+    fn widest(&self, window: &mut Window, cx: &App) -> usize {
+        *self.widest.get_or_init(|| {
+            let column = f32::from(measure::text_width("0", window, cx));
+            measure::widest((0..self.len()).map(|ix| self.line(ix)), column, |line| {
+                f32::from(measure::text_width(line, window, cx))
+            })
+        })
     }
 
     pub fn len(&self) -> usize {
@@ -178,7 +188,11 @@ pub fn details_text(d: &HelmDetails) -> String {
         ("Last deployed", d.last_deployed.as_str()),
     ]
     .iter()
-    .map(|(label, value)| format!("{label}: {}\n", one_line(value)))
+    .map(|(label, value)| {
+        // The reason may run to several lines: those after the first are indented.
+        let value: Vec<String> = value.split('\n').map(one_line).collect();
+        format!("{label}: {}\n", value.join("\n  "))
+    })
     .collect()
 }
 
@@ -220,9 +234,21 @@ pub fn pane_lines(pane: Pane, output: HelmOutput) -> Lines {
             }
             Lines::new(text)
         }
-        HelmOutput::Text(text) if text.is_empty() && pane == Pane::Values => Lines::new(NO_VALUES),
-        HelmOutput::Text(text) => Lines::new(text),
+        HelmOutput::Text { text, .. } if text.is_empty() && pane == Pane::Values => {
+            Lines::new(NO_VALUES)
+        }
+        HelmOutput::Text { text, .. } => Lines::new(text),
         HelmOutput::Releases { .. } => Lines::new(""),
+    }
+}
+
+/// The revision a pane's output was read from.
+fn read_revision(output: &HelmOutput) -> Option<u64> {
+    match output {
+        HelmOutput::Details(details) => Some(details.revision),
+        HelmOutput::Text { revision, .. } => Some(*revision),
+        HelmOutput::History { revisions, .. } => revisions.first().map(|r| r.revision),
+        HelmOutput::Releases { .. } => None,
     }
 }
 
@@ -337,8 +363,16 @@ pub struct HelmView {
     filter_input: Option<(Entity<InputState>, Subscription)>,
     filter: String,
     problems_only: bool,
-    /// Opened from a problem count: select a problem release once a list is read.
+    /// Opened from a problem count: select an open problem once a list is read.
     pick_problem: bool,
+    /// The chosen release was asked for by name and is still to be shown: nothing may hide it.
+    asked: bool,
+    /// The filter was lifted where no window was at hand: empty its input on the next frame.
+    clear_input: bool,
+    /// The revision the pane's content was read from.
+    read_revision: Option<u64>,
+    /// A Find match (line, byte in it) to scroll sideways to on the next frame.
+    reveal_column: Option<(usize, usize)>,
     details_scroll: ScrollHandle,
     pane: Pane,
     content: Load<Lines>,
@@ -351,20 +385,6 @@ pub struct HelmView {
     pane_task: Option<Task<()>>,
 }
 
-fn helm_problems_changed(previous: &mut Arc<[Problem]>, current: Option<Arc<[Problem]>>) -> bool {
-    // Keep the last known problems across gaps in the Helm watch.
-    let Some(current) = current else {
-        return false;
-    };
-    // The wake-up is shared by all kinds of the cluster's telemetry.
-    if Arc::ptr_eq(previous, &current) {
-        return false;
-    }
-    let changed = marks::helm_problems(previous).ne(marks::helm_problems(&current));
-    *previous = current;
-    changed
-}
-
 impl HelmView {
     pub fn new(core: CoreHandle, cluster: ClusterId, cx: &mut Context<Self>) -> Self {
         // Asked here, not in the task, so the pin is of the definition the tab opened on.
@@ -373,37 +393,16 @@ impl HelmView {
             let pin = pinning.await;
             let _ = this.update(cx, |view, cx| {
                 view.pin = Some(pin);
+                view.feed = view.feed.next(view.telemetry().as_deref());
                 view.refresh(cx);
             });
         });
-        // Subscribe before taking the baseline so a change during the first read isn't lost.
         let mut updates = core.telemetry_updates_of([cluster.as_str()]);
-        let snapshot = {
-            let core = core.clone();
-            let cluster = cluster.clone();
-            move || core.telemetry(&cluster).map(|t| t.snapshot)
-        };
-        let problems = |snapshot: Option<&TelemetrySnapshot>| {
-            snapshot
-                .filter(|s| s.kind(WatchedKind::HelmSecrets) == &KindCheck::Current)
-                .map(|s| s.problems.clone())
-        };
-        let first = snapshot();
-        let feed = Feed::default().next(first.as_deref());
-        let mut previous = problems(first.as_deref()).unwrap_or_default();
         let _problem_updates = cx.spawn(async move |this, cx| {
             while updates.changed().await {
-                let now = snapshot();
-                let read_again = helm_problems_changed(&mut previous, problems(now.as_deref()));
                 let alive = this.update(cx, |view, cx| {
-                    let next = view.feed.next(now.as_deref());
-                    if next != view.feed {
-                        view.feed = next;
-                        cx.notify();
-                    }
-                    if read_again {
-                        view.refresh(cx);
-                    }
+                    let now = view.telemetry();
+                    view.feed_read(now.as_deref(), cx);
                 });
                 if alive.is_err() {
                     break;
@@ -426,13 +425,17 @@ impl HelmView {
             truncated: false,
             selected: None,
             chosen: None,
-            feed,
+            feed: Feed::default(),
             rows: Arc::default(),
             marks: Arc::default(),
             filter_input: None,
             filter: String::new(),
             problems_only: false,
             pick_problem: false,
+            asked: false,
+            clear_input: false,
+            read_revision: None,
+            reveal_column: None,
             details_scroll: ScrollHandle::new(),
             pane: Pane::Details,
             content: Load::Loading,
@@ -442,6 +445,32 @@ impl HelmView {
             pane_line: 0,
             list_task: None,
             pane_task: None,
+        }
+    }
+
+    /// The cluster's telemetry, only from the server this view's pin reads.
+    fn telemetry(&self) -> Option<Arc<TelemetrySnapshot>> {
+        match &self.pin {
+            Some(Ok(pin)) => self
+                .core
+                .helm_telemetry(&self.cluster, pin)
+                .map(|t| t.snapshot),
+            _ => None,
+        }
+    }
+
+    /// Takes what the problem feed says now, reading the list again when the releases it names,
+    /// or hides, changed.
+    fn feed_read(&mut self, snapshot: Option<&TelemetrySnapshot>, cx: &mut Context<Self>) {
+        let next = self.feed.next(snapshot);
+        if next == self.feed {
+            return;
+        }
+        let read_again = self.feed.names_other_releases(&next);
+        self.feed = next;
+        cx.notify();
+        if read_again {
+            self.refresh(cx);
         }
     }
 
@@ -579,16 +608,21 @@ impl HelmView {
                 ref releases,
                 timed_out: true,
                 ..
-            }) if releases.len() < shown => self.read_error = Some(HelmError::TimedOut),
+            }) if releases.len() < shown => {
+                self.pick_problem = false;
+                self.read_error = Some(HelmError::TimedOut);
+            }
             Ok(HelmOutput::Releases {
                 releases,
                 truncated,
                 timed_out,
                 limited,
             }) => {
+                let cut = truncated && !timed_out && releases.len() >= MAX_ROWS;
                 let notes: Vec<String> = timed_out
                     .then(|| TIMED_OUT_NOTE.to_owned())
                     .into_iter()
+                    .chain(cut.then(|| CUT_NOTE.to_owned()))
                     .chain(limited.iter().map(|limited| limited.note()))
                     .collect();
                 self.limited = (!notes.is_empty()).then(|| notes.join(" "));
@@ -604,16 +638,25 @@ impl HelmView {
                 if let Some(release) = self.selected.and_then(|ix| releases.get(ix)) {
                     self.chosen = Some((release.namespace.clone(), release.name.clone()));
                 }
-                // Not in place of a release that left the list: that one is reported missing.
-                if std::mem::take(&mut self.pick_problem) && self.selected.is_some() {
+                if std::mem::take(&mut self.pick_problem) {
                     self.select_problem();
+                }
+                if self.selected.is_some() && std::mem::take(&mut self.asked) {
+                    self.reveal_selected();
                 }
                 self.scroll_to_selected();
                 self.load_pane(cx);
             }
-            Ok(_) if kept => self.read_error = Some(HelmError::BadOutput),
+            Ok(_) if kept => {
+                self.pick_problem = false;
+                self.read_error = Some(HelmError::BadOutput);
+            }
             Ok(_) => self.releases = Load::Failed(HelmError::BadOutput),
-            Err(error) if kept => self.read_error = Some(error),
+            // A count's request ends with its read: a much later one must not move the selection.
+            Err(error) if kept => {
+                self.pick_problem = false;
+                self.read_error = Some(error);
+            }
             Err(error) => self.releases = Load::Failed(error),
         }
         cx.notify();
@@ -641,24 +684,52 @@ impl HelmView {
         self.shown().0.first().copied()
     }
 
-    /// Selects the first problem shown, unless the selection is one already.
+    /// Selects the first open problem shown, a failed or stuck release that is not suppressed,
+    /// unless the selection is one. With none open, a selection that is no problem still gives
+    /// way to one that is suppressed or could not be judged.
     fn select_problem(&mut self) {
         let (shown, marks) = self.shown();
-        if self
-            .selected
-            .is_some_and(|ix| marks.get(ix).is_some_and(|m| m.is_problem()))
-        {
+        let open = |ix: usize| matches!(marks.get(ix), Some(Mark::Failed | Mark::Stuck));
+        if self.selected.is_some_and(open) {
             return;
         }
+        let pick = shown.iter().copied().find(|&ix| open(ix)).or_else(|| {
+            let fine = self
+                .selected
+                .is_some_and(|ix| !marks.get(ix).is_some_and(|m| m.is_problem()));
+            shown
+                .first()
+                .copied()
+                .filter(|&ix| fine && marks[ix].is_problem())
+        });
         let Load::Ready(releases) = &self.releases else {
             return;
         };
-        if let Some(&ix) = shown.first().filter(|&&ix| marks[ix].is_problem()) {
+        if let Some(ix) = pick {
             self.selected = Some(ix);
             self.chosen = releases
                 .get(ix)
                 .map(|r| (r.namespace.clone(), r.name.clone()));
         }
+    }
+
+    /// Lifts what hides the selected release from the list: the filter, Problems Only or both.
+    fn reveal_selected(&mut self) {
+        let Load::Ready(releases) = &self.releases else {
+            return;
+        };
+        let Some(selected) = self.selected else {
+            return;
+        };
+        let marks = self.marks_of(releases);
+        if !marks::shown(releases, &marks, &self.filter, false).contains(&selected) {
+            self.filter.clear();
+            self.clear_input = true;
+        }
+        if !marks.get(selected).is_some_and(|m| m.is_problem()) {
+            self.problems_only = false;
+        }
+        self.scroll_to_selected();
     }
 
     fn scroll_to_selected(&self) {
@@ -676,6 +747,7 @@ impl HelmView {
         self.problems_only = true;
         self.clear_filter(window, cx);
         self.pick_problem = true;
+        self.asked = false;
         let before = self.selected;
         self.select_problem();
         if self.selected != before {
@@ -698,8 +770,16 @@ impl HelmView {
     }
 
     fn set_filter(&mut self, filter: String, cx: &mut Context<Self>) {
+        if filter == self.filter {
+            return;
+        }
         self.filter = filter;
-        self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        // A new filter starts at the top; clearing it keeps the selection in view.
+        if self.filter.is_empty() {
+            self.scroll_to_selected();
+        } else {
+            self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        }
         cx.notify();
     }
 
@@ -720,11 +800,38 @@ impl HelmView {
         cx.stop_propagation();
     }
 
+    /// Moves focus to the filter over the list.
+    pub(in crate::ui) fn focus_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((input, _)) = &self.filter_input {
+            input.update(cx, |input, cx| input.focus(window, cx));
+        }
+    }
+
+    /// Down in the filter: to the rows, selecting the first shown if the selection is not one.
+    fn rows_from_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        let shown = self.shown().0;
+        if !self.selected.is_some_and(|ix| shown.contains(&ix))
+            && let Some(&first) = shown.first()
+        {
+            self.select(first, cx);
+        }
+        cx.stop_propagation();
+    }
+
     /// Says that the release asked for is not in the list read.
     fn missing(&self) -> Option<String> {
         match (&self.releases, &self.chosen, self.selected) {
             (Load::Ready(_), Some((namespace, name)), None) if !self.refreshing => {
-                Some(missing_note(namespace, name))
+                // Only a whole list, read now, says a release is gone.
+                let why = if self.read_error.is_some() {
+                    Missing::Unread
+                } else if self.truncated || self.limited.is_some() {
+                    Missing::Incomplete
+                } else {
+                    Missing::Gone
+                };
+                Some(missing_note(namespace, name, why))
             }
             _ => None,
         }
@@ -757,6 +864,8 @@ impl HelmView {
             });
         }
         self.pane_line = 0;
+        self.read_revision = None;
+        self.reveal_column = None;
         self.pane_scroll.scroll_to_item(0, ScrollStrategy::Top);
         let pane_offset = self.pane_scroll.0.borrow().base_handle.clone();
         pane_offset.set_offset(point(px(0.), pane_offset.offset().y));
@@ -787,19 +896,30 @@ impl HelmView {
             let result = read.await;
             let lines = match result {
                 Ok(output) => {
-                    cx.background_spawn(async move { Ok(pane_lines(pane, output)) })
-                        .await
+                    cx.background_spawn(async move {
+                        Ok((read_revision(&output), pane_lines(pane, output)))
+                    })
+                    .await
                 }
                 Err(error) => Err(error),
             };
-            let _ = this.update(cx, |view, cx| {
-                view.content = match lines {
-                    Ok(lines) => Load::Ready(lines),
-                    Err(error) => Load::Failed(error),
-                };
-                cx.notify();
-            });
+            let _ = this.update(cx, |view, cx| view.pane_loaded(lines, cx));
         }));
+        cx.notify();
+    }
+
+    fn pane_loaded(
+        &mut self,
+        result: Result<(Option<u64>, Lines), HelmError>,
+        cx: &mut Context<Self>,
+    ) {
+        self.content = match result {
+            Ok((revision, lines)) => {
+                self.read_revision = revision;
+                Load::Ready(lines)
+            }
+            Err(error) => Load::Failed(error),
+        };
         cx.notify();
     }
 
@@ -811,8 +931,9 @@ impl HelmView {
             return;
         };
         self.chosen = Some((release.namespace.clone(), release.name.clone()));
-        // The person's own pick ends a count's request for a problem.
+        // The person's own pick ends a count's request for a problem, or one by name.
         self.pick_problem = false;
+        self.asked = false;
         if self.selected != Some(ix) {
             self.selected = Some(ix);
             self.scroll_to_selected();
@@ -829,8 +950,11 @@ impl HelmView {
         cx: &mut Context<Self>,
     ) {
         if self.try_select_named(namespace, name, cx) {
+            self.reveal_selected();
+            cx.notify();
             return;
         }
+        self.asked = true;
         self.chosen = Some((namespace.to_owned(), name.to_owned()));
         self.pick_problem = false;
         self.selected = None;
@@ -1027,19 +1151,27 @@ impl HelmView {
                 - 1;
             self.pane_scroll
                 .scroll_to_item(self.pane_line, ScrollStrategy::Center);
-            // Brings the match's column into view too, taking the font's columns to be even.
-            let column = lines
-                .line(self.pane_line)
-                .get(..start - lines.starts[self.pane_line] as usize)
-                .map_or(0, |before| before.chars().count());
-            let scroll = self.pane_scroll.0.borrow().base_handle.clone();
-            let (max, width) = (scroll.max_offset().x, scroll.bounds().size.width);
-            if max > px(0.) && lines.widest.1 > 0 {
-                let x = (max + width) * (column as f32 / lines.widest.1 as f32) - width * 0.5;
-                scroll.set_offset(point(-x.max(px(0.)).min(max), scroll.offset().y));
-            }
+            let in_line = start - lines.starts[self.pane_line] as usize;
+            self.reveal_column = Some((self.pane_line, in_line));
         }
         cx.notify();
+    }
+
+    /// Scrolls sideways to the Find match [`Self::reveal_match`] noted, measured as drawn.
+    fn pan_to_match(&mut self, window: &mut Window, cx: &App) {
+        let Some((line, at)) = self.reveal_column.take() else {
+            return;
+        };
+        let Load::Ready(lines) = &self.content else {
+            return;
+        };
+        let Some(before) = lines.line(line).get(..at) else {
+            return;
+        };
+        let scroll = self.pane_scroll.0.borrow().base_handle.clone();
+        let (max, width) = (scroll.max_offset().x, scroll.bounds().size.width);
+        let x = measure::text_width(before, window, cx) - width * 0.5;
+        scroll.set_offset(point(-x.max(px(0.)).min(max), scroll.offset().y));
     }
 
     fn render_find(&self, find: &Find) -> impl IntoElement {
@@ -1249,7 +1381,7 @@ impl HelmView {
             .into_any_element()
     }
 
-    fn render_pane(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_pane(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if let Some(note) = self.missing() {
             return self.message("helm-missing-release", note, cx);
         }
@@ -1264,7 +1396,7 @@ impl HelmView {
             Load::Ready(lines) if self.pane == Pane::Details => self.render_details(lines, cx),
             Load::Ready(lines) => {
                 uniform_list("helm-lines", lines.len(), cx.processor(Self::render_lines))
-                    .with_width_from_item(Some(lines.widest.0))
+                    .with_width_from_item(Some(lines.widest(window, cx)))
                     .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
                     .track_scroll(&self.pane_scroll)
                     .size_full()
@@ -1276,12 +1408,15 @@ impl HelmView {
     /// Names the release the pane is about, whatever the list is filtered to.
     fn render_pane_release(&self, cx: &App) -> Option<impl IntoElement> {
         let release = self.selected_release()?;
-        let text = format!(
-            "{}/{}, revision {}",
+        let mut text = format!(
+            "{}/{}",
             one_line(&release.namespace),
-            one_line(&release.name),
-            release.revision
+            one_line(&release.name)
         );
+        // The revision read, which may be newer than the one the list shows.
+        if let Some(revision) = self.read_revision {
+            text.push_str(&format!(", revision {revision}"));
+        }
         Some(
             div()
                 .id("helm-pane-release")
@@ -1294,6 +1429,23 @@ impl HelmView {
                 .child(text)
                 .test_support(),
         )
+    }
+
+    /// Why the list shows no row though releases were read.
+    fn no_rows_note(&self) -> &'static str {
+        let Load::Ready(releases) = &self.releases else {
+            return NO_MATCHING_RELEASES;
+        };
+        if self.filter.trim().is_empty() {
+            return NO_PROBLEM_RELEASES;
+        }
+        let marks = self.marks_of(releases);
+        let matching = marks::shown(releases, &marks, &self.filter, false);
+        if self.problems_only && !matching.is_empty() {
+            NO_MATCHING_PROBLEMS
+        } else {
+            NO_MATCHING_RELEASES
+        }
     }
 
     fn render_filter(&self, cx: &App) -> Option<impl IntoElement> {
@@ -1311,6 +1463,12 @@ impl HelmView {
                     let view = self.this.clone();
                     move |_: &gpui_kit::component::input::Escape, window, cx| {
                         let _ = view.update(cx, |view, cx| view.escape_filter(window, cx));
+                    }
+                })
+                .capture_action({
+                    let view = self.this.clone();
+                    move |_: &gpui_kit::component::input::MoveDown, window, cx| {
+                        let _ = view.update(cx, |view, cx| view.rows_from_filter(window, cx));
                     }
                 })
                 .capture_action({
@@ -1385,14 +1543,28 @@ impl Render for HelmView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.filter_input.is_none() {
             let input = cx.new(|cx| InputState::new(window, cx).placeholder(FILTER_HINT));
-            let changes = cx.subscribe(&input, |view, input, event, cx| {
-                if let InputEvent::Change = event {
-                    let filter = input.read(cx).value().to_string();
-                    view.set_filter(filter, cx);
-                }
-            });
+            let changes =
+                cx.subscribe_in(
+                    &input,
+                    window,
+                    |view, input, event, window, cx| match event {
+                        InputEvent::Change => {
+                            let filter = input.read(cx).value().to_string();
+                            view.set_filter(filter, cx);
+                        }
+                        // To the rows, keeping the filter.
+                        InputEvent::PressEnter { .. } => window.focus(&view.focus, cx),
+                        _ => {}
+                    },
+                );
             self.filter_input = Some((input, changes));
         }
+        if std::mem::take(&mut self.clear_input)
+            && let Some((input, _)) = &self.filter_input
+        {
+            input.update(cx, |input, cx| input.replace_all("", window, cx));
+        }
+        self.pan_to_match(window, cx);
         let (rows, marks) = self.shown();
         self.rows = rows.into();
         self.marks = marks.into();
@@ -1401,7 +1573,7 @@ impl Render for HelmView {
         let summary = match (&self.releases, self.truncated) {
             (Load::Loading, _) => "Loading…".to_owned(),
             (Load::Failed(_), _) => "Helm releases".to_owned(),
-            (Load::Ready(_), true) if count >= MAX_ROWS => format!("First {MAX_ROWS} releases"),
+            (Load::Ready(_), true) if count >= MAX_ROWS => format!("{count} releases, list cut"),
             (Load::Ready(_), true) if count == 1 => "1 release, list incomplete".to_owned(),
             (Load::Ready(_), true) => format!("{count} releases, list incomplete"),
             (Load::Ready(_), false) if count == 1 => "1 release".to_owned(),
@@ -1445,11 +1617,7 @@ impl Render for HelmView {
                                 .border_color(theme.border)
                                 .children(self.render_filter(cx))
                                 .child(if self.rows.is_empty() {
-                                    let why = if self.filter.trim().is_empty() {
-                                        NO_PROBLEM_RELEASES
-                                    } else {
-                                        NO_MATCHING_RELEASES
-                                    };
+                                    let why = self.no_rows_note();
                                     self.message("helm-no-rows", why.to_owned(), cx)
                                 } else {
                                     uniform_list(
@@ -1497,7 +1665,7 @@ impl Render for HelmView {
                                 .when_some(self.find.as_ref(), |el, find| {
                                     el.child(self.render_find(find))
                                 })
-                                .child(div().flex_1().min_h_0().child(self.render_pane(cx)))
+                                .child(div().flex_1().min_h_0().child(self.render_pane(window, cx)))
                                 .when(matches!(self.pane, Pane::Values | Pane::Manifest), |el| {
                                     el.child(
                                         div()
@@ -1521,8 +1689,9 @@ impl Render for HelmView {
             .id("helm-releases-view")
             .aria_label("Helm releases")
             .track_focus(&self.focus)
+            .key_context(registry::HELM_RELEASES)
             .when(self.displayed_text().is_some(), |el| {
-                let el = el.key_context(registry::HELM_TEXT);
+                let el = el.key_context(registry::HELM_RELEASES_TEXT);
                 Self::bind_text_actions(registry::OnView::new(el, cx)).into_element()
             })
             .when(self.find.is_some(), |el| {
@@ -1625,9 +1794,26 @@ impl Render for HelmView {
     }
 }
 
-/// What the view says when the release asked for is not in the list read.
-fn missing_note(namespace: &str, name: &str) -> String {
-    format!("Helm release {namespace}/{name} is not in this list. It may have been uninstalled.")
+/// Why the release asked for is not in the list.
+#[derive(Debug, Clone, Copy)]
+enum Missing {
+    Gone,
+    Incomplete,
+    Unread,
+}
+
+/// What the view says when the release asked for is not in the list.
+fn missing_note(namespace: &str, name: &str, why: Missing) -> String {
+    let release = format!("Helm release {namespace}/{name}");
+    match why {
+        Missing::Gone => {
+            format!("{release} is not in this list. It may have been uninstalled.")
+        }
+        Missing::Incomplete => format!("{release} is not in this list, which is incomplete."),
+        Missing::Unread => {
+            format!("{release} is not in the last list read, and the list could not be read again.")
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1644,7 +1830,7 @@ mod tests {
 
     use super::{
         HISTORY_INCOMPLETE, HelmView, Lines, Load, NO_VALUES, Pane, TIMED_OUT_NOTE, details_text,
-        helm_problems_changed, history_text, pane_lines, position, release_label,
+        history_text, pane_lines, position, release_label,
     };
     use std::sync::Arc;
 
@@ -1695,38 +1881,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn losing_and_recovering_telemetry_does_not_trigger_a_read() {
-        let failed = || Arc::<[Problem]>::from([helm_problem(HelmIssue::Failed)]);
-        let mut previous = failed();
-        assert!(!helm_problems_changed(&mut previous, None));
-        assert!(!helm_problems_changed(&mut previous, Some(failed())));
-        assert!(helm_problems_changed(&mut previous, Some(Arc::default())));
-    }
-
-    #[test]
-    fn only_changes_to_helm_problems_trigger_a_read() {
-        let mut previous = Arc::default();
-        let failed = helm_problem(HelmIssue::Failed);
-        let node = Problem {
-            id: ProblemId {
-                cluster: "c".into(),
-                kind: ProblemKind::NodeNotReady,
-                subject: ProblemSubject::Node {
-                    name: "worker".into(),
-                    uid: None,
-                },
-            },
-            ..failed.clone()
-        };
-        let mut changed =
-            |problems: Vec<Problem>| helm_problems_changed(&mut previous, Some(problems.into()));
-        assert!(!changed(vec![]));
-        assert!(changed(vec![failed.clone()]));
-        assert!(!changed(vec![node, failed.clone()]));
-        assert!(!changed(vec![failed]));
-        assert!(changed(vec![helm_problem(HelmIssue::StuckPending)]));
-        assert!(changed(vec![]));
+    fn yaml(text: &str) -> HelmOutput {
+        HelmOutput::Text {
+            revision: 2,
+            text: text.into(),
+        }
     }
 
     fn open_helm(cx: &mut TestAppContext, t: &TestWorkspace) -> Entity<HelmView> {
@@ -2007,7 +2166,7 @@ mod tests {
             view.releases = Load::Ready([release("web", "demo")].into());
             view.selected = Some(0);
             view.pane = pane;
-            view.content = Load::Ready(pane_lines(pane, HelmOutput::Text(text.into())));
+            view.content = Load::Ready(pane_lines(pane, yaml(text)));
             cx.notify();
             view.tab_focus()
         });
@@ -2176,8 +2335,8 @@ mod tests {
             revisions: history.into(),
             truncated: false,
         };
-        let values = HelmOutput::Text(masked.as_str().into());
-        let manifest = HelmOutput::Text(manifest_yaml.into());
+        let values = yaml(masked.as_str());
+        let manifest = yaml(manifest_yaml);
 
         for (pane, label, output, text) in [
             (Pane::Details, "details", details, details_display.as_str()),
@@ -2543,7 +2702,13 @@ mod tests {
             view.select_when_ready("demo", "missing", cx);
             view.list_loaded(Err(HelmError::NotRead), cx);
             assert_eq!(view.selected, None);
-            assert!(view.missing().is_some());
+            assert_eq!(
+                view.missing().as_deref(),
+                Some(
+                    "Helm release demo/missing is not in the last list read, and the list \
+                     could not be read again."
+                )
+            );
         });
     }
 
@@ -2755,7 +2920,7 @@ mod tests {
         view.read_with(cx, |view, _| assert_eq!(view.selected, Some(3)));
         assert_eq!(
             t.label(cx, "helm-pane-release").as_deref(),
-            Some("demo/web, revision 2")
+            Some("demo/web")
         );
 
         t.click(cx, "helm-problems-only");
@@ -2783,13 +2948,16 @@ mod tests {
             );
             assert_eq!(view.selected, Some(1));
         });
-        // The problem it selected then leaves the list: no other takes its place.
+        // The problem it selected then leaves the list: a new count picks an open one.
         cx.update_window(t.window, |_, window, cx| {
             view.update(cx, |view, cx| view.show_problems(window, cx));
         })
         .unwrap();
         view.update(cx, |view, cx| {
             view.list_loaded(Ok(listed(vec![release_with("db", "failed")])), cx);
+            assert_eq!(view.selected, Some(0));
+            // Without a count's request nothing takes a missing release's place.
+            view.list_loaded(Ok(listed(vec![release_with("web", "failed")])), cx);
             assert_eq!(view.selected, None);
             assert!(view.missing().is_some());
         });
@@ -2805,7 +2973,7 @@ mod tests {
             vec![release_with("api", "deployed"), release("web", "payments")],
         );
         view.update(cx, |view, _| {
-            view.content = Load::Ready(pane_lines(Pane::Values, HelmOutput::Text("a: 1".into())));
+            view.content = Load::Ready(pane_lines(Pane::Values, yaml("a: 1")));
             view.pane = Pane::Values;
         });
         t.wait_for_element(cx, "helm-filter").await;
@@ -2863,6 +3031,298 @@ mod tests {
         t.click(cx, ("helm-release", 0usize));
         assert!(t.find(cx, "helm-missing-release").is_none());
         view.read_with(cx, |view, _| assert_eq!(view.selected, Some(0)));
+    }
+
+    // The header names the revision read, not the older one the list shows.
+    #[gpui_kit::test]
+    async fn the_pane_names_the_revision_it_read(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        let view = seeded(cx, &t, vec![release_with("web", "deployed")]);
+        view.update(cx, |view, cx| {
+            view.pane_loaded(Ok((Some(3), Lines::new("Status: deployed\n"))), cx);
+        });
+        t.wait_for_element(cx, "helm-pane-release").await;
+        assert_eq!(
+            t.label(cx, "helm-pane-release").as_deref(),
+            Some("demo/web, revision 3")
+        );
+    }
+
+    // Only a whole list, read now, says a release may be uninstalled.
+    #[gpui_kit::test]
+    async fn an_incomplete_list_does_not_say_a_release_is_gone(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        let view = seeded(cx, &t, vec![release_with("web", "deployed")]);
+        view.update(cx, |view, cx| {
+            view.list_loaded(
+                Ok(HelmOutput::Releases {
+                    releases: [release_with("api", "deployed")].into(),
+                    truncated: true,
+                    timed_out: false,
+                    limited: Vec::new(),
+                }),
+                cx,
+            );
+            assert_eq!(
+                view.missing().as_deref(),
+                Some("Helm release demo/web is not in this list, which is incomplete.")
+            );
+        });
+    }
+
+    // A count opens on an open problem of the list read: not on a suppressed one it held, and
+    // not on a release that has left while another failed.
+    #[gpui_kit::test]
+    async fn a_count_selects_an_open_problem(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        let view = seeded(
+            cx,
+            &t,
+            vec![release_with("api", "failed"), release_with("web", "failed")],
+        );
+        view.update(cx, |view, cx| {
+            view.feed.suppressed = [("demo".into(), "api".into())].into();
+            view.select(0, cx);
+        });
+        cx.update_window(t.window, |_, window, cx| {
+            view.update(cx, |view, cx| view.show_problems(window, cx));
+        })
+        .unwrap();
+        view.read_with(cx, |view, _| assert_eq!(view.selected, Some(1)));
+
+        cx.update_window(t.window, |_, window, cx| {
+            view.update(cx, |view, cx| view.show_problems(window, cx));
+        })
+        .unwrap();
+        view.update(cx, |view, cx| {
+            view.list_loaded(Ok(listed(vec![release_with("db", "failed")])), cx);
+            assert_eq!(view.selected, Some(0));
+            assert!(view.missing().is_none());
+        });
+    }
+
+    // A release asked for by name is shown, whatever hid it.
+    #[gpui_kit::test]
+    async fn a_release_asked_for_is_not_left_hidden(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        let view = seeded(
+            cx,
+            &t,
+            vec![
+                release_with("api", "deployed"),
+                release_with("web", "failed"),
+            ],
+        );
+        t.wait_for_element(cx, "helm-filter").await;
+        t.click(cx, "helm-problems-only");
+        t.click(cx, "helm-filter");
+        t.type_text(cx, "web");
+        view.update(cx, |view, cx| view.select_when_ready("demo", "api", cx));
+        cx.run_until_parked();
+        assert_eq!(rows(cx, &view).len(), 2);
+        t.find(cx, "helm-filter");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            let (input, _) = view.filter_input.as_ref().unwrap();
+            assert_eq!(input.read(cx).value(), "");
+            assert!(!view.problems_only);
+        });
+
+        // Also when only the list read later holds it.
+        t.click(cx, "helm-problems-only");
+        view.update(cx, |view, cx| {
+            view.select_when_ready("demo", "db", cx);
+            view.list_loaded(
+                Ok(listed(vec![
+                    release_with("db", "deployed"),
+                    release_with("web", "failed"),
+                ])),
+                cx,
+            );
+            assert_eq!(view.selected, Some(0));
+            assert!(!view.problems_only);
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn an_empty_problems_list_says_that_healthy_ones_match(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        let _view = seeded(cx, &t, vec![release_with("api", "deployed")]);
+        t.wait_for_element(cx, "helm-filter").await;
+        t.click(cx, "helm-problems-only");
+        t.click(cx, "helm-filter");
+        t.type_text(cx, "api");
+        assert_eq!(
+            t.label(cx, "helm-no-rows").as_deref(),
+            Some(super::NO_MATCHING_PROBLEMS)
+        );
+    }
+
+    // covers #1425: the filter is reached and left from the keyboard, as a resource list's.
+    #[gpui_kit::test]
+    async fn the_filter_keys_match_the_resource_list(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        let releases = (0..100)
+            .map(|n| release_with(&format!("app-{n:03}"), "deployed"))
+            .collect();
+        let view = seeded(cx, &t, releases);
+        t.wait_for_element(cx, "helm-filter").await;
+        let focus = view.read_with(cx, |view, _| view.focus.clone());
+        cx.update_window(t.window, |_, window, cx| window.focus(&focus, cx))
+            .unwrap();
+        let on_rows = |cx: &mut TestAppContext| {
+            cx.update_window(t.window, |_, window, _| focus.is_focused(window))
+                .unwrap()
+        };
+        view.update(cx, |view, cx| view.select(80, cx));
+
+        t.press(cx, "/");
+        assert!(!on_rows(cx));
+        t.type_text(cx, "app-00");
+        t.press(cx, "enter");
+        assert!(on_rows(cx));
+        assert_eq!(rows(cx, &view).len(), 10);
+        view.read_with(cx, |view, _| assert_eq!(view.selected, Some(80)));
+
+        // Down selects the first shown, since the selection is not among them.
+        t.press(cx, "/");
+        t.press(cx, "down");
+        assert!(on_rows(cx));
+        view.read_with(cx, |view, _| assert_eq!(view.selected, Some(0)));
+
+        // Clearing keeps the selection in view rather than jumping to the top.
+        view.update(cx, |view, cx| view.select(9, cx));
+        view.update(cx, |view, cx| view.select(80, cx));
+        t.press(cx, "/");
+        t.press(cx, "escape");
+        t.find(cx, "helm-releases-view");
+        assert!(t.find(cx, ("helm-release", 80usize)).is_some());
+    }
+
+    // The widest line as drawn sizes the sideways scroll, and Find scrolls to its match.
+    #[gpui_kit::test]
+    async fn long_lines_are_measured_as_drawn(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        let text = format!("{}\n{}needle\n", "é".repeat(400), "x".repeat(600));
+        let view = show_text(cx, &t, Pane::Manifest, &text);
+        t.wait_for_element(cx, "helm-releases-view").await;
+        t.find(cx, "helm-releases-view");
+        view.read_with(cx, |view, _| {
+            let Load::Ready(lines) = &view.content else {
+                panic!("no content");
+            };
+            assert_eq!(lines.widest.get(), Some(&1));
+        });
+        t.press(cx, "secondary-f");
+        t.type_text(cx, "needle");
+        t.find(cx, "helm-releases-view");
+        view.read_with(cx, |view, _| {
+            let scroll = view.pane_scroll.0.borrow().base_handle.clone();
+            let (at, max) = (-scroll.offset().x, scroll.max_offset().x);
+            assert!(at > max * 0.75, "{at:?} of {max:?}");
+        });
+    }
+
+    // covers #1424: one long word with nowhere to break wraps too, in a narrow window.
+    #[gpui_kit::test]
+    async fn an_unbroken_reason_wraps_in_a_narrow_pane(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        let view = seeded(cx, &t, vec![release_with("web", "failed")]);
+        let details = HelmDetails {
+            status: "failed".into(),
+            description: "x".repeat(300),
+            ..HelmDetails::default()
+        };
+        view.update(cx, |view, cx| {
+            let lines = pane_lines(Pane::Details, HelmOutput::Details(details.into()));
+            view.pane_loaded(Ok((None, lines)), cx);
+        });
+        cx.simulate_window_resize(
+            t.window,
+            gpui_kit::size(gpui_kit::px(700.), gpui_kit::px(500.)),
+        );
+        t.wait_for_element(cx, "helm-detail-reason").await;
+        let status = t.find(cx, "helm-detail-status").unwrap().bounds();
+        let reason = t.find(cx, "helm-detail-reason").unwrap().bounds();
+        let pane = t.find(cx, "helm-details").unwrap().bounds();
+        assert!(reason.size.height > status.size.height * 2., "{reason:?}");
+        assert!(reason.right() <= pane.right(), "{reason:?} {pane:?}");
+    }
+
+    // A context pointed at another server: its problems say nothing of the releases listed.
+    #[gpui_kit::test]
+    async fn another_servers_problems_do_not_mark_the_old_list(cx: &mut TestAppContext) {
+        use crate::ui::support_tests::{WAIT, open_workspace_with};
+        use flint_core::ConnectionState;
+        use flint_e2e::fake_api::{CONTEXT, FakeApiServer, Gvr, Options, helm_release_secret};
+        use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
+
+        cx.executor().allow_parking();
+        let serve = |status: &str| {
+            let server = FakeApiServer::start_blocking(Options::default()).unwrap();
+            let record = json!({
+                "name": "shop", "namespace": "demo", "version": 1,
+                "info": {"status": status},
+            });
+            server.set_object(
+                &Gvr::core("secrets"),
+                helm_release_secret("demo", "shop", 1, status, &record),
+            );
+            server
+        };
+        let (first, second) = (serve("deployed"), serve("failed"));
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("kubeconfig");
+        let path = file.clone();
+        let t = open_workspace_with(cx, dir.path(), |_, _| {
+            first.write_kubeconfig(&path, Some("demo")).unwrap();
+            vec![path.clone()]
+        })
+        .await;
+        t.activate(cx, CONTEXT).await;
+        t.wait_for_state(cx, CONTEXT, |s| matches!(s, ConnectionState::Connected(_)))
+            .await;
+        t.dispatch(
+            cx,
+            "workspace::ShowHelmReleases",
+            json!({"cluster": CONTEXT}),
+        )
+        .unwrap();
+        cx.wait_for(t.window, WAIT, |window, _| {
+            (0usize..)
+                .map_while(|i| window.try_find(("helm-release", i)))
+                .any(|row| row.label() == Some("shop in demo, revision 1, deployed"))
+        })
+        .await;
+        let view = t
+            .workspace
+            .read_with(cx, |ws, cx| ws.dock_view().read(cx).active_helm().cloned())
+            .unwrap();
+
+        second.write_kubeconfig(&file, Some("demo")).unwrap();
+        let core = t.model.read_with(cx, |model, _| model.core().clone());
+        core.reload_kubeconfig().await.unwrap();
+        t.activate(cx, CONTEXT).await;
+        cx.wait_for(t.window, WAIT, |_, _| {
+            core.telemetry(CONTEXT).is_some_and(|telemetry| {
+                super::marks::helm_problems(&telemetry.snapshot.problems)
+                    .next()
+                    .is_some()
+            })
+        })
+        .await;
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(view.feed.problems.is_empty(), "{:?}", view.feed.problems);
+        });
     }
 
     // covers #1424: the status and the whole reason come first and wrap.
@@ -2945,7 +3405,7 @@ mod tests {
 
     #[test]
     fn empty_values_say_so() {
-        let lines = pane_lines(Pane::Values, HelmOutput::Text("".into()));
+        let lines = pane_lines(Pane::Values, yaml(""));
         assert_eq!(lines.line(0), NO_VALUES);
     }
 

@@ -54,6 +54,11 @@ impl Feed {
         }
     }
 
+    /// Whether `next` names, or hides, other releases than this feed: the list is read again.
+    pub(super) fn names_other_releases(&self, next: &Feed) -> bool {
+        self.problems != next.problems || self.suppressed != next.suppressed
+    }
+
     /// The feed's problem with `release`, if it names one.
     pub(super) fn problem(&self, release: &HelmRelease) -> Option<&Problem> {
         helm_problems(&self.problems).find(|p| {
@@ -176,7 +181,9 @@ pub(super) fn problem_counts(marks: &[Mark]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use flint_core::alerts::AlertKey;
     use flint_core::problems::{HelmIssue, ProblemKind};
+    use flint_core::telemetry::{Availability, ClusterTelemetry};
 
     use super::*;
     use crate::ui::helm_view::tests::{helm_problem_of, release_with};
@@ -243,6 +250,46 @@ mod tests {
         );
         assert_eq!(shown(&releases(), &marks, "", true), [2, 3, 1]);
         assert_eq!(problem_counts(&marks), ", 1 failed, 2 stuck");
+    }
+
+    /// A pass that read Helm's records, finding `problems` and hiding `suppressed`.
+    fn pass(problems: Vec<Problem>, suppressed: &[&str]) -> Arc<TelemetrySnapshot> {
+        let mut telemetry =
+            ClusterTelemetry::for_tests(Availability::Checked, Default::default(), false);
+        let snapshot = Arc::make_mut(&mut telemetry.snapshot);
+        snapshot.problems = problems.into();
+        snapshot.suppressed = suppressed
+            .iter()
+            .map(|name| AlertKey {
+                kind: ProblemKind::HelmRelease(HelmIssue::Failed),
+                subject: AlertSubject::HelmRelease {
+                    namespace: "demo".into(),
+                    name: (*name).into(),
+                },
+            })
+            .collect();
+        for (_, check) in &mut snapshot.kinds {
+            *check = KindCheck::Current;
+        }
+        telemetry.snapshot
+    }
+
+    #[test]
+    fn the_list_is_read_again_only_when_the_releases_named_change() {
+        let failed = || vec![helm_problem_of("web", HelmIssue::Failed)];
+        let first = Feed::default().next(Some(&pass(failed(), &[])));
+        let again =
+            |next: Option<&TelemetrySnapshot>| first.names_other_releases(&first.next(next));
+        // Losing and recovering telemetry is no change.
+        assert!(!again(None));
+        assert!(!again(Some(&pass(failed(), &[]))));
+        assert!(again(Some(&pass(vec![], &[]))));
+        assert!(again(Some(&pass(
+            vec![helm_problem_of("web", HelmIssue::StuckPending)],
+            &[]
+        ))));
+        // A release that fails under a suppression is in no problem, only in the hidden ones.
+        assert!(again(Some(&pass(failed(), &["api"]))));
     }
 
     #[test]
