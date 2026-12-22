@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use k8s_openapi::jiff::Timestamp;
 
+use super::level::severity_of;
 use super::order::Place;
 
 /// A line's position in its session: assigned in arrival order, starting at 0, and never reused,
@@ -89,6 +90,11 @@ pub struct LogLine {
     /// terminal escape sequences and control characters other than tab ([`strip_controls`]).
     pub text: Arc<str>,
     pub severity: Severity,
+    /// The line states how severe it is, by a level field or a word such as `INFO`. A line that
+    /// does not is [`Severity::Normal`] for want of anything else.
+    pub leveled: bool,
+    /// Flint's own words about the stream, not the container's: a severity filter keeps them.
+    pub(crate) notice: bool,
     /// The line was longer than [`MAX_LINE_BYTES`] and was cut.
     pub truncated: bool,
     /// The pod and container the line came from: set in workload sessions, `None` in pod
@@ -108,6 +114,7 @@ impl PartialEq for LogLine {
         self.timestamp == other.timestamp
             && self.text == other.text
             && self.severity == other.severity
+            && self.leveled == other.leveled
             && self.truncated == other.truncated
             && self.source == other.source
     }
@@ -133,9 +140,12 @@ impl LogLine {
             },
         };
         let text = strip_controls(text);
+        let classified = severity_of(&text);
         LogLine {
             timestamp,
-            severity: classify(&text),
+            severity: classified.severity,
+            leveled: classified.known,
+            notice: false,
             text: Arc::from(text.as_ref()),
             truncated,
             source: None,
@@ -309,36 +319,10 @@ fn string_end(bytes: &[u8], mut i: usize, bel: bool) -> usize {
     i
 }
 
-/// The severity of a line's text. Case-insensitive and on whole words (runs of letters, digits
-/// and `_`): `ERROR`, `FATAL`, `panic`, and any word ending in `Exception` or `Error` mark an
-/// error; `WARN` and `WARNING` mark a warning. An error wins over a warning.
+/// The severity of a line's text: from the level it states, else from its words
+/// ([`super::level`]).
 pub fn classify(text: &str) -> Severity {
-    let mut severity = Severity::Normal;
-    for word in text
-        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .filter(|w| !w.is_empty())
-    {
-        if is_error_word(word) {
-            return Severity::Error;
-        }
-        if word.eq_ignore_ascii_case("warn") || word.eq_ignore_ascii_case("warning") {
-            severity = Severity::Warning;
-        }
-    }
-    severity
-}
-
-fn is_error_word(word: &str) -> bool {
-    ["fatal", "panic"]
-        .iter()
-        .any(|w| word.eq_ignore_ascii_case(w))
-        || ends_with_ignore_ascii_case(word, "error")
-        || ends_with_ignore_ascii_case(word, "exception")
-}
-
-fn ends_with_ignore_ascii_case(word: &str, suffix: &str) -> bool {
-    let (w, s) = (word.as_bytes(), suffix.as_bytes());
-    w.len() >= s.len() && w[w.len() - s.len()..].eq_ignore_ascii_case(s)
+    severity_of(text).severity
 }
 
 #[cfg(test)]
@@ -513,39 +497,5 @@ mod tests {
         assert_eq!(line.display(false), "ERROR: boom");
         // Classified as raw text, the code would have hidden the word.
         assert_eq!(classify("\x1b[33mWARN\x1b[0m"), Severity::Normal);
-    }
-
-    // covers UP-43
-    #[test]
-    fn severity_follows_the_whole_word_rules() {
-        use Severity::*;
-        let cases = [
-            ("ERROR something broke", Error),
-            ("level=error msg=x", Error),
-            ("FATAL: out of memory", Error),
-            ("thread 'main' panicked", Normal),
-            ("panic: runtime error", Error),
-            ("java.lang.NullPointerException: x", Error),
-            ("raise ValueError('bad')", Error),
-            ("ioerror happened", Error),
-            ("Exception in thread main", Error),
-            ("WARN disk almost full", Warning),
-            ("[warning] slow", Warning),
-            ("warnings: 3", Normal),
-            ("errors: 0", Normal),
-            ("ERROR_CODE=0", Normal),
-            ("errorCount=0", Normal),
-            ("WARN then ERROR", Error),
-            ("all good", Normal),
-            ("", Normal),
-        ];
-        for (text, expected) in cases {
-            assert_eq!(classify(text), expected, "{text:?}");
-        }
-        // Classified on the text, not the timestamp.
-        assert_eq!(
-            LogLine::parse("2024-05-01T12:00:00Z WARN x", false).severity,
-            Warning
-        );
     }
 }

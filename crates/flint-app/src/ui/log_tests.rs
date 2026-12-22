@@ -1325,10 +1325,7 @@ async fn narrow_toolbar_at_860_keeps_pinned_toggles_and_shows_filter_chip(cx: &m
         "{entries:?}"
     );
     assert!(!entries.iter().any(|e| e == "Wrap Lines"), "{entries:?}");
-    assert!(
-        !entries.iter().any(|e| e == "Errors and Warnings Only"),
-        "{entries:?}"
-    );
+    assert!(!entries.iter().any(|e| e == "Errors Only"), "{entries:?}");
     assert!(
         !entries.iter().any(|e| e.starts_with("Save ")),
         "{entries:?}"
@@ -2506,12 +2503,7 @@ async fn errors_only_shows_warnings_and_errors_as_they_come(cx: &mut TestAppCont
     feed(cx, &view, lines.push(0, 20).streaming());
     draw(cx, window);
 
-    run(
-        cx,
-        window,
-        "logs::ToggleErrorsOnly",
-        serde_json::Value::Null,
-    );
+    run(cx, window, "logs::CycleLogLevels", serde_json::Value::Null);
     until_rows(cx, window, &view, 4).await;
     assert_eq!(rows(cx, &view), [4, 9, 14, 19]);
     cx.wait_for(window, WAIT, |window, _| {
@@ -2520,7 +2512,7 @@ async fn errors_only_shows_warnings_and_errors_as_they_come(cx: &mut TestAppCont
     .await;
     let state = view.read_with(cx, |v, _| v.view_state());
     assert_eq!(state.filter.rows, Some(4));
-    assert!(state.filter.errors_only);
+    assert_eq!(state.filter.levels, "Warn+");
     assert_eq!(
         state.last_lines.iter().map(|l| l.id).collect::<Vec<_>>(),
         [4, 9, 14, 19]
@@ -2535,12 +2527,23 @@ async fn errors_only_shows_warnings_and_errors_as_they_come(cx: &mut TestAppCont
     draw(cx, window);
     assert_eq!(rows(cx, &view), [4, 9, 14, 19, 24, 29]);
     view.read_with(cx, |v, _| assert_eq!(v.list.item_count(), 6));
+    // The plain lines state no level: the count says how many were left out.
+    let state = view.read_with(cx, |v, _| v.view_state());
+    assert_eq!(state.filter.without_level, 24);
+
+    // The next step shows errors alone, the one after it every line.
+    run(cx, window, "logs::CycleLogLevels", serde_json::Value::Null);
+    cx.wait_for(window, WAIT, |_, cx| !view.read(cx).filter_pending())
+        .await;
+    let state = view.read_with(cx, |v, _| v.view_state());
+    assert_eq!(state.filter.levels, "Errors Only");
+    assert_eq!(state.filter.rows, Some(6));
 
     run(
         cx,
         window,
-        "logs::ToggleErrorsOnly",
-        serde_json::Value::Null,
+        "logs::ChooseLogLevels",
+        serde_json::json!({"levels": "All Levels"}),
     );
     until_rows(cx, window, &view, 30).await;
     assert!(!view.read_with(cx, |v, _| v.is_filtered()));
@@ -2567,20 +2570,15 @@ async fn regex_filter_combines_with_errors_and_clears(cx: &mut TestAppContext) {
     until_rows(cx, window, &view, 5).await;
     assert_eq!(rows(cx, &view), [10, 11, 12, 13, 14]);
 
-    run(
-        cx,
-        window,
-        "logs::ToggleErrorsOnly",
-        serde_json::Value::Null,
-    );
+    run(cx, window, "logs::CycleLogLevels", serde_json::Value::Null);
     until_rows(cx, window, &view, 1).await;
     assert_eq!(rows(cx, &view), [14]);
 
     run(
         cx,
         window,
-        "logs::ToggleErrorsOnly",
-        serde_json::Value::Null,
+        "logs::ChooseLogLevels",
+        serde_json::json!({"levels": "All Levels"}),
     );
     run(
         cx,
@@ -2771,12 +2769,7 @@ async fn a_drag_survives_a_filter_that_hides_its_rows(cx: &mut TestAppContext) {
         v.selection = Some(LineSelection::line(0));
         v.drag_selecting = true;
     });
-    run(
-        cx,
-        window,
-        "logs::ToggleErrorsOnly",
-        serde_json::Value::Null,
-    );
+    run(cx, window, "logs::CycleLogLevels", serde_json::Value::Null);
     until_rows(cx, window, &view, 2).await;
     view.read_with(cx, |v, _| assert!(!v.has_selection() && v.is_selecting()));
 
@@ -2952,12 +2945,7 @@ async fn a_full_buffer_filters_off_the_ui_thread(cx: &mut TestAppContext) {
     let mut lines = Feed::new(100_000);
     feed(cx, &view, lines.push(0, 100_000).streaming());
     draw(cx, window);
-    run(
-        cx,
-        window,
-        "logs::ToggleErrorsOnly",
-        serde_json::Value::Null,
-    );
+    run(cx, window, "logs::CycleLogLevels", serde_json::Value::Null);
     // Nothing scanned on the UI thread yet: every line stays shown while it filters.
     view.read_with(cx, |v, _| {
         assert!(v.filtering);
@@ -2984,12 +2972,7 @@ async fn a_filter_far_behind_catches_up_off_the_ui_thread(cx: &mut TestAppContex
     let mut lines = Feed::new(100_000);
     feed(cx, &view, lines.push(0, 100).streaming());
     draw(cx, window);
-    run(
-        cx,
-        window,
-        "logs::ToggleErrorsOnly",
-        serde_json::Value::Null,
-    );
+    run(cx, window, "logs::CycleLogLevels", serde_json::Value::Null);
     until_rows(cx, window, &view, 20).await;
     // Thirty thousand lines in one snapshot, as after a resume.
     feed(cx, &view, lines.push(100, 30_100).streaming());
@@ -3015,12 +2998,7 @@ async fn a_filtered_tab_saves_and_copies_the_rows_it_shows(cx: &mut TestAppConte
     let mut lines = Feed::new(100);
     feed(cx, &view, lines.push(0, 10).streaming());
     draw(cx, window);
-    run(
-        cx,
-        window,
-        "logs::ToggleErrorsOnly",
-        serde_json::Value::Null,
-    );
+    run(cx, window, "logs::CycleLogLevels", serde_json::Value::Null);
     until_rows(cx, window, &view, 2).await;
 
     run(
@@ -3078,19 +3056,14 @@ async fn a_filter_change_keeps_the_place(cx: &mut TestAppContext) {
         view.read_with(cx, |v, _| v.row_id(v.list.logical_scroll_top().item_ix))
     };
     assert_eq!(top(cx), Some(500));
-    run(
-        cx,
-        window,
-        "logs::ToggleErrorsOnly",
-        serde_json::Value::Null,
-    );
+    run(cx, window, "logs::CycleLogLevels", serde_json::Value::Null);
     until_rows(cx, window, &view, 200).await;
     assert_eq!(top(cx), Some(504), "the first error after line 500");
     run(
         cx,
         window,
-        "logs::ToggleErrorsOnly",
-        serde_json::Value::Null,
+        "logs::ChooseLogLevels",
+        serde_json::json!({"levels": "All Levels"}),
     );
     until_rows(cx, window, &view, 1000).await;
     assert_eq!(top(cx), Some(504));
@@ -3124,12 +3097,7 @@ async fn shown_matches_follow_new_and_evicted_lines(cx: &mut TestAppContext) {
     feed(cx, &view, lines.push(0, 20).streaming());
     draw(cx, window);
     view.update(cx, |v, cx| v.set_query("line 1".into(), cx));
-    run(
-        cx,
-        window,
-        "logs::ToggleErrorsOnly",
-        serde_json::Value::Null,
-    );
+    run(cx, window, "logs::CycleLogLevels", serde_json::Value::Null);
     run(
         cx,
         window,
@@ -3176,12 +3144,7 @@ async fn refilters_finish_whatever_arrives_meanwhile(cx: &mut TestAppContext) {
     feed(cx, &view, lines.push(0, 20).streaming());
     draw(cx, window);
     // Context set while the first scan runs: the rows come with it.
-    run(
-        cx,
-        window,
-        "logs::ToggleErrorsOnly",
-        serde_json::Value::Null,
-    );
+    run(cx, window, "logs::CycleLogLevels", serde_json::Value::Null);
     run(
         cx,
         window,
@@ -3218,12 +3181,7 @@ async fn a_filter_that_hides_everything_saves_and_copies_nothing(cx: &mut TestAp
     draw(cx, window);
     // Lines 0 to 3 selected, none an error.
     view.update(cx, |v, _| v.selection = Some(LineSelection::new(0, 3)));
-    run(
-        cx,
-        window,
-        "logs::ToggleErrorsOnly",
-        serde_json::Value::Null,
-    );
+    run(cx, window, "logs::CycleLogLevels", serde_json::Value::Null);
     until_rows(cx, window, &view, 0).await;
     view.read_with(cx, |v, _| {
         assert!(!v.has_lines());
@@ -3288,12 +3246,7 @@ async fn evicted_rows_go_with_the_snapshot(cx: &mut TestAppContext) {
     let mut lines = Feed::new(10);
     feed(cx, &view, lines.push(0, 10).streaming());
     draw(cx, window);
-    run(
-        cx,
-        window,
-        "logs::ToggleErrorsOnly",
-        serde_json::Value::Null,
-    );
+    run(cx, window, "logs::CycleLogLevels", serde_json::Value::Null);
     until_rows(cx, window, &view, 2).await;
     // Lines 0 to 4 leave the buffer; line 9 is the only row left until the tab is drawn.
     let snapshot = lines.push(10, 15).streaming();
@@ -3319,12 +3272,7 @@ async fn new_rows_with_the_same_ends_count_their_own_matches(cx: &mut TestAppCon
     }
     feed(cx, &view, lines.streaming());
     view.update(cx, |v, cx| v.set_query("error".into(), cx));
-    run(
-        cx,
-        window,
-        "logs::ToggleErrorsOnly",
-        serde_json::Value::Null,
-    );
+    run(cx, window, "logs::CycleLogLevels", serde_json::Value::Null);
     until_rows(cx, window, &view, 3).await;
     cx.wait_for(window, WAIT, |_, cx| !view.read(cx).searching)
         .await;
@@ -3333,7 +3281,7 @@ async fn new_rows_with_the_same_ends_count_their_own_matches(cx: &mut TestAppCon
     view.update(cx, |v, _| {
         let spec = flint_core::FilterSpec {
             query: Some(flint_core::SearchQuery::new("x")),
-            errors_only: false,
+            levels: flint_core::LevelChoice::All,
             context: 0,
         };
         let mut filter = flint_core::LogFilter::new(spec);
@@ -3353,12 +3301,7 @@ async fn an_empty_filtered_tab_jumps_and_clears_its_selection(cx: &mut TestAppCo
     feed(cx, &view, lines.push(0, 4).streaming());
     draw(cx, window);
     view.update(cx, |v, _| v.selection = Some(LineSelection::new(0, 3)));
-    run(
-        cx,
-        window,
-        "logs::ToggleErrorsOnly",
-        serde_json::Value::Null,
-    );
+    run(cx, window, "logs::CycleLogLevels", serde_json::Value::Null);
     until_rows(cx, window, &view, 0).await;
     view.read_with(cx, |v, _| {
         assert!(v.can_jump_to_end());
@@ -3455,12 +3398,7 @@ async fn choosing_a_range_keeps_the_rows_and_matches_until_new_lines_arrive(
     feed(cx, &view, lines.push(0, 30).streaming());
     draw(cx, window);
     view.update(cx, |v, cx| v.set_query("line 1".into(), cx));
-    run(
-        cx,
-        window,
-        "logs::ToggleErrorsOnly",
-        serde_json::Value::Null,
-    );
+    run(cx, window, "logs::CycleLogLevels", serde_json::Value::Null);
     // The errors: lines 4, 9, 14, 19, 24 and 29.
     until_rows(cx, window, &view, 6).await;
     assert_eq!(state(cx, &view)["tab"]["range"], "All lines");
@@ -3510,7 +3448,7 @@ async fn choosing_a_range_keeps_the_rows_and_matches_until_new_lines_arrive(
     assert_eq!(tab["range"], "Last 1 h");
     assert_eq!(tab["lines"], 5);
     assert_eq!(tab["search"]["query"], "line 1");
-    assert_eq!(tab["filter"]["errors_only"], true);
+    assert_eq!(tab["filter"]["levels"], "Warn+");
     view.read_with(cx, |v, _| {
         assert!(v.selection.is_none() && v.current_match.is_none());
         assert_eq!(v.list.item_count(), 1);
@@ -3718,12 +3656,7 @@ async fn a_new_range_filters_its_first_lines(cx: &mut TestAppContext) {
     let mut lines = Feed::new(100);
     feed(cx, &view, lines.push(0, 10).streaming());
     draw(cx, window);
-    run(
-        cx,
-        window,
-        "logs::ToggleErrorsOnly",
-        serde_json::Value::Null,
-    );
+    run(cx, window, "logs::CycleLogLevels", serde_json::Value::Null);
     until_rows(cx, window, &view, 2).await;
     run(
         cx,
@@ -4443,12 +4376,7 @@ async fn grouping_a_filtered_tab_switches_the_rows_and_the_order_together(cx: &m
     }
     feed(cx, &view, lines.streaming());
     draw(cx, window);
-    run(
-        cx,
-        window,
-        "logs::ToggleErrorsOnly",
-        serde_json::Value::Null,
-    );
+    run(cx, window, "logs::CycleLogLevels", serde_json::Value::Null);
     until_rows(cx, window, &view, 4).await;
     assert_eq!(rows(cx, &view), [4, 9, 14, 19]);
 
@@ -4549,12 +4477,7 @@ async fn a_filtered_merged_tab_trimmed_between_its_rows_keeps_the_readers_place(
     }
     feed(cx, &view, lines.streaming());
     draw(cx, window);
-    run(
-        cx,
-        window,
-        "logs::ToggleErrorsOnly",
-        serde_json::Value::Null,
-    );
+    run(cx, window, "logs::CycleLogLevels", serde_json::Value::Null);
     until_rows(cx, window, &view, 2200).await;
     // Row 500 is web-1's line 250, which the trim drops; web-2's line 250 comes after it.
     view.update(cx, |v, _| {
@@ -4612,12 +4535,7 @@ async fn a_trim_of_every_row_from_the_top_on_keeps_the_reader_near_the_end(
     }
     feed(cx, &view, lines.streaming());
     draw(cx, window);
-    run(
-        cx,
-        window,
-        "logs::ToggleErrorsOnly",
-        serde_json::Value::Null,
-    );
+    run(cx, window, "logs::CycleLogLevels", serde_json::Value::Null);
     until_rows(cx, window, &view, 1700).await;
     view.update(cx, |v, _| {
         v.list.scroll_to(gpui_kit::ListOffset {
@@ -4701,12 +4619,7 @@ async fn a_filtered_merged_tab_catching_up_on_many_edits_keeps_the_readers_place
     push(&mut lines, 0, 1100, 0);
     feed(cx, &view, lines.streaming());
     draw(cx, window);
-    run(
-        cx,
-        window,
-        "logs::ToggleErrorsOnly",
-        serde_json::Value::Null,
-    );
+    run(cx, window, "logs::CycleLogLevels", serde_json::Value::Null);
     until_rows(cx, window, &view, 1100).await;
     view.update(cx, |v, _| {
         v.list.scroll_to(gpui_kit::ListOffset {
@@ -4745,12 +4658,7 @@ async fn a_selection_made_while_the_order_is_pending_is_dropped(cx: &mut TestApp
     }
     feed(cx, &view, lines.streaming());
     draw(cx, window);
-    run(
-        cx,
-        window,
-        "logs::ToggleErrorsOnly",
-        serde_json::Value::Null,
-    );
+    run(cx, window, "logs::CycleLogLevels", serde_json::Value::Null);
     until_rows(cx, window, &view, 4).await;
     run(cx, window, "logs::ToggleGrouped", serde_json::Value::Null);
     assert!(view.read_with(cx, |v, _| v.order_pending));

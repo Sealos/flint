@@ -40,7 +40,8 @@ impl LogView {
             },
             filter: FilterState {
                 matching_only: self.matching_only,
-                errors_only: self.errors_only,
+                levels: self.levels.label(),
+                without_level: self.hidden_without_level(),
                 context: self.context,
                 rows: self.is_filtered().then(|| self.row_count()),
                 // A catch-up on the core's threads too: the rows shown are not up to date.

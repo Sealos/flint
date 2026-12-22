@@ -373,8 +373,11 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 ### UP-43 Spot errors in a log stream
 - **When** I follow a pod's logs and turn timestamps on and off.
 - **Then** error lines are marked in the error color and warning lines in the warning color, in both themes.
-  Matching ignores case and works on whole words: `ERROR`, `FATAL`, `panic`, and words ending in `Exception` or
-  `Error` are errors, `WARN` and `WARNING` are warnings. Timestamps appear and disappear without reloading the
+  A level the line states decides: a JSON or logfmt `level` or `severity` field (by name, such as `err`, `crit` or
+  `warn`, or by the syslog or pino number) and klog's leading `E`, `F`, `W` or `I`. Only a line that states none is
+  judged by its words, ignoring case and on whole words: `ERROR`, `FATAL`, `panic`, and words ending in `Exception`
+  or `Error` are errors, `WARN` and `WARNING` are warnings; an error field that is null, empty, false or 0, and
+  "no error found", are not errors. Timestamps appear and disappear without reloading the
   stream; they show muted, in local time to the millisecond (the toggle's tooltip names the zone), all one width,
   with the full timestamp on hover and in copies and saves, and a dated separator where a day begins. Wrapped lines hang past the timestamp. Searching keeps the highlighting, and the current match
   stands out from the others.
@@ -429,11 +432,14 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - Tests: unit, cluster, ui.
 
 ### UP-48 Filter a log to what matters
-- **When** I search a log tab and turn on "Matching" (M), turn on "Errors" (E), or both, and choose how many lines
-  of context to keep around each line (0 to 10 from the toolbar, up to 100 from the palette).
-- **Then** the tab shows only the lines that match (and are warnings or errors, with "Errors"), with the context
+- **When** I search a log tab and turn on "Matching" (M), choose the levels to show (All Levels, Warn+ for warnings
+  and errors, or Errors Only; E steps through them), or both, and choose how many lines of context to keep around
+  each line (0 to 10 from the toolbar, up to 100 from the palette).
+- **Then** the tab shows only the lines that match (and are of a level shown), with the context
   around them, and keeps doing so as lines arrive; the toolbar counts them against the buffer ("12 of 1,234
-  lines"). A filtered tab with nothing to show says why and that new lines show as they come. Next and Previous
+  lines"), and says how many lines it left out that state no level at all ("40 with no level"), since they may be of
+  any. Flint's own notice that lines may repeat stays under every level. A filtered tab with nothing to show says
+  why and that new lines show as they come. Next and Previous
   Match, selecting, copying and saving work on the rows shown: Save writes them, Save Matching Lines the matches
   among them. Turning the toggles off shows every line again; so does "Matching" while the search is empty. A full
   buffer (100,000 lines) is filtered without the tab stalling: what was shown stays until the filter is ready, and

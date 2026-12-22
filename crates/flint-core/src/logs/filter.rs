@@ -1,9 +1,10 @@
 //! [`LogFilter`]: the lines a log tab shows when it is filtered, kept up to date snapshot by
 //! snapshot, as [`super::LogSearch`] keeps its matches (#264).
 //!
-//! A line passes when it matches the search (with "Matching lines only") and, with "Errors and
-//! warnings", its severity is a warning or an error ([`super::Severity`], the classifier that
-//! colours lines). Each passing line brings up to `context` lines before and after it, as
+//! A line passes when it matches the search (with "Matching lines only") and its severity is
+//! among the levels shown ([`LevelChoice`]; [`super::Severity`], the classifier that colours
+//! lines). The filter counts the lines it left out that state no level at all, so a view can say
+//! so. Each passing line brings up to `context` lines before and after it, as
 //! `grep -C` does, in the order the lines are shown ([`LogLines::order`]): in a merged workload
 //! view, the neighbours in the timeline. Like the search, the filter scans only lines it has not
 //! seen and forgets evicted ones, so following a chatty pod costs time for the new lines only;
@@ -27,14 +28,55 @@ use super::search::{SearchMatcher, SearchQuery};
 /// Most lines of context a filter keeps around each passing line.
 pub const MAX_CONTEXT: usize = 100;
 
+/// Which severities a log tab shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LevelChoice {
+    #[default]
+    All,
+    /// Warnings and errors.
+    WarnUp,
+    Errors,
+}
+
+impl LevelChoice {
+    pub const EVERY: [LevelChoice; 3] =
+        [LevelChoice::All, LevelChoice::WarnUp, LevelChoice::Errors];
+
+    /// The words every surface uses for this choice.
+    pub fn label(self) -> &'static str {
+        match self {
+            LevelChoice::All => "All Levels",
+            LevelChoice::WarnUp => "Warn+",
+            LevelChoice::Errors => "Errors Only",
+        }
+    }
+
+    /// The choice after this one, from all levels to errors alone and round again.
+    pub fn next(self) -> Self {
+        match self {
+            LevelChoice::All => LevelChoice::WarnUp,
+            LevelChoice::WarnUp => LevelChoice::Errors,
+            LevelChoice::Errors => LevelChoice::All,
+        }
+    }
+
+    fn shows(self, severity: Severity) -> bool {
+        match self {
+            LevelChoice::All => true,
+            LevelChoice::WarnUp => severity != Severity::Normal,
+            LevelChoice::Errors => severity == Severity::Error,
+        }
+    }
+}
+
 /// What a filtered tab shows.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FilterSpec {
     /// Only lines matching this query (`None`: any line). An empty query matches nothing, so a
     /// front end passes `None` while the search is empty.
     pub query: Option<SearchQuery>,
-    /// Only warnings and errors.
-    pub errors_only: bool,
+    /// Only lines of these severities.
+    pub levels: LevelChoice,
     /// Lines shown before and after each line that passes, up to [`MAX_CONTEXT`].
     pub context: usize,
 }
@@ -42,7 +84,7 @@ pub struct FilterSpec {
 impl FilterSpec {
     /// Whether this filters anything: a tab with neither toggle shows every line.
     pub fn is_active(&self) -> bool {
-        self.query.is_some() || self.errors_only
+        self.query.is_some() || self.levels != LevelChoice::All
     }
 }
 
@@ -55,6 +97,9 @@ pub struct LogFilter {
     passed: VecDeque<LineKey>,
     /// The lines shown: passing lines and their context, in the order shown.
     rows: VecDeque<LineKey>,
+    /// The lines left out for their severity that state no level, by id (scanned in that
+    /// order).
+    unleveled: VecDeque<LineId>,
     /// The order `passed` and `rows` are in.
     order: LogOrder,
     /// Lines below this id have been scanned.
@@ -110,11 +155,14 @@ impl LogFilter {
         self.cancel.clone()
     }
 
-    /// Whether `line` passes, context aside.
-    fn passes(&self, line: &LogLine) -> bool {
-        let severe =
-            !self.spec.errors_only || matches!(line.severity, Severity::Warning | Severity::Error);
-        severe && self.matcher.as_ref().is_none_or(|m| m.matches_line(line))
+    /// Whether `line` matches the search, if the filter has one.
+    fn matches(&self, line: &LogLine) -> bool {
+        self.matcher.as_ref().is_none_or(|m| m.matches_line(line))
+    }
+
+    /// How many lines the severity filter left out that state no level: they may be of any.
+    pub fn hidden_without_level(&self) -> usize {
+        self.unleveled.len()
     }
 
     /// Catches up with `lines`: drops rows that were evicted and scans lines not seen yet.
@@ -142,8 +190,14 @@ impl LogFilter {
             if arrived.len() <= NEW_WINDOWS {
                 arrived.push(key);
             }
-            if self.passes(line) {
-                passing.push(key);
+            // Context aside: a line is shown for its severity, or as Flint's own notice.
+            let severe = line.notice || self.spec.levels.shows(line.severity);
+            if severe {
+                if self.matches(line) {
+                    passing.push(key);
+                }
+            } else if !line.leveled && self.matches(line) {
+                self.unleveled.push_back(id);
             }
         }
         self.scanned_to = self.scanned_to.max(reached);
@@ -200,6 +254,7 @@ impl LogFilter {
         self.revision += 1;
         self.passed.clear();
         self.rows.clear();
+        self.unleveled.clear();
         self.scanned_to = 0;
         self.evicted_to = 0;
         self.gaps.clear();
@@ -349,6 +404,8 @@ impl LogFilter {
             return 0;
         }
         self.evicted_to = first;
+        let gone = self.unleveled.partition_point(|id| *id < first);
+        self.unleveled.drain(..gone);
         let passes = self.passed.len();
         let before = self.rows.len();
         let context = self.spec.context > 0;
@@ -496,7 +553,7 @@ mod tests {
     fn matching(text: &str, context: usize) -> FilterSpec {
         FilterSpec {
             query: Some(SearchQuery::new(text)),
-            errors_only: false,
+            levels: LevelChoice::All,
             context,
         }
     }
@@ -592,7 +649,7 @@ mod tests {
             100,
         );
         let mut errors = LogFilter::new(FilterSpec {
-            errors_only: true,
+            levels: LevelChoice::WarnUp,
             ..FilterSpec::default()
         });
         errors.update(&lines.view());
@@ -600,13 +657,78 @@ mod tests {
 
         let mut both = LogFilter::new(FilterSpec {
             query: Some(SearchQuery::new("/a")),
-            errors_only: true,
+            levels: LevelChoice::WarnUp,
             context: 0,
         });
         both.update(&lines.view());
         assert_eq!(rows(&both), [1, 4]);
         assert!(!FilterSpec::default().is_active());
         assert!(both.spec().is_active());
+    }
+
+    // covers UP-48
+    #[test]
+    fn errors_alone_leave_warnings_out_and_count_the_lines_with_no_level() {
+        let mut lines = buffer(
+            &[
+                "WARN slow",
+                "ERROR failed",
+                "plain output",
+                r#"{"level":"info","msg":"ok"}"#,
+                "INFO started",
+                "more output /a",
+            ],
+            7,
+        );
+        let errors = FilterSpec {
+            levels: LevelChoice::Errors,
+            ..FilterSpec::default()
+        };
+        let mut filter = LogFilter::new(errors.clone());
+        filter.update(&lines.view());
+        assert_eq!(rows(&filter), [1]);
+        assert_eq!(filter.hidden_without_level(), 2);
+        // Warnings and errors leave out the same unleveled lines.
+        let mut warn = LogFilter::new(FilterSpec {
+            levels: LevelChoice::WarnUp,
+            ..FilterSpec::default()
+        });
+        warn.update(&lines.view());
+        assert_eq!(rows(&warn), [0, 1]);
+        assert_eq!(warn.hidden_without_level(), 2);
+        // With a search, only the lines it matches are counted.
+        let mut searched = LogFilter::new(FilterSpec {
+            query: Some(SearchQuery::new("/a")),
+            ..errors
+        });
+        searched.update(&lines.view());
+        assert_eq!(searched.hidden_without_level(), 1);
+        // Evicted lines are no longer counted.
+        for text in ["x", "ERROR again", "ERROR more", "ERROR last"] {
+            lines.push(LogLine::parse(text, false));
+        }
+        filter.update(&lines.view());
+        assert_eq!(filter.hidden_without_level(), 2);
+        let mut all = LogFilter::new(matching("output", 0));
+        all.update(&lines.view());
+        assert_eq!(all.hidden_without_level(), 0);
+    }
+
+    // covers UP-48: Flint's own notice about the stream is no line a severity filter may drop.
+    #[test]
+    fn a_stream_notice_stays_under_errors_only() {
+        let mut lines = buffer(&["ok"], 10);
+        let mut notice = LogLine::parse("lines may repeat", false);
+        notice.severity = Severity::Warning;
+        notice.leveled = true;
+        notice.notice = true;
+        lines.push(notice);
+        let mut filter = LogFilter::new(FilterSpec {
+            levels: LevelChoice::Errors,
+            ..FilterSpec::default()
+        });
+        filter.update(&lines.view());
+        assert_eq!(rows(&filter), [1]);
     }
 
     // covers UP-48
@@ -647,7 +769,7 @@ mod tests {
                 regex: true,
                 ..SearchQuery::new(r"status=5\d\d")
             }),
-            errors_only: false,
+            levels: LevelChoice::All,
             context: 1,
         };
         let mut filter = LogFilter::new(spec.clone());

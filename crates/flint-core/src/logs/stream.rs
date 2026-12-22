@@ -755,6 +755,8 @@ impl Stream {
         }
         let mut notice = LogLine::parse(RESUME_GAP_NOTICE, false);
         notice.severity = Severity::Warning;
+        notice.leveled = true;
+        notice.notice = true;
         self.emit(notice, out);
         for line in resume.held {
             self.emit(line, out);
