@@ -123,6 +123,8 @@ pub struct ExternalSecretsRowState {
     pub failure: String,
     pub message: String,
     pub last_synced: String,
+    /// Rows behind this root cause that are not drawn: a closed group, or one past its limit.
+    pub hidden_behind: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -420,6 +422,8 @@ pub struct ExternalSecretsSetRowState {
     pub namespace: Option<String>,
     pub failure: String,
     pub message: String,
+    /// As [`ExternalSecretsRowState::hidden_behind`].
+    pub hidden_behind: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

@@ -1149,6 +1149,13 @@ Deferred until cluster sets are scheduled (#199).
 - A resource is failing when a sync failed, a store is not ready, a `ClusterExternalSecret` has failing namespaces,
   or its target Secret is missing. A periodically refreshed `ExternalSecret` is also failing when it is stale: two
   refresh intervals missed and at least 5 minutes late. Create-once and on-change resources are never stale.
+- Needs attention lists stores first, then `ClusterExternalSecret`s, then `ExternalSecret`s, with what fails behind
+  a root cause under it (closed when more than five; one that was open stays open). The stores table lists not ready stores first. Past 100 rows
+  the screen says how many more there are, on which clusters in a set, and draws them on request. A set never leaves
+  a cluster's failures out entirely for another's.
+- "Nothing needs attention" is said only when every served kind was listed, every target checked and the rows are
+  current. Otherwise the section says no failures were found in what could be checked and names the gap. A set
+  member that could not list a kind shows as partly read, naming the kind and why.
 - No Secret value is read or shown.
 - Tests: unit (rules), ui, e2e.
 
@@ -1157,7 +1164,7 @@ Deferred until cluster sets are scheduled (#199).
 - **When** a store breaks, or an `ExternalSecret` fails or goes stale, it appears in dashboard problems, list badges
   and notifications.
 - Everything behind one broken store is one problem and one alert for the store, with the affected count. The
-  screen still lists each affected resource. Alerts never contain Secret values.
+  screen still lists each affected resource, under the store. Alerts never contain Secret values.
 - Tests: unit, ui, e2e.
 
 ### UP-131 Refresh an External Secret
