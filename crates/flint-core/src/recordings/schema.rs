@@ -144,6 +144,8 @@ CREATE TABLE track_reads (
     missed_ms INTEGER,
     -- When the checks missing now began to; NULL once one reads again.
     missing_since_ms INTEGER,
+    -- When the last check that did not read all of the track was, missed or not.
+    unread_ms INTEGER,
     PRIMARY KEY (recording_id, track)
 ) STRICT, WITHOUT ROWID;
 ";

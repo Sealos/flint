@@ -227,7 +227,7 @@ fn track_whole(
                  OR EXISTS (SELECT 1 FROM gaps WHERE recording_id = ?1 AND from_ms <= ?4
                                 AND (to_ms IS NULL OR to_ms > ?3))
                  OR EXISTS (SELECT 1 FROM track_reads WHERE recording_id = ?1 AND track = ?2
-                                AND missed_ms > ?3)
+                                AND unread_ms > ?3)
                  OR EXISTS (SELECT 1 FROM recordings WHERE id = ?1 AND full_ms IS NOT NULL)",
         )?
         .query_row(params![id.0, track, read_to, to_ms], |row| row.get(0))?;
@@ -313,15 +313,18 @@ pub(super) fn save_reads(
         };
         let missed = outcome.err();
         let missed_at = missed.map(|_| reads.at_ms);
+        // Read, but not of every pod, or not all of it stored: it breaks the run as a miss does.
+        let unread_at = (since.is_none() || !kept).then_some(reads.at_ms);
         conn.prepare_cached(
             "INSERT INTO track_reads (recording_id, track, read_checks, missed_checks,
-                                      missed_why, missed_ms, missing_since_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+                                      missed_why, missed_ms, missing_since_ms, unread_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)
              ON CONFLICT (recording_id, track) DO UPDATE SET
                  read_checks = read_checks + excluded.read_checks,
                  missed_checks = missed_checks + excluded.missed_checks,
                  missed_why = COALESCE(excluded.missed_why, missed_why),
                  missed_ms = COALESCE(excluded.missed_ms, missed_ms),
+                 unread_ms = COALESCE(excluded.unread_ms, unread_ms),
                  missing_since_ms = CASE WHEN excluded.missed_ms IS NULL THEN NULL
                      ELSE COALESCE(missing_since_ms, excluded.missing_since_ms) END",
         )?
@@ -332,6 +335,7 @@ pub(super) fn save_reads(
             missed.is_some(),
             missed.map(Missed::column),
             missed_at,
+            unread_at,
         ])?;
     }
     let Some(left_out) = reads.pods_left_out else {
@@ -599,6 +603,32 @@ mod tests {
         );
     }
 
+    // Two streams of one batch far apart in time: each one's marker is at its own lines, so it
+    // comes before what the stream stores next.
+    #[test]
+    fn a_streams_marker_comes_before_its_resumed_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, id) = started(dir.path(), small());
+        store.set_starred(id, true).unwrap();
+        let (app, web) = (LogSource::new("p", "app"), LogSource::new("p", "web"));
+        let batch = Batch {
+            lines: vec![
+                app.row(5, "x".repeat(64 * 1024), false),
+                web.row(100, "lost".into(), false),
+            ],
+            ..Batch::default()
+        };
+        store.append(id, &on(), batch).unwrap();
+        store.set_starred(id, false).unwrap();
+        store.append(id, &on(), lines(&app, 6, "resumed")).unwrap();
+        let kept = store.contents(id, 0, 200, 100).unwrap().lines;
+        let place = |text: &str| {
+            let mut app = kept.iter().filter(|l| l.container == "app");
+            app.position(|l| l.text.contains(text)).unwrap()
+        };
+        assert!(place("not recorded while") < place("resumed"), "{kept:?}");
+    }
+
     // Every change a list shows as missing is told, so an open list can follow it.
     #[test]
     fn each_loss_is_told() {
@@ -672,7 +702,7 @@ mod tests {
     #[test]
     fn a_pause_a_miss_and_a_full_recording_leave_the_end_unread() {
         let end = 5 * MINUTE + 20_000;
-        for case in ["pause", "miss", "full"] {
+        for case in ["pause", "miss", "pods left out", "full"] {
             let dir = tempfile::tempdir().unwrap();
             let (mut store, id) = five_minutes(dir.path());
             assert!(whole(&store, id, 0, end));
@@ -684,6 +714,17 @@ mod tests {
                 "miss" => {
                     let missed = CheckReads::missed(at, Missed::Failed);
                     store.note_checks(id, &[missed]).unwrap();
+                }
+                // Read, but not for every pod: the recording may stop right after it.
+                "pods left out" => {
+                    let partial = CheckReads {
+                        at_ms: at,
+                        events: Some(Ok(())),
+                        usage: Some(Ok(())),
+                        pods_left_out: Some(2),
+                        ..CheckReads::default()
+                    };
+                    check(&mut store, id, partial);
                 }
                 _ => {
                     store.set_starred(id, true).unwrap();

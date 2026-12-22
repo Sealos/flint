@@ -1440,6 +1440,67 @@ async fn a_slow_read_never_costs_the_check_the_others() {
     assert_eq!(reads.usage, Some(Err(Missed::Failed)));
 }
 
+/// A server with the pod `p`, read only while `readable`, and one scrape of its usage.
+#[allow(clippy::disallowed_methods)] // No cluster and no credentials: a stub transport.
+fn one_scrape(readable: Arc<std::sync::atomic::AtomicBool>) -> Clients {
+    let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+        let path = request.uri().path().to_owned();
+        let readable = readable.load(std::sync::atomic::Ordering::SeqCst);
+        let (status, body) = if path.starts_with("/apis/metrics.k8s.io") {
+            let usage = serde_json::json!({"cpu": "250m", "memory": "64Mi"});
+            let item = serde_json::json!({
+                "metadata": {"name": "p", "namespace": "demo"},
+                "timestamp": "2026-12-22T10:00:00Z", "window": "15s",
+                "containers": [{"name": "app", "usage": usage}],
+            });
+            (200, serde_json::json!({"items": [item]}))
+        } else if path.ends_with("/events") {
+            (200, serde_json::json!({"metadata": {}, "items": []}))
+        } else if readable {
+            let meta = serde_json::json!({"name": "p", "namespace": "demo", "uid": "u"});
+            (200, serde_json::json!({"metadata": meta}))
+        } else {
+            let status = serde_json::json!({
+                "apiVersion": "v1", "kind": "Status", "status": "Failure", "message": "no",
+                "reason": "InternalError", "code": 500,
+            });
+            (500, status)
+        };
+        std::future::ready(Ok::<_, std::convert::Infallible>(
+            http::Response::builder()
+                .status(status)
+                .body(kube::client::Body::from(body.to_string().into_bytes()))
+                .unwrap(),
+        ))
+    });
+    let client = kube::Client::new(service, "default");
+    Arc::new(move || Box::pin(std::future::ready(Ok(client.clone()))))
+}
+
+// A check that could not read the recorded pod does not forget its last sample: the same scrape,
+// listed again once the pod is read, is not stored twice.
+#[tokio::test]
+async fn a_scrape_seen_before_a_failed_pod_read_is_not_stored_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let answer = Arc::new(Mutex::new(Ok(())));
+    let readable = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mut capture = capture(dir.path(), &answer).await;
+    capture.clients = one_scrape(readable.clone());
+    let mut seen = Seen::starting(now_ms());
+    let (first, _) = read_one(&capture, &mut seen).await;
+    assert_eq!(first.samples.len(), 1);
+
+    readable.store(false, std::sync::atomic::Ordering::SeqCst);
+    let (unread, reads) = read_one(&capture, &mut seen).await;
+    assert!(unread.samples.is_empty());
+    assert_eq!(reads.usage, Some(Err(Missed::PodsFailed)));
+
+    readable.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (again, reads) = read_one(&capture, &mut seen).await;
+    assert_eq!(reads.usage, Some(Ok(())));
+    assert!(again.samples.is_empty(), "the same scrape");
+}
+
 // A run of checks that read a track covers the time between them. A miss, a skipped check, pods
 // left out or a long sleep start it anew.
 #[test]

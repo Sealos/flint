@@ -917,6 +917,9 @@ impl Capture {
         }
         match usage {
             Ok(Ok(list)) => {
+                if matches!(told, PodsTold::Yes) {
+                    seen.keep_samples_of(&pods.names);
+                }
                 batch.samples = seen.samples(&list.items, &pods.names, now);
                 reads.usage = told.read();
             }
@@ -1609,6 +1612,12 @@ impl Seen {
         self.events.len()
     }
 
+    /// Forgets the last sample times of all but `pods`, the recording's as listed now. Not for a
+    /// check that could not tell the pods: the same scrape would then be stored again.
+    pub(super) fn keep_samples_of(&mut self, pods: &HashSet<String>) {
+        self.samples.retain(|pod, _| pods.contains(pod));
+    }
+
     /// Rows for the samples of `pods` newer than the last recorded for each.
     pub(super) fn samples(
         &mut self,
@@ -1616,7 +1625,6 @@ impl Seen {
         pods: &HashSet<String>,
         now_ms: i64,
     ) -> Vec<SampleRow> {
-        self.samples.retain(|pod, _| pods.contains(pod));
         let mut rows = Vec::new();
         for metrics in list.iter().filter(|m| pods.contains(&m.name)) {
             let at_ms = metrics.timestamp.map_or(now_ms, |t| t.as_millisecond());

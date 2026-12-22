@@ -1012,13 +1012,20 @@ impl Store {
             }
         };
         self.flush_dropped_counts();
-        let at_ms = batch.lines.iter().map(|l| l.at_ms).max().unwrap_or(0);
-        let from_ms = batch.lines.iter().map(|l| l.at_ms).min().unwrap_or(0);
+        // Each stream's first and last time in the batch: its markers go at its own lines.
+        let mut times: BTreeMap<usize, (i64, i64)> = BTreeMap::new();
+        for line in &batch.lines {
+            let (first, last) = times
+                .entry(line.source.key())
+                .or_insert((line.at_ms, line.at_ms));
+            (*first, *last) = ((*first).min(line.at_ms), (*last).max(line.at_ms));
+        }
+        let times_of = |source: &LogSource| times.get(&source.key()).copied().unwrap_or_default();
         let (clean, sources, withheld) = self.scrubbed(batch);
         if !accepting.full {
             // A stream that goes on after the recording was full says first what is missing.
             for source in sources.iter().filter(|source| !source.has_loss()) {
-                self.write_marker(id, source, from_ms);
+                self.write_marker(id, source, times_of(source).0);
                 source.end_marker();
             }
         }
@@ -1056,7 +1063,7 @@ impl Store {
             }
         }
         for source in &sources {
-            self.write_marker(id, source, at_ms);
+            self.write_marker(id, source, times_of(source).1);
         }
         self.room_after_append();
         Ok((total, failure))
