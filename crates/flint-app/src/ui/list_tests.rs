@@ -17,7 +17,7 @@ use gpui_kit::{
     WindowBounds, WindowOptions, px, size,
 };
 
-use super::{Remembered, ResourceList, UsageSource};
+use super::{Remembered, ResourceList, UsageSource, UsageSubject};
 use crate::ui::support_tests::{open_workspace_with, replicasets};
 
 pub(super) const WAIT: Duration = Duration::from_secs(10);
@@ -1548,22 +1548,33 @@ async fn pod_usage_stops_on_home_and_resumes_on_return_to_the_list(cx: &mut Test
         matches!(shown.read(cx).usage.source(), UsageSource::Pods(..))
     })
     .await;
+    let readings = |list: &ResourceList| match list.usage.source() {
+        UsageSource::Pods(usage, _) => Some(Arc::clone(usage)),
+        _ => None,
+    };
+    let old = list.read_with(cx, |list, _| readings(list)).unwrap();
     let before = polls();
     assert!(before > 0);
     t.dispatch(cx, "workspace::OpenHome", serde_json::Value::Null)
         .unwrap();
-    // Only after a full poll interval does the idle feed forget its last reading.
-    let covered = list.clone();
+    // Only after a full poll interval does the idle feed forget its last reading. The covered list
+    // reads nothing, so the feed itself is asked.
+    let core = t.model.read_with(cx, |model, _| model.core().clone());
     cx.wait_for(
         t.window,
         flint_core::metrics::POLL_INTERVAL + WAIT,
-        move |_, cx| matches!(covered.read(cx).usage.source(), UsageSource::Hidden),
+        move |_, _| {
+            let telemetry = core.telemetry(CONTEXT);
+            let source = UsageSource::of(UsageSubject::Pods, telemetry.as_ref());
+            matches!(source, UsageSource::Hidden)
+        },
     )
     .await;
     assert_eq!(polls(), before);
     t.activate(cx, CONTEXT).await;
     cx.wait_for(t.window, WAIT, move |_, cx| {
-        matches!(list.read(cx).usage.source(), UsageSource::Pods(..))
+        let list = list.read(cx);
+        !list.is_stale() && readings(list).is_some_and(|usage| !Arc::ptr_eq(&usage, &old))
     })
     .await;
     assert!(polls() > before);
