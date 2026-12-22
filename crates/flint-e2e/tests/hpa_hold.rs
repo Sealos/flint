@@ -1,7 +1,9 @@
 //! Hold a HorizontalPodAutoscaler's replicas and resume it (UP-135) through `review_write` and
 //! `run_write`, against the fake API server. No cluster needed.
 
-use flint_core::autoscaler_hold::{HPA_HELD, HoldChange, HoldState, ReplicaRange, SavedHold};
+use flint_core::autoscaler_hold::{
+    HPA_HELD, HoldChange, HoldState, ReplicaRange, SavedHold, ScaleTarget, ScaledWorkload,
+};
 use flint_core::write::{
     ResourceChange, Stored, WriteAction, WriteError, WriteProposal, WriteReview, WriteTarget,
 };
@@ -48,10 +50,11 @@ fn seed(server: &FakeApiServer, min: u32, max: u32, metadata: Value) {
             "annotations": {"team": "web"},
         },
         "spec": {
-            "scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "web"},
+            "scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "checkout"},
             "minReplicas": min,
             "maxReplicas": max,
         },
+        "status": {"currentReplicas": 4, "desiredReplicas": 4},
     });
     for (key, value) in metadata.as_object().unwrap() {
         object["metadata"][key] = value.clone();
@@ -153,7 +156,17 @@ async fn review_and_run(
     };
     assert_eq!(
         change_of(&review),
-        ResourceChange::Autoscaler { change, from }
+        ResourceChange::Autoscaler {
+            change,
+            from,
+            workload: ScaledWorkload {
+                target: Some(ScaleTarget {
+                    kind: "Deployment".to_owned(),
+                    name: "checkout".to_owned(),
+                }),
+                replicas: Some(4),
+            },
+        }
     );
     assert_eq!(
         patches(server, before),
@@ -245,7 +258,10 @@ async fn hold_twice_then_resume_restores_the_first_saved_range() {
         (json!(2), json!(10), json!({"team": "web"}))
     );
     let target_ref = live(&server)["spec"]["scaleTargetRef"].clone();
-    assert_eq!(target_ref["name"], "web", "nothing else of the spec moved");
+    assert_eq!(
+        target_ref["name"], "checkout",
+        "nothing else of the spec moved"
+    );
 }
 
 // covers UP-135: a range changed during the hold is kept: the review reads both the saved range

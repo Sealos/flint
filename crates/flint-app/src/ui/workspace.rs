@@ -458,6 +458,8 @@ pub struct Workspace {
     focus: FocusHandle,
     /// The home screen's scope, so Up and Down move between its links.
     home_focus: FocusHandle,
+    /// The stack of write notices and followed rollouts over the dock.
+    write_stack_focus: FocusHandle,
     /// Around the overview's background sign-in switch, so Tab reaches it.
     sign_in_focus: FocusHandle,
     /// The cluster set view's block that stands in for its list when no member has rows.
@@ -677,6 +679,7 @@ impl Workspace {
             _switcher: Task::ready(()),
             switcher_key: None,
             home_focus: cx.focus_handle(),
+            write_stack_focus: cx.focus_handle(),
             sign_in_focus: cx.focus_handle(),
             set_members_focus: cx.focus_handle(),
             sidebar_focus: cx.focus_handle(),
@@ -5508,6 +5511,7 @@ impl Render for Workspace {
                     .children(resource_actions::drain_strips(
                         || self.cluster_names(cx),
                         window.window_handle().window_id(),
+                        &self.write_stack_focus,
                         theme,
                         cx,
                     ))

@@ -1866,9 +1866,9 @@ mod tests {
     // Closed while its admission is pending, it never takes the port.
     #[tokio::test]
     async fn a_forward_stopped_while_starting_never_binds() {
-        let spare = bind_loopback(None).unwrap();
-        let port = spare.local_addr().unwrap().port();
-        drop(spare);
+        // Held here, so an attempt to bind it would fail the forward.
+        let held = bind_loopback(None).unwrap();
+        let port = held.local_addr().unwrap().port();
         let gate = Arc::new(SlowGate::default());
         let request = request(Some(port));
         let (forward, channels) = PortForward::new(request.clone());
@@ -1879,7 +1879,7 @@ mod tests {
         task.await.unwrap();
         assert_eq!(forward.snapshot().state, ForwardState::Stopped);
         assert_eq!(forward.snapshot().local_port, None);
-        assert!(bind_loopback(Some(port)).is_ok(), "the port stayed free");
+        drop(held);
     }
 
     // The budget is shared: a second forward's connection waits for the first to end.
