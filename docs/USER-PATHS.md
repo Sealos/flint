@@ -1316,10 +1316,20 @@ Deferred until cluster sets are scheduled (#199).
   until I unlock or trust the cluster. Logs are read-only and open on a protected cluster.
 - A text field and a shell tab keep their letters: `j`, `l` and `Ctrl-D` there are typed or sent to the shell, never
   run as commands.
+- No action takes its target from the selection unless the object is on screen, as its details or as its row in a
+  list: not behind Home, Alerts, Settings, Recordings, the Action Log, an overview, External Secrets or a maximized
+  dock, not while a failed or paused connection is shown instead, and not for a row a filter hides in a narrow window
+  that shows only the list. The menus disable it, the command palette leaves it out and its keys do nothing, with
+  either keymap; the arrows and Escape leave a hidden selection alone too. It works again once the object is back on
+  screen. A Shell or Logs still waiting for its object is dropped when it leaves the screen, and so is a review or
+  a cluster-set preview that comes back then or once another row is selected; one asked for on Home is dropped once
+  Home is not in front. A line says so. An edit kept on screen over a failed or paused connection keeps its place: its
+  list is not shown, so nothing moves its selection. A dialog already open stays on the object it names. In the Helm releases
+  and Port Forwards tabs the keys move over the tab's own rows and never act on the object behind them.
 - The setting is one typed key, `keymap = "terminal"`, in `settings.toml`.
 - Tests: unit (`crates/flint-core/src/settings.rs`, `crates/flint-app/src/ui/keymap.rs`), ui
-  (`crates/flint-app/src/ui/keymap_tests.rs`, `crates/flint-app/src/ui/resource_actions_tests.rs`), e2e
-  (`crates/flint-e2e/tests/app/keymap.rs`).
+  (`crates/flint-app/src/ui/keymap_tests.rs`, `crates/flint-app/src/ui/hidden_object_tests.rs`,
+  `crates/flint-app/src/ui/resource_actions_tests.rs`), e2e (`crates/flint-e2e/tests/app/keymap.rs`).
 
 ### UP-137 See Karpenter NodePools and NodeClaims that cannot bring up nodes
 - **When** a Karpenter NodePool (`karpenter.sh/v1`) on a watched cluster has `Ready` false (its NodeClass is not ready
