@@ -39,11 +39,22 @@ async fn driven_hearing(
     cancel: FleetCancel,
     cancel_after: Option<&str>,
 ) -> (FleetReport, Vec<String>, Vec<FleetResult>) {
+    driven_pausing(steps, cancel, cancel_after, false).await
+}
+
+/// [`driven_hearing`], ending after the first step tried with `pause`.
+async fn driven_pausing(
+    steps: Vec<Step<Work>>,
+    cancel: FleetCancel,
+    cancel_after: Option<&str>,
+    pause: bool,
+) -> (FleetReport, Vec<String>, Vec<FleetResult>) {
     let started = RefCell::new(Vec::new());
     let heard = RefCell::new(Vec::new());
     let report = drive(
         steps,
         cancel.clone(),
+        pause,
         |_| std::future::ready(None),
         |result| heard.borrow_mut().push(result.clone()),
         |(cluster, outcome)| {
@@ -131,6 +142,7 @@ async fn a_changed_connection_stops_the_run_before_the_next_turn() {
             step("c", false, Ok(())),
         ],
         FleetCancel::new(),
+        false,
         |to_come| {
             *checks.borrow_mut() += 1;
             asked.borrow_mut().push(to_come);
@@ -386,6 +398,7 @@ fn refused_clusters_are_dropped_and_never_run() {
             refused_entry("b", WriteError::Gone),
         ],
         rollout_timeout: ROLLOUT_TIMEOUT,
+        pause_after_first: false,
         hold: None,
     };
     assert!(preview.entries().iter().all(|e| !e.will_run()));
@@ -512,4 +525,107 @@ async fn a_dropped_preview_stops_its_reviews() {
     assert_eq!(going.started.load(Ordering::SeqCst), PREVIEW_CONCURRENCY);
     assert_eq!(going.stopped.load(Ordering::SeqCst), PREVIEW_CONCURRENCY);
     assert_eq!(going.now.load(Ordering::SeqCst), 0);
+}
+
+/// The clusters of `report` with how each ended.
+fn ends(report: &FleetReport) -> Vec<(&str, FleetStatus)> {
+    let results = report.results.iter();
+    results
+        .map(|r| (r.cluster.as_str(), r.status.clone()))
+        .collect()
+}
+
+const PAUSED: FleetStatus = FleetStatus::Skipped(FleetSkip::Paused);
+
+// covers #1442: with a pause the run ends after the first cluster it acts on, whose rollout is
+// still awaited; one left out before it is not that first cluster.
+#[tokio::test]
+async fn a_pause_ends_the_run_after_its_first_cluster() {
+    let steps = vec![
+        step("left-out", true, Ok(())),
+        waited("a", FleetStatus::RolledOut),
+        step("b", false, Ok(())),
+        step("c", false, Ok(())),
+    ];
+    let (report, started, heard) = driven_pausing(steps, FleetCancel::new(), None, true).await;
+    assert_eq!(started, ["a"]);
+    assert_eq!(
+        ends(&report),
+        [
+            ("left-out", FleetStatus::Skipped(FleetSkip::Dropped)),
+            ("a", FleetStatus::RolledOut),
+            ("b", PAUSED),
+            ("c", PAUSED),
+        ]
+    );
+    assert!(
+        heard
+            .iter()
+            .any(|r| r.status == FleetStatus::WaitingForRollout)
+    );
+}
+
+// covers #1442: a pause hides neither a failure of the first cluster nor a stop asked for.
+#[tokio::test]
+async fn a_pause_hides_no_failure_and_no_stop() {
+    let failure = FleetStatus::RolloutFailed(RolloutFailure::TimedOut(Duration::from_secs(600)));
+    let steps = vec![waited("a", failure.clone()), step("b", false, Ok(()))];
+    let (report, ..) = driven_pausing(steps, FleetCancel::new(), None, true).await;
+    let after = FleetStatus::Skipped(FleetSkip::AfterFailure);
+    assert_eq!(ends(&report), [("a", failure), ("b", after)]);
+
+    let steps = vec![step("a", false, Ok(())), step("b", false, Ok(()))];
+    let (report, ..) = driven_pausing(steps, FleetCancel::new(), Some("a"), true).await;
+    let stopped = FleetStatus::Skipped(FleetSkip::Cancelled);
+    assert_eq!(ends(&report), [("a", FleetStatus::Done), ("b", stopped)]);
+}
+
+// covers #1442: a run that ended at its pause asks nothing more about the clusters left.
+#[tokio::test]
+async fn a_paused_run_checks_no_later_turn() {
+    let checks = RefCell::new(0);
+    let report = drive(
+        vec![step("a", false, Ok(())), step("b", false, Ok(()))],
+        FleetCancel::new(),
+        true,
+        |_| {
+            *checks.borrow_mut() += 1;
+            std::future::ready(None)
+        },
+        |_| {},
+        |_| std::future::ready(Ok(Turn::<std::future::Ready<_>>::Ended(FleetStatus::Done))),
+    )
+    .await;
+    assert_eq!(ends(&report), [("a", FleetStatus::Done), ("b", PAUSED)]);
+    assert_eq!(*checks.borrow(), 1);
+}
+
+// covers #1442: a cluster the run would not write cannot be put first, and moves nothing.
+// covers #1465: a delete, and a kind without rollouts, are waited for by no run.
+#[test]
+fn a_refused_cluster_cannot_go_first_and_only_rollouts_are_awaited() {
+    let mut preview = FleetPreview {
+        action: FleetAction::Delete,
+        object: FleetObject {
+            kind: KindId::new("apps", "deployments"),
+            namespace: Some("demo".to_owned()),
+            name: "web".to_owned(),
+        },
+        entries: vec![
+            refused_entry("a", WriteError::Conflict),
+            refused_entry("b", WriteError::Gone),
+        ],
+        rollout_timeout: ROLLOUT_TIMEOUT,
+        pause_after_first: false,
+        hold: None,
+    };
+    assert!(!preview.run_first("b"));
+    assert!(!preview.run_first("elsewhere"));
+    let order: Vec<_> = preview.entries().iter().map(|e| e.cluster()).collect();
+    assert_eq!(order, ["a", "b"]);
+    assert_eq!(preview.rollout_wait(), None);
+    preview.action = FleetAction::RolloutRestart;
+    assert_eq!(preview.rollout_wait(), Some(ROLLOUT_TIMEOUT));
+    preview.object.kind = KindId::new("", "configmaps");
+    assert_eq!(preview.rollout_wait(), None);
 }

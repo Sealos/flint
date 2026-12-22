@@ -65,6 +65,9 @@ type Gate = Rc<dyn Fn(&App) -> ConfirmState>;
 const DESCRIPTION_MAX_SHARE: f32 = 0.45;
 /// The same for a confirmation with controls under its text (the drain options).
 const DESCRIPTION_MAX_SHARE_OVER_CONTROLS: f32 = 0.3;
+/// The same for the pinned lines alone, over a content that draws the text itself
+/// ([`open_plan_guarded`]): only a target cut to fit is repeated in full under them.
+const PINNED_ONLY_MAX_SHARE: f32 = 0.22;
 /// The share of the window's height the pinned lines and the text under them may take together.
 const PINNED_DESCRIPTION_MAX_SHARE: f32 = 0.6;
 /// The same with controls under the text, which need their own room.
@@ -174,6 +177,11 @@ impl ObjectGuard {
 /// Reads the marks of the clusters a confirmation is about.
 type Marks = dyn Fn(&App) -> Vec<ClusterMark>;
 
+/// What a dialog says now, read from its content on every frame: its id, its pinned lines and which
+/// key cancels stay as it opened. `None` once the content is gone, which this must not keep alive:
+/// then it says what it opened with.
+pub(in crate::ui) type Words = Rc<dyn Fn(&App) -> Option<DialogText>>;
+
 /// What an open confirmation must still hold to be answered.
 #[derive(Clone, Default)]
 struct Guards {
@@ -188,25 +196,72 @@ struct Guards {
     cancelled: Option<Rc<dyn Fn()>>,
     /// A third answer, which no key may give too early either.
     has_alternative: bool,
+    /// What it says now, when its content can change that.
+    words: Option<Words>,
+    /// The content draws the text above the pinned lines, which is then only this dialog's label.
+    text_in_content: bool,
     /// Since when it is on screen, for the keys that may answer it.
     shown: Rc<confirm_keys::Shown>,
 }
 
-/// [`open_with`] for a dialog whose content must stop at once when it is answered or dismissed
-/// (Close, Escape or Enter): `on_closed` runs synchronously, ahead of any exit animation that
-/// keeps the content alive.
-pub(in crate::ui) fn open_with_closing(
+/// [`open_with`] for a report that says what `words` does now, while it is open. `on_closed` runs
+/// synchronously when it is answered or dismissed (Close, Escape or Enter), ahead of any exit
+/// animation that keeps the content alive.
+pub(in crate::ui) fn open_report(
     window: &mut Window,
     cx: &mut App,
     dialog: DialogText,
-    content: Option<AnyView>,
+    words: Words,
+    content: AnyView,
     on_closed: impl Fn() + 'static,
 ) {
     let guards = Guards {
         closed: Some(Rc::new(on_closed)),
+        words: Some(words),
         ..Guards::default()
     };
-    open_dialog(window, cx, dialog, 0, content, None, guards, |_, _| true);
+    open_dialog(
+        window,
+        cx,
+        dialog,
+        0,
+        Some(content),
+        None,
+        guards,
+        |_, _| true,
+    );
+}
+
+/// [`open_pinned_guarded`] for a plan whose `content` draws it and can change it: the title, OK
+/// and the text (the dialog's label) are `words`' on every frame, and only the last `pinned` lines,
+/// which must not change, are drawn from it.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::ui) fn open_plan_guarded(
+    window: &mut Window,
+    cx: &mut App,
+    dialog: DialogText,
+    words: Words,
+    pinned: usize,
+    content: AnyView,
+    guard: ConnectionGuard,
+    on_ok: impl Fn(&mut Window, &mut App) -> bool + 'static,
+) {
+    let guards = Guards {
+        connection: Some(guard),
+        words: Some(words),
+        text_in_content: true,
+        ..Guards::default()
+    };
+    open_dialog(
+        window,
+        cx,
+        dialog,
+        pinned,
+        Some(content),
+        None,
+        guards,
+        on_ok,
+    );
 }
 
 /// [`open_marked`], telling `on_cancel` when it is cancelled (Cancel, Escape, or Enter, which cancels a
@@ -382,8 +437,10 @@ fn open_dialog(
     guards: Guards,
     on_ok: impl Fn(&mut Window, &mut App) -> bool + 'static,
 ) {
+    let words = guards.words.clone();
     #[cfg(any(test, feature = "automation"))]
-    remember(window, dialog.clone(), cx);
+    remember(window, dialog.clone(), words.clone(), cx);
+    let text_in_content = guards.text_in_content;
     let on_ok = Rc::new(on_ok);
     let default_cancel = dialog.default_cancel;
     let focuses = FooterFocus::new(cx);
@@ -419,6 +476,10 @@ fn open_dialog(
         let gate = gate.clone();
         let (live_ok, live_cancel) = (live.clone(), live.clone());
         live.drawn(window, cx);
+        let dialog = words
+            .as_ref()
+            .and_then(|words| words(cx))
+            .unwrap_or_else(|| dialog.clone());
         let gated = gate.as_ref().map(|gate| gate(cx));
         let marks: Vec<ClusterMark> = match (&marked, &named) {
             (Some(guard), _) => guard.marks(cx),
@@ -429,7 +490,9 @@ fn open_dialog(
         // A long text scrolls, so it cannot push the buttons or its last lines out of the dialog.
         let viewport = window.viewport_size().height;
         let text_height = if pinned > 0 {
-            let share = if content.is_some() {
+            let share = if text_in_content {
+                PINNED_ONLY_MAX_SHARE
+            } else if content.is_some() {
                 PINNED_DESCRIPTION_MAX_SHARE_OVER_CONTROLS
             } else {
                 PINNED_DESCRIPTION_MAX_SHARE
@@ -441,15 +504,20 @@ fn open_dialog(
             viewport * DESCRIPTION_MAX_SHARE
         };
         // What a pinned line had to shorten is here in full, in the text that scrolls.
-        let body = fitted.borrow().scrolling_text(&scrolling);
-        // A Tab stop only when there is something to scroll to.
-        let overflows = scroll.max_offset().y > px(0.);
-        // The dialog's own background when unfocused, so focus does not move the text.
-        let border = if text_focus.is_focused(window) {
-            cx.theme().ring
-        } else {
-            cx.theme().background
+        let scrolling = match (text_in_content, &words) {
+            (true, _) => SharedString::default(),
+            (false, Some(_)) => split_pinned(&dialog.text, pinned).0.into(),
+            (false, None) => scrolling.clone(),
         };
+        let body = fitted.borrow().scrolling_text(&scrolling);
+        let text_area = scroll_area(
+            "confirm-text",
+            &scroll,
+            &text_focus,
+            text_height,
+            window,
+            cx,
+        );
         modal(alert)
             .confirm()
             .title(dialog.title.clone())
@@ -469,28 +537,13 @@ fn open_dialog(
                     // Only the text scrolls: controls under it stay in place and clickable.
                     .when(!body.is_empty(), |this| {
                         this.child(
-                            div()
-                                .id("confirm-text")
-                                .max_h(text_height)
-                                .overflow_y_scroll()
-                                .track_scroll(&scroll)
-                                .test_support()
-                                .track_focus(&text_focus.clone().tab_stop(overflows))
-                                .border_1()
-                                .border_color(border)
-                                .on_key_down({
-                                    let scroll = scroll.clone();
-                                    move |event, window, cx| {
-                                        scroll_by_key(&scroll, &event.keystroke, window, cx)
-                                    }
-                                })
-                                .child(
-                                    div()
-                                        .id("confirm-text-body")
-                                        .aria_label(body.clone())
-                                        .child(body.clone())
-                                        .test_support(),
-                                ),
+                            text_area.child(
+                                div()
+                                    .id("confirm-text-body")
+                                    .aria_label(body.clone())
+                                    .child(body.clone())
+                                    .test_support(),
+                            ),
                         )
                     })
                     .when_some(content.clone(), |this, content| this.child(content))
@@ -574,7 +627,7 @@ pub fn open_with_alternative(
 ) {
     debug_assert!(!dialog.default_cancel);
     #[cfg(any(test, feature = "automation"))]
-    remember(window, dialog.clone(), cx);
+    remember(window, dialog.clone(), None, cx);
     let on_ok = Rc::new(on_ok);
     let on_alternative = Rc::new(on_alternative);
     let focuses = FooterFocus::new(cx);
@@ -1133,6 +1186,45 @@ fn scrolled_to(key: &Keystroke, y: f32, max: f32, page: f32) -> Option<f32> {
     Some(to.clamp(-max, 0.))
 }
 
+/// An area at most `height` tall that scrolls what is over: by the wheel, and by the arrow, page,
+/// Home and End keys once Tab reached it. It is a Tab stop only when there is something to scroll
+/// to, and keeps its border's room when unfocused, so focus does not move what it shows.
+pub(in crate::ui) fn scroll_area(
+    id: &'static str,
+    scroll: &ScrollHandle,
+    focus: &FocusHandle,
+    height: Pixels,
+    window: &Window,
+    cx: &App,
+) -> impl ParentElement + Styled + IntoElement + use<> {
+    let overflows = scroll.max_offset().y > px(0.);
+    let border = if focus.is_focused(window) {
+        cx.theme().ring
+    } else {
+        cx.theme().background
+    };
+    let scrolled = scroll.clone();
+    div()
+        .id(id)
+        .max_h(height)
+        .overflow_y_scroll()
+        .track_scroll(scroll)
+        .test_support()
+        .track_focus(&focus.clone().tab_stop(overflows))
+        .border_1()
+        .border_color(border)
+        .on_key_down(move |event, window, cx| {
+            scroll_by_key(&scrolled, &event.keystroke, window, cx)
+        })
+}
+
+/// The height left in `window` for a list that scrolls in a dialog whose other parts take at most
+/// `taken`: at least a few lines, and at most half the window.
+pub(in crate::ui) fn height_left(window: &Window, taken: f32) -> Pixels {
+    let height = window.viewport_size().height;
+    (height - px(taken)).min(height * 0.5).max(px(72.))
+}
+
 pub(super) fn scroll_by_key(
     scroll: &ScrollHandle,
     key: &Keystroke,
@@ -1352,19 +1444,19 @@ fn footer(
 /// dialogs (a confirmation opened over another one), so this is a stack too.
 #[cfg(any(test, feature = "automation"))]
 #[derive(Default)]
-struct Opened(std::collections::HashMap<WindowId, Vec<DialogText>>);
+struct Opened(std::collections::HashMap<WindowId, Vec<(DialogText, Option<Words>)>>);
 
 #[cfg(any(test, feature = "automation"))]
 impl Global for Opened {}
 
 #[cfg(any(test, feature = "automation"))]
-fn remember(window: &Window, dialog: DialogText, cx: &mut App) {
+fn remember(window: &Window, dialog: DialogText, words: Option<Words>, cx: &mut App) {
     let id = window.window_handle().window_id();
     cx.default_global::<Opened>()
         .0
         .entry(id)
         .or_default()
-        .push(dialog);
+        .push((dialog, words));
 }
 
 /// What the dialog open over `window` says, while one is open: the newest confirmation still
@@ -1389,7 +1481,14 @@ pub fn shown(window: &mut Window, cx: &mut App) -> Option<DialogText> {
             .iter()
             .any(|e| e.label() == Some(dialog.text.as_str()))
     };
-    let stack = cx.try_global::<Opened>()?.0.get(&id)?;
+    let opened = cx.try_global::<Opened>()?.0.get(&id)?;
+    let stack: Vec<DialogText> = opened
+        .iter()
+        .map(|(dialog, words)| {
+            let now = words.as_ref().and_then(|words| words(cx));
+            now.unwrap_or_else(|| dialog.clone())
+        })
+        .collect();
     // Drawn now: those opened before the newest drawn one may still be open under it.
     let top = stack.iter().rposition(drawn)?;
     let shown = stack[top].clone();

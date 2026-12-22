@@ -469,6 +469,7 @@ fn skipped(skip: &FleetSkip) -> Outcome {
         FleetSkip::Dropped => "left out of the run before it started".to_owned(),
         FleetSkip::AfterFailure => "an earlier cluster failed".to_owned(),
         FleetSkip::Cancelled => "the run was stopped before it".to_owned(),
+        FleetSkip::Paused => "the run paused after its first cluster".to_owned(),
         FleetSkip::NotStarted => "the run did not start".to_owned(),
         FleetSkip::ConnectionChanged(cluster) => format!("the connection of {cluster} changed"),
         FleetSkip::ConnectionEnded(cluster) => format!("the connection of {cluster} ended"),

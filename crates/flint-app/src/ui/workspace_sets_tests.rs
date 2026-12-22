@@ -3,6 +3,7 @@
 
 use std::io::{Read as _, Write as _};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -2563,7 +2564,7 @@ async fn a_fleet_restart_runs_on_each_member_after_one_confirmation(cx: &mut Tes
     assert_eq!(row.alpha_writes.load(Ordering::SeqCst), 1, "its dry run");
     assert_eq!(row.beta_writes.load(Ordering::SeqCst), 1, "its dry run");
     t.click(cx, "ok");
-    t.wait_for_label(cx, "fleet-summary", "Finished: 2 done.")
+    t.wait_for_label(cx, "fleet-summary", "2 of 2 changed.")
         .await;
     assert_eq!(row.alpha_writes.load(Ordering::SeqCst), 2);
     assert_eq!(row.beta_writes.load(Ordering::SeqCst), 2);
@@ -2629,7 +2630,7 @@ async fn a_fleet_write_stops_following_its_objects(cx: &mut TestAppContext) {
     offer_fleet_restart(cx, t).await;
     assert!(cx.update(|cx| write_follow::is_following(cx)));
     t.click(cx, "ok");
-    t.wait_for_label(cx, "fleet-summary", "Finished: 2 done.")
+    t.wait_for_label(cx, "fleet-summary", "2 of 2 changed.")
         .await;
     assert!(!cx.update(|cx| write_follow::is_following(cx)));
 }
@@ -2667,7 +2668,7 @@ async fn notices_after_a_fleet_restart(
 // covers #1416: a fleet run takes down the notice of each object it wrote.
 #[gpui_kit::test]
 async fn a_fleet_write_clears_its_objects_notices(cx: &mut TestAppContext) {
-    let left = notices_after_a_fleet_restart(cx, &[], "Finished: 2 done.").await;
+    let left = notices_after_a_fleet_restart(cx, &[], "2 of 2 changed.").await;
     assert_eq!(left, 0);
 }
 
@@ -2675,7 +2676,7 @@ async fn a_fleet_write_clears_its_objects_notices(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 async fn a_failed_fleet_write_keeps_the_notices(cx: &mut TestAppContext) {
     // Alpha takes its dry run, then refuses the write.
-    let left = notices_after_a_fleet_restart(cx, &[200, 403], "Finished: 1 failed").await;
+    let left = notices_after_a_fleet_restart(cx, &[200, 403], "0 of 2 changed, 1 failed").await;
     assert_eq!(left, 2);
 }
 
@@ -2687,7 +2688,7 @@ async fn confirming_a_fleet_plan_leaves_only_the_results_open(cx: &mut TestAppCo
     let t = &row.t;
     offer_fleet_restart(cx, t).await;
     t.click(cx, "ok");
-    t.wait_for_label(cx, "fleet-summary", "Finished: 2 done.")
+    t.wait_for_label(cx, "fleet-summary", "2 of 2 changed.")
         .await;
     // The results are the newest dialog; closing them must leave none, once any exit animation
     // has ended: a plan left underneath would stay. The closing plan's own "ok" can still be
@@ -2721,15 +2722,15 @@ async fn close_fleet_results(cx: &mut TestAppContext, t: &TestWorkspace) {
     .await;
 }
 
-/// Waits until the fleet run's strip says something starting with `prefix`, and returns it all.
-async fn wait_for_strip(cx: &mut TestAppContext, t: &TestWorkspace, prefix: &str) -> String {
-    let prefix = prefix.to_owned();
+/// Waits until the fleet run's strip says something with `part` in it, and returns it all.
+async fn wait_for_strip(cx: &mut TestAppContext, t: &TestWorkspace, part: &str) -> String {
+    let part = part.to_owned();
     cx.wait_for(t.window, WAIT, move |window, cx| {
         window.render_frame(cx);
         window
             .try_find("fleet-run-status")
             .and_then(|e| e.label().map(str::to_owned))
-            .is_some_and(|said| said.starts_with(&prefix))
+            .is_some_and(|said| said.contains(&part))
     })
     .await;
     t.label(cx, "fleet-run-status").unwrap()
@@ -2755,7 +2756,7 @@ async fn closing_the_fleet_results_keeps_the_run_going(cx: &mut TestAppContext) 
     t.wait_for_label(
         cx,
         "fleet-run-status",
-        "Restarting web on 2 clusters: Finished: 2 done.",
+        "2 of 2 changed. Restart of deployments.apps web in namespace demo.",
     )
     .await;
     assert_eq!(
@@ -2773,7 +2774,7 @@ async fn closing_the_fleet_results_keeps_the_run_going(cx: &mut TestAppContext) 
     .await;
     assert_eq!(
         t.label(cx, "fleet-summary").as_deref(),
-        Some("Finished: 2 done.")
+        Some("2 of 2 changed.")
     );
     close_fleet_results(cx, t).await;
     t.dispatch(cx, "cluster_sets::DismissFleetRun", Value::Null)
@@ -2810,11 +2811,11 @@ async fn a_changed_connection_stops_a_hidden_fleet_run(cx: &mut TestAppContext) 
     });
     row.hold_alpha.store(false, Ordering::SeqCst);
     // Alpha was written; its rollout was not awaited once the run stopped.
-    let said = wait_for_strip(cx, t, "Restarting web on 2 clusters: Stopped:").await;
+    let said = wait_for_strip(cx, t, "Stopped: ").await;
     assert_eq!(
         said,
-        "Restarting web on 2 clusters: Stopped: the connection of kind-beta changed. 1 not \
-         awaited, 1 not tried."
+        "1 of 2 changed, 1 rollout not awaited, 1 not tried. Stopped: the connection of kind-beta \
+         changed. Restart of deployments.apps web in namespace demo."
     );
     assert_eq!(
         row.beta_writes.load(Ordering::SeqCst),
@@ -2842,10 +2843,11 @@ async fn a_stopped_fleet_run_continues_with_the_rest_after_a_new_review(cx: &mut
     t.dispatch(cx, "cluster_sets::StopFleetRun", Value::Null)
         .unwrap();
     row.hold_alpha.store(false, Ordering::SeqCst);
-    let said = wait_for_strip(cx, t, "Restarting web on 2 clusters: Stopped:").await;
+    let said = wait_for_strip(cx, t, "Stopped: ").await;
     assert_eq!(
         said,
-        "Restarting web on 2 clusters: Stopped: you stopped it. 1 not awaited, 1 not tried."
+        "1 of 2 changed, 1 rollout not awaited, 1 not tried. Stopped: you stopped it. Restart of \
+         deployments.apps web in namespace demo."
     );
     assert_eq!(
         row.beta_writes.load(Ordering::SeqCst),
@@ -2862,11 +2864,264 @@ async fn a_stopped_fleet_run_continues_with_the_rest_after_a_new_review(cx: &mut
     let continues = |cx: &mut TestAppContext| t.workspace.read_with(cx, fleet_view::can_continue);
     assert!(!continues(cx));
     t.click(cx, "ok");
-    t.wait_for_label(cx, "fleet-summary", "Finished: 1 done.")
+    t.wait_for_label(cx, "fleet-summary", "1 of 1 changed.")
         .await;
     assert_eq!(row.beta_writes.load(Ordering::SeqCst), 3);
     assert_eq!(row.alpha_writes.load(Ordering::SeqCst), 2);
     assert!(!continues(cx), "nothing is left");
+}
+
+/// Draws the window at `size`, a few frames, so what depends on the layout has settled.
+fn settle_at(cx: &mut TestAppContext, t: &TestWorkspace, size: (f32, f32)) {
+    use gpui_kit::{px, size as sized};
+    gpui_kit::VisualTestContext::from_window(t.window, cx)
+        .simulate_resize(sized(px(size.0), px(size.1)));
+    for _ in 0..4 {
+        cx.run_until_parked();
+        cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+    }
+}
+
+// covers #1442, UP-100, UP-102: the plan puts beta first and pauses after it. Alpha gets no write
+// until Continue has reviewed it again and that second plan is confirmed.
+#[gpui_kit::test]
+async fn a_canary_runs_first_and_the_rest_waits_for_a_new_review(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let row = open_beta_row(cx, dir.path()).await;
+    let t = &row.t;
+    let writes = || {
+        let count = |writes: &Arc<AtomicUsize>| writes.load(Ordering::SeqCst);
+        (count(&row.alpha_writes), count(&row.beta_writes))
+    };
+    offer_fleet_restart(cx, t).await;
+    let order = |cx: &mut TestAppContext| t.label(cx, "fleet-plan-order").unwrap();
+    assert_eq!(order(cx), "Runs on: kind-alpha, kind-beta");
+    t.click(cx, ("fleet-run-first", 1usize));
+    assert_eq!(order(cx), "Runs on: kind-beta, kind-alpha");
+    t.click(cx, "fleet-plan-pause");
+    assert_eq!(
+        shown_title(cx, t).as_deref(),
+        Some("Restart web on 1 of 2 clusters, then pause?")
+    );
+    assert_eq!(writes(), (1, 1), "their dry runs only");
+    t.click(cx, "ok");
+    t.wait_for_label(
+        cx,
+        "fleet-summary",
+        "1 of 2 changed, 1 not tried. Paused after the first cluster.",
+    )
+    .await;
+    assert_eq!(writes(), (1, 2), "beta alone was written");
+    assert_eq!(
+        shown_title(cx, t).as_deref(),
+        Some("Paused: restarted web on 1 of 2 clusters")
+    );
+    assert_eq!(
+        t.label(cx, ("fleet-result", 0usize)).as_deref(),
+        Some("kind-beta: rolled out")
+    );
+    // Once the plan's exit has ended, the report's button is the only one of its kind.
+    cx.wait_for(t.window, WAIT, |window, cx| {
+        window.render_frame(cx);
+        window.find_all("ok").len() == 1
+    })
+    .await;
+    t.click(cx, "fleet-run-continue");
+    let plan = keep_restart_targets(cx, t).await;
+    assert_eq!(plan.title, "Restart web on 1 of 1 cluster?");
+    assert_eq!(
+        writes(),
+        (2, 2),
+        "a new dry run, and no write before its OK"
+    );
+    t.click(cx, "ok");
+    t.wait_for_label(cx, "fleet-summary", "1 of 1 changed.")
+        .await;
+    assert_eq!(writes(), (3, 2));
+}
+
+// covers #1465, UP-100: each cluster's row in the plan names its server.
+#[gpui_kit::test]
+async fn the_fleet_plan_names_each_clusters_server(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let row = open_beta_row(cx, dir.path()).await;
+    let t = &row.t;
+    offer_fleet_restart(cx, t).await;
+    for (i, name, url) in [
+        (0usize, "kind-alpha", &row.alpha_url),
+        (1, "kind-beta", &row.beta_url),
+    ] {
+        let said = t.label(cx, ("fleet-plan-row", i)).unwrap();
+        let server = flint_core::redact::server_origin(url);
+        assert_eq!(said, format!("{name}\n  Server: {server}"));
+    }
+}
+
+/// Five members, as a plan that writes each and says a long warning of it.
+fn five_members() -> Vec<crate::ui::fleet_plan::PlanLine> {
+    use crate::ui::fleet_plan::{PlanLine, Verdict};
+    ["one", "two", "three", "four", "five"]
+        .map(|name| PlanLine {
+            cluster: format!("cluster-{name}"),
+            shown: format!("cluster-{name}"),
+            server: Some(format!("https://{name}.example.invalid:6443")),
+            verdict: Verdict::Acts {
+                change: vec!["Replaces its pods.".to_owned()],
+                warnings: vec!["Argo CD manages it and may revert this change. ".repeat(3)],
+                blast: Vec::new(),
+                unscaled: None,
+                diff: Vec::new(),
+            },
+        })
+        .to_vec()
+}
+
+fn five_member_plan() -> crate::ui::fleet_plan::Plan {
+    let object = flint_core::fleet::FleetObject {
+        kind: KindId::new("apps", "deployments"),
+        namespace: Some("demo".to_owned()),
+        name: "web".to_owned(),
+    };
+    crate::ui::fleet_plan::Plan::new(
+        flint_core::fleet::FleetAction::RolloutRestart,
+        object,
+        Some(flint_core::fleet::ROLLOUT_TIMEOUT),
+        five_members(),
+    )
+}
+
+/// Asserts that each of `controls` is inside the window and that the last of the rows `row`, below
+/// the end of `area` at first, scrolls into it by the keyboard.
+fn assert_rows_scroll_beside(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    area: &'static str,
+    row: &'static str,
+    controls: &[&'static str],
+) {
+    let bounds = |cx: &mut TestAppContext, id: gpui_kit::ElementId| {
+        t.find(cx, id).expect("it is drawn").bounds()
+    };
+    let bottom = gpui_kit::px(crate::ui::workspace::MIN_WINDOW_SIZE.1);
+    let all_in_reach = |cx: &mut TestAppContext| {
+        let area = bounds(cx, area.into());
+        for control in controls {
+            let at = bounds(cx, (*control).into());
+            assert!(at.bottom() <= bottom, "{control}: {at:?}");
+            let apart = at.bottom() <= area.origin.y || at.origin.y >= area.bottom();
+            assert!(apart, "{control}: {at:?} over {area:?}");
+        }
+    };
+    all_in_reach(cx);
+    let last = bounds(cx, (row, 4usize).into());
+    assert!(
+        last.origin.y >= bounds(cx, area.into()).bottom(),
+        "{last:?}"
+    );
+    for _ in 0..12 {
+        if t.find(cx, area).unwrap().focused() == Some(true) {
+            break;
+        }
+        t.press(cx, "tab");
+    }
+    t.press(cx, "end");
+    let (last, view) = (bounds(cx, (row, 4usize).into()), bounds(cx, area.into()));
+    assert!(
+        last.origin.y < view.bottom() && last.bottom() <= view.bottom() + gpui_kit::px(2.),
+        "{last:?} in {view:?}"
+    );
+    all_in_reach(cx);
+}
+
+// covers #1465, UP-100: at the smallest window a plan of five clusters, each with a long warning,
+// keeps the object, the run order, the pause and the buttons in sight; its rows scroll.
+#[gpui_kit::test]
+async fn a_fleet_plan_keeps_its_target_and_buttons_at_the_smallest_window(cx: &mut TestAppContext) {
+    use crate::ui::write_binding::ConnectionGuard;
+    let dir = tempfile::tempdir().unwrap();
+    let t = &open_quiet_workspace(cx, dir.path()).await;
+    let plan = five_member_plan();
+    cx.update_window(t.window, |_, window, cx| {
+        let (text, pinned) = plan.dialog();
+        let guard = ConnectionGuard::always();
+        let marks = guard.clone();
+        let view = cx.new(|cx| fleet_view::plan::FleetPlanView::new(plan, marks, cx));
+        let read = view.downgrade();
+        let words: confirm::Words =
+            Rc::new(move |cx| Some(read.upgrade()?.read(cx).plan.dialog().0));
+        let content = view.into();
+        confirm::open_plan_guarded(window, cx, text, words, pinned, content, guard, |_, _| true);
+    })
+    .unwrap();
+    settle_at(cx, t, crate::ui::workspace::MIN_WINDOW_SIZE);
+    let controls = [
+        "confirm-target",
+        "fleet-plan-order",
+        "fleet-plan-pause",
+        "ok",
+        "cancel",
+    ];
+    assert_rows_scroll_beside(cx, t, "fleet-plan-rows", "fleet-plan-row", &controls);
+}
+
+// covers #1465, UP-102: at the smallest window the results of five clusters scroll, and Stop Run,
+// then the outcome and Continue, stay in reach.
+#[gpui_kit::test]
+async fn fleet_results_scroll_and_keep_their_buttons(cx: &mut TestAppContext) {
+    use crate::ui::fleet_plan::{RunAbout, result_lines};
+    use flint_core::fleet::{FleetResult, FleetSkip, FleetStatus};
+    let dir = tempfile::tempdir().unwrap();
+    let t = &open_quiet_workspace(cx, dir.path()).await;
+    let plan = five_member_plan();
+    let hear = |view: &gpui_kit::Entity<fleet_view::FleetRunView>,
+                cx: &mut TestAppContext,
+                results: Vec<(&str, FleetStatus)>| {
+        view.update(cx, |view, cx| {
+            for (name, status) in results {
+                let cluster = format!("cluster-{name}");
+                view.heard(&FleetResult { cluster, status }, cx);
+            }
+        })
+    };
+    let view = cx.new(|cx| {
+        let cancel = flint_core::fleet::FleetCancel::new();
+        let lines = result_lines(&plan.lines);
+        fleet_view::FleetRunView::new(RunAbout::from(&plan), lines, cancel, cx)
+    });
+    // Longer than any run says at once, on every line: only the layout counts here.
+    let refused = flint_core::write::WriteError::Rejected(
+        "admission webhook \"policy.example.invalid\" denied the request. ".repeat(3),
+    );
+    hear(
+        &view,
+        cx,
+        ["one", "two", "three", "four"]
+            .map(|name| (name, FleetStatus::Failed(refused.clone())))
+            .to_vec(),
+    );
+    let shown = view.clone();
+    cx.update_window(t.window, |_, window, cx| {
+        let read = shown.downgrade();
+        let words: confirm::Words = Rc::new(move |cx| Some(read.upgrade()?.read(cx).words()));
+        let text = shown.read(cx).words();
+        confirm::open_report(window, cx, text, words, shown.into(), || {});
+    })
+    .unwrap();
+    settle_at(cx, t, crate::ui::workspace::MIN_WINDOW_SIZE);
+    let (area, row) = ("fleet-result-rows", "fleet-result");
+    assert_rows_scroll_beside(cx, t, area, row, &["fleet-run-stop", "ok"]);
+
+    hear(
+        &view,
+        cx,
+        vec![("five", FleetStatus::Skipped(FleetSkip::AfterFailure))],
+    );
+    view.update(cx, |view, cx| view.finish(cx));
+    t.press(cx, "home");
+    settle_at(cx, t, crate::ui::workspace::MIN_WINDOW_SIZE);
+    let controls = ["fleet-summary", "fleet-run-continue", "ok"];
+    assert_rows_scroll_beside(cx, t, area, row, &controls);
 }
 
 // covers UP-102, UP-155: a set's preview that comes back once a filter hid its row, in a window
@@ -2999,7 +3254,7 @@ async fn continue_opens_its_review_over_home(cx: &mut TestAppContext) {
     t.dispatch(cx, "cluster_sets::StopFleetRun", Value::Null)
         .unwrap();
     row.hold_alpha.store(false, Ordering::SeqCst);
-    wait_for_strip(cx, t, "Restarting web on 2 clusters: Stopped:").await;
+    wait_for_strip(cx, t, "Stopped: ").await;
     t.dispatch(cx, "workspace::OpenHome", Value::Null).unwrap();
     t.dispatch(cx, "cluster_sets::ContinueFleetRun", Value::Null)
         .unwrap();
@@ -3042,11 +3297,11 @@ async fn the_core_stops_a_fleet_run_on_a_change_the_window_missed(cx: &mut TestA
     })
     .await;
     row.hold_alpha.store(false, Ordering::SeqCst);
-    let said = wait_for_strip(cx, t, "Restarting web on 2 clusters: Stopped:").await;
+    let said = wait_for_strip(cx, t, "Stopped: ").await;
     assert_eq!(
         said,
-        "Restarting web on 2 clusters: Stopped: the connection of kind-beta changed. 1 done, 1 \
-         not tried."
+        "1 of 2 changed, 1 not tried. Stopped: the connection of kind-beta changed. Restart of \
+         deployments.apps web in namespace demo."
     );
     assert_eq!(
         row.beta_writes.load(Ordering::SeqCst),
@@ -3098,7 +3353,7 @@ async fn a_going_fleet_run_offers_only_its_stop(cx: &mut TestAppContext) {
     t.wait_for_label(
         cx,
         "fleet-summary",
-        "Stopped: you stopped it. 1 not awaited, 1 not tried.",
+        "1 of 2 changed, 1 rollout not awaited, 1 not tried. Stopped: you stopped it.",
     )
     .await;
     assert_eq!(
@@ -3124,7 +3379,7 @@ async fn continue_refuses_once_another_set_is_open(cx: &mut TestAppContext) {
     t.dispatch(cx, "cluster_sets::StopFleetRun", Value::Null)
         .unwrap();
     row.hold_alpha.store(false, Ordering::SeqCst);
-    wait_for_strip(cx, t, "Restarting web on 2 clusters: Stopped:").await;
+    wait_for_strip(cx, t, "Stopped: ").await;
     // Another set is open now: alpha alone.
     let workspace = t.workspace.clone();
     cx.update(|cx| {
@@ -3181,7 +3436,7 @@ async fn closing_the_window_asks_while_a_fleet_run_goes(cx: &mut TestAppContext)
     t.wait_for_label(
         cx,
         "fleet-run-status",
-        "Restarting web on 2 clusters: Finished: 2 done.",
+        "2 of 2 changed. Restart of deployments.apps web in namespace demo.",
     )
     .await;
     assert_eq!(row.beta_writes.load(Ordering::SeqCst), 2);
@@ -3197,8 +3452,12 @@ async fn a_fleet_failure_stops_the_run_and_says_so(cx: &mut TestAppContext) {
     let t = &row.t;
     offer_fleet_restart(cx, t).await;
     t.click(cx, "ok");
-    t.wait_for_label(cx, "fleet-summary", "Finished: 1 failed, 1 not tried.")
-        .await;
+    t.wait_for_label(
+        cx,
+        "fleet-summary",
+        "0 of 2 changed, 1 failed, 1 not tried.",
+    )
+    .await;
     assert_eq!(
         row.alpha_writes.load(Ordering::SeqCst),
         2,
@@ -3343,8 +3602,12 @@ async fn an_unchecked_member_reconnecting_keeps_the_fleet_confirmation(cx: &mut 
         Some("Delete web on 1 of 2 clusters?")
     );
     press_only_ok(cx, t).await;
-    t.wait_for_label(cx, "fleet-summary", "Finished: 1 done, 1 left out.")
-        .await;
+    t.wait_for_label(
+        cx,
+        "fleet-summary",
+        "1 of 2 deletions requested, 1 left out by you.",
+    )
+    .await;
     assert_eq!(
         row.alpha_writes.load(Ordering::SeqCst),
         1,
@@ -3392,8 +3655,12 @@ async fn a_fleet_delete_leaves_a_failed_dry_run_out(cx: &mut TestAppContext) {
     assert_eq!(plan.ok, "Delete on 1 Cluster");
     assert!(plan.default_cancel, "Enter cancels a delete");
     press_only_ok(cx, t).await;
-    t.wait_for_label(cx, "fleet-summary", "Finished: 1 done, 1 left out.")
-        .await;
+    t.wait_for_label(
+        cx,
+        "fleet-summary",
+        "1 of 2 deletions requested, 1 left out.",
+    )
+    .await;
     // The report says why the dropped member got nothing.
     let dropped = t.label(cx, ("fleet-result", 0usize)).unwrap();
     assert_eq!(dropped, format!("kind-alpha: {alpha}"));
@@ -3441,8 +3708,12 @@ async fn a_healthy_member_can_be_left_out_of_a_fleet_delete(cx: &mut TestAppCont
         plan.text
     );
     press_only_ok(cx, t).await;
-    t.wait_for_label(cx, "fleet-summary", "Finished: 1 done, 1 left out.")
-        .await;
+    t.wait_for_label(
+        cx,
+        "fleet-summary",
+        "1 of 2 deletions requested, 1 left out by you.",
+    )
+    .await;
     assert_eq!(
         row.alpha_writes.load(Ordering::SeqCst),
         1,
@@ -3511,7 +3782,7 @@ async fn a_healthy_member_can_be_left_out_of_a_fleet_restart(cx: &mut TestAppCon
     )
     .await;
     row.t
-        .wait_for_label(cx, "fleet-summary", "Finished: 1 done, 1 left out.")
+        .wait_for_label(cx, "fleet-summary", "1 of 2 changed, 1 left out by you.")
         .await;
     assert_eq!(
         row.alpha_writes.load(Ordering::SeqCst),
@@ -3546,8 +3817,12 @@ async fn a_healthy_member_can_be_left_out_of_a_fleet_scale(cx: &mut TestAppConte
     .await;
     // The fake API answers every scale with 2 replicas, which the run reports: it is the write
     // to beta alone that matters here, sent once.
-    t.wait_for_label(cx, "fleet-summary", "Finished: 1 failed, 1 left out.")
-        .await;
+    t.wait_for_label(
+        cx,
+        "fleet-summary",
+        "1 of 2 scaled, 1 not as reviewed, 1 left out by you.",
+    )
+    .await;
     assert_eq!(
         row.alpha_writes.load(Ordering::SeqCst),
         1,
@@ -3629,6 +3904,7 @@ async fn unchecked_alpha_reconnects(
     choice: FleetChoice,
     list: &'static str,
     plan: &'static str,
+    summary: &str,
 ) {
     let dir = tempfile::tempdir().unwrap();
     let row = open_beta_row(cx, dir.path()).await;
@@ -3651,8 +3927,7 @@ async fn unchecked_alpha_reconnects(
     let plan = wait_for_dialog(cx, t, plan).await;
     assert!(plan.text.contains("Runs on: kind-beta"), "{}", plan.text);
     press_only_ok(cx, t).await;
-    t.wait_for_label(cx, "fleet-summary", "Finished: 1 done, 1 left out.")
-        .await;
+    t.wait_for_label(cx, "fleet-summary", summary).await;
     assert_eq!(
         row.alpha_writes.load(Ordering::SeqCst),
         1,
@@ -3669,6 +3944,7 @@ async fn an_unchecked_member_reconnecting_keeps_a_restarts_target_list(cx: &mut 
         FleetChoice::RolloutRestart,
         "Restart web: choose the clusters",
         "Restart web on 1 of 2 clusters?",
+        "1 of 2 changed, 1 left out by you.",
     )
     .await;
 }
@@ -3681,6 +3957,7 @@ async fn an_unchecked_member_reconnecting_keeps_a_deletes_target_list(cx: &mut T
         FleetChoice::Delete,
         "Delete web: choose the clusters",
         "Delete web on 1 of 2 clusters?",
+        "1 of 2 deletions requested, 1 left out by you.",
     )
     .await;
 }
@@ -3781,12 +4058,12 @@ async fn a_fleet_apply_reviews_the_manifest_on_each_member_then_applies_it(
     wait_for_dialog(cx, t, "Apply YAML to web: choose the clusters").await;
     press_only_ok(cx, t).await;
     let plan = wait_for_dialog(cx, t, "Apply YAML to web on 2 of 2 clusters?").await;
-    assert!(plan.text.contains("kind-alpha: "), "{}", plan.text);
+    assert!(plan.text.contains("kind-alpha"), "{}", plan.text);
     assert_eq!(plan.ok, "Apply on 2 Clusters");
     assert_eq!(row.alpha_writes.load(Ordering::SeqCst), 1, "its dry run");
     assert_eq!(row.beta_writes.load(Ordering::SeqCst), 1, "its dry run");
     press_only_ok(cx, t).await;
-    t.wait_for_label(cx, "fleet-summary", "Finished: 2 done.")
+    t.wait_for_label(cx, "fleet-summary", "2 of 2 applied.")
         .await;
     assert_eq!(row.alpha_writes.load(Ordering::SeqCst), 2);
     assert_eq!(row.beta_writes.load(Ordering::SeqCst), 2);
@@ -5027,7 +5304,7 @@ async fn home_restarts_a_workload_on_the_clusters_its_problem_is_on(cx: &mut Tes
     assert_eq!(home.beta_writes.load(Ordering::SeqCst), 1, "its dry run");
     assert!(!set_is_open(cx, t), "no set was opened");
     t.click(cx, "ok");
-    t.wait_for_label(cx, "fleet-summary", "Finished: 2 done.")
+    t.wait_for_label(cx, "fleet-summary", "2 of 2 changed.")
         .await;
     assert_eq!(home.alpha_writes.load(Ordering::SeqCst), 2);
     assert_eq!(home.beta_writes.load(Ordering::SeqCst), 2);
@@ -5175,7 +5452,7 @@ async fn home_asks_which_clusters_when_more_than_a_run_takes(cx: &mut TestAppCon
         plan.text
     );
     t.click(cx, "ok");
-    t.wait_for_label(cx, "fleet-summary", "Finished: 2 done.")
+    t.wait_for_label(cx, "fleet-summary", "2 of 2 changed.")
         .await;
     assert_eq!(home.alpha_writes.load(Ordering::SeqCst), 2);
     assert_eq!(home.beta_writes.load(Ordering::SeqCst), 2);
@@ -5281,7 +5558,7 @@ async fn home_connects_the_clusters_it_only_watches_first(cx: &mut TestAppContex
     let plan = keep_restart_targets(cx, t).await;
     assert_eq!(plan.title, "Restart web on 2 of 2 clusters?");
     t.click(cx, "ok");
-    t.wait_for_label(cx, "fleet-summary", "Finished: 2 done.")
+    t.wait_for_label(cx, "fleet-summary", "2 of 2 changed.")
         .await;
     assert_eq!(home.alpha_writes.load(Ordering::SeqCst), 2);
     assert_eq!(home.beta_writes.load(Ordering::SeqCst), 2);
@@ -5535,7 +5812,7 @@ async fn continue_reviews_the_one_cluster_that_remains(cx: &mut TestAppContext) 
         plan.text
     );
     t.click(cx, "ok");
-    t.wait_for_label(cx, "fleet-summary", "Finished: 1 done, 1 left out.")
+    t.wait_for_label(cx, "fleet-summary", "1 of 2 changed, 1 left out.")
         .await;
     assert_eq!(home.alpha_writes.load(Ordering::SeqCst), 2);
     assert_eq!(home.beta_writes.load(Ordering::SeqCst), 0);
@@ -5597,7 +5874,7 @@ async fn a_cluster_left_out_of_the_step_never_signs_in(cx: &mut TestAppContext) 
     assert_eq!(plan.title, "Restart web on 1 of 2 clusters?");
     t.wait_for_state(cx, "kind-beta", is_disconnected).await;
     t.click(cx, "ok");
-    t.wait_for_label(cx, "fleet-summary", "Finished: 1 done, 1 left out.")
+    t.wait_for_label(cx, "fleet-summary", "1 of 2 changed, 1 left out by you.")
         .await;
     t.model.read_with(cx, |model, _| {
         let beta = model.clusters.iter().find(|c| c.info.name == "kind-beta");
@@ -5635,7 +5912,7 @@ async fn a_connection_lost_under_the_plan_stops_the_run_from_home(cx: &mut TestA
     t.wait_for_label(
         cx,
         "fleet-summary",
-        "Stopped: the connection of kind-beta ended. 2 not tried.",
+        "0 of 2 changed, 2 not tried. Stopped: the connection of kind-beta ended.",
     )
     .await;
     assert_eq!(home.alpha_writes.load(Ordering::SeqCst), alpha);
@@ -5770,14 +6047,14 @@ async fn a_stopped_fleet_run_from_home_continues_with_the_rest(cx: &mut TestAppC
     t.dispatch(cx, "cluster_sets::StopFleetRun", Value::Null)
         .unwrap();
     home.hold_alpha.store(false, Ordering::SeqCst);
-    wait_for_strip(cx, t, "Restarting web on 2 clusters: Stopped:").await;
+    wait_for_strip(cx, t, "Stopped: ").await;
     t.dispatch(cx, "cluster_sets::ContinueFleetRun", Value::Null)
         .unwrap();
     let plan = keep_restart_targets(cx, t).await;
     assert_eq!(plan.title, "Restart web on 1 of 1 cluster?");
     assert_eq!(home.beta_writes.load(Ordering::SeqCst), 2, "a new dry run");
     t.click(cx, "ok");
-    t.wait_for_label(cx, "fleet-summary", "Finished: 1 done.")
+    t.wait_for_label(cx, "fleet-summary", "1 of 1 changed.")
         .await;
     assert_eq!(home.alpha_writes.load(Ordering::SeqCst), 2, "not again");
     assert_eq!(home.beta_writes.load(Ordering::SeqCst), 3);
@@ -5807,7 +6084,7 @@ async fn continue_connects_the_watched_clusters_left_again(cx: &mut TestAppConte
     t.dispatch(cx, "cluster_sets::StopFleetRun", Value::Null)
         .unwrap();
     home.hold_alpha.store(false, Ordering::SeqCst);
-    wait_for_strip(cx, t, "Restarting web on 2 clusters: Stopped:").await;
+    wait_for_strip(cx, t, "Stopped: ").await;
     for cluster in ["kind-alpha", "kind-beta"] {
         t.wait_for_state(cx, cluster, is_disconnected).await;
     }
@@ -5821,7 +6098,7 @@ async fn continue_connects_the_watched_clusters_left_again(cx: &mut TestAppConte
     let plan = keep_restart_targets(cx, t).await;
     assert_eq!(plan.title, "Restart web on 1 of 1 cluster?");
     t.click(cx, "ok");
-    t.wait_for_label(cx, "fleet-summary", "Finished: 1 done.")
+    t.wait_for_label(cx, "fleet-summary", "1 of 1 changed.")
         .await;
     assert_eq!(home.alpha_writes.load(Ordering::SeqCst), 2, "not again");
     assert_eq!(
@@ -5854,7 +6131,7 @@ async fn continue_from_home_refuses_a_cluster_whose_connection_was_replaced(
     t.dispatch(cx, "cluster_sets::StopFleetRun", Value::Null)
         .unwrap();
     home.hold_alpha.store(false, Ordering::SeqCst);
-    wait_for_strip(cx, t, "Restarting web on 2 clusters: Stopped:").await;
+    wait_for_strip(cx, t, "Stopped: ").await;
     // Beta's slot is replaced at the same server, as a credential change and back replaces it.
     t.model.update(cx, |model, cx| {
         let beta = model

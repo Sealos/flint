@@ -33,7 +33,7 @@ use gpui_kit::*;
 
 use super::super::clusters::ClustersModel;
 use super::super::confirm::{self, ConfirmState, DialogText};
-use super::super::fleet_plan::FleetChoice;
+use super::super::fleet_plan::{FleetChoice, UNCHOSEN};
 use super::super::home_sign_in::{OnSignIns, SignInsClick, consent_button, names, row};
 use super::super::registry::{self, Bind, OnView, ToggleFleetTarget};
 use super::super::workspace::Workspace;
@@ -260,7 +260,7 @@ impl ConnectRow {
     /// Why it does not take part, if it does not.
     fn out(&self) -> Option<String> {
         self.cant()
-            .or_else(|| self.left_out.then(|| "you left it out".to_owned()))
+            .or_else(|| self.left_out.then(|| UNCHOSEN.to_owned()))
     }
 
     fn ready(&self) -> bool {

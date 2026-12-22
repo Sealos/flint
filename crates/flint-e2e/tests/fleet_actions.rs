@@ -288,14 +288,14 @@ fn is_connection_refusal(status: &FleetStatus) -> bool {
     )
 }
 
-/// Each member's status, a finished rollout counted as done: these tests judge the writes, and
-/// the rollout tests the waits.
+/// Each member's status, a finished rollout and an accepted delete counted as done: these tests
+/// judge the writes, and the rollout tests the waits.
 fn statuses(report: &FleetReport) -> Vec<FleetStatus> {
     report
         .results
         .iter()
         .map(|r| match &r.status {
-            FleetStatus::RolledOut => FleetStatus::Done,
+            FleetStatus::RolledOut | FleetStatus::DeletionRequested => FleetStatus::Done,
             status => status.clone(),
         })
         .collect()
@@ -675,6 +675,39 @@ async fn a_dropped_cluster_and_a_cancelled_run_send_nothing() {
         ]
     );
     assert_eq!(real_writes(fleet.server("b")), 0);
+}
+
+// covers #1442: the cluster put first is written first, and with a pause nothing else is written:
+// going on takes a new preview, which reviews the others as they are by then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pause_after_the_first_cluster_writes_no_other() {
+    let fleet = Fleet::start(&[]).await;
+    let order = |report: &FleetReport| -> Vec<String> {
+        report.results.iter().map(|r| r.cluster.clone()).collect()
+    };
+    let writes = |fleet: &Fleet| ["a", "b", "c"].map(|name| real_writes(fleet.server(name)));
+    let mut preview = fleet.preview(FleetAction::Scale { to: 5 }).await;
+    assert!(preview.run_first("c"));
+    preview.pause_after_first(true);
+    let report = fleet.run(preview).await;
+    assert_eq!(order(&report), ["c", "a", "b"]);
+    assert_eq!(
+        statuses(&report),
+        [
+            FleetStatus::Done,
+            FleetStatus::Skipped(FleetSkip::Paused),
+            FleetStatus::Skipped(FleetSkip::Paused),
+        ]
+    );
+    assert_eq!(writes(&fleet), [0, 0, 1]);
+
+    // Without the pause the run goes through, in the order asked for.
+    let mut preview = fleet.preview(FleetAction::Scale { to: 4 }).await;
+    assert!(preview.run_first("b"));
+    let report = fleet.run(preview).await;
+    assert_eq!(order(&report), ["b", "a", "c"]);
+    assert_eq!(statuses(&report), [const { FleetStatus::Done }; 3]);
+    assert_eq!(writes(&fleet), [1, 1, 2]);
 }
 
 // covers UP-100: a change that lands after the last read refuses the write and stops the run.
@@ -2369,7 +2402,8 @@ async fn a_delete_does_not_wait_for_a_rollout() {
     let preview = fleet.preview(FleetAction::Delete).await;
     let (run, mut heard) = fleet.start_run(preview, FleetCancel::new());
     let report = run.await.unwrap();
-    assert_eq!(ends(&report), [const { FleetStatus::Done }; 3]);
+    // covers #1465: only that each deletion was asked for is known.
+    assert_eq!(ends(&report), [const { FleetStatus::DeletionRequested }; 3]);
     while let Ok(result) = heard.try_recv() {
         assert_ne!(result.status, FleetStatus::WaitingForRollout, "{result:?}");
     }

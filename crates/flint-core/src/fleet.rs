@@ -27,7 +27,13 @@
 //! cluster did not show, or whose change the cluster altered, does not pass. A rollout that fails
 //! or does not finish within the plan's timeout fails the member and stops the run. The wait only
 //! reads, each time through the gate the write went through: the same member, pin and credential
-//! identity, and refused after a disconnect. A delete waits for nothing.
+//! identity, and refused after a disconnect. A delete waits for nothing, and says only that the
+//! deletion was requested ([`FleetStatus::DeletionRequested`]).
+//!
+//! A caller can put one member first ([`FleetPreview::run_first`]) and have the run end after it
+//! ([`FleetPreview::pause_after_first`]): the others are then not tried
+//! ([`FleetSkip::Paused`]). A paused run is over. Going on takes a new preview, with its own
+//! reviews, so nothing reviewed before the pause is written after it.
 //!
 //! To add an action: a [`FleetAction`] variant and its [`WriteProposal`]. The run loop does not
 //! change.
@@ -44,7 +50,9 @@ use crate::cluster_sets::MAX_OPEN_TOGETHER_MEMBERS;
 use crate::fleet_connect::FleetHold;
 use crate::handle::{AdmittedMember, ConnectionIdentity, CoreHandle};
 use crate::read::KindId;
-pub use crate::rollout_follow::{ROLLOUT_TIMEOUT, RolloutFailure, WaitCancel as FleetCancel};
+pub use crate::rollout_follow::{
+    ROLLOUT_TIMEOUT, RolloutFailure, WaitCancel as FleetCancel, wait_text,
+};
 use crate::rollout_follow::{RolloutEnd, RolloutFollow};
 use crate::write::{
     ResourceChange, ReviewedEdit, Stored, WriteAction, WriteError, WriteIntent, WriteProposal,
@@ -310,6 +318,8 @@ pub struct FleetPreview {
     object: FleetObject,
     entries: Vec<FleetPreviewEntry>,
     rollout_timeout: Duration,
+    /// Whether the run ends after the first cluster it acts on.
+    pause_after_first: bool,
     /// What its clusters must still be connected by at each turn, if anything is asked.
     hold: Option<FleetHold>,
 }
@@ -364,6 +374,34 @@ impl FleetPreview {
         self.unresolved().is_empty() && self.entries.iter().any(FleetPreviewEntry::will_run)
     }
 
+    /// How long the run waits for each cluster's rollout before the next one, or `None` where it
+    /// waits for none: a delete, or a kind without rollouts.
+    pub fn rollout_wait(&self) -> Option<Duration> {
+        let waits =
+            self.action != FleetAction::Delete && crate::action_kinds::restarts(&self.object.kind);
+        waits.then_some(self.rollout_timeout)
+    }
+
+    /// Puts `cluster` before every other in the run, which keep their order. Returns whether it
+    /// did: a cluster the run would not write cannot go first.
+    pub fn run_first(&mut self, cluster: &str) -> bool {
+        let at = self
+            .entries
+            .iter()
+            .position(|entry| entry.cluster() == cluster && entry.will_run());
+        if let Some(at) = at {
+            self.entries[..=at].rotate_right(1);
+        }
+        at.is_some()
+    }
+
+    /// Whether the run ends after the first cluster it acts on, leaving the others not tried
+    /// ([`FleetSkip::Paused`]). That cluster still ends as without a pause: its rollout is
+    /// awaited, and a failure is a failure.
+    pub fn pause_after_first(&mut self, pause: bool) {
+        self.pause_after_first = pause;
+    }
+
     /// Takes `cluster` out of the run, or puts it back. Returns whether the preview has it.
     pub fn set_dropped(&mut self, cluster: &str, dropped: bool) -> bool {
         match self.entries.iter_mut().find(|e| e.cluster() == cluster) {
@@ -386,6 +424,9 @@ pub enum FleetSkip {
     AfterFailure,
     /// The run was cancelled before its turn.
     Cancelled,
+    /// The run was asked to end after its first cluster, which did not fail
+    /// ([`FleetPreview::pause_after_first`]).
+    Paused,
     /// The run did not start: a cluster refused in the preview was not dropped.
     NotStarted,
     /// This acting member's connection is no longer the one the preview reviewed on, so the
@@ -401,8 +442,11 @@ pub enum FleetSkip {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FleetStatus {
-    /// Written, with no rollout to wait for (a delete, or a kind without rollout status).
+    /// Written, with no rollout to wait for (a kind without rollout status).
     Done,
+    /// The cluster accepted a delete. Whether the object is gone is not known: its removal is
+    /// not awaited, and a finalizer can hold it.
+    DeletionRequested,
     /// Written, and the run waits for its rollout before the next cluster. Not an end: heard
     /// by `on_result` before the cluster's end, never in a [`FleetReport`].
     WaitingForRollout,
@@ -497,6 +541,7 @@ impl CoreHandle {
                 object,
                 entries,
                 rollout_timeout,
+                pause_after_first: false,
                 hold: None,
             }
         }
@@ -517,9 +562,13 @@ impl CoreHandle {
     ) -> impl Future<Output = FleetReport> + Send + 'static {
         let core = self.clone();
         let blocked = !preview.unresolved().is_empty();
-        let waits = preview.action != FleetAction::Delete
-            && crate::action_kinds::restarts(&preview.object.kind);
-        let timeout = preview.rollout_timeout;
+        let wait = preview.rollout_wait();
+        let pause = preview.pause_after_first;
+        // What a write with no rollout to wait for ends as.
+        let written = match preview.action {
+            FleetAction::Delete => FleetStatus::DeletionRequested,
+            _ => FleetStatus::Done,
+        };
         // Every member the run acts on, with the connection it was reviewed on.
         let held: Vec<(ClusterId, Option<ConnectionIdentity>)> = preview
             .entries
@@ -564,11 +613,13 @@ impl CoreHandle {
         drive(
             steps,
             cancel,
+            pause,
             check,
             on_result,
             move |(member, review, turn)| {
                 let core = core.clone();
                 let cancel = waiting.clone();
+                let written = written.clone();
                 async move {
                     let reviewed = review?;
                     let bound = core.bound_to(member);
@@ -576,14 +627,14 @@ impl CoreHandle {
                     // Stamped before the write: a disconnect asked for from here on ends the wait.
                     // The connection is checked before each turn, so the gate's checks suffice here.
                     let follow = RolloutFollow::stamp(bound.clone(), &intent, None, cancel)
-                        .with_timeout(timeout);
+                        .with_timeout(wait.unwrap_or(ROLLOUT_TIMEOUT));
                     let outcome = bound.run_write_entry(intent, None, Some(turn)).await?;
                     // Whatever the kind: a change the cluster stored otherwise is not the reviewed one.
                     if let Stored::Altered(why) = &outcome.stored {
                         return Ok(Turn::Ended(FleetStatus::Altered(why.clone())));
                     }
-                    if !waits {
-                        return Ok(Turn::Ended(FleetStatus::Done));
+                    if wait.is_none() {
+                        return Ok(Turn::Ended(written));
                     }
                     let wait = follow.follow(&outcome, |_| {});
                     Ok(Turn::Waits(async move {
@@ -721,12 +772,13 @@ fn connections_check(
 
 /// The run loop: knows nothing about what a step does. A step's work that leaves a wait
 /// (its rollout) is heard as waiting, then ends when the wait does. After a failure or a cancel,
-/// no later step's work starts. Right before each step's work, `changed` gets the clusters still
+/// and with `pause` after the first step tried, no later step's work starts. Right before each step's work, `changed` gets the clusters still
 /// to come, that one first, and says which acting member's connection changed or ended, if one
 /// did: that step and every later one are not tried.
 async fn drive<W, F, A, C>(
     steps: Vec<Step<W>>,
     cancel: FleetCancel,
+    pause: bool,
     mut changed: impl FnMut(Vec<ClusterId>) -> C,
     mut on_result: impl FnMut(&FleetResult),
     mut run: impl FnMut(W) -> F,
@@ -738,12 +790,15 @@ where
 {
     let mut results = Vec::with_capacity(steps.len());
     let mut failed = false;
+    // Set once a step was tried, if the run is to end there.
+    let mut paused = false;
     // Once a connection has changed or ended, the run is over.
     let mut moved: Option<FleetSkip> = None;
     let acting = steps.iter().filter(|step| !step.dropped && !step.blocked);
     let mut to_come: Vec<ClusterId> = acting.map(|step| step.cluster.clone()).collect();
     for step in steps {
-        if !step.dropped && !step.blocked && !failed && !cancel.is_cancelled() && moved.is_none() {
+        let over = failed || paused || cancel.is_cancelled() || moved.is_some();
+        if !step.dropped && !step.blocked && !over {
             moved = changed(to_come.clone()).await;
         }
         to_come.retain(|cluster| *cluster != step.cluster);
@@ -757,6 +812,8 @@ where
             FleetStatus::Skipped(skip.clone())
         } else if cancel.is_cancelled() {
             FleetStatus::Skipped(FleetSkip::Cancelled)
+        } else if paused {
+            FleetStatus::Skipped(FleetSkip::Paused)
         } else {
             let status = match run(step.work).await {
                 Ok(Turn::Ended(status)) => status,
@@ -770,6 +827,7 @@ where
                 Err(error) => FleetStatus::Failed(error),
             };
             failed = status.stops_run();
+            paused = pause;
             status
         };
         let result = FleetResult {

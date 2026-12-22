@@ -8,7 +8,8 @@
 //! member, acting or left out and why, and names the members it runs on. The run
 //! ([`flint_core::CoreHandle::run_fleet`]) goes one member at a time, asks the gate again before
 //! each request, never retries, and stops at the first failure; its dialog shows each member's
-//! result as it ends.
+//! result as it ends. The confirmation ([`plan`]) can put one member first and end the run after
+//! it; the rest is then Continue's, reviewed and confirmed anew.
 //!
 //! Nothing here decides access. A member is left out before the preview when its row could not
 //! be acted on (it left its admitted server, is paused, not connected or protected), and after
@@ -41,6 +42,9 @@ pub(in crate::ui) mod home;
 #[path = "fleet_connect_view.rs"]
 pub(in crate::ui) mod connect;
 
+#[path = "fleet_plan_view.rs"]
+pub(in crate::ui) mod plan;
+
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -68,15 +72,15 @@ use super::clusters::ClustersModel;
 use super::confirm::{self, ConfirmState, DialogText};
 use super::detail::{DetailView, protected_reason};
 use super::fleet_plan::{
-    FleetChoice, Outcome, PlanLine, ResultLine, TargetRow, current, cut_diffs, ended, ended_badly,
-    leave_out_changed, nothing_to_run, outcome_text, plan_dialog, plan_lines, record, remaining,
-    result_lines, run_dialog, running_write, stop_took_effect, strip_text, summary, target_rows,
-    targets_dialog, targets_state,
+    FleetChoice, Outcome, Plan, ResultLine, RunAbout, TargetRow, current, ended, ended_badly,
+    leave_out_changed, nothing_to_run, outcome_text, plan_lines, record, remaining, result_lines,
+    run_dialog, running_write, stop_took_effect, strip_text, summary, target_rows, targets_dialog,
+    targets_state,
 };
 use super::notice::notice_with;
 use super::registry::{
     self, Bind, ContinueFleetRun, DismissFleetRun, EditFleetManifestAgain, OnView, ShowFleetRun,
-    StopFleetRun, ToggleFleetTarget, ViewFleetDiff,
+    StopFleetRun, ToggleFleetTarget,
 };
 use super::resource_actions::{
     ResourceAction, WriteKey, claim, offered_for, parse_replicas, release, review_dropped,
@@ -981,28 +985,33 @@ fn confirm_plan(
     let lines = plan_lines(&planned.order, &planned.refused, Some(&preview), |c| {
         names.exact(c)
     });
-    // Marks only the members the plan writes, as its `Runs on:` line names them, and holds only
-    // while they keep their connections: one left out or unchecked may reconnect (#1160).
-    let acting: Vec<String> = lines
-        .iter()
-        .filter(|line| line.acts())
-        .map(|line| line.cluster.clone())
-        .collect();
+    let plan = Plan::new(
+        preview.action().clone(),
+        object.clone(),
+        preview.rollout_wait(),
+        lines,
+    );
+    // Holds only while the members the plan writes keep their connections: one left out or
+    // unchecked may reconnect (#1160).
+    let acting = plan.runs_on();
     let guard = planned.guard_of(&acting);
     // The question before this one could have been answered after the connection changed.
     if !guard.holds(cx) {
         ws.refuse_held(connection_changed_text(), cx);
         return;
     }
-    let (text, pinned) = plan_dialog(preview.action(), &object, &lines);
-    if !lines.iter().any(PlanLine::acts) {
+    let (text, pinned) = plan.dialog();
+    if acting.is_empty() {
         confirm::open(window, cx, text, |_, _| {});
         return;
     }
-    let guard = guard.marking_only(acting);
-    // A diff the plan cuts stays reachable whole, from a button under the plan.
-    let cut = cut_diffs(&lines);
-    let content = (!cut.is_empty()).then(|| cx.new(|cx| FleetDiffs::new(cut, cx)).into());
+    let choice = FleetChoice::from(preview.action());
+    // Each member's mark is in its own row, so the dialog itself marks none.
+    let marks = guard.clone();
+    let guard = guard.marking_only(Vec::new());
+    let content = cx.new(|cx| plan::FleetPlanView::new(plan, marks, cx));
+    let read = content.downgrade();
+    let words: confirm::Words = Rc::new(move |cx| Some(read.upgrade()?.read(cx).plan.dialog().0));
     let core = ws.core(cx).clone();
     let this = cx.weak_entity();
     let preview = Rc::new(RefCell::new(Some(preview)));
@@ -1012,22 +1021,49 @@ fn confirm_plan(
         connection: planned.connection.clone(),
         continues: planned.continues.clone(),
     };
+    let shown = content.clone();
     let on_ok = move |window: &mut Window, cx: &mut App| {
         // Runs once, whatever asks twice.
-        if let Some(preview) = preview.borrow_mut().take() {
-            let (this, core, object, lines) =
-                (this.clone(), core.clone(), object.clone(), lines.clone());
-            let started = started.clone();
+        if let Some(mut preview) = preview.borrow_mut().take() {
+            let plan = shown.read(cx).plan.clone();
+            let (this, core, started) = (this.clone(), core.clone(), started.clone());
+            // What was confirmed is the plan as shown: a run that cannot follow it does not start.
+            if !follow_plan(&mut preview, &plan) {
+                window.defer(cx, move |_, cx| {
+                    let _ = this.update(cx, |ws, cx| {
+                        ws.refuse(refusal(choice, "the plan shown can't be followed"), cx)
+                    });
+                });
+                return true;
+            }
             // Once the plan has closed: the results are a dialog of their own.
             window.defer(cx, move |window, cx| {
                 let _ = this.update(cx, |ws, cx| {
-                    start_run(ws, &core, preview, &object, &lines, started, window, cx)
+                    start_run(ws, &core, preview, &plan, started, window, cx)
                 });
             });
         }
         true
     };
-    confirm::open_pinned_guarded(window, cx, text, pinned, content, guard, on_ok);
+    confirm::open_plan_guarded(
+        window,
+        cx,
+        text,
+        words,
+        pinned,
+        content.into(),
+        guard,
+        on_ok,
+    );
+}
+
+/// Makes `preview`'s run follow `plan`: its first cluster first, and no other after it if the plan
+/// pauses there. Whether the run then writes exactly the plan's clusters, in the plan's order.
+pub(in crate::ui) fn follow_plan(preview: &mut FleetPreview, plan: &Plan) -> bool {
+    let runs_on = plan.runs_on();
+    let led = runs_on.first().is_some_and(|c| preview.run_first(c));
+    preview.pause_after_first(plan.pauses());
+    led && will_run(preview) == runs_on
 }
 
 /// What a confirmed plan hands its run.
@@ -1039,31 +1075,6 @@ struct Started {
     /// Held until the run ends ([`Planned::connection`]).
     connection: Option<Rc<FleetConnection>>,
     continues: Option<Continues>,
-}
-
-/// The buttons under a plan that cut some members' diffs: each opens that member's whole diff.
-pub(in crate::ui) struct FleetDiffs {
-    focus: FocusHandle,
-    /// Each cut member: its cluster, as shown, and its whole diff.
-    diffs: Vec<(String, String, Vec<String>)>,
-}
-
-impl FleetDiffs {
-    fn new(diffs: Vec<(String, String, Vec<String>)>, cx: &mut Context<Self>) -> Self {
-        FleetDiffs {
-            focus: cx.focus_handle(),
-            diffs,
-        }
-    }
-
-    /// Every action of the buttons and its handler, for [`Bind`].
-    pub(in crate::ui) fn bind_actions<B: Bind<Self>>(bind: B) -> B {
-        bind.bind::<ViewFleetDiff>(|this, action, window, cx| {
-            if let Some((_, shown, diff)) = this.diffs.iter().find(|d| d.0 == action.cluster) {
-                open_full_diff(shown, diff, window, cx);
-            }
-        })
-    }
 }
 
 /// Opens one member's whole dry-run diff over the plan, in a read-only editor that lays out
@@ -1119,49 +1130,19 @@ impl Render for FullDiff {
     }
 }
 
-impl Render for FleetDiffs {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let element = v_flex()
-            .id("fleet-diffs")
-            .track_focus(&self.focus)
-            .mt_2()
-            .gap_1()
-            .children(
-                self.diffs
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (cluster, shown, _))| {
-                        h_flex().child(
-                            Button::new(("fleet-full-diff", i))
-                                .small()
-                                .label(format!("View Full Diff on {}", single_line(shown)))
-                                .on_click(registry::on_click_in(
-                                    self.focus.clone(),
-                                    ViewFleetDiff {
-                                        cluster: cluster.clone(),
-                                    },
-                                )),
-                        )
-                    }),
-            );
-        Self::bind_actions(OnView::new(element, cx)).into_element()
-    }
-}
-
 /// Claims each acting member's object, opens the results and starts the run, which this window
 /// then holds. Nothing runs if any of those objects has a write running already, or if a
 /// Continue's run is no longer the window's.
-#[allow(clippy::too_many_arguments)]
 fn start_run(
     ws: &mut Workspace,
     core: &flint_core::CoreHandle,
     preview: FleetPreview,
-    object: &FleetObject,
-    lines: &[PlanLine],
+    plan: &Plan,
     started: Started,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
+    let (object, lines) = (&plan.object, &plan.lines);
     let action = preview.action().clone();
     let choice = FleetChoice::from(&action);
     // The question could have been answered after another run started here.
@@ -1223,9 +1204,9 @@ fn start_run(
         .filter(|(cluster, _)| acting.contains(&cluster.as_str()))
         .collect();
     let cancel = FleetCancel::new();
-    let text = run_dialog(&action, object, keys.len());
-    let view =
-        cx.new(|_| FleetRunView::new(result_lines(lines), cancel.clone()).with_guards(guards));
+    let view = cx.new(|cx| {
+        FleetRunView::new(plan.into(), result_lines(lines), cancel.clone(), cx).with_guards(guards)
+    });
     // A connection that changed between the confirmation and now stops it before any write.
     view.update(cx, |view, cx| view.check_connections(cx));
     // For prompt feedback only: the core checks every acting member's connection itself right
@@ -1238,9 +1219,6 @@ fn start_run(
     let run = FleetRun {
         id: NEXT_RUN.fetch_add(1, Ordering::Relaxed),
         view: view.clone(),
-        text,
-        action,
-        object: object.clone(),
         origin,
         open: RefCell::new(Weak::new()),
         _connections: connections,
@@ -1311,6 +1289,7 @@ fn wrote(status: &FleetStatus) -> bool {
     matches!(
         status,
         FleetStatus::Done
+            | FleetStatus::DeletionRequested
             | FleetStatus::WaitingForRollout
             | FleetStatus::RolledOut
             | FleetStatus::Altered(_)
@@ -1328,9 +1307,6 @@ static NEXT_RUN: AtomicU64 = AtomicU64::new(1);
 pub(in crate::ui) struct FleetRun {
     id: u64,
     view: Entity<FleetRunView>,
-    text: DialogText,
-    action: FleetAction,
-    object: FleetObject,
     /// Where it was started from: Continue plans only there.
     origin: Origin,
     /// Held by its results' dialog while that is open: gone once the dialog is, by whatever
@@ -1371,13 +1347,12 @@ impl FleetRun {
         }
         let open = Rc::new(Cell::new(true));
         *self.open.borrow_mut() = Rc::downgrade(&open);
-        confirm::open_with_closing(
-            window,
-            cx,
-            self.text.clone(),
-            Some(self.view.clone().into()),
-            move || open.set(false),
-        );
+        let read = self.view.downgrade();
+        // Read as it is drawn: a report left open, or opened after the end, says how it ended.
+        let words: confirm::Words = Rc::new(move |cx| Some(read.upgrade()?.read(cx).words()));
+        let content = self.view.clone().into();
+        let text = self.view.read(cx).words();
+        confirm::open_report(window, cx, text, words, content, move || open.set(false));
     }
 }
 
@@ -1448,7 +1423,8 @@ pub(in crate::ui) fn continue_run(
     let Some(run) = &ws.fleet_run else {
         return;
     };
-    let (action, object) = (run.action.clone(), run.object.clone());
+    let about = &run.view.read(cx).about;
+    let (action, object) = (about.action.clone(), about.object.clone());
     // Empty while a Continue of it is under review already.
     let only = run.remaining(cx);
     let choice = FleetChoice::from(&action);
@@ -1533,7 +1509,7 @@ fn continue_planned(
     if planned.acting.is_empty() {
         let names = ws.cluster_names(cx);
         let lines = plan_lines(&planned.order, &planned.refused, None, |c| names.exact(c));
-        let (text, _) = plan_dialog(&action, &object, &lines);
+        let text = nothing_to_run(FleetChoice::from(&action), &object, &lines);
         window.defer(cx, move |window, cx| {
             confirm::open(window, cx, text, |_, _| {})
         });
@@ -1553,18 +1529,15 @@ pub(in crate::ui) fn run_strip(ws: &Workspace, theme: &Theme, cx: &App) -> Optio
     let run = ws.fleet_run.as_ref()?;
     let view = run.view.read(cx);
     let text = strip_text(
-        &run.text.title,
+        &view.about,
         &view.lines,
         view.finished,
         view.stopped.as_deref(),
     );
-    let color = match (
-        view.finished,
-        ended_badly(&view.lines, view.stopped.is_some()),
-    ) {
-        (_, true) => theme.warning,
-        (false, false) => theme.info,
-        (true, false) => theme.success,
+    let color = match view.tone() {
+        RunTone::Going | RunTone::Asked => theme.info,
+        RunTone::Well => theme.success,
+        RunTone::Look => theme.warning,
     };
     let finished = view.finished;
     let controls = h_flex()
@@ -1591,8 +1564,27 @@ pub(in crate::ui) fn run_strip(ws: &Workspace, theme: &Theme, cx: &App) -> Optio
     )
 }
 
+/// How a fleet run's strip reads at a glance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::ui) enum RunTone {
+    Going,
+    /// Every deletion was asked for. Whether the objects are gone is not known.
+    Asked,
+    /// Every cluster got what was asked for, but for those the person left out.
+    Well,
+    /// Something failed, was stopped, or did not reach every cluster.
+    Look,
+}
+
+/// The most the results' dialog takes besides its lines: its title, text, summary, buttons and
+/// the room around them.
+const RESULTS_TAKEN: f32 = 390.;
+
 /// The results of a fleet run, a line per member, under its dialog's text.
 pub(in crate::ui) struct FleetRunView {
+    about: RunAbout,
+    scroll: ScrollHandle,
+    scroll_focus: FocusHandle,
     lines: Vec<ResultLine>,
     finished: bool,
     cancel: FleetCancel,
@@ -1606,14 +1598,40 @@ pub(in crate::ui) struct FleetRunView {
 }
 
 impl FleetRunView {
-    pub(in crate::ui) fn new(lines: Vec<ResultLine>, cancel: FleetCancel) -> Self {
+    pub(in crate::ui) fn new(
+        about: RunAbout,
+        lines: Vec<ResultLine>,
+        cancel: FleetCancel,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
+            about,
+            scroll: ScrollHandle::new(),
+            scroll_focus: cx.focus_handle(),
             lines,
             finished: false,
             cancel,
             guards: Vec::new(),
             stopped: None,
             continuing: Weak::new(),
+        }
+    }
+
+    /// What its dialog says now.
+    pub(in crate::ui) fn words(&self) -> DialogText {
+        let stopped = self.stopped.is_some();
+        run_dialog(&self.about, &self.lines, self.finished, stopped)
+    }
+
+    pub(in crate::ui) fn tone(&self) -> RunTone {
+        let stopped = self.stopped.is_some();
+        let failed = self.lines.iter().any(|line| line.outcome.failed());
+        match self.finished {
+            false if stopped || failed => RunTone::Look,
+            false => RunTone::Going,
+            true if ended_badly(&self.lines, stopped) => RunTone::Look,
+            true if self.about.action == FleetAction::Delete => RunTone::Asked,
+            true => RunTone::Well,
         }
     }
 
@@ -1702,7 +1720,7 @@ impl FleetRunView {
     /// The summary as drawn once the run has ended, for tests.
     #[cfg(test)]
     pub(in crate::ui) fn summary_text(&self) -> String {
-        summary(&self.lines, self.stopped.as_deref())
+        summary(&self.about, &self.lines, self.stopped.as_deref())
     }
 
     /// Each line as drawn, for tests.
@@ -1732,35 +1750,61 @@ impl Drop for FleetRunView {
 }
 
 impl Render for FleetRunView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let current = current(&self.lines, self.finished);
         let left = remaining(&self.lines).len();
+        let height = confirm::height_left(window, RESULTS_TAKEN);
+        let area = confirm::scroll_area(
+            "fleet-result-rows",
+            &self.scroll,
+            &self.scroll_focus,
+            height,
+            window,
+            cx,
+        );
+        let rows = self.lines.iter().enumerate().map(|(i, line)| {
+            let text = outcome_text(&line.outcome, current == Some(i));
+            let color = match line.outcome {
+                Outcome::Done | Outcome::RolledOut => theme.success,
+                Outcome::DeletionRequested => theme.info,
+                Outcome::Refused(_) | Outcome::Unknown { .. } => theme.warning,
+                _ if line.outcome.failed() => theme.danger,
+                _ => theme.muted_foreground,
+            };
+            let label = format!("{}: {text}", line.shown);
+            h_flex()
+                .id(("fleet-result", i))
+                .gap_2()
+                .items_start()
+                .aria_label(label)
+                .child(
+                    div()
+                        .max_w(relative(0.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(line.shown.clone()),
+                )
+                .child(div().flex_1().min_w_0().text_color(color).child(text))
+                .test_support()
+        });
+        let area = area.child(v_flex().gap_1().children(rows));
         v_flex()
             .id("fleet-results")
             .gap_1()
             .text_sm()
-            .children(self.lines.iter().enumerate().map(|(i, line)| {
-                let text = outcome_text(&line.outcome, current == Some(i));
-                let color = match line.outcome {
-                    Outcome::Done | Outcome::RolledOut => theme.success,
-                    Outcome::Failed(_) => theme.danger,
-                    Outcome::Unknown(_) => theme.warning,
-                    _ => theme.muted_foreground,
-                };
-                let label = format!("{}: {text}", line.shown);
-                h_flex()
-                    .id(("fleet-result", i))
-                    .gap_2()
-                    .aria_label(label)
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(line.shown.clone()),
-                    )
-                    .child(div().text_color(color).child(text))
-                    .test_support()
-            }))
+            // How it ended leads, and stays in sight with the buttons: only the lines scroll.
+            .when(self.finished, |el| {
+                let said = summary(&self.about, &self.lines, self.stopped.as_deref());
+                el.child(
+                    div()
+                        .id("fleet-summary")
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .aria_label(said.clone())
+                        .child(said)
+                        .test_support(),
+                )
+            })
+            .child(area)
             .when(!self.finished && self.stopped.is_some(), |el| {
                 let said = format!(
                     "Stopping after the current cluster: {}.",
@@ -1783,17 +1827,6 @@ impl Render for FleetRunView {
                             .label("Stop Run")
                             .on_click(registry::on_click(StopFleetRun)),
                     ),
-                )
-            })
-            .when(self.finished, |el| {
-                let said = summary(&self.lines, self.stopped.as_deref());
-                el.child(
-                    div()
-                        .id("fleet-summary")
-                        .pt_1()
-                        .aria_label(said.clone())
-                        .child(said)
-                        .test_support(),
                 )
             })
             .when(self.finished && left > 0, |el| {

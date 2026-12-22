@@ -148,7 +148,7 @@ fn run(app: &App, two: &TwoClusters) -> Result<()> {
     wait_for_state(app, "disconnected")?;
     app.wait_for(
         "/dialog/title",
-        Equals("Restarting db on 2 clusters".into()),
+        Equals("Finished: restarted db on 2 of 2 clusters".into()),
     )?;
     app.click("ok")?;
     app.wait_for("/dialog", Equals(Value::Null))?;
