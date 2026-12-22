@@ -222,3 +222,79 @@ fn compare_from_a_cluster_set_shows_only_its_members() -> Result<()> {
     assert!(c.writes().is_empty(), "{:?}", c.writes());
     Ok(())
 }
+
+// covers #1460: the odd one of three clusters, then one whose context moved to another server.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn compare_marks_the_odd_cluster_and_reopens_a_moved_one() -> Result<()> {
+    const C: &str = "kind-fake-c";
+    let two = TwoClusters::start()?;
+    let c = FakeApiServer::start_blocking(Options::default())?;
+    let moved = FakeApiServer::start_blocking(Options::default())?;
+    seed(&two.a, "blue");
+    seed(&two.b, "blue");
+    seed(&c, "green");
+    seed(&moved, "red");
+    let kubeconfig = two.kubeconfig();
+    let write = |third: &FakeApiServer| {
+        write_kubeconfigs(
+            &kubeconfig,
+            &[
+                (&two.a, TwoClusters::A, None),
+                (&two.b, TwoClusters::B, None),
+                (third, C, None),
+            ],
+        )
+    };
+    write(&c)?;
+    let app = App::launch(AppOptions::new(&kubeconfig))?;
+    for cluster in [C, TwoClusters::B, TwoClusters::A] {
+        connect(&app, cluster)?;
+    }
+    app.dispatch(
+        "compare::CompareObject",
+        json!({"cluster": TwoClusters::A, "kind": "configmaps", "namespace": "demo", "name": NAME}),
+    )?;
+    app.wait_for(
+        "/dock/tabs/0/compare/rows",
+        Equals(json!(["data.mode: blue, blue, green"])),
+    )?;
+    app.screenshot_themes("compare_odd")?;
+
+    let before = reads(&moved);
+    app.edit_kubeconfig([&kubeconfig], || write(&moved))?;
+    app.wait_for("/dock/tabs/0/compare/sides/2/server", Exists(true))?;
+    app.dispatch("compare::RefreshCompare", Value::Null)?;
+    app.wait_for("/dock/tabs/0/status_text", Equals("read in part".into()))?;
+    assert_eq!(
+        reads(&moved),
+        before,
+        "Refresh does not read the new server"
+    );
+
+    connect(&app, C)?;
+    app.wait_for(
+        "/dock/tabs/0/compare/sides/2/can_reopen",
+        Equals(true.into()),
+    )?;
+    app.screenshot_themes("compare_moved")?;
+    app.click("compare-reopen#2")?;
+    let state = app.wait_for(
+        "/dock/tabs/0/compare/rows",
+        Equals(json!(["data.mode: blue, blue, red"])),
+    )?;
+    let sides = state["dock"]["tabs"][0]["compare"]["sides"].clone();
+    assert_eq!(sides.as_array().map(Vec::len), Some(3));
+    assert!(
+        sides[2]["server"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("On ")),
+        "{sides}"
+    );
+    app.screenshot_themes("compare_reopened")?;
+    app.quit()?;
+    for fake in [&two.a, &two.b, &c, &moved] {
+        assert!(fake.writes().is_empty(), "{:?}", fake.writes());
+    }
+    Ok(())
+}

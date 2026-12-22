@@ -210,10 +210,13 @@ pub struct Comparison {
     pub options: CompareOptions,
     /// An object has a status, which was not compared.
     pub status_skipped: bool,
+    /// The object is a Secret, whose status is never compared, whatever was asked for.
+    pub secret: bool,
 }
 
 impl CompareRow {
-    /// Which clusters hold another value than most of those that have the object. None when two
+    /// Which clusters hold another value than the most common one, which need not be a majority,
+    /// among those that have the object. None when two
     /// values are equally common, so with two clusters neither is called the odd one out, and
     /// none for a list's order. Hidden values count as one, so this says nothing about them.
     pub fn outliers(&self, sides: &[SideState]) -> Vec<bool> {
@@ -344,6 +347,10 @@ pub fn compare(target: &CompareTarget, reads: &[SideRead], options: CompareOptio
             _ => None,
         })
     };
+    let secret = redact::is_secret_list(target.kind.as_str())
+        || present()
+            .flatten()
+            .any(|object| is_secret(&target.kind, object));
     Comparison {
         sides,
         rows,
@@ -351,7 +358,8 @@ pub fn compare(target: &CompareTarget, reads: &[SideRead], options: CompareOptio
             .map(|object| object.map_or_else(SideHealth::default, |o| health_of(&target.kind, o)))
             .collect(),
         options,
-        status_skipped: !options.include_status && present().flatten().any(has_status),
+        status_skipped: !secret && !options.include_status && present().flatten().any(has_status),
+        secret,
     }
 }
 
@@ -372,7 +380,7 @@ fn health_of(kind: &KindId, object: &Value) -> SideHealth {
     SideHealth {
         deleting: deleting.is_some_and(|at| !at.is_null()),
         trouble: (!is_secret(kind, object))
-            .then(|| replicas_trouble(kind, object).or_else(|| status_trouble(object)))
+            .then(|| replicas_trouble(kind, object).or_else(|| status_trouble(kind, object)))
             .flatten(),
     }
 }
@@ -392,9 +400,38 @@ fn replicas_trouble(kind: &KindId, object: &Value) -> Option<String> {
     Some(format!("{} of {} ready", facts.ready, facts.desired))
 }
 
+/// Kinds whose conditions Flint knows one by one ([`condition_health`]).
+const KNOWN_CONDITIONS: &[&str] = &[
+    "pods",
+    "nodes",
+    "deployments.apps",
+    "jobs.batch",
+    "horizontalpodautoscalers.autoscaling",
+    "customresourcedefinitions.apiextensions.k8s.io",
+];
+/// Conditions whose `False` means trouble whatever the kind. Any other can be an idle state of a
+/// healthy object: an operator's `Progressing` is `False` once it has nothing to do.
+const TROUBLE_WHEN_FALSE: &[&str] = &["Ready", "Available", "Healthy"];
+/// Kinds whose phase says that they are not there yet, or failed.
+const KNOWN_PHASES: &[&str] = &["pods", "persistentvolumes", "persistentvolumeclaims"];
+
+/// Whether a condition says that something is wrong with an object of `kind`; in doubt, no.
+fn is_failing(kind: &KindId, type_: &str, status: &str, reason: Option<&str>) -> bool {
+    let kind = kind.as_str();
+    if TROUBLE_WHEN_FALSE.contains(&type_) && status == "False" {
+        return true;
+    }
+    // One that stopped reporting is `Unknown`, which is not ready either.
+    if type_ == "Ready" && status == "Unknown" && ["pods", "nodes"].contains(&kind) {
+        return true;
+    }
+    KNOWN_CONDITIONS.contains(&kind)
+        && condition_health(type_, status, reason) == ConditionHealth::Failing
+}
+
 /// The first condition known to be failing, `Ready` before the others, or a phase that is not
 /// there yet. Only words from Flint's own lists are repeated, never the server's text.
-fn status_trouble(object: &Value) -> Option<String> {
+fn status_trouble(kind: &KindId, object: &Value) -> Option<String> {
     let status = object.get("status")?;
     let phase = status.get("phase").and_then(Value::as_str);
     if phase == Some("Succeeded") {
@@ -406,10 +443,7 @@ fn status_trouble(object: &Value) -> Option<String> {
         .filter_map(|condition| {
             let text = |field: &str| condition.get(field).and_then(Value::as_str);
             let (type_, status) = (text("type")?, text("status")?);
-            let failing =
-                condition_health(type_, status, text("reason")) == ConditionHealth::Failing;
-            // A node that stopped reporting is `Unknown`, which is not ready either.
-            (failing || (type_ == "Ready" && status == "Unknown")).then_some((type_, status))
+            is_failing(kind, type_, status, text("reason")).then_some((type_, status))
         })
         .collect();
     failing.sort_by_key(|(type_, _)| *type_ != "Ready");
@@ -417,6 +451,7 @@ fn status_trouble(object: &Value) -> Option<String> {
         return Some(format!("{type_} is {status}"));
     }
     phase
+        .filter(|_| KNOWN_PHASES.contains(&kind.as_str()))
         .filter(|phase| ["Pending", "Failed", "Lost"].contains(phase))
         .map(|phase| format!("phase is {phase}"))
 }

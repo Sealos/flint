@@ -1042,8 +1042,9 @@ Deferred until cluster sets are scheduled (#199).
 - A cluster without the object, or that could not be read, is never counted as equal or different. With no field to
   list, the tab says why: still reading, nothing to compare with, or how many matching fields are hidden.
 - Refresh keeps the last answers, marked as being read again, until every cluster has answered. It never reads a
-  cluster whose connection changed: that column loses its values and has Reopen, which compares again on the clusters
-  as they are now.
+  cluster whose connection changed: that column loses its values, says when its context points at another server, and
+  has Reopen, which reads that cluster as it is now. Reopen waits until the cluster is connected, adds and drops no
+  cluster, and the column then keeps naming its new server.
 - Copy Comparison copies the object, the clusters with when each was read, what was covered and the differing fields
   as Markdown. A Secret's values are hidden in it as on screen, and it never says whether two hidden values are equal.
 - Tests: unit (`crates/flint-core/src/compare_tests.rs`), ui (`crates/flint-app/src/ui/compare_tests.rs`), app e2e

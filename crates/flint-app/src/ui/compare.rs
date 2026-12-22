@@ -8,6 +8,7 @@
 //! The comparison itself is [`flint_core::compare`].
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -43,10 +44,14 @@ use super::view_state::TabStatusState;
 mod copy;
 #[path = "compare_detail.rs"]
 mod detail;
+#[path = "compare_reopen.rs"]
+mod reopen;
 #[path = "compare_text.rs"]
 mod text;
 
 pub use detail::DetailModel;
+use reopen::ColumnNote;
+pub use reopen::ReopenCompareColumn;
 use text::{read_text, verdict_text};
 
 actions!(
@@ -138,7 +143,9 @@ const REMOVED: &str = "no longer in kubeconfig";
 /// Marks a column whose cluster was disconnected after its read.
 const DISCONNECTED: &str = "disconnected";
 /// Why a column's cluster is not read, and what it read is dropped.
-pub const CHANGED: &str = "its connection changed since this comparison opened; open it again";
+pub const CHANGED: &str = "its connection changed since this comparison opened";
+/// [`CHANGED`] as a header draws it: the line under it says the rest, in a dock short of room.
+const CHANGED_SHORT: &str = "its connection changed";
 /// Why there is nothing to compare with.
 pub const NO_OTHER_CLUSTER: &str = "no other cluster is connected";
 /// Why there is nothing in the open set to compare with.
@@ -173,6 +180,8 @@ pub const READING: &str = "Reading…";
 pub const READING_AGAIN: &str = "Reading again…";
 /// Marks a row whose values differ, and the values unlike most.
 pub const DIFFERS: &str = "≠";
+/// What the marker says of a value: see [`CompareRow::outliers`].
+const UNLIKE: &str = "unlike the most common value";
 /// The width of the marker's column, at the default text size.
 const MARK_WIDTH: f32 = 12.;
 
@@ -181,16 +190,33 @@ const MARK_WIDTH: f32 = 12.;
 pub struct SideHeader {
     /// The cluster, told from every other ([`ClusterNames::exact`]).
     pub name: String,
+    /// As drawn: a long reason is cut.
     pub status: String,
+    /// The status with its whole reason.
+    pub full: String,
     pub problem: bool,
-    /// The cluster's connection changed, so only opening the comparison again reads it.
-    pub changed: bool,
+    /// What it says of the cluster's connection.
+    pub note: ColumnNote,
+}
+
+impl SideHeader {
+    /// The column in words, with nothing cut.
+    fn label(&self) -> String {
+        let mut label = format!("{}: {}", self.name, self.full);
+        if let Some((_, server)) = &self.note.server {
+            label.push_str(&format!(". {server}"));
+        }
+        if let Some(Err(why)) = &self.note.reopen {
+            label.push_str(&format!(" {why}"));
+        }
+        label
+    }
 }
 
 /// How a cell is told from its neighbours.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CellMark {
-    /// Unlike most clusters ([`CompareRow::outliers`]).
+    /// Unlike the most common value ([`CompareRow::outliers`]).
     pub outlier: bool,
     /// Stands for no value: not set, missing, or not read.
     pub absent: bool,
@@ -290,10 +316,14 @@ impl CompareModel {
             if held.is_some() {
                 continue;
             }
-            header.status = match header.status.as_str() {
-                "Read" => READING_AGAIN.to_owned(),
-                last => format!("{READING_AGAIN} Last answer: {last}"),
-            };
+            for status in [&mut header.status, &mut header.full] {
+                *status = match status.as_str() {
+                    // It has no last answer.
+                    READING => continue,
+                    "Read" => READING_AGAIN.to_owned(),
+                    last => format!("{READING_AGAIN} Last answer: {last}"),
+                };
+            }
         }
     }
 }
@@ -326,7 +356,10 @@ fn header(
         (SideState::Present, Some(old)) => (format!("Read {old}"), true),
         (SideState::Missing, None) => (MISSING.to_owned(), true),
         (SideState::Missing, Some(old)) => (format!("{MISSING}, read {old}"), true),
-        (SideState::Unavailable(why), _) => (format!("{UNAVAILABLE}: {}", shown(why)), true),
+        (SideState::Unavailable(why), _) if why == CHANGED => {
+            (format!("{UNAVAILABLE}: {CHANGED_SHORT}"), true)
+        }
+        (SideState::Unavailable(why), _) => (format!("{UNAVAILABLE}: {}", cut(&reason(why))), true),
     };
     if let Some(health) = health.and_then(text::health_text) {
         status = format!("{status} · {health}");
@@ -334,10 +367,20 @@ fn header(
     }
     SideHeader {
         name,
+        full: match side {
+            SideState::Unavailable(why) => format!("{UNAVAILABLE}: {}", reason(why)),
+            _ => status.clone(),
+        },
         status,
         problem,
-        changed: matches!(side, SideState::Unavailable(why) if why == CHANGED),
+        note: ColumnNote::default(),
     }
+}
+
+/// Why a cluster could not be read, whole and on one line. The core hid what an error may hold
+/// already; a reason this long is hidden once more before it is shown.
+fn reason(why: &str) -> String {
+    single_line(&flint_core::redact::hide_server_credentials(why))
 }
 
 fn row_model(
@@ -374,9 +417,9 @@ fn row_model(
         .zip(&marks)
         .map(|((header, cell), mark)| {
             let unlike = if mark.outlier {
-                " (unlike most clusters)"
+                format!(" ({UNLIKE})")
             } else {
-                ""
+                String::new()
             };
             format!("{}: {cell}{unlike}", header.name)
         })
@@ -392,13 +435,13 @@ fn row_model(
 }
 
 /// A set value as text, whole, told apart from the others of its `row`: text that reads like
-/// another cluster's number, boolean or null is quoted, and so is empty text.
+/// another cluster's number, boolean or null is quoted, and so is text of no more than spaces.
 fn value_shown<'a>(value: &'a FieldValue, row: &[FieldValue]) -> Option<Cow<'a, str>> {
     let text = detail::value_text(value)?;
     let is_text =
         |value: &FieldValue| matches!(value, FieldValue::Value(serde_json::Value::String(_)));
     let ambiguous = is_text(value)
-        && (text.is_empty()
+        && (text.chars().all(|c| c == ' ')
             || row.iter().any(|other| {
                 !is_text(other) && detail::value_text(other).is_some_and(|other| other == text)
             }));
@@ -430,6 +473,14 @@ fn shown(text: &str) -> String {
     }
     let start: String = text.chars().take(MAX_VALUE_CHARS).collect();
     format!("{}… ({total} characters)", single_line(&start))
+}
+
+/// `line`, already on one line, cut to the length of a cell.
+fn cut(line: &str) -> String {
+    match line.char_indices().nth(MAX_VALUE_CHARS) {
+        Some((end, _)) => format!("{}…", &line[..end]),
+        None => line.to_owned(),
+    }
 }
 
 /// A column's cluster name, wrapped rather than cut: names that differ only at the end (two ARNs)
@@ -586,6 +637,15 @@ fn column_pins(columns: &[String], clusters: &[ClusterSummary]) -> Vec<Option<Re
         .collect()
 }
 
+/// Each of `columns` with the server it is pinned to.
+fn servers<'a>(
+    columns: &'a [String],
+    pins: &'a [Option<ReadPin>],
+) -> impl Iterator<Item = (String, Option<String>)> + 'a {
+    (columns.iter().zip(pins))
+        .map(|(column, pin)| (column.clone(), pin.as_ref().and_then(|p| p.server.clone())))
+}
+
 /// Names told from the current contexts and from `columns`, which may have left kubeconfig.
 fn column_names(
     columns: &[String],
@@ -612,6 +672,10 @@ pub struct CompareView {
     clusters: Vec<String>,
     /// What each column's cluster was when it opened. `None`: it was not in kubeconfig.
     pins: Vec<Option<ReadPin>>,
+    /// The server each cluster was on when it first became a column.
+    opened_on: HashMap<String, Option<String>>,
+    /// What the columns say of their clusters' connections, as drawn.
+    notes: Vec<ColumnNote>,
     /// The set members the columns were chosen among ([`CompareCandidates::scope`]).
     scope: Option<Vec<String>>,
     /// The members a comparison opened now would be kept to, which the workspace keeps current.
@@ -708,6 +772,8 @@ impl CompareView {
             reads: vec![SideRead::Reading; clusters.len()],
             kept: None,
             comparison: Arc::new(all_reading(clusters.len())),
+            opened_on: servers(&clusters, &pins).collect(),
+            notes: Vec::new(),
             clusters,
             pins,
             scope: None,
@@ -781,6 +847,7 @@ impl CompareView {
                 let include = !view.options.include_status;
                 view.set_include_status(include, cx);
             })
+            .bind::<ReopenCompareColumn>(|view, action, _, cx| view.reopen_column(action, cx))
             .bind::<CopyComparison>(|view, _, _, cx| view.copy_comparison(cx))
             .bind::<SelectCompareRow>(|view, action, _, cx| view.select_row(&action.path, cx))
             .bind::<SelectNextCompareRow>(|view, _, _, cx| view.step(1, cx))
@@ -893,6 +960,16 @@ impl CompareView {
         self.recompare(cx);
     }
 
+    /// Column `side` is read for the first time, beside the others' last answers.
+    fn await_first_answer(&mut self, side: usize, cx: &mut Context<Self>) {
+        if let Some(kept) = &mut self.kept {
+            kept[side] = SideRead::Reading;
+        }
+        Arc::make_mut(&mut self.comparison).sides[side] = SideState::Reading;
+        self.rebuild_model(cx);
+        self.recompare(cx);
+    }
+
     /// Drops what cluster `side` answered from everything shown or kept, at once: comparing
     /// again takes a moment, and none of it must be drawn or copied meanwhile.
     fn withdraw(&mut self, side: usize, why: &str) {
@@ -963,6 +1040,9 @@ impl CompareView {
         self.problem_pair = problem_pair;
         self.clusters = clusters;
         self.pins = column_pins(&self.clusters, &self.source.read(cx).clusters);
+        for (cluster, server) in servers(&self.clusters, &self.pins) {
+            self.opened_on.entry(cluster).or_insert(server);
+        }
         // The old columns' answers must not be drawn under the new ones.
         self.comparison = Arc::new(all_reading(self.clusters.len()));
         self.reads = vec![SideRead::Reading; self.clusters.len()];
@@ -998,6 +1078,7 @@ impl CompareView {
         if self.options.include_volatile != include_volatile {
             self.options.include_volatile = include_volatile;
             self.recompare(cx);
+            cx.notify();
         }
     }
 
@@ -1006,12 +1087,16 @@ impl CompareView {
         if self.options.include_status != include_status {
             self.options.include_status = include_status;
             self.recompare(cx);
+            cx.notify();
         }
     }
 
     /// Whether [`Self::copy_comparison`] has a finished comparison to copy.
     pub(in crate::ui) fn can_copy(&self) -> bool {
-        !self.is_reading() && !self.comparison.sides.contains(&SideState::Reading)
+        !self.is_reading()
+            && !self.comparison.sides.contains(&SideState::Reading)
+            // A toggle was changed, and its comparison is not there yet.
+            && self.comparison.options == self.options
     }
 
     /// Puts the comparison on the clipboard as Markdown ([`copy::markdown`]).
@@ -1124,7 +1209,8 @@ impl CompareView {
         let marks = self.marks(cx);
         // Also when a cluster connected or disconnected, which changes what is left out.
         let left_out = self.model.left_out != self.left_out_text(cx);
-        if stopped || left_out || self.marked != marks {
+        let notes = self.notes != self.column_notes(cx);
+        if stopped || left_out || notes || self.marked != marks {
             self.marked = marks;
             self.rebuild_model(cx);
         }
@@ -1183,6 +1269,14 @@ impl CompareView {
         if self.kept.is_some() {
             self.model.mark_reading_again(&self.marked);
         }
+        self.notes = self.column_notes(cx);
+        for (header, note) in self.model.headers.iter_mut().zip(&self.notes) {
+            header.note = note.clone();
+            // Where the context points now says what changed.
+            if header.note.reopen.is_some() && header.note.server.is_some() {
+                header.status = UNAVAILABLE.to_owned();
+            }
+        }
         self.model.read = self.age_line(cx);
         self.model.left_out = self.left_out_text(cx);
         self.rebuild_detail(cx);
@@ -1235,18 +1329,6 @@ impl CompareView {
                     .is_none_or(|members| members.contains(&c.info.name))
             })
             .count()
-    }
-
-    /// Opens the comparison again on the clusters as they are now, as its row's menu does. A
-    /// problem's pair has none: only its problem can say which cluster is the healthy one.
-    fn reopen_action(&self) -> Option<CompareObject> {
-        (!self.problem_pair).then(|| CompareObject {
-            problem: None,
-            cluster: self.origin.clone(),
-            kind: self.target.kind.as_str().to_owned(),
-            namespace: self.target.namespace.clone(),
-            name: self.target.name.clone(),
-        })
     }
 
     /// What the body says while no row is listed.
@@ -1437,17 +1519,16 @@ impl Render for CompareView {
         let detail = self.render_detail(cx);
         let theme = cx.theme();
         let rows = self.model.rows.len();
-        let reopen = self.reopen_action();
         let headers = self.model.headers.iter().enumerate().map(|(ix, side)| {
             let color = if side.problem {
                 theme.danger
             } else {
                 theme.muted_foreground
             };
-            let status = side.status.clone();
+            let status = side.full.clone();
             v_flex()
                 .id(("compare-side", ix))
-                .aria_label(format!("{}: {}", side.name, side.status))
+                .aria_label(side.label())
                 .flex_1()
                 .min_w(at_base(CELL_WIDTH))
                 .child(side_name(&side.name))
@@ -1460,21 +1541,17 @@ impl Render for CompareView {
                         .tooltip(move |window, cx| detail::tooltip(status.clone(), window, cx))
                         .child(side.status.clone()),
                 )
-                .children(reopen.clone().filter(|_| side.changed).map(|reopen| {
-                    h_flex().child(
-                        Button::new(("compare-reopen", ix))
-                            .xsmall()
-                            .label("Reopen")
-                            .tooltip("Compare again on the clusters as they are now")
-                            .on_click(registry::on_click(reopen)),
-                    )
-                }))
+                .children(self.render_note("compare-reopen", ix, cx))
                 .test_support()
         });
         let note = |id: &'static str, text: String, color: Hsla| {
             div()
                 .id(id)
                 .aria_label(text.clone())
+                // A long one wraps in a narrow dock instead of running out of it.
+                .min_w_0()
+                .max_w_full()
+                .whitespace_normal()
                 .text_xs()
                 .text_color(color)
                 .child(text)

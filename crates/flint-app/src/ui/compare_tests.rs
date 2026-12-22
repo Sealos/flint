@@ -7,7 +7,7 @@ use flint_core::ObjectDetail;
 use flint_core::read::KindId;
 use gpui_kit::test::TestWindowExt as _;
 
-use super::super::support_tests::{kubeconfig_yaml, open_workspace_with};
+use super::super::support_tests::{TestWorkspace, kubeconfig_yaml, open_workspace_with};
 use serde_json::{Value, json};
 
 use super::*;
@@ -108,7 +108,8 @@ fn secret_values_draw_as_the_mask() {
     let shown = model(&target, &reads, false);
     assert_eq!(
         shown.verdict,
-        "No configuration differences found. 1 hidden value was not compared."
+        "No configuration differences found. 1 hidden value was not compared. \
+         A Secret's status is never compared."
     );
     assert_eq!(shown.rows[0].cells, [MASK, MASK]);
     let text = format!("{shown:?}");
@@ -485,8 +486,8 @@ fn a_match_beside_an_unread_cluster_still_says_hidden_values_were_not_compared()
     );
     assert_eq!(
         text::verdict_text(&comparison),
-        "No configuration differences found between those read. 1 hidden value was not compared \
-         · 2 of 3 clusters compared · 1 missing"
+        "No configuration differences found between those read. 1 hidden value was not compared. \
+         A Secret's status is never compared · 2 of 3 clusters compared · 1 missing"
     );
 }
 
@@ -1315,7 +1316,8 @@ fn only_the_cell_unlike_most_stands_out_and_the_label_says_so() {
         row.label
     );
     assert!(
-        row.label.ends_with("gamma: b (unlike most clusters)"),
+        row.label
+            .ends_with("gamma: b (unlike the most common value)"),
         "{}",
         row.label
     );
@@ -1502,7 +1504,7 @@ fn a_cluster_re_pointed_during_a_refresh_loses_its_kept_values(cx: &mut TestAppC
         view.read_with(cx, |view, _| {
             let shown = format!("{:?}{:?}", view.model(), view.comparison);
             assert!(!shown.contains("there"), "{shown}");
-            assert!(view.model().headers[1].changed);
+            assert!(view.model().headers[1].note.reopen.is_some());
         });
     };
     gone(cx);
@@ -1625,7 +1627,7 @@ fn a_comparison_is_copied_with_its_clusters_time_and_coverage(cx: &mut TestAppCo
     has(&format!(
         "- `data.mode`\n  - `{eu}`: `a`\n  - `{us}`: `a`\n"
     ));
-    has("  - `gamma`: `` ` @team ![x](https://example.com) `` (≠ most clusters)\n");
+    has("  - `gamma`: `` ` @team ![x](https://example.com) `` (≠ the most common value)\n");
     // Long values are cut around what tells them apart.
     has("xold` (characters");
     has("xnew` (characters");
@@ -1683,16 +1685,16 @@ fn a_code_span_cannot_be_closed_from_inside() {
     assert_eq!(copy::code("``x"), "``` ``x ```");
 }
 
-// covers #1460: a changed column is read again from the tab, by a click that pins it as it is.
-#[gpui_kit::test]
-async fn reopen_reads_a_changed_column_as_it_is_now(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    let t = open_workspace_with(cx, dir.path(), |dir, servers| {
+/// A workspace comparing `demo/web` on alpha, beta and gamma, whose answers are all in. Delta is
+/// not connected.
+async fn compared_in_a_workspace(
+    cx: &mut TestAppContext,
+    dir: &std::path::Path,
+) -> (TestWorkspace, Entity<CompareView>) {
+    let t = open_workspace_with(cx, dir, |dir, servers| {
         let path = dir.join("kubeconfig");
-        let contexts = [
-            ("kind-alpha", servers.silent.as_str()),
-            ("kind-beta", servers.silent.as_str()),
-        ];
+        let contexts = ["kind-alpha", "kind-beta", "kind-gamma", "kind-delta"]
+            .map(|name| (name, servers.silent.as_str()));
         std::fs::write(&path, kubeconfig_yaml(&contexts)).unwrap();
         vec![path]
     })
@@ -1700,7 +1702,9 @@ async fn reopen_reads_a_changed_column_as_it_is_now(cx: &mut TestAppContext) {
     t.stop_core_events(cx);
     t.model.update(cx, |model, cx| {
         for cluster in &mut model.clusters {
-            cluster.state = connected("any").state;
+            if cluster.info.name != "kind-delta" {
+                cluster.state = connected("any").state;
+            }
         }
         cx.notify();
     });
@@ -1719,23 +1723,274 @@ async fn reopen_reads_a_changed_column_as_it_is_now(cx: &mut TestAppContext) {
         .unwrap();
     view.update(cx, |view, cx| {
         drop_reads(view);
-        for side in 0..2 {
+        for side in 0..3 {
             view.answered(side, Ok(detail_of(config("a"))), cx);
         }
     });
-    repoint(cx, &t.model, 1);
     cx.run_until_parked();
-    view.read_with(cx, |view, _| assert!(view.model().headers[1].changed));
+    (t, view)
+}
 
+fn at_index(cx: &mut TestAppContext, view: &Entity<CompareView>, cluster: &str) -> usize {
+    view.read_with(cx, |view, _| {
+        view.clusters.iter().position(|c| c == cluster).unwrap()
+    })
+}
+
+/// Points `cluster` at another server, leaving it in `state`.
+fn move_cluster(cx: &mut TestAppContext, t: &TestWorkspace, cluster: &str, state: ConnectionState) {
+    t.model.update(cx, |model, cx| {
+        let moved = (model.clusters.iter_mut())
+            .find(|c| c.info.name == cluster)
+            .unwrap();
+        moved.definition += 1;
+        moved.info.server = Some("https://elsewhere.example".into());
+        moved.state = state;
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
+fn click_reopen(cx: &mut TestAppContext, t: &TestWorkspace, side: usize) {
     cx.update_window(t.window, |_, window, cx| {
         window.render_frame(cx);
-        window.click(("compare-reopen", 1usize), cx);
+        window.click(("compare-reopen", side), cx);
     })
     .unwrap();
+}
+
+fn header_label(cx: &mut TestAppContext, t: &TestWorkspace, side: usize) -> String {
+    cx.update_window(t.window, |_, window, cx| {
+        window.render_frame(cx);
+        let header = window.find(("compare-side", side));
+        header.label().unwrap().to_owned()
+    })
+    .unwrap()
+}
+
+// covers #1460: the column says which server Reopen will read, and keeps saying it.
+#[gpui_kit::test]
+async fn a_moved_column_names_its_server_before_and_after_reopen(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, view) = compared_in_a_workspace(cx, dir.path()).await;
+    let beta = at_index(cx, &view, "kind-beta");
+    move_cluster(cx, &t, "kind-beta", connected("any").state);
+    let label = header_label(cx, &t, beta);
+    assert!(
+        label.contains("Now points at a different API server"),
+        "{label}"
+    );
+    assert!(label.contains("now https://elsewhere.example."), "{label}");
+
+    click_reopen(cx, &t, beta);
     view.update(cx, |view, cx| {
-        assert!(matches!(view.reads[1], SideRead::Reading));
-        let now = view.source.read(cx).clusters[1].read_pin();
-        assert_eq!(view.pins[1], Some(now));
-        assert!(!view.model().headers[1].changed);
+        assert!(matches!(view.reads[beta], SideRead::Reading));
+        let known = &view.source.read(cx).clusters;
+        let now = known.iter().find(|c| c.info.name == "kind-beta").unwrap();
+        assert_eq!(view.pins[beta], Some(now.read_pin()));
+        drop_reads(view);
+        for side in 0..3 {
+            view.answered(side, Ok(detail_of(config("a"))), cx);
+        }
     });
+    cx.run_until_parked();
+    let label = header_label(cx, &t, beta);
+    assert!(label.contains("On https://elsewhere.example."), "{label}");
+}
+
+// covers #1460: Reopen waits for the cluster, and neither drops it nor adds another.
+#[gpui_kit::test]
+async fn reopen_keeps_the_clusters_of_the_comparison(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, view) = compared_in_a_workspace(cx, dir.path()).await;
+    let columns = view.read_with(cx, |view, _| view.clusters.clone());
+    assert_eq!(columns.len(), 3);
+    let beta = at_index(cx, &view, "kind-beta");
+    // Delta connects meanwhile, and beta is not back yet.
+    t.model.update(cx, |model, _| {
+        for cluster in &mut model.clusters {
+            cluster.state = connected("any").state;
+        }
+    });
+    move_cluster(cx, &t, "kind-beta", ConnectionState::Connecting);
+    click_reopen(cx, &t, beta);
+    view.read_with(cx, |view, _| assert_eq!(view.clusters, columns));
+    let label = header_label(cx, &t, beta);
+    assert!(label.contains("Connecting"), "{label}");
+
+    t.model.update(cx, |model, cx| {
+        for cluster in &mut model.clusters {
+            cluster.state = connected("any").state;
+        }
+        cx.notify();
+    });
+    cx.run_until_parked();
+    click_reopen(cx, &t, beta);
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.clusters, columns);
+        assert!(matches!(view.reads[beta], SideRead::Reading));
+    });
+}
+
+// covers #1460: a copy never holds what a toggle has just left out.
+#[gpui_kit::test]
+fn nothing_is_copied_until_the_comparison_matches_the_toggles(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let kind = KindId::new("", "configmaps");
+    let (_, _, view) = open_view(cx, dir.path(), kind, &[EU, US], &[EU, US]);
+    answer(cx, &view, &["a", "b"]);
+    view.update(cx, |view, cx| {
+        assert!(view.can_copy());
+        view.set_include_status(true, cx);
+        assert!(!view.can_copy());
+    });
+    cx.run_until_parked();
+    view.update(cx, |view, cx| {
+        assert!(view.can_copy());
+        view.set_include_status(false, cx);
+        assert!(!view.can_copy());
+    });
+}
+
+// covers #1460: a click means the server the column named, not the one after it.
+#[gpui_kit::test]
+fn a_column_that_changed_again_is_not_reopened(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let kind = KindId::new("", "configmaps");
+    let (_, source, view) = open_view(cx, dir.path(), kind, &[EU, US], &[EU, US]);
+    answer(cx, &view, &["a", "b"]);
+    repoint(cx, &source, 1);
+    let shown = view.read_with(cx, |view, _| view.model().headers[1].note.reopen.clone());
+    let action = ReopenCompareColumn {
+        cluster: US.to_owned(),
+        definition: shown.unwrap().unwrap(),
+    };
+    repoint(cx, &source, 1);
+    view.update(cx, |view, cx| {
+        assert!(view.check_reopen(&action, cx).is_err());
+        view.reopen_column(&action, cx);
+        assert!(matches!(&view.reads[1], SideRead::Unavailable(why) if why == CHANGED));
+    });
+}
+
+#[gpui_kit::test]
+fn a_member_that_moved_out_of_its_set_is_not_reopened(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let kind = KindId::new("", "configmaps");
+    let (_, source, view) = open_view(cx, dir.path(), kind, &[EU, US], &[EU, US]);
+    answer(cx, &view, &["a", "b"]);
+    let set = |names: &[&str]| Some(names.iter().map(|n| (*n).to_owned()).collect());
+    view.update(cx, |view, _| view.scope = set(&[EU, US]));
+    repoint(cx, &source, 1);
+    let reopen = |cx: &mut TestAppContext, members| {
+        view.update(cx, |view, cx| {
+            view.set_members(members, cx);
+            view.model().headers[1].note.reopen.clone().unwrap()
+        })
+    };
+    assert_eq!(
+        reopen(cx, set(&[EU])),
+        Err("This cluster has left the set.".to_owned())
+    );
+    // The set closed: the comparison keeps its clusters.
+    assert!(reopen(cx, None).is_ok());
+}
+
+// covers #1460
+#[gpui_kit::test]
+fn a_long_reason_is_whole_in_the_label_and_the_copy(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let kind = KindId::new("", "configmaps");
+    let (_, _, view) = open_view(cx, dir.path(), kind, &[EU, US], &[EU, US]);
+    let why = format!("{} the end", "refused ".repeat(60));
+    view.update(cx, |view, cx| {
+        view.answered(0, Ok(detail_of(config("a"))), cx);
+        view.answered(1, Err(why.clone()), cx);
+    });
+    cx.run_until_parked();
+    assert!(copied(cx, &view).contains(&why));
+    view.read_with(cx, |view, _| {
+        let side = &view.model().headers[1];
+        assert!(side.label().contains(&why));
+        assert!(side.status.ends_with('…') && !side.status.contains("the end"));
+    });
+}
+
+#[test]
+fn the_opened_field_and_the_copy_tell_types_and_spaces_apart() {
+    let target = target(KindId::new("", "configmaps"));
+    let other = |value: Value| {
+        let mut object = config("unused");
+        object["data"]["mode"] = value;
+        present(object)
+    };
+    let line = |values: [Value; 2], side: usize| {
+        let opened = detail_model(&values.map(other), &target, "data.mode");
+        opened.sides[side].lines[0].clone()
+    };
+    assert_eq!(line([json!("80"), json!(80)], 0).text, "\"80\"");
+    assert_eq!(line([json!("80"), json!(80)], 1).text, "80");
+    let spaces = line([json!("  "), json!("  a")], 0);
+    assert_eq!(spaces.text, "\"  \"");
+    assert_eq!(copy::code(&spaces.text), "`\"  \"`");
+}
+
+#[test]
+fn a_secrets_verdict_never_claims_or_hints_at_its_status() {
+    let target = target(KindId::new("", "secrets"));
+    let said = |include_status: bool, status: Value| {
+        let secret = || {
+            let mut object = json!({
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": {"name": "web", "namespace": "demo"},
+            });
+            if !status.is_null() {
+                object["status"] = status.clone();
+            }
+            present(object)
+        };
+        let options = CompareOptions {
+            include_status,
+            ..Default::default()
+        };
+        text::verdict_text(&compare(&target, &[secret(), secret()], options))
+    };
+    let always = "No configuration differences. A Secret's status is never compared.";
+    for include_status in [false, true] {
+        assert_eq!(said(include_status, Value::Null), always);
+        assert_eq!(said(include_status, json!({"phase": "x"})), always);
+    }
+}
+
+// covers #1460
+#[gpui_kit::test]
+fn a_long_verdict_wraps_inside_a_narrow_dock(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let kind = KindId::new("apps", "deployments");
+    let all = [EU, US, C, D, E];
+    let (window, _, view) = open_view(cx, dir.path(), kind, &all, &all);
+    let height = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let bounds = window.find("compare-verdict").bounds();
+            assert!(bounds.right() <= px(760.), "{bounds:?}");
+            bounds.size.height
+        })
+        .unwrap()
+    };
+    let one_line = height(cx);
+    view.update(cx, |view, cx| {
+        for (side, deleting) in [(0, true), (1, false)] {
+            let SideRead::Present(detail) = workload(3, 1, deleting) else {
+                unreachable!()
+            };
+            view.answered(side, Ok(detail), cx);
+        }
+        for side in 2..5 {
+            view.answered(side, Err("timed out".to_owned()), cx);
+        }
+    });
+    assert!(height(cx) >= one_line * 2.);
 }

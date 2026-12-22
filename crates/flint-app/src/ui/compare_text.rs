@@ -15,7 +15,7 @@ use super::{EmptyBody, READING, SideHeader};
 pub(super) fn verdict_text(comparison: &Comparison) -> String {
     let hidden = count_rows(comparison, RowState::Hidden);
     let verdict = comparison.verdict();
-    let scope = scope(comparison.options);
+    let scope = scope(comparison);
     let found = if hidden > 0 { " found" } else { "" };
     let mut sentences = vec![match verdict {
         Verdict::Reading => return READING.to_owned(),
@@ -39,7 +39,9 @@ pub(super) fn verdict_text(comparison: &Comparison) -> String {
             1 => sentences.push("1 hidden value was not compared.".to_owned()),
             _ => sentences.push(format!("{hidden} hidden values were not compared.")),
         }
-        if comparison.status_skipped {
+        if comparison.secret {
+            sentences.push("A Secret's status is never compared.".to_owned());
+        } else if comparison.status_skipped {
             sentences.push("Status was not compared.".to_owned());
         }
     }
@@ -65,8 +67,12 @@ pub(super) fn verdict_text(comparison: &Comparison) -> String {
 }
 
 /// What a verdict of no differences speaks for.
-fn scope(options: CompareOptions) -> &'static str {
-    match (options.include_status, options.include_volatile) {
+fn scope(comparison: &Comparison) -> &'static str {
+    let options = comparison.options;
+    match (
+        options.include_status && !comparison.secret,
+        options.include_volatile,
+    ) {
         (false, false) => "configuration ",
         (true, false) => "configuration or status ",
         (false, true) => "configuration or cluster-assigned ",

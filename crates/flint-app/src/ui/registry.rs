@@ -50,9 +50,10 @@ pub use super::alert_center::{
 use super::compare::COMPARE_VIEW;
 pub use super::compare::{
     CollapseCompareRow, CompareObject, CopyComparePath, CopyCompareValue, CopyComparison,
-    OpenCompare, PageDownCompareField, PageUpCompareField, RefreshCompare, ScrollToCompareFieldEnd,
-    ScrollToCompareFieldStart, SelectCompareRow, SelectNextCompareRow, SelectPreviousCompareRow,
-    ToggleCompareRow, ToggleCompareSame, ToggleCompareStatus, ToggleCompareVolatile,
+    OpenCompare, PageDownCompareField, PageUpCompareField, RefreshCompare, ReopenCompareColumn,
+    ScrollToCompareFieldEnd, ScrollToCompareFieldStart, SelectCompareRow, SelectNextCompareRow,
+    SelectPreviousCompareRow, ToggleCompareRow, ToggleCompareSame, ToggleCompareStatus,
+    ToggleCompareVolatile,
 };
 pub use super::confirm::ConfirmAlternative;
 pub use super::dashboard::set::helm::OpenSetHelmRelease;
@@ -3443,6 +3444,14 @@ const ROW: &[Arg] = &[
     arg("name", "object name", ArgKind::Text),
 ];
 const RECORDING: &[Arg] = &[arg("id", "the recording's number", ArgKind::Number)];
+const REOPEN_COMPARE: &[Arg] = &[
+    arg("cluster", "kubeconfig context name", ArgKind::Cluster),
+    arg(
+        "definition",
+        "the connection definition its column shows",
+        ArgKind::Number,
+    ),
+];
 const COMPARE_ROW: &[Arg] = &[arg("path", "the field's path", ArgKind::Text)];
 const ACTION_LOG_ENTRY: &[Arg] = &[arg("id", "the entry's id", ArgKind::Text)];
 const RECORD_OBJECT: &[Arg] = &[
@@ -5686,6 +5695,13 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<RefreshCompare>("Refresh Comparison", "Read the compared object again.")
             .of(C::Detail, S::Compare)
             .keys(&["secondary-r"], Some(COMPARE_VIEW)),
+        Spec::with_args::<ReopenCompareColumn>(
+            "Reopen Compared Cluster…",
+            "Read a compared cluster whose connection changed, as it is now.",
+            REOPEN_COMPARE,
+        )
+        .of(C::Detail, S::Compare)
+        .hidden(),
         Spec::unit::<ToggleCompareSame>("Toggle Matching Fields", "Show the fields that match.")
             .of(C::Detail, S::Compare),
         Spec::unit::<ToggleCompareVolatile>(
@@ -5736,25 +5752,25 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .of(C::Detail, S::Compare)
         .keys(&["escape"], Some(COMPARE_PLAIN)),
         Spec::unit::<PageUpCompareField>(
-            "Page Up in Full Field Values",
+            "Page Up in Comparison",
             "Scroll the field read in full, or the list of fields, up by a page.",
         )
         .of(C::Detail, S::Compare)
         .keys(&["pageup"], Some(COMPARE_PLAIN)),
         Spec::unit::<PageDownCompareField>(
-            "Page Down in Full Field Values",
+            "Page Down in Comparison",
             "Scroll the field read in full, or the list of fields, down by a page.",
         )
         .of(C::Detail, S::Compare)
         .keys(&["pagedown"], Some(COMPARE_PLAIN)),
         Spec::unit::<ScrollToCompareFieldStart>(
-            "Scroll to Start of Field Values",
+            "Go to Start of Comparison",
             "Go to the start of the field read in full, or to the first field.",
         )
         .of(C::Detail, S::Compare)
         .keys(&["home"], Some(COMPARE_PLAIN)),
         Spec::unit::<ScrollToCompareFieldEnd>(
-            "Scroll to End of Field Values",
+            "Go to End of Comparison",
             "Go to the end of the field read in full, or to the last field.",
         )
         .of(C::Detail, S::Compare)

@@ -560,15 +560,17 @@ fn an_object_deleted_or_not_ready_is_told_beside_a_match() {
 fn trouble_is_read_from_conditions_and_phases() {
     let object = |status: Value| json!({"kind": "Thing", "apiVersion": "v1", "status": status});
     let condition = |type_: &str, status: &str| json!({"type": type_, "status": status});
-    let things = || KindId::new("example.com", "things");
-    let said = |status: Value| trouble(things(), object(status));
+    let said = |status: Value| trouble(KindId::new("", "nodes"), object(status));
     let failing = json!({"conditions": [condition("MemoryPressure", "True"),
                                          condition("Ready", "False")]});
     assert_eq!(said(failing).as_deref(), Some("Ready is False"));
     let silent = json!({"conditions": [condition("Ready", "Unknown")]});
     assert_eq!(said(silent).as_deref(), Some("Ready is Unknown"));
-    let pending = json!({"phase": "Pending"});
-    assert_eq!(said(pending).as_deref(), Some("phase is Pending"));
+    let pending = object(json!({"phase": "Pending"}));
+    assert_eq!(
+        trouble(KindId::pods(), pending).as_deref(),
+        Some("phase is Pending")
+    );
     // A type Flint does not know is not repeated, and a finished pod is not in trouble.
     assert_eq!(
         said(json!({"conditions": [condition("b25l", "False")]})),
@@ -655,4 +657,33 @@ fn hidden_values_count_as_one_when_one_cluster_lacks_the_key() {
     let result = compare(&secrets(), &reads, CompareOptions::default());
     let key = row(&result, "data.password");
     assert_eq!(key.outliers(&result.sides), [false, false, true]);
+}
+
+// covers #1460: another project's idle state is not trouble.
+#[test]
+fn a_condition_flint_does_not_know_of_a_kind_says_nothing() {
+    let operator = |type_: &str, status: &str| {
+        let object = json!({
+            "kind": "ClusterOperator",
+            "apiVersion": "config.openshift.io/v1",
+            "status": {"phase": "Pending", "conditions": [{"type": type_, "status": status}]},
+        });
+        trouble(
+            KindId::new("config.openshift.io", "clusteroperators"),
+            object,
+        )
+    };
+    assert_eq!(operator("Progressing", "False"), None);
+    assert_eq!(operator("Accepted", "False"), None);
+    assert_eq!(operator("Ready", "Unknown"), None);
+    assert_eq!(
+        operator("Available", "False").as_deref(),
+        Some("Available is False")
+    );
+    let job = json!({"kind": "Job", "apiVersion": "batch/v1",
+                     "status": {"conditions": [{"type": "Failed", "status": "True"}]}});
+    assert_eq!(
+        trouble(KindId::new("batch", "jobs"), job).as_deref(),
+        Some("Failed is True")
+    );
 }

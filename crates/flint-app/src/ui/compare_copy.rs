@@ -11,8 +11,8 @@ use flint_core::compare::{CompareRow, Comparison, FieldValue, RowState, SideStat
 use flint_core::display::single_line;
 use jiff::Timestamp;
 
-use super::detail::differences;
-use super::{CompareModel, MAX_VALUE_CHARS, UNAVAILABLE, shown, value_shown};
+use super::detail::{differences, value_shown_at};
+use super::{CompareModel, MAX_VALUE_CHARS, UNAVAILABLE, reason};
 
 /// How much of a long value comes before its first difference.
 const BEFORE_DIFFERENCE: usize = 40;
@@ -35,12 +35,15 @@ pub(super) fn markdown(
     out.push_str("\nClusters:\n");
     for (ix, (header, side)) in model.headers.iter().zip(&comparison.sides).enumerate() {
         let status = match side {
-            SideState::Unavailable(why) => format!("{UNAVAILABLE}: {}", code(&shown(why))),
-            _ => header.status.clone(),
+            SideState::Unavailable(why) => format!("{UNAVAILABLE}: {}", code(&reason(why))),
+            _ => header.full.clone(),
         };
         out.push_str(&format!("- {}: {status}", code(&header.name)));
         if let Some(at) = read_at.get(ix).copied().flatten() {
             out.push_str(&format!(" · {}", at.strftime("%Y-%m-%d %H:%M:%S UTC")));
+        }
+        if let Some((_, full)) = &header.note.server {
+            out.push_str(&format!(" · {}", code(full)));
         }
         out.push('\n');
     }
@@ -64,7 +67,7 @@ pub(super) fn markdown(
             };
             let value = value_markdown(value, &row.values, parts[side]);
             let unlike = if outliers[side] {
-                " (≠ most clusters)"
+                " (≠ the most common value)"
             } else {
                 ""
             };
@@ -80,7 +83,7 @@ fn value_markdown(value: &FieldValue, row: &[FieldValue], at: Option<usize>) -> 
         FieldValue::NotSet => "_not set_".to_owned(),
         FieldValue::NoObject | FieldValue::Unknown => "_not read_".to_owned(),
         FieldValue::Value(_) => {
-            let text = value_shown(value, row).unwrap_or_default();
+            let (text, at) = value_shown_at(value, row, at).unwrap_or_default();
             let total = text.chars().count();
             if total <= MAX_VALUE_CHARS {
                 return code(&single_line(&text));

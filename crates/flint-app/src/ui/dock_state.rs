@@ -87,6 +87,8 @@ impl Dock {
                                 .map(|side| CompareSideState {
                                     name: side.name.clone(),
                                     status: side.status.clone(),
+                                    server: side.note.server.as_ref().map(|(_, full)| full.clone()),
+                                    can_reopen: matches!(side.note.reopen, Some(Ok(_))),
                                 })
                                 .collect(),
                             rows: model

@@ -1200,6 +1200,10 @@ pub struct CompareTabState {
 pub struct CompareSideState {
     pub name: String,
     pub status: String,
+    /// Where its context points, once that is not where the comparison opened.
+    pub server: Option<String>,
+    /// Its connection changed, and Reopen can read it now.
+    pub can_reopen: bool,
 }
 
 /// The rows of a port-forward or Helm release tab.

@@ -92,9 +92,10 @@ use super::super::registry::{
 };
 use super::super::registry::{
     CollapseCompareRow, CompareObject, CopyComparePath, CopyCompareValue, CopyComparison,
-    OpenCompare, PageDownCompareField, PageUpCompareField, RefreshCompare, ScrollToCompareFieldEnd,
-    ScrollToCompareFieldStart, SelectCompareRow, SelectNextCompareRow, SelectPreviousCompareRow,
-    ToggleCompareRow, ToggleCompareSame, ToggleCompareStatus, ToggleCompareVolatile,
+    OpenCompare, PageDownCompareField, PageUpCompareField, RefreshCompare, ReopenCompareColumn,
+    ScrollToCompareFieldEnd, ScrollToCompareFieldStart, SelectCompareRow, SelectNextCompareRow,
+    SelectPreviousCompareRow, ToggleCompareRow, ToggleCompareSame, ToggleCompareStatus,
+    ToggleCompareVolatile,
 };
 use super::super::registry::{
     CordonNode, DeleteObject, DrainNode, HoldReplicas, NamespacePickerNext,
@@ -921,6 +922,16 @@ impl Workspace {
             .when::<ScrollToCompareFieldStart>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
             .when::<ScrollToCompareFieldEnd>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
             .when::<CopyComparePath>(|ws, cx| ws.compare_row_selected(cx))
+            .add::<ReopenCompareColumn>(
+                |ws, cx| ws.dock.read(cx).active_compare().is_some(),
+                |ws, a, cx| {
+                    let shown = ws.dock.read(cx).active_compare();
+                    shown
+                        .ok_or_else(|| "no comparison is shown".to_owned())
+                        .and_then(|view| view.read(cx).check_reopen(a, cx))
+                        .map_err(ActionError::rejected::<ReopenCompareColumn>)
+                },
+            )
             .add::<SelectCompareRow>(
                 |ws, cx| ws.dock.read(cx).active_compare().is_some(),
                 |ws, a, cx| {
