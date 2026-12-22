@@ -128,3 +128,86 @@ async fn a_reconnected_tab_says_where_its_session_starts(cx: &mut TestAppContext
     assert!(above(cx, 2));
     assert!(line(cx, window).unwrap().ends_with(missing));
 }
+
+// covers UP-40: a reconnected tab that ended before it read a line hands on where the first tab
+// stopped, so the next one still says that lines may be missing.
+#[gpui_kit::test]
+async fn a_third_tab_still_says_the_gap(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (_, ended) = open(cx, core.clone());
+    let mut lines = Feed::new(100);
+    feed(cx, &ended, lines.push(0, 5).streaming());
+    let (window, second) = go_on(cx, core.clone(), &ended);
+    let gap = |text: Option<String>| {
+        let text = text.expect("the line");
+        let at = text
+            .find("The last line of the ended tab")
+            .expect("the gap");
+        text[at..].to_owned()
+    };
+    let first = gap(line(cx, window));
+    let (window, _third) = go_on(cx, core, &second);
+    assert_eq!(gap(line(cx, window)), first);
+}
+
+// covers UP-40: a reader who follows the newest line, past the line at the top, is told in the
+// notice that lines may be missing; at the top the line says it once.
+#[gpui_kit::test]
+async fn a_gap_is_said_where_the_reader_is(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (_, ended) = open(cx, core.clone());
+    let mut lines = Feed::new(1000);
+    feed(cx, &ended, lines.push(0, 5).streaming());
+    let (window, view) = go_on(cx, core, &ended);
+    let notice = |cx: &mut TestAppContext| {
+        draw(cx, window);
+        draw(cx, window);
+        cx.update_window(window, |_, window, _| window.try_find("log-note").is_some())
+            .unwrap()
+    };
+    // The session's first line left the buffer: Flint can't tell where it started.
+    let mut lines = Feed::new(400);
+    feed(cx, &view, lines.push(0, 500).streaming());
+    assert!(notice(cx));
+    view.update(cx, |view, cx| {
+        view.list.scroll_to(gpui_kit::ListOffset::default());
+        cx.notify();
+    });
+    assert!(!notice(cx));
+}
+
+// covers UP-44: what is selected is said to be copied unredacted, also while the tab says that its
+// context is on another connection.
+#[gpui_kit::test]
+async fn a_selection_is_said_before_a_changed_connection(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, view) = open(cx, core);
+    let mut lines = Feed::new(100);
+    lines.push(0, 5);
+    let ended = LogState::Ended {
+        hop: Default::default(),
+        error: None,
+        pod_deleted: false,
+    };
+    feed(cx, &view, lines.snapshot(ended, false, 0));
+    view.update(cx, |view, cx| {
+        view.set_reconnect_moved(Some("the connection changed".into()), cx)
+    });
+    let drawn = |cx: &mut TestAppContext| {
+        draw(cx, window);
+        cx.update_window(window, |_, window, _| {
+            ["log-selection", "log-moved"].map(|id| window.try_find(id).is_some())
+        })
+        .unwrap()
+    };
+    assert_eq!(drawn(cx), [false, true]);
+    run(
+        cx,
+        window,
+        "logs::SelectLine",
+        serde_json::json!({"line": 1}),
+    );
+    assert_eq!(drawn(cx), [true, false]);
+    run(cx, window, "logs::ClearSelection", serde_json::Value::Null);
+    assert_eq!(drawn(cx), [false, true]);
+}

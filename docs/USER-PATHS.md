@@ -324,11 +324,14 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   Reconnect goes on in a new tab beside the ended one, with the same search, filters, exclusions, range and view (not
   the selection, the scroll position or a pause). Its text begins with a line that says when it reconnected, when the
   ended tab's last line was logged and whether lines after that may be missing, so a gap is not taken for silence. It
-  also says when the pod was replaced by another one with the same name, or when Flint could not check that. Reconnect
-  reads only on the connection the tab was opened on. If the context has another server, user, credentials or
-  certificate authority since, it is refused with the reason, also for a workload's tab, as is Retry of one of its
-  failed streams, and Open New Logs reads the
-  logs on the current connection in a tab that does not claim to go on.
+  also says when the pod was replaced by another one with the same name, or when Flint could not check that. While I
+  read further down, the notice line says the same. Reconnect
+  reads only on the connection the tab was opened on, and so does every other new read of the tab: another range, Retry
+  of one of a workload's streams, or one of its pods' logs. Once anything in the context's definition changed (its
+  server, user, credentials or certificate authority, but also a new static token or default namespace), it is refused
+  with the reason, and Open New Logs reads the logs on the current connection in a tab that does not claim to go on. A
+  tab that was reconnected or given another range is held to its connection while it runs too: at such a change its
+  stream ends. After a disconnect an ended tab reads nothing again, and connects nothing, until I connect the cluster.
 - Tests: cluster, ui.
 
 ### UP-41 Shell into a container
@@ -355,7 +358,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   buttons and then to the next pane. Restart Shell
   (Cmd-R on macOS, Ctrl+Shift+R on Linux) starts a new shell in a tab beside it, on the API server the tab was
   opened on: if the context points at another server since, Restart Shell is refused, naming both. It is refused too
-  if the user, credentials or certificate authority changed. Before it starts, Flint reads the pod: if another pod has
+  if anything else in the context's definition changed: its user, credentials or certificate authority, or a new
+  static token or default namespace. Before it starts, Flint reads the pod: if another pod has
   the name since, it asks, saying so and when that pod was created; Enter cancels, and the shell opens in that pod
   only. It also asks when I may not read the pod, or when Flint never knew which pod the shell was in. If the pod is
   gone, it is refused. A key held or pressed before that question could be read does not open the shell (UP-53). It is

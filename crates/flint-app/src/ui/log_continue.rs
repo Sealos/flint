@@ -94,10 +94,10 @@ fn words(
     match (&since.pod, pod) {
         (Some(Some(was)), Some(Some(now))) if was == now => {}
         (Some(Some(_)), Some(Some(_))) => {
-            text.push_str(" The pod was replaced: these lines are from the new pod.");
+            text.push_str(&format!(" {NEW_POD}"));
         }
         (Some(_), Some(_)) => {
-            text.push_str(" Flint could not check that it is still the same pod.");
+            text.push_str(&format!(" {UNSURE_POD}"));
         }
         // Not looked up yet, or a workload, whose lines name their pods.
         _ => {}
@@ -108,23 +108,43 @@ fn words(
             Some(first) if first <= last => {
                 text.push_str(&format!(" {last_said}; this session starts before it."));
             }
-            _ => text.push_str(&format!(
-                " {last_said}: lines logged after it may be missing here."
-            )),
+            _ => text.push_str(&format!(" {last_said}: {MAY_MISS}")),
         }
     }
     text
 }
 
+/// What makes a reconnected tab's line worth a notice too: another pod, one that could not be told,
+/// or lines that may be missing.
+const NEW_POD: &str = "The pod was replaced: these lines are from the new pod.";
+const UNSURE_POD: &str = "Flint could not check that it is still the same pod.";
+const MAY_MISS: &str = "lines logged after it may be missing here.";
+
+fn needs_saying(text: &str) -> bool {
+    [NEW_POD, UNSURE_POD, MAY_MISS]
+        .iter()
+        .any(|said| text.contains(said))
+}
+
 impl LogView {
     /// What the tab that goes on from this one takes over.
+    ///
+    /// A tab that itself goes on from one, and ended before it read a line or knew its pod, passes on
+    /// where that one stopped: the gap and the pod are then still those of the first.
     pub(in crate::ui) fn continuation(&self) -> Continuation {
+        let before = self.continues.as_ref();
+        let known = |pod: &Option<Option<String>>| matches!(pod, Some(Some(_)));
+        let pod = self.session.pod_uid().map(|uid| uid.map(str::to_owned));
+        let pod = match before {
+            Some(before) if !known(&pod) && before.pod.is_some() => before.pod.clone(),
+            _ => pod,
+        };
         Continuation {
             setup: self.setup(),
             since: Since {
                 at: Timestamp::now(),
-                last: newest_time(&self.snapshot),
-                pod: self.session.pod_uid().map(|uid| uid.map(str::to_owned)),
+                last: newest_time(&self.snapshot).or(before.and_then(|since| since.last)),
+                pod,
             },
         }
     }
@@ -204,6 +224,13 @@ impl LogView {
             text.push_str(&format!(" Not everything is read: {gap}."));
         }
         Some(text)
+    }
+
+    /// [`Self::continued_text`] for the notice line, while the reader is past the line it stands on.
+    pub(super) fn continued_notice(&self) -> Option<String> {
+        let past = self.row_count() > 0 && self.list.logical_scroll_top().item_ix > 0;
+        self.continued_text()
+            .filter(|text| past && needs_saying(text))
     }
 
     /// Measures the first row again when it, or the line above it, changed since the last frame.

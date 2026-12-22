@@ -305,6 +305,18 @@ async fn ended_logs(
     dir: &std::path::Path,
     workload: bool,
 ) -> (TestWorkspace, u64) {
+    let t = running_logs(cx, dir, workload, false).await;
+    let id = end_logs(cx, &t);
+    (t, id)
+}
+
+/// [`ended_logs`], still running, or with `previous` those of the previous instance.
+async fn running_logs(
+    cx: &mut TestAppContext,
+    dir: &std::path::Path,
+    workload: bool,
+    previous: bool,
+) -> TestWorkspace {
     let t = open_workspace(cx, dir).await;
     t.open_pods(cx, &[("demo", "web", 0)]).await;
     let subject = match workload {
@@ -325,7 +337,7 @@ async fn ended_logs(
     let request = LogRequest {
         cluster: "kind-alpha".into(),
         subject,
-        previous: false,
+        previous,
     };
     let workspace = t.workspace.clone();
     cx.update_window(t.window, |_, window, cx| {
@@ -333,8 +345,7 @@ async fn ended_logs(
     })
     .unwrap();
     draw(cx, &t);
-    let id = end_logs(cx, &t);
-    (t, id)
+    t
 }
 
 /// Ends the stream of the log tab shown, and returns its id.
@@ -443,4 +454,125 @@ async fn logs_never_reconnect_on_another_connection(cx: &mut TestAppContext) {
         assert_eq!(goes_on, None);
         assert_eq!(on.unwrap().server, "https://127.0.0.1:7443");
     }
+}
+
+fn set_state(cx: &mut TestAppContext, t: &TestWorkspace, state: flint_core::ConnectionState) {
+    t.model.update(cx, |model, cx| {
+        let mut clusters = model.clusters.iter_mut();
+        clusters
+            .find(|c| c.info.name == "kind-alpha")
+            .unwrap()
+            .state = state;
+        cx.notify();
+    });
+    draw(cx, t);
+}
+
+/// The range of the log tab shown, what its session asks for, and what it is bound to.
+fn range(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+) -> (String, Option<i64>, Option<flint_core::handle::ReadOn>) {
+    t.workspace.read_with(cx, |ws, cx| {
+        let log = ws.dock.read(cx).active_log().unwrap().read(cx);
+        (
+            log.range_text(),
+            log.session_options().tail_lines,
+            log.session_read_on().cloned(),
+        )
+    })
+}
+
+// covers UP-40, UP-06: another range reads the tab's logs again only on the connection the tab was
+// opened on, by each action that sets one, in a running and an ended tab; refused, it keeps the
+// range and offers Open New Logs.
+#[gpui_kit::test]
+async fn another_range_is_read_only_on_the_tabs_connection(cx: &mut TestAppContext) {
+    let actions = [
+        ("logs::SetLogRange", json!({"tail": 100})),
+        (
+            "logs::SetLogSince",
+            json!({"since": "2024-05-01T12:00:00Z"}),
+        ),
+        ("logs::ChooseLogRange", json!({"range": "last_5_min"})),
+    ];
+    for ended in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let t = running_logs(cx, dir.path(), true, false).await;
+        t.dispatch(cx, "logs::SetLogRange", json!({"tail": 50}))
+            .unwrap();
+        draw(cx, &t);
+        let before = range(cx, &t);
+        assert_eq!(before.1, Some(50));
+        assert!(
+            before.2.is_some(),
+            "bound to the connection it was opened on"
+        );
+        if ended {
+            end_logs(cx, &t);
+        }
+        assert!(t.find(cx, "log-moved").is_none());
+
+        change_definition(cx, &t);
+        draw(cx, &t);
+        for (action, args) in &actions {
+            t.dispatch(cx, action, args.clone()).unwrap();
+            draw(cx, &t);
+            assert_eq!(range(cx, &t), before, "{action} reads nothing");
+        }
+        assert!(t.find(cx, "log-moved").is_some());
+        assert!(t.find(cx, "log-open-new").is_some());
+        assert_eq!(tabs(cx, &t).len(), 1);
+    }
+}
+
+// covers UP-40, UP-24: after a disconnect neither another range nor Reconnect reads or connects;
+// connected again on the same connection, Reconnect goes on.
+#[gpui_kit::test]
+async fn logs_read_again_only_once_connected_again(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, id) = ended_logs(cx, dir.path(), false).await;
+    let connected = t.model.read_with(cx, |model, _| {
+        let mut clusters = model.clusters.iter();
+        let alpha = clusters.find(|c| c.info.name == "kind-alpha").unwrap();
+        alpha.state.clone()
+    });
+    let before = range(cx, &t);
+    set_state(cx, &t, flint_core::ConnectionState::Disconnected);
+    t.dispatch(cx, "logs::SetLogRange", json!({"tail": 100}))
+        .unwrap();
+    draw(cx, &t);
+    assert_eq!(range(cx, &t), before);
+    let said = t.workspace.read_with(cx, |ws, cx| {
+        ws.dock.read(cx).active_log().unwrap().read(cx).note_text()
+    });
+    assert!(said.unwrap().contains("kind-alpha is not connected"));
+    t.dispatch(cx, "dock::ReconnectLogs", Value::Null).unwrap();
+    assert!(refusal(cx, &t).unwrap().contains("is not connected"));
+    assert_eq!(tabs(cx, &t), [id]);
+
+    set_state(cx, &t, connected);
+    t.dispatch(cx, "dock::ReconnectLogs", Value::Null).unwrap();
+    draw(cx, &t);
+    assert_eq!(tabs(cx, &t).len(), 2);
+}
+
+// covers UP-40: Open New Logs reads the previous instance's logs anew too, though the ended tab
+// answers for them on its own connection.
+#[gpui_kit::test]
+async fn new_logs_of_a_previous_instance_are_read(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = running_logs(cx, dir.path(), false, true).await;
+    let id = end_logs(cx, &t);
+    change_definition(cx, &t);
+    draw(cx, &t);
+    t.click(cx, "log-open-new");
+    draw(cx, &t);
+    let tabs = tabs(cx, &t);
+    assert_eq!((tabs.len(), tabs[0]), (2, id));
+    let (on, now) = t.workspace.read_with(cx, |ws, cx| {
+        let log = ws.dock.read(cx).active_log().unwrap().read(cx);
+        (log.opened_on().cloned(), ws.read_on_now("kind-alpha", cx))
+    });
+    assert_eq!(on, now);
 }

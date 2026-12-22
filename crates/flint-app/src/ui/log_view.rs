@@ -61,7 +61,7 @@ use super::dock::{DockItem, TabKey, TabStatus};
 use super::error_copy::copied_error;
 use super::log_model::{self, ListChange, SourceLabels, Tone};
 use super::menu_record;
-use super::notice::{details_button, error_detail, notice, notice_with_disclosure};
+use super::notice::{details_button, error_detail, notice, notice_with, notice_with_disclosure};
 use super::registry::{
     self, ChooseLogLevels, CycleLogLevels, DragSelection, JumpToEnd, NextMatch, OpenNewLogs,
     OpenPodLogs, PrevMatch, ReconnectLogs, RetryPodStream, SaveLines, SaveScope, SelectLine,
@@ -153,6 +153,9 @@ pub struct LogView {
     /// Why Reconnect would read another connection than this tab's: refused, with Open New Logs in
     /// its place.
     reconnect_moved: Option<String>,
+    /// Another range was refused for [`Self::reconnect_moved`], which the notice then says of a
+    /// running tab too.
+    reread_refused: bool,
     /// The connection it was opened on, for a session not bound to one ([`Self::opened_on`]).
     opened_on: Option<ReadOn>,
     /// The ended tab it goes on from, if any.
@@ -296,6 +299,7 @@ impl LogView {
     /// Says why Reconnect would read another connection than this tab's, or `None`.
     pub(super) fn set_reconnect_moved(&mut self, why: Option<String>, cx: &mut Context<Self>) {
         if self.reconnect_moved != why {
+            self.reread_refused &= why.is_some();
             self.reconnect_moved = why;
             cx.notify();
         }
@@ -312,23 +316,63 @@ impl LogView {
         self.session.read_on().or(self.opened_on.as_ref())
     }
 
+    #[cfg(test)]
+    pub(super) fn session_options(&self) -> &LogOptions {
+        self.session.options()
+    }
+
+    /// The note in the notice line, if any.
+    #[cfg(test)]
+    pub(super) fn note_text(&self) -> Option<String> {
+        self.note.as_ref().map(|note| note.text.clone())
+    }
+
     /// What the session is bound to.
     #[cfg(test)]
     pub(super) fn session_read_on(&self) -> Option<&ReadOn> {
         self.session.read_on()
     }
 
-    /// Whether the tab offers Open New Logs: it ended, and its context is on another connection.
-    /// Also after a refusal Reconnect cannot help with, as another user may read them.
+    /// Whether the tab offers Open New Logs: its context is on another connection, and it ended or
+    /// could not read again. Also where Reconnect cannot help, as another user may read them.
     pub(super) fn offers_new_logs(&self) -> bool {
-        self.reconnect_moved.is_some() && self.has_ended()
+        self.reconnect_moved.is_some() && (self.has_ended() || self.reread_refused)
+    }
+
+    /// Why this tab may not read its logs again: what every new read of an open tab asks first. Its
+    /// context is on another connection, or its session is over and its cluster takes no new one,
+    /// which reading again would connect. A session still running reads on as it does.
+    fn reread_refusal(&self) -> Option<&String> {
+        let over = self.has_ended() || !self.session.can_retry();
+        let blocked = self.reconnect_blocked.as_ref().filter(|_| over);
+        self.reconnect_moved.as_ref().or(blocked)
+    }
+
+    /// What the notice says once the context is on another connection, with the way on beside it.
+    fn moved_notice(&self, theme: &Theme) -> Option<AnyElement> {
+        let why = self.reconnect_moved.as_ref()?;
+        self.offers_new_logs().then(|| {
+            notice_with(
+                "log-moved",
+                refused(Opening::ReconnectLogs, why),
+                theme.warning,
+                theme::retry_button("log-open-new", OpenNewLogs)
+                    .label("Open New Logs")
+                    .tab_stop(false)
+                    .tooltip(
+                        "Read these logs on the connection its context has now, in a tab of its own",
+                    ),
+            )
+            .test_support()
+            .into_any_element()
+        })
     }
 
     /// What an ended or failed tab offers beside its headline.
     fn error_controls(&self) -> Option<Div> {
         let copy = self.has_error();
         let reconnect = self.can_restart();
-        (copy || reconnect || self.offers_new_logs()).then(|| {
+        (copy || reconnect).then(|| {
             h_flex()
                 .flex_none()
                 .gap_1()
@@ -340,17 +384,6 @@ impl LogView {
                     .child(theme::copy_error_button("log-copy-error"))
                 })
                 .when(reconnect, |el| el.child(self.reconnect_button()))
-                .when(self.offers_new_logs(), |el| {
-                    el.child(
-                        theme::retry_button("log-open-new", OpenNewLogs)
-                            .label("Open New Logs")
-                            .tab_stop(false)
-                            .tooltip(
-                                "Read these logs on the connection its context has now, in a tab \
-                                 of its own",
-                            ),
-                    )
-                })
         })
     }
 
@@ -481,6 +514,7 @@ impl LogView {
         LogView {
             reconnect_blocked: None,
             reconnect_moved: None,
+            reread_refused: false,
             opened_on: None,
             continues: None,
             continued_drawn: None,
@@ -586,9 +620,20 @@ impl LogView {
         if range == self.range && !(self.retaining_range && self.has_ended()) {
             return;
         }
+        if let Some(why) = self.reread_refusal().cloned() {
+            self.clear_note();
+            self.reread_refused = self.reconnect_moved.is_some();
+            if !self.reread_refused {
+                let why = refused(Opening::ReconnectLogs, &why);
+                self.set_note(Tone::Warning, why, cx);
+            }
+            cx.notify();
+            return;
+        }
         self.range = range;
         let shown = self.session.is_shown();
-        self.session = self.core.reopen_log_range(&self.session, range);
+        let opened_on = self.opened_on.clone();
+        self.session = self.core.reopen_log_range(&self.session, range, opened_on);
         self.session.set_shown(shown);
         self._pump = Self::pump(&self.session, cx);
         self.retaining_range = true;
@@ -1052,6 +1097,7 @@ impl LogView {
 
     /// The server the session is pinned to, as it was opened: `None` for a test's tab that
     /// takes the server its context points at.
+    #[cfg(test)]
     pub(in crate::ui) fn pinned_server(&self) -> Option<Option<&str>> {
         self.session.pinned_server()
     }
@@ -2362,20 +2408,11 @@ impl LogView {
                 .into_any_element(),
             );
         }
-        if let Some(why) = self
-            .reconnect_moved
-            .as_ref()
-            .filter(|_| self.offers_new_logs())
+        // What is selected can be copied unredacted: said before anything that stays.
+        if self.selection.is_none()
+            && let Some(moved) = self.moved_notice(theme)
         {
-            return Some(
-                notice(
-                    "log-note",
-                    refused(Opening::ReconnectLogs, why),
-                    theme.warning,
-                )
-                .test_support()
-                .into_any_element(),
-            );
+            return Some(moved);
         }
         if let Some(text) = self.range_notice() {
             return Some(
@@ -2385,7 +2422,8 @@ impl LogView {
             );
         }
         let Some(selection) = self.selection else {
-            return self.snapshot.follow_notice.map(|text| {
+            let follow = self.snapshot.follow_notice.map(str::to_owned);
+            return follow.or_else(|| self.continued_notice()).map(|text| {
                 notice("log-note", text, theme.warning)
                     .test_support()
                     .into_any_element()

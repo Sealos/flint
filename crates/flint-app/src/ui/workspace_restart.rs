@@ -398,6 +398,23 @@ impl Workspace {
         })
     }
 
+    /// The connection log tab `view`, opened on `cluster`, was opened on, while its context is still
+    /// on all of it: what an action on the pods it lists reads. `None` once anything changed.
+    pub(super) fn log_tab_on(
+        &self,
+        repointed: bool,
+        cluster: &TabCluster,
+        view: &Entity<LogView>,
+        cx: &App,
+    ) -> Option<ReadOn> {
+        let log = view.read(cx);
+        let now = self.tab_cluster(&TabKey::Logs(log.request().clone()), cx);
+        let same = !repointed
+            && now == cluster.clone().unbound()
+            && self.reconnect_moved(view, cx).is_none();
+        log.opened_on().filter(|_| same).cloned()
+    }
+
     /// Reconnect Logs, `member` checked: the logs again beside the ended tab, set up as it was.
     fn reconnect_logs(
         &mut self,
@@ -437,18 +454,50 @@ impl Workspace {
         }
     }
 
-    /// Open New Logs: the shown ended tab's logs on the connection its context has now, as if
-    /// opened for the first time.
+    /// Open New Logs: the shown tab's logs on the connection its context has now, as if opened for
+    /// the first time. Always a new tab: the one shown answers for the same logs once it read them
+    /// to their end (Previous Logs), but on the other connection.
     pub(super) fn open_new_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let request = self
-            .dock
-            .read(cx)
-            .active_log()
-            .map(|log| log.read(cx))
-            .filter(|log| log.offers_new_logs())
-            .map(|log| log.request().clone());
-        if let Some(request) = request {
-            self.open_logs(request, true, window, cx);
+        let dock = self.dock.read(cx);
+        let Some((id, view)) = dock.shown_tab().zip(dock.active_log()) else {
+            return;
+        };
+        let view = view.read(cx);
+        if !view.offers_new_logs() {
+            return;
+        }
+        let request = view.request().clone();
+        let member = match self.sessions_blocked(&request.cluster, cx) {
+            Some(why) => Err(why),
+            None => self.session_member(&request.cluster, cx),
+        };
+        let member = match member {
+            Ok(member) => member,
+            Err(why) => {
+                self.refuse(refused(Opening::Logs, &why), cx);
+                return;
+            }
+        };
+        self.clear_action_error(cx);
+        let server = match &member {
+            Some(member) => Some(member.server().to_owned()),
+            None => self.shown_server(&request.cluster, cx),
+        };
+        let on = self.read_on_now(&request.cluster, cx);
+        let cluster = self.tab_cluster(&TabKey::Logs(request.clone()), cx);
+        let core = self.session_core(member.as_ref(), cx);
+        let opened = self.dock.update(cx, |dock, cx| {
+            let build = move |window: &mut Window, cx: &mut Context<_>| {
+                DockTab::Logs(cx.new(|cx| {
+                    let mut view = LogView::at(core, request, server, window, cx);
+                    view.set_opened_on(on);
+                    view
+                }))
+            };
+            dock.open_beside(id, cluster, build, window, cx)
+        });
+        if let Some(opened) = opened {
+            self.sets.keep_tab_pin(opened, member);
         }
     }
 }

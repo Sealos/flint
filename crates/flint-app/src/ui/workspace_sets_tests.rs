@@ -1127,6 +1127,66 @@ async fn a_member_that_changed_loses_its_rows_and_offers_no_action(cx: &mut Test
     );
 }
 
+// covers UP-40, UP-45: a set row's log tab reconnects on its member's connection, pinned as before,
+// and is refused once that member has another user or certificate authority at the same URL.
+#[gpui_kit::test]
+async fn a_row_tab_reconnects_only_on_its_members_connection(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_quiet_workspace(cx, dir.path()).await;
+    connect(cx, &t, "kind-alpha");
+    connect(cx, &t, "kind-beta");
+    open_both(cx, &t).await;
+    let request = crate::ui::log_view::LogRequest {
+        cluster: "kind-beta".into(),
+        subject: flint_core::LogSubject::Pod(flint_core::LogTarget {
+            namespace: "default".into(),
+            pod: "web".into(),
+            container: None,
+        }),
+        previous: false,
+    };
+    let workspace = t.workspace.clone();
+    cx.update_window(t.window, |_, window, cx| {
+        workspace.update(cx, |ws, cx| ws.open_logs(request, true, window, cx))
+    })
+    .unwrap();
+    let tabs = |cx: &mut TestAppContext| {
+        t.workspace
+            .read_with(cx, |ws, cx| ws.dock.read(cx).tab_ids())
+    };
+    let id = tabs(cx)[0];
+    let restart = |cx: &mut TestAppContext| {
+        let workspace = t.workspace.clone();
+        cx.update_window(t.window, |_, window, cx| {
+            workspace.update(cx, |ws, cx| ws.restart_tab(id, window, cx))
+        })
+        .unwrap();
+    };
+    restart(cx);
+    let waiting = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        waiting.read(cx).dock.read(cx).tab_count() == 2
+    })
+    .await;
+    t.workspace.read_with(cx, |ws, cx| {
+        let new = ws.dock.read(cx).tab_ids()[1];
+        assert!(ws.sets.tab_pin(new).is_some(), "it keeps the row's pin");
+    });
+
+    t.model.update(cx, |model, _| {
+        let mut clusters = model.clusters.iter_mut();
+        let beta = clusters.find(|c| c.info.name == "kind-beta").unwrap();
+        beta.fingerprint = beta.fingerprint.map(|f| f.wrapping_add(1));
+    });
+    restart(cx);
+    let waiting = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        waiting.read(cx).action_error().is_some()
+    })
+    .await;
+    assert_eq!(tabs(cx).len(), 2, "nothing more opened");
+}
+
 #[gpui_kit::test]
 async fn a_row_tab_does_not_restart_once_its_context_moved(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();

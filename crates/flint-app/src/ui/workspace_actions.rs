@@ -1731,9 +1731,9 @@ impl Workspace {
             return;
         };
         let opened_on = opened_on.clone();
-        let view = view.read(cx);
+        let view = view.clone();
         if let Some(uid) = &action.uid
-            && !view.reads_pod(&action.pod, uid)
+            && !view.read(cx).reads_pod(&action.pod, uid)
         {
             let why = format!(
                 "{} is no longer the pod listed: it was replaced or removed",
@@ -1742,7 +1742,6 @@ impl Workspace {
             self.refuse(refused(Opening::Logs, &why), cx);
             return;
         }
-        let pinned = view.pinned_server().map(|s| s.map(str::to_owned));
         let request = LogRequest {
             cluster: tab.cluster.clone(),
             subject: LogSubject::Pod(flint_core::LogTarget {
@@ -1752,14 +1751,14 @@ impl Workspace {
             }),
             previous: false,
         };
-        // The context as it is now must be the one the workload tab opened on: same server,
-        // same definition. Else its pods are another cluster's.
-        if repointed || self.tab_cluster(&TabKey::Logs(request.clone()), cx) != opened_on {
+        // The context as it is now must be the one the workload tab opened on, whole. Else its pods
+        // are another cluster's, or read as another user.
+        let Some(on) = self.log_tab_on(repointed, &opened_on, &view, cx) else {
             let shown = self.cluster_names(cx).exact(&tab.cluster);
             let why = format!("{shown} has changed since this log tab opened");
             self.refuse(refused(Opening::Logs, &why), cx);
             return;
-        }
+        };
         let member = self.sets.tab_pin(id).cloned();
         if member.is_some()
             && let Some(why) = self.set_row_refusal(&tab.cluster, cx)
@@ -1767,11 +1766,13 @@ impl Workspace {
             self.refuse(refused(Opening::Logs, &why), cx);
             return;
         }
-        let server = match pinned {
-            Some(server) => server,
-            None => self.shown_server(&tab.cluster, cx),
-        };
-        self.open_logs_bound(request, member, server, true, window, cx);
+        match (&action.uid, request.subject.clone()) {
+            (Some(uid), LogSubject::Pod(target)) => {
+                let on = (on, uid.clone());
+                self.open_pod_logs_read(request.cluster, target, member, on, window, cx);
+            }
+            _ => self.open_logs_read(request, member, on, window, cx),
+        }
     }
 
     /// Opens the logs of the container the shown shell tab found no shell in: on the connection
@@ -1873,11 +1874,7 @@ impl Workspace {
             self.refuse(refused(Opening::Logs, &why), cx);
             return;
         }
-        // Its server, and the whole connection the tab was opened on.
-        if repointed
-            || self.tab_cluster(&TabKey::Logs(tab.clone()), cx) != opened_on
-            || self.reconnect_moved(&view, cx).is_some()
-        {
+        if self.log_tab_on(repointed, &opened_on, &view, cx).is_none() {
             let shown = self.cluster_names(cx).exact(&tab.cluster);
             let why = format!("{shown} has changed since this log tab opened");
             self.refuse(refused(Opening::Logs, &why), cx);

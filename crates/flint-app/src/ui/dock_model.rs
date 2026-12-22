@@ -332,6 +332,12 @@ impl TabCluster {
         self
     }
 
+    /// This tab cluster without what its session is bound to beyond it ([`Self::bound_to`]).
+    pub fn unbound(mut self) -> Self {
+        self.bound = 0;
+        self
+    }
+
     /// This tab cluster, opened on the context's confirmed `definition`.
     pub fn defined_by(mut self, definition: u64) -> Self {
         self.definition = definition;

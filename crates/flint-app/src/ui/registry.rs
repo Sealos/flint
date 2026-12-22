@@ -5916,7 +5916,8 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<OpenNewLogs>(
             "Open New Logs",
             "Read the ended log tab's logs on the connection its context has now, in a tab of their \
-             own. For a context whose server, user or credentials changed, which Reconnect refuses.",
+             own. For a context whose definition in kubeconfig changed in any part, which Reconnect \
+             and another range refuse.",
         )
         .of(C::Logs, S::Workspace),
         Spec::unit::<RestartShell>(

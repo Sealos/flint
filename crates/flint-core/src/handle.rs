@@ -2558,12 +2558,18 @@ impl CoreHandle {
     }
 
     /// Reopens the same log tab at a new range, retaining its server, the definition it was
-    /// bound to and its pod identity.
-    pub fn reopen_log_range(&self, session: &LogSession, range: crate::LogRange) -> LogSession {
+    /// bound to and its pod identity. A session bound to none is bound to `opened_on`, what its
+    /// tab was opened on: the lines read again replace the tab's, so they must be the same user's.
+    pub fn reopen_log_range(
+        &self,
+        session: &LogSession,
+        range: crate::LogRange,
+        opened_on: Option<ReadOn>,
+    ) -> LogSession {
         self.open_logs_on(
             session.cluster(),
             session.server.clone(),
-            session.read_on.clone(),
+            session.read_on.clone().or(opened_on),
             session.subject.clone(),
             session.read.with_range(range),
         )

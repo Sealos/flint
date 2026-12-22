@@ -3133,6 +3133,74 @@ async fn a_streams_retry_is_checked_before_it_runs(cx: &mut TestAppContext) {
     assert!(why.contains("web-1 is no longer the pod listed"), "{why}");
 }
 
+// covers #268, UP-45: a pod's logs from the streams list are read on the whole connection the
+// workload tab was opened on, a reconnected tab's too: bound to it, and refused once the context has
+// another user or certificate authority at the same URL.
+#[gpui_kit::test]
+async fn a_streams_pod_opens_only_on_the_tabs_connection(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let workload = open_web_workload(cx, &t).await;
+    end(cx, &workload);
+    draw(cx, &t);
+    dispatch(cx, &t, "dock::ReconnectLogs", Value::Null).unwrap();
+    draw(cx, &t);
+    assert_eq!(dock_tab_count(cx, &t), 2);
+    let pod_logs = json!({"pod": "web-1", "container": "app"});
+    let shown = |cx: &mut TestAppContext| {
+        t.workspace.read_with(cx, |ws, cx| {
+            let dock = ws.dock.read(cx);
+            let on = dock
+                .active_log()
+                .unwrap()
+                .read(cx)
+                .session_read_on()
+                .cloned();
+            (dock.shown_tab().unwrap(), on)
+        })
+    };
+    let (reconnected, on) = shown(cx);
+    dispatch(cx, &t, "logs::OpenPodLogs", pod_logs.clone()).unwrap();
+    draw(cx, &t);
+    assert_eq!(refusal_shown(cx, &t), "");
+    assert_eq!(dock_tab_count(cx, &t), 3);
+    assert!(on.is_some());
+    assert_eq!(shown(cx).1, on, "bound to the same connection");
+
+    dispatch(cx, &t, "dock::ActivateTab", json!({ "tab": reconnected })).unwrap();
+    t.model.update(cx, |model, cx| {
+        let mut clusters = model.clusters.iter_mut();
+        let alpha = clusters.find(|c| c.info.name == "kind-alpha").unwrap();
+        alpha.fingerprint = alpha.fingerprint.map(|f| f.wrapping_add(1));
+        cx.notify();
+    });
+    draw(cx, &t);
+    let _ = dispatch(cx, &t, "logs::OpenPodLogs", pod_logs);
+    draw(cx, &t);
+    assert_eq!(dock_tab_count(cx, &t), 3, "nothing opened");
+    let why = refusal_shown(cx, &t);
+    assert!(
+        why.contains("has changed since this log tab opened"),
+        "{why}"
+    );
+}
+
+/// Ends the stream of `view`, cleanly.
+fn end(cx: &mut TestAppContext, view: &gpui_kit::Entity<crate::ui::log_view::LogView>) {
+    view.update(cx, |view, cx| {
+        view.stop_streaming();
+        let snapshot = flint_core::LogSnapshot {
+            state: flint_core::LogState::Ended {
+                hop: Default::default(),
+                error: None,
+                pod_deleted: false,
+            },
+            ..(**view.snapshot()).clone()
+        };
+        view.set_snapshot(std::sync::Arc::new(snapshot), cx);
+    });
+}
+
 // covers #268: Retry reads on the connection the tab opened on: once its context has another server,
 // user or certificate authority, it is refused rather than read there.
 #[gpui_kit::test]
