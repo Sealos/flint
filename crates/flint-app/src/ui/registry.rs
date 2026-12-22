@@ -360,6 +360,8 @@ actions!(
     [
         /// Show the window's port forwards, on every cluster.
         ShowPortForwards,
+        /// Take the rows of ended port forwards out of the panel; running ones stay.
+        ClearEndedForwards,
         /// Show the row of the port forward that failed last, while its notice shows.
         ShowForwardFailure,
         /// Take the notices of failed port forwards away; their rows stay in the panel.
@@ -393,6 +395,30 @@ pub struct ShowPortForward {
 #[serde(deny_unknown_fields)]
 pub struct RestartPortForward {
     pub id: u64,
+}
+
+/// Copy a running port-forward's local address.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = port_forward, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct CopyForwardAddress {
+    pub id: u64,
+}
+
+/// Copy the URL of a running port-forward to an HTTP port.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = port_forward, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct CopyForwardUrl {
+    pub id: u64,
+}
+
+/// Show the dock on what is open on one cluster: a shell, a log tab or its port forwards.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = dock, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct ShowClusterSessions {
+    pub cluster: String,
 }
 
 /// Open a running port-forward's local address in the browser.
@@ -476,6 +502,8 @@ actions!(
         ToggleDock,
         /// Close the dock's active tab, ending its session.
         CloseActiveTab,
+        /// Close every log and shell tab whose session ended or failed.
+        CloseEndedTabs,
         /// List every dock tab, with its cluster and status, to show one.
         ShowTabList,
         /// Scroll the dock's tab strip one tab to the left without changing the active tab.
@@ -5564,6 +5592,32 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::View, S::Workspace)
         .hidden(),
+        Spec::with_args::<CopyForwardAddress>(
+            "Copy Forward Address…",
+            "Copy a running port forward's local address.",
+            FORWARD_ID,
+        )
+        .of(C::View, S::Workspace)
+        .hidden(),
+        Spec::with_args::<CopyForwardUrl>(
+            "Copy Forward URL…",
+            "Copy the URL of a running port forward to an HTTP port.",
+            FORWARD_ID,
+        )
+        .of(C::View, S::Workspace)
+        .hidden(),
+        Spec::with_args::<ShowClusterSessions>(
+            "Show Cluster Sessions…",
+            "Show the dock on what is open on one cluster. The selected cluster stays.",
+            CLUSTER,
+        )
+        .of(C::View, S::Workspace)
+        .hidden(),
+        Spec::unit::<ClearEndedForwards>(
+            "Clear Ended Port Forwards",
+            "Take the rows of ended port forwards out of the panel. Running ones stay.",
+        )
+        .of(C::View, S::Workspace),
         Spec::unit::<ShowForwardFailure>(
             "Show Failed Port Forward",
             "Show the row of the port forward that failed last, while its notice shows.",
@@ -5887,6 +5941,11 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .of(C::View, S::Dock)
         // Wherever focus is in the window, not only in the dock (#177).
         .keys(&["secondary-w"], Some(WORKSPACE)),
+        Spec::unit::<CloseEndedTabs>(
+            "Close Ended Dock Tabs",
+            "Close every log and shell tab whose session ended or failed. Running ones stay.",
+        )
+        .of(C::View, S::Dock),
         Spec::unit::<NextTab>("Next Dock Tab", "Show the dock's next tab.")
             .of(C::View, S::Dock)
             .keys(&["ctrl-tab"], Some(DOCK)),
