@@ -937,6 +937,12 @@ M5.5 was added after M5 and M6 were numbered, so it shares the 7x block with M5 
   The members are saved in one settings write, or none: past the 32-cluster cap (every saved entry counts) or with
   `settings.toml` unwritable, nothing is saved and the bar says why. The bar says it is asking until Flint answers,
   then what was saved, refused and skipped; the note goes once a member is turned off, paused or changed.
+- Under the cards, the members' Helm releases are a table with a column per member, read only. It says how many
+  releases are known to differ and how many of all were compared, and names the members not read or listed only in
+  part, which never count as the same or as not installed. Compare Versions reads the records of the page shown.
+  Differences Only keeps the releases known to differ. A cell that holds a release opens that member's Helm releases
+  on it, on the server it was read from, and the dashboard stays. Shift-Left and Shift-Right scroll the member columns
+  sideways while the release column stays in place.
 - Tests: unit (ordering, totals, watch plan, set watch binding and cap), ui, e2e.
 
 ### UP-86 One row per namespace across a cluster set
