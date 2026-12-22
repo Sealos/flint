@@ -214,7 +214,9 @@ async fn a_nodes_protection_is_offered_only_where_karpenter_manages_it(cx: &mut 
     );
     show_fetched(cx, &t, karpenter_node(json!({DO_NOT_DISRUPT: "false"})));
     assert_eq!(offered(cx), [true, false], "only \"true\" protects");
-    assert_eq!(t.label(cx, "detail-held"), None, "only \"true\" protects");
+    // #1468: the header says that the value does not protect it.
+    let said = t.label(cx, "detail-held").unwrap_or_default();
+    assert!(said.starts_with("Not protected from Karpenter"), "{said}");
 }
 
 /// Answers the detail pane's pod lists with one ready pod, `web-1`.
