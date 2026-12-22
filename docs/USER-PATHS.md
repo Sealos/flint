@@ -686,6 +686,10 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
 - Under the counts, the problems are listed most severe first, those of one controller as one row with their number.
   The top 20 rows show, and View all shows the rest. Suppressed problems are in neither, so the list says how many
   there are and **Show Suppressed** opens them (UP-124).
+- Each row says how long ago its newest problem started, when the object says; a crash loop or OOM kill says when the
+  container last exited. A row has the menu a Home row has (the menu button, or `Shift-F10`), and keeps the keyboard
+  focus as other problems rank above it.
+- The namespace filter is off on the Overview, which covers every namespace.
 - Tests: unit (problem rules), ui, e2e (fake API server).
 
 ### UP-66 See how full the cluster is
@@ -693,7 +697,9 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
 - **Then** I see CPU and memory used against allocatable, and requests and limits against capacity, per node and in
   total. I can choose a time window for the CPU and memory sparklines and see how much history this cluster keeps; the chosen range is marked on its button, a dashed line shows the threshold, and the keyboard reads each chart (`Left`, `Right`, `Home`, `End`, `Esc`). Without metrics-server the
   tiles say how to install it. What is left of each resource leaves out cordoned and NotReady
-  nodes; node taints are not looked at. A note says how many are left out and how many of them the node table does not
+  nodes; node taints are not looked at. CPU and memory say what no pod requests ("unrequested"), with a mark on the
+  bar where live usage is. The history charts come next, then the nodes: the five most allocated and those left out,
+  until **Show All**. A node's row opens it, and says its limits. A note says how many are left out and how many of them the node table does not
   show, and the table marks the others.
 - Tests: unit (ring buffer, aggregation), e2e (fake API server: `flint-e2e/tests/dashboard_usage.rs`; the growing sparkline:
   `flint-e2e/tests/app/dashboard_usage.rs`), ui.
@@ -718,7 +724,9 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
 - **When** a rollout starts or a Warning event fires while the dashboard is open.
 - **Then** it appears at the top of the activity feed within seconds, and clicking it opens the object. A
   Deployment's rollout is one row that moves from started to progressing to complete (or stalled, once the progress
-  deadline passes) instead of a row per update, and a complete rollout leaves the feed after an hour.
+  deadline passes) instead of a row per update, and a complete rollout leaves the feed after an hour. The Warning
+  events of one object are one row with the latest reason and message and their total; a rollout under way or stalled
+  stays in the feed however many warnings are newer. Hovering a row shows it whole.
 - Tests: ui, e2e.
 
 ### UP-69 Find the namespace that is broken or full

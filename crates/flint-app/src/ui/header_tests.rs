@@ -191,6 +191,24 @@ async fn header_controls_keep_their_place_between_views(cx: &mut TestAppContext)
     assert_eq!(on_nodes.map(|s| s.1), [true, false, false]);
 }
 
+// The Overview counts every namespace, so it offers no namespace to pick.
+#[gpui_kit::test]
+async fn the_overview_offers_no_namespace_filter(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.connect_alpha(cx, standard_sections()).await;
+    t.open_kind(cx, "pods", pods(ROWS)).await;
+    let button = |cx: &mut TestAppContext| t.find(cx, "namespace-filter-button").unwrap();
+    assert_eq!(button(cx).disabled(), Some(false));
+    t.dispatch(
+        cx,
+        "workspace::OpenClusterOverview",
+        serde_json::Value::Null,
+    )
+    .unwrap();
+    assert_eq!(button(cx).disabled(), Some(true));
+}
+
 // covers UP-25: the watch mode switch sets this cluster's mode or the default, from its menu or
 // the registry. Its label shows the mode in effect, and the choice is written to
 // settings.toml.

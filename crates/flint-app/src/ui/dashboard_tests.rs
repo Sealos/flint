@@ -2091,3 +2091,139 @@ fn a_card_tile_names_only_the_reason() {
         assert_eq!(tile.description(), expected);
     }
 }
+
+#[test]
+fn warnings_of_one_object_take_one_row_and_never_push_out_a_live_rollout() {
+    let mut events: Vec<KubeEvent> = (0..50)
+        .map(|index| warning(&format!("web-{index}"), ago(10 + index)))
+        .collect();
+    // web-0 also fails to pull, later than its back-off.
+    let mut pull = warning("web-0", ago(5));
+    pull.reason = Some("ErrImagePull".into());
+    pull.count = Some(4);
+    pull.metadata.name = Some("web-0.2".into());
+    events.push(pull);
+    let snapshot = with_rollouts(vec![
+        rollout("api", RolloutState::Stalled, Some(ago(3000))),
+        rollout("done", RolloutState::Complete, Some(ago(3000))),
+    ]);
+    let model = build(&snapshot, &TrendStore::new(), Some(&events), None);
+    let (rows, total) = rows_of(&model);
+    assert_eq!(total, 52, "50 objects and two rollouts");
+    assert_eq!(rows.len(), MAX_WARNING_ROWS);
+    assert_eq!(rows[0].object, "Pod shop/web-0");
+    assert_eq!(rows[0].reason, "ErrImagePull +1");
+    assert_eq!(rows[0].occurrences, 5);
+    let last = rows.last().unwrap();
+    assert_eq!(
+        last.object, "Deployment shop/api",
+        "kept, and in time order"
+    );
+    assert!(rows.iter().all(|row| row.object != "Deployment shop/done"));
+}
+
+#[gpui_kit::test]
+async fn capacity_says_what_is_unrequested_and_marks_live_usage(cx: &mut TestAppContext) {
+    let capacity = ClusterCapacity {
+        nodes: Arc::from([node_capacity("node-1", 4_000_000_000)]),
+    };
+    let usage = |nodes: &[&str]| {
+        UsageRead::Current(Arc::new(
+            nodes
+                .iter()
+                .map(|name| {
+                    let used = Usage {
+                        cpu: Cpu::from_nanos(3_800_000_000),
+                        memory: Memory::from_bytes(1 << 30),
+                    };
+                    ((*name).to_owned(), used)
+                })
+                .collect(),
+        ))
+    };
+    let cards = |read: &UsageRead<String>| match capacity_panel(Some(&capacity), read) {
+        CapacityPanel::Known { cards, .. } => cards,
+        CapacityPanel::Unknown => panic!("unknown"),
+    };
+    let [cpu, _, pods] = *cards(&usage(&["node-1"]));
+    assert_eq!((cpu.word, pods.word), ("unrequested", "left"));
+    assert_eq!(cpu.used_percent, Some(95));
+    let [cpu, ..] = *cards(&usage(&[]));
+    assert_eq!(cpu.used_percent, None, "no mark for usage not read");
+
+    let snapshot = TelemetrySnapshot {
+        capacity: Some(capacity.clone()),
+        ..checked()
+    };
+    let model = build(&snapshot, &TrendStore::new(), None, None);
+    let (window, _) = open(cx, model);
+    let card = label(cx, window, ("dashboard-capacity", 0usize)).unwrap();
+    assert!(card.starts_with("CPU: unknown unrequested of"), "{card}");
+}
+
+#[gpui_kit::test]
+async fn the_node_table_shows_the_top_rows_and_those_that_take_no_pods(cx: &mut TestAppContext) {
+    let nodes: Vec<NodeCapacity> = (0..9)
+        .map(|index| node_capacity(&format!("node-{index}"), 2_000_000_000))
+        .collect();
+    let snapshot = TelemetrySnapshot {
+        capacity: Some(ClusterCapacity {
+            nodes: nodes.into(),
+        }),
+        unready_nodes: Arc::from([UnreadyNode {
+            name: "node-8".into(),
+            cordoned: true,
+            not_ready: false,
+        }]),
+        ..checked()
+    };
+    let model = build(&snapshot, &TrendStore::new(), None, None);
+    let CapacityPanel::Known { rows, .. } = &model.capacity else {
+        panic!("unknown");
+    };
+    let opens = rows[0].open.clone().expect("a row opens its node");
+    assert_eq!(
+        (opens.kind.as_str(), opens.name.as_str()),
+        ("nodes", "node-0")
+    );
+    assert!(model.links_object(&opens));
+    let (window, view) = open(cx, model);
+    let drawn = |cx: &mut TestAppContext| {
+        (0..9usize)
+            .filter(|&index| label(cx, window, ("dashboard-node", index)).is_some())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(drawn(cx), [0, 1, 2, 3, 4, 8]);
+    cx.update_window(window, |_, window, cx| {
+        view.focus_handle(cx).focus(window, cx);
+        window.dispatch_action(Box::new(ToggleOverviewNodes), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(drawn(cx), [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+}
+
+#[gpui_kit::test]
+async fn the_install_command_can_be_copied(cx: &mut TestAppContext) {
+    let model = no_metrics_model();
+    let MetricsPanel::NotInstalled {
+        install_command: Some(command),
+    } = model.metrics.clone()
+    else {
+        panic!("{:?}", model.metrics);
+    };
+    let (window, view) = open(cx, model);
+    let copied = Rc::new(RefCell::new(Vec::new()));
+    let seen = copied.clone();
+    let _events = cx.update(|cx| {
+        cx.subscribe(&view, move |_, event: &DashboardEvent, _| {
+            seen.borrow_mut().push(event.clone());
+        })
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.click("dashboard-install-copy", cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(*copied.borrow(), [DashboardEvent::Copy(command)]);
+}
