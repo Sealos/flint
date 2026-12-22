@@ -219,14 +219,20 @@ async fn a_column_lines_up_whether_or_not_its_cells_hold_a_release(cx: &mut Test
     let (t, view) = open_set(cx, dir.path(), &a, &b).await;
     t.wait_for_element(cx, "set-helm-table").await;
     let rows = view.read_with(cx, |view, _| view.helm.rows().len());
-    let left = |cx: &mut TestAppContext, row: usize, column: usize| {
+    // Both edges: a cell that takes more than its share also narrows its neighbour.
+    let edges = |cx: &mut TestAppContext, row: usize, column: usize| {
         let slot = t.find(cx, ("set-helm-slot", row * 2 + column));
-        f32::from(slot.expect("a cell").bounds().origin.x)
+        let bounds = slot.expect("a cell").bounds();
+        (f32::from(bounds.origin.x), f32::from(bounds.size.width))
     };
     // `other/shop` is on `a` alone, so one row has no release in the second column.
     for row in 1..rows {
         for column in 0..2 {
-            assert_eq!(left(cx, row, column), left(cx, 0, column), "{row} {column}");
+            assert_eq!(
+                edges(cx, row, column),
+                edges(cx, 0, column),
+                "{row} {column}"
+            );
         }
     }
 }
