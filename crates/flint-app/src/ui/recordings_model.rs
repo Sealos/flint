@@ -135,7 +135,7 @@ pub fn row_label(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListRow {
     Cluster(String),
-    Recording(RecordingSummary),
+    Recording(Box<RecordingSummary>),
 }
 
 /// The recordings under their clusters, clusters by name, each cluster's newest first. A
@@ -166,7 +166,11 @@ pub fn list_rows(recordings: &[RecordingSummary], names: &ClusterNames) -> Vec<L
         } else {
             format!("{shown} (connection {nth})")
         }));
-        rows.extend(recordings.into_iter().cloned().map(ListRow::Recording));
+        rows.extend(
+            recordings
+                .into_iter()
+                .map(|r| ListRow::Recording(Box::new(r.clone()))),
+        );
     }
     rows
 }
@@ -566,7 +570,7 @@ mod tests {
         let zone = TimeZone::UTC;
         let rows = list_rows(std::slice::from_ref(&recording), &names);
         assert_eq!(rows[0], ListRow::Cluster("blue".into()));
-        assert_eq!(rows[1], ListRow::Recording(recording.clone()));
+        assert_eq!(rows[1], ListRow::Recording(Box::new(recording.clone())));
         assert_eq!(
             row_label(&recording, &names, today, &zone),
             "Deployment web-1 in shop on blue, 00:01:00 – 00:02:00"
