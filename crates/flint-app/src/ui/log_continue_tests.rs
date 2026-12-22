@@ -69,14 +69,10 @@ async fn a_reconnected_tab_is_set_up_as_the_ended_one(cx: &mut TestAppContext) {
     let (window, view) = go_on(cx, core, &ended);
     let set_up = |cx: &mut TestAppContext, view: &Entity<LogView>| {
         view.read_with(cx, |v, _| {
-            let state = v.view_state();
-            (
-                serde_json::to_value(&state.filter).unwrap(),
-                v.format(),
-                v.wrap,
-                v.range,
-                v.query.clone(),
-            )
+            let mut filter = serde_json::to_value(v.view_state().filter).unwrap();
+            // What it found, not how it is set up.
+            filter.as_object_mut().unwrap().remove("rows");
+            (filter, v.format(), v.wrap, v.range, v.query.clone())
         })
     };
     assert_eq!(set_up(cx, &view), set_up(cx, &ended));
