@@ -372,6 +372,8 @@ async fn a_background_helm_count_opens_the_clusters_releases(cx: &mut TestAppCon
     click_background_count(cx, &t, "set-card-kind-alpha-helm-releases").await;
     t.workspace.read_with(cx, |ws, cx| {
         assert_eq!(ws.dock.read(cx).tab_count(), before + 1);
+        let view = ws.dock.read(cx).active_helm().expect("the Helm tab");
+        assert!(view.read(cx).shows_problems_only());
     });
 }
 

@@ -2312,13 +2312,17 @@ async fn closing_or_dropping_a_shell_closes_its_connection() {
     let server = FakeApiServer::start().await.unwrap();
     let core = Core::start(&server, Some("demo")).await;
 
-    // Dropped, as closing a dock tab does. The shell keeps running; only Flint can end it.
+    // Dropped, as closing a dock tab does. The pod is sent nothing, neither Ctrl-C nor Ctrl-D: only
+    // what was typed before.
     let mut shell = core.handle.exec(ExecRequest::shell(CONTEXT, "demo", WEB));
     until_exec(&mut shell, "bash", |s| s.state == running("bash")).await;
     server.wait_for_exec_sessions(1, WAIT).await.unwrap();
     let fake = server.last_exec().unwrap();
+    shell.write(b"yes\r".to_vec()).unwrap();
+    fake.wait_for_stdin(b"yes\r", WAIT).await.unwrap();
     drop(shell);
     assert_eq!(fake.wait_for_end(WAIT).await.unwrap(), ExecEnd::ClientGone);
+    assert_eq!(fake.stdin(), b"yes\r");
     server.wait_for_exec_sessions(0, WAIT).await.unwrap();
 
     // Closed explicitly.
@@ -2326,8 +2330,11 @@ async fn closing_or_dropping_a_shell_closes_its_connection() {
     until_exec(&mut shell, "bash", |s| s.state == running("bash")).await;
     server.wait_for_exec_sessions(1, WAIT).await.unwrap();
     let fake = server.last_exec().unwrap();
+    shell.write(b"yes\r".to_vec()).unwrap();
+    fake.wait_for_stdin(b"yes\r", WAIT).await.unwrap();
     shell.close();
     assert_eq!(fake.wait_for_end(WAIT).await.unwrap(), ExecEnd::ClientGone);
+    assert_eq!(fake.stdin(), b"yes\r");
     server.wait_for_exec_sessions(0, WAIT).await.unwrap();
     assert_eq!(server.exec_sessions().len(), 2);
 }
