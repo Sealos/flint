@@ -3,7 +3,7 @@
 //!
 //! Every run goes by the rules of a single home card's Sign in (`member_sign_in.rs`): one start
 //! of one cluster's program, sealed at the click over that cluster's definition, server and
-//! program, within [`SIGN_IN_WINDOW`](super::member_sign_in) of the click, and checked against
+//! program, within the click's window ([`SignInClick`]), and checked against
 //! the files right before the program starts. The queue only decides when each of them starts,
 //! and which of them one click may ask for:
 //!
@@ -24,10 +24,9 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::Instant;
 
 use super::keep_watching::Sealed;
-use super::member_sign_in::{click_in_time, click_too_old};
+use super::member_sign_in::click_too_old;
 use super::{ClusterId, ClusterManager};
 use crate::cluster::SafeErrorText;
 use crate::connection::policy::CredentialAccess;
@@ -36,6 +35,7 @@ use crate::keep_watching::{
     KeepWatching, MAX_WATCHED_CLUSTERS, PluginConsent, SharedCredential, SignIn, SignInAsk,
     SignInQueueView, SignInResult, SignInTarget,
 };
+use crate::sign_in_click::SignInClick;
 
 /// The queue on show, and what was last published of it.
 #[derive(Default)]
@@ -113,7 +113,7 @@ struct Queued {
     /// It lets nothing run by itself: that takes `clicked`.
     seal: Arc<PluginConsent>,
     /// When the click that asked for this run was made, if one was.
-    clicked: Option<Instant>,
+    clicked: Option<SignInClick>,
 }
 
 /// What the run of one cluster of a queue goes by beyond its own click and seal.
@@ -138,7 +138,7 @@ impl ClusterManager {
     pub(super) fn start_sign_ins(
         &mut self,
         targets: Vec<(SignInTarget, u64)>,
-        clicked: Instant,
+        clicked: SignInClick,
     ) -> Result<(), String> {
         self.start_sign_in_queue(targets, clicked, QueueFor::Watching)
     }
@@ -148,7 +148,7 @@ impl ClusterManager {
     pub(super) fn start_sign_in_queue(
         &mut self,
         targets: Vec<(SignInTarget, u64)>,
-        clicked: Instant,
+        clicked: SignInClick,
         signs_in: QueueFor,
     ) -> Result<(), String> {
         if self
@@ -165,7 +165,9 @@ impl ClusterManager {
             return Err("There is no cluster to sign in to.".to_owned());
         };
         let agreed = self.queued_definition(first)?.0.execution;
-        let asked = click_in_time(clicked).ok_or_else(|| click_too_old(&first.cluster))?;
+        if !clicked.in_time() {
+            return Err(click_too_old(&first.cluster));
+        }
         let mut waiting: Vec<Queued> = Vec::new();
         let mut ran: Vec<Queued> = Vec::new();
         let mut finished = Vec::new();
@@ -195,7 +197,7 @@ impl ClusterManager {
                 execution: credential.execution,
                 command,
                 seal: Arc::new(seal),
-                clicked: (credential.execution == agreed).then_some(asked),
+                clicked: (credential.execution == agreed).then_some(clicked),
             };
             match refusal {
                 Ok(()) => waiting.push(queued),
@@ -235,7 +237,7 @@ impl ClusterManager {
         &mut self,
         queue: u64,
         targets: &[SignInTarget],
-        clicked: Instant,
+        clicked: SignInClick,
     ) -> Result<(), String> {
         let Some(current) = &mut self.sign_in_queue.current else {
             return Err("That sign-in was stopped.".to_owned());
@@ -244,7 +246,9 @@ impl ClusterManager {
             .filter(|ask| current.id == queue && ask.targets == targets)
             .ok_or("The sign-ins changed. Check them and try again.")?;
         let first = &asked.targets[0].cluster;
-        let clicked = click_in_time(clicked).ok_or_else(|| click_too_old(first))?;
+        if !clicked.in_time() {
+            return Err(click_too_old(first));
+        }
         let execution = current.waiting.front().map(|q| q.execution);
         for queued in &mut current.waiting {
             if Some(queued.execution) == execution {
@@ -632,8 +636,8 @@ fn read_again() -> SignInResult {
 }
 
 /// When `queued`'s run was asked for, while that click is still in its window.
-fn in_time(queued: &Queued) -> Option<Instant> {
-    click_in_time(queued.clicked?)
+fn in_time(queued: &Queued) -> Option<SignInClick> {
+    queued.clicked.filter(SignInClick::in_time)
 }
 
 /// What `queue` waits for a click on: the runs of its next cluster and of every other one whose
