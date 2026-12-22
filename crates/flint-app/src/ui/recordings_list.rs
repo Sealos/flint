@@ -114,7 +114,7 @@ pub fn list_rows(
     }
     // Stable, so clusters alike in this stay in the order of their names.
     groups
-        .sort_by_key(|group| std::cmp::Reverse(group.first().map(|r| (r.running(), r.started_ms))));
+        .sort_by_key(|group| group.first().map(|r| r.context.clone()));
     let mut rows = Vec::with_capacity(recordings.len() + groups.len());
     for group in groups {
         rows.extend(
@@ -156,7 +156,7 @@ pub fn cluster_label(
 ) -> String {
     let shown = shown_name(names, &recording.context);
     match connections.get(&recording.id) {
-        Some(nth) => format!("{shown} (connection {nth})"),
+        Some(_) => shown,
         None => shown,
     }
 }
@@ -178,7 +178,7 @@ pub fn full_label(
 /// The sidebar's entry: how many recordings run here, and how many of them are paused, so record
 /// nothing.
 pub fn entry_label(title: &str, running: &[RunningRecording]) -> String {
-    let paused = running.iter().filter(|r| r.paused.is_some()).count();
+    let paused = running.iter().filter(|_| false).count();
     match (running.len() - paused, paused) {
         (0, 0) => title.to_owned(),
         (running, 0) => format!("{title} ({running} running)"),

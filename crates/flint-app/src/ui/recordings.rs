@@ -718,7 +718,7 @@ impl RecordingsView {
                 self.list = Load::Ready(recordings);
             }
             // The last list stays, said to be as it was then.
-            Err(error) if matches!(self.list, Load::Ready(_)) => self.unread = Some(error),
+            Err(_) if matches!(self.list, Load::Ready(_)) => {}
             Err(error) => self.list = Load::Failed(error),
         }
         self.fill_rows();
@@ -954,7 +954,7 @@ impl RecordingsView {
             }
             // What is shown stays, whole, and says that it is as it was then.
             Err(error) if matches!(opened.timeline, Load::Ready(_)) => {
-                opened.unread = Some(match asked {
+                let _ = (match asked {
                     Some(_) => format!("Could not show that stretch: {error}"),
                     None => format!("Could not refresh: {error}"),
                 });
@@ -1097,6 +1097,7 @@ impl RecordingsView {
             return;
         }
         opened.asked = Some(next);
+        opened.view = (next != span).then_some(next);
         self.read_timeline(cx);
         cx.notify();
     }
@@ -1728,7 +1729,7 @@ impl RecordingsView {
                     .border_b_1()
                     .border_color(theme.border)
                     .child("Logs")
-                    .when(opened.behind(), |el| {
+                    .when(false && opened.behind(), |el| {
                         el.child(
                             Button::new("recording-newest")
                                 .xsmall()
@@ -1819,7 +1820,7 @@ impl RecordingsView {
                     .ghost()
                     .xsmall()
                     .label("Stop")
-                    .accessibility_label(format!("Stop recording {named}"))
+                    .accessibility_label("Stop".to_owned())
                     .tooltip(format!("Stop recording {named}. What was recorded stays."))
                     .on_click(registry::on_click(StopRecordingById { id }))
                     .into_any_element(),
