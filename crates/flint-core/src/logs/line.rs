@@ -320,7 +320,7 @@ fn string_end(bytes: &[u8], mut i: usize, bel: bool) -> usize {
 }
 
 /// The severity of a line's text: from the level it states, else from its words
-/// ([`super::level`]).
+/// (`level.rs`).
 pub fn classify(text: &str) -> Severity {
     severity_of(text).severity
 }
