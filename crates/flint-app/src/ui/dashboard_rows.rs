@@ -50,7 +50,7 @@ impl Identity {
                 server: self.server,
                 definition: self.definition,
                 fingerprint: self.fingerprint,
-                thresholds: thresholds.clone(),
+                thresholds: *thresholds,
             },
             now,
         );

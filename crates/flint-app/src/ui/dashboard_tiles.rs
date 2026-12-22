@@ -426,8 +426,7 @@ fn metric_tile(
 
 /// The individual problems, each opening its object on this cluster.
 pub fn problems_section(
-    panel: &ProblemsPanel,
-    actions: &CrossClusterProblems,
+    model: &DashboardModel,
     expanded: bool,
     links: &DrawnLinks,
     starting: bool,
@@ -435,6 +434,7 @@ pub fn problems_section(
     reveals: &mut Reveals<'_>,
     cx: &App,
 ) -> impl IntoElement {
+    let (panel, actions) = (&model.problems, &model.actions);
     let muted = theme.muted_foreground;
     let body = match panel {
         ProblemsPanel::Unknown => note(

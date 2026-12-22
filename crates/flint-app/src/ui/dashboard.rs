@@ -1813,8 +1813,7 @@ impl Render for DashboardView {
                 cx,
             ))
             .child(tiles::problems_section(
-                &self.model.problems,
-                &self.model.actions,
+                &self.model,
                 self.problems_expanded,
                 &links,
                 starting,
