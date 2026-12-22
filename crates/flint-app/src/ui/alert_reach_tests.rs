@@ -66,6 +66,13 @@ fn a_cluster_nothing_reads_now_is_never_said_to_alert() {
             ReadPhase::Starting,
             Some(Silence::Starting),
         ),
+        (
+            Coverage::Reconnecting {
+                error: "refused".into(),
+            },
+            ReadPhase::Current,
+            Some(Silence::Unavailable),
+        ),
         (watching, ReadPhase::TimedOut, Some(Silence::Unavailable)),
         (
             Coverage::NeedsSignIn {

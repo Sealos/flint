@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use flint_core::alerts::{AlertConfig, AlertEvent, AlertSummary};
+use flint_core::alerts::{AlertConfig, AlertEvent, AlertSummary, Recovery};
 use flint_core::dashboard::{ProblemSnapshot, ProblemSummariser};
 use flint_core::discovery::ClusterDiscovery;
 use flint_core::handle::{ClusterSummary, ConnectionState};
@@ -3599,6 +3599,37 @@ fn recoveries_told_only_in_a_summary_still_end_their_alerts() {
     let open = (tracker.recent())
         .filter(|r| matches!(r.event, AlertEvent::Raised(_)) && r.recovered_at().is_none());
     assert_eq!(open.count(), 0);
+    // The summary that comes in the next window counts the one it tells.
+    feed(&mut tracker, &prod, vec![], at(3000));
+    let summary = (tracker.recent())
+        .find(|r| matches!(&r.event, AlertEvent::Summary(s) if s.resolved == 1))
+        .expect("a summary");
+    let listed = HashSet::from([summary.id()]);
+    let counted = tracker.recent().filter(|r| r.counted_in(&listed)).count();
+    assert_eq!(counted, 1);
+}
+
+#[test]
+fn a_summary_of_more_than_waited_for_it_counts_none_by_name() {
+    let prod = connected(PROD);
+    let mut tracker = tracker();
+    let first = raised(&mut tracker, &prod, "n1").tag;
+    let key = tracker.find(&first).unwrap().key().unwrap().clone();
+    let recovery = Recovery {
+        key,
+        in_summary: true,
+    };
+    tracker.recovered(PROD, Some(SERVER), &recovery, at(700));
+    let summary = AlertEvent::Summary(AlertSummary {
+        cluster: PROD.into(),
+        new: 0,
+        resolved: 2,
+        untracked: 0,
+        highest: None,
+    });
+    tracker.record(summary, &input(&prod, Reading::Lost), at(800));
+    let ids: HashSet<&str> = tracker.recent().map(|r| r.id()).collect();
+    assert!(!tracker.find(&first).unwrap().counted_in(&ids));
 }
 
 #[gpui_kit::test]

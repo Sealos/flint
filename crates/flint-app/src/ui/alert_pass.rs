@@ -44,8 +44,7 @@ use gpui_kit::Task;
 use jiff::{SignedDuration, Timestamp};
 
 use super::{
-    AlertOrigin, AlertTracker, Delivery, Reading, UNWATCHED_GRACE, Unjudged,
-    coverage_loss,
+    AlertOrigin, AlertTracker, Delivery, Reading, UNWATCHED_GRACE, Unjudged, coverage_loss,
 };
 use crate::notifications::Notification;
 

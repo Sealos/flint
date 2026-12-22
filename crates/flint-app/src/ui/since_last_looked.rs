@@ -1056,6 +1056,25 @@ mod tests {
         };
         assert_eq!(counts(&[&recovery, &raise]), (0, 1));
         assert_eq!(counts(&[&raise]), (0, 1), "with no entry of its own");
+    }
+
+    #[test]
+    fn a_recovery_counts_once_and_not_as_another_summarys() {
+        let now: Timestamp = "2026-12-18T16:00:00Z".parse().unwrap();
+        let zone = jiff::tz::TimeZone::UTC;
+        let over: Timestamp = "2026-12-18T15:10:00Z".parse().unwrap();
+        let raise = |tag, at| {
+            let event = workload_alert("prod", "app", "Deployment", "api", false);
+            let mut raise = recent(tag, "prod", event, at, false, false);
+            raise.recover_for_test(over);
+            raise
+        };
+        let resolved = |alerts: &[&RecentAlert]| {
+            let strip = build(alerts.iter().copied(), None, &[], str::to_owned, now, &zone);
+            strip.unwrap().total_resolved
+        };
+        let first = raise("one", "2026-12-18T15:00:00Z");
+        // A later summary of other recoveries says nothing of it.
         let summary = AlertEvent::Summary(AlertSummary {
             cluster: "prod".into(),
             new: 0,
@@ -1063,8 +1082,11 @@ mod tests {
             untracked: 0,
             highest: None,
         });
-        let summary = recent("sum", "prod", summary, "2026-12-18T15:12:00Z", false, false);
-        assert_eq!(counts(&[&summary, &raise]), (0, 3), "the summary counts it");
+        let summary = recent("sum", "prod", summary, "2026-12-18T15:40:00Z", false, false);
+        assert_eq!(resolved(&[&summary, &first]), 4);
+        // Two Flints raised the same problem.
+        let second = raise("two", "2026-12-18T15:00:01Z");
+        assert_eq!(resolved(&[&second, &first]), 1);
     }
 
     // The owner's screenshot: rows of one earlier run each said "Earlier run ·"; it is said once.

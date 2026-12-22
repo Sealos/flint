@@ -587,3 +587,46 @@ fn the_oldest_are_left_out_of_a_file_that_would_be_too_large() {
     assert!(text.contains("id = \"c39-39\""), "{text}");
     assert!(!text.contains("id = \"c0-0\""), "{text}");
 }
+
+#[test]
+fn a_snooze_brought_back_by_undo_is_saved_over_a_copy_changed_more_often() {
+    let dir = tempfile::tempdir().unwrap();
+    // Another Flint acknowledged it, and changed it more often since.
+    let theirs = Incident {
+        acknowledged: true,
+        ack_changed: Some(at(1)),
+        revision: 9,
+        ..plain("prod", 0)
+    };
+    IncidentStore::new(dir.path())
+        .save(1, vec![theirs])
+        .unwrap();
+    let undone = Incident {
+        ack_changed: Some(at(2)),
+        snoozed_until: Some(at(60)),
+        revision: 3,
+        ..plain("prod", 0)
+    };
+    IncidentStore::new(dir.path())
+        .save(1, vec![undone])
+        .unwrap();
+    let saved = load(dir.path());
+    assert!(!saved[0].acknowledged);
+    assert_eq!(saved[0].snoozed_until, Some(at(60)));
+}
+
+#[test]
+fn an_older_file_lists_a_recovery_before_the_recurrence_of_its_time() {
+    let alert = || alert("prod", ProblemKind::NodeNotReady, n1());
+    let mut wrong = vec![
+        incident("prod", 0, AlertEvent::Raised(alert())),
+        incident("prod", 5, AlertEvent::Raised(alert())),
+        incident("prod", 5, AlertEvent::Resolved(alert())),
+    ];
+    wrong[1].id = "again".into();
+    let read = bounded_at(wrong, at(6), SignedDuration::from_secs(3600));
+    assert!(matches!(read[1].event, AlertEvent::Resolved(_)));
+    assert_eq!(read[2].id, "again");
+    let shown = timeline(&read, &ClusterPin::new("prod", SERVER));
+    assert_eq!(shown[2].id, "again");
+}

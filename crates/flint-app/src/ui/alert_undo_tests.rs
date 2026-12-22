@@ -332,3 +332,26 @@ async fn home_says_what_acknowledge_all_covers_and_leads_to_the_rest(cx: &mut Te
     assert!(t.find(cx, "home-since-last-looked").is_some());
     center.read_with(cx, |center, _| assert_eq!(center.view_count(), 12));
 }
+
+#[test]
+fn a_new_alert_is_saved_though_every_other_can_still_be_undone() {
+    let prod = connected(PROD);
+    let mut tracker = tracker();
+    let input = input(&prod, Reading::Lost);
+    let tags: Vec<String> = (0..MAX_INCIDENTS)
+        .map(|_| tracker.record(outage(), &input, at(0)).tag)
+        .collect();
+    let done = tracker.acknowledge_tags(&tags);
+    let new = tracker.record(outage(), &input, at(1)).tag;
+    assert!(tracker.find(&new).is_some());
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = flint_core::incident_history::IncidentStore::new(dir.path());
+    store.save(1, tracker.incidents()).unwrap();
+    let saved = flint_core::incident_history::load(dir.path());
+    let open: Vec<_> = saved.iter().filter(|i| !i.acknowledged).collect();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].at, at(1));
+    // The oldest on offer made room, and Undo says so.
+    assert_eq!(tracker.undo_acknowledge(done, at(2)), 1);
+}

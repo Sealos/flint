@@ -446,3 +446,24 @@ async fn alerts_that_do_not_work_never_read_as_plain_on(cx: &mut TestAppContext)
     answer(cx, Ok(()));
     assert_eq!(header(cx), "Alerts on for 1 of 2 watched");
 }
+
+// With discovery failing, a pass checks no kind of problem, so no alert can come.
+#[gpui_kit::test]
+async fn a_failed_rediscovery_never_reads_as_on(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = workspace(cx, dir.path()).await;
+    configure(cx, &t, true, &[], &BOTH);
+    t.model.update(cx, |model, cx| {
+        discover(model, "kind-beta", Some("timed out"));
+        cx.notify();
+    });
+    assert_eq!(
+        t.label(cx, "alerts-menu").as_deref(),
+        Some("Alerts on for 1 of 2 watched")
+    );
+    let details = t.description(cx, "cluster-kind-beta").unwrap();
+    assert!(
+        details.contains("Alerts on, but it can't be checked now"),
+        "{details}"
+    );
+}
