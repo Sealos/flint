@@ -75,7 +75,16 @@ async fn open_set(
         .workspace
         .read_with(cx, |ws, _| ws.set_dashboard())
         .expect("the dashboard is open");
-    t.wait_for_element(cx, "set-helm-summary").await;
+    // The matrix is read again as each member first answers: wait for the read with both.
+    let answered = view.clone();
+    cx.wait_for(t.window, WAIT, move |window, cx| {
+        let matrix = &answered.read(cx).helm;
+        !matrix.loading
+            && matrix.members.len() == 2
+            && matrix.members.iter().all(|(_, feed)| feed.is_some())
+            && window.try_find("set-helm-summary").is_some()
+    })
+    .await;
     (t, view)
 }
 
@@ -111,10 +120,11 @@ async fn drift_is_counted_and_only_compared_releases_are_called_compared(cx: &mu
     assert!(t.find(cx, "set-helm-read-at").is_some());
     t.dispatch(cx, "cluster_sets::CompareSetHelmVersions", Value::Null)
         .unwrap();
+    // The fixtures' `demo/podinfo` record can't be read, so it is not called compared.
     t.wait_for_label(
         cx,
         "set-helm-summary",
-        "2 differ · 3 of 3 releases compared",
+        "2 differ · 2 of 3 releases compared",
     )
     .await;
     assert_eq!(view.read_with(cx, |view, _| view.helm.rows().len()), 3);
