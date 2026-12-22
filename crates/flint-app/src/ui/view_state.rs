@@ -739,6 +739,8 @@ pub enum Main {
         /// The line on top: how many watched clusters were fully checked, need sign-in or are
         /// unavailable.
         coverage: String,
+        /// Why saved watches and alerts are stopped, if `settings.toml` is not in force.
+        paused: Option<&'static str>,
         /// The cards are ordered worst first, and not in the sidebar's order.
         worst_first: bool,
         /// Whether Home is showing the compact table instead of cards.

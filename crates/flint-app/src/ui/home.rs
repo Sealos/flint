@@ -38,8 +38,10 @@ use super::keep_watching;
 use super::registry::{
     self, CancelSignIn, ClearHomeFilters, CycleHomeCoverageFilter, CycleHomeSetFilter,
     CycleHomeSeverityFilter, FocusHomeProblems, FocusNextHomeCard, FocusPreviousHomeCard,
-    SelectCluster, ToggleHomeLayout, ToggleHomeOrder, ToggleKeepWatching,
+    SelectCluster, StopWatchingMissingCluster, ToggleHomeLayout, ToggleHomeOrder,
+    ToggleKeepWatching,
 };
+use super::settings_view::{Section, ShowSettingsSection};
 use super::since_last_looked::SinceLastLooked;
 use super::version_skew::{Skew, VersionFilter};
 
@@ -729,6 +731,9 @@ pub(super) struct WatchedCard<'a> {
     /// Why its card shows no values, or a note beside carried ones: a connection issue
     /// ([`unreachable_text`]) or a blocked cluster whose current card has not arrived yet.
     pub unreachable: Option<String>,
+    /// Its state word when kubeconfig does not list it ([`Self::unreachable`] says why): it can
+    /// only be stopped being watched here.
+    pub missing: Option<&'static str>,
 }
 
 impl WatchedCard<'_> {
@@ -745,6 +750,7 @@ impl WatchedCard<'_> {
         };
         let shows_values = self.card.is_some_and(|card| card.card.state.counts());
         match &self.coverage {
+            _ if self.missing.is_some() => reason(),
             Coverage::NeedsSignIn { .. } => Some(reason().unwrap_or_else(|| {
                 format!(
                     "Sign-in needed. {}",
@@ -790,6 +796,8 @@ pub(super) struct HomeView<'a> {
     pub since_last_looked: Option<SinceLastLooked>,
     /// Why the last Sign in was refused.
     pub error: Option<String>,
+    /// Why saved watches and alerts are stopped, if `settings.toml` is not in force.
+    pub paused: Option<&'static str>,
     /// The sign-ins of several clusters at once (#1306).
     pub sign_ins: HomeSignIns,
 }
@@ -909,6 +917,32 @@ pub(super) fn cancel_sign_in_button(cluster: &str, shown: &str) -> Button {
         }))
 }
 
+/// Opens the kubeconfig files Flint reads, for a watched cluster none of them defines.
+fn kubeconfig_paths_button(cluster: &str, shown: &str) -> Button {
+    Button::new(SharedString::from(format!("home-paths-{cluster}")))
+        .xsmall()
+        .outline()
+        .label("Open Settings")
+        .accessibility_label(format!("Open the kubeconfig files settings for {shown}"))
+        .tooltip("Add or change the kubeconfig files Flint reads")
+        .on_click(registry::on_click(ShowSettingsSection {
+            section: Section::Paths,
+        }))
+}
+
+/// Forgets the saved watch of a cluster that is not in kubeconfig.
+fn stop_missing_button(cluster: &str, shown: &str) -> Button {
+    Button::new(SharedString::from(format!("home-stop-missing-{cluster}")))
+        .xsmall()
+        .ghost()
+        .label("Stop Watching")
+        .accessibility_label(format!("Stop watching {shown}"))
+        .tooltip("Forget this saved watch. It does not start again if the context returns.")
+        .on_click(registry::on_click(StopWatchingMissingCluster {
+            cluster: cluster.to_owned(),
+        }))
+}
+
 pub(super) fn card_grid() -> Div {
     h_flex().w_full().flex_wrap().items_stretch().gap_3()
 }
@@ -924,9 +958,10 @@ pub(super) fn card_column() -> Div {
 
 /// A watched cluster's state word, or what its sign-in waits for, with its tooltip.
 fn status_of(watched: &WatchedCard<'_>) -> (SharedString, String) {
-    let text = SharedString::from(match &watched.waiting_for {
-        Some(wait) => keep_watching::for_session(wait, watched.session),
-        None => watched.read_phase().word().map_or_else(
+    let text = SharedString::from(match (watched.missing, &watched.waiting_for) {
+        (Some(word), _) => word.to_owned(),
+        (None, Some(wait)) => keep_watching::for_session(wait, watched.session),
+        (None, None) => watched.read_phase().word().map_or_else(
             || state_word(&watched.coverage, watched.session),
             |word| keep_watching::for_session(word, watched.session),
         ),
@@ -1071,8 +1106,17 @@ fn render_attention(
                 .flex_none()
                 .gap_1()
                 // Open first: moving across Home's clusters lands on it, never on Sign in once.
-                .child(open_button(format!("home-open-{cluster}"), cluster, shown))
-                .child(watched_actions(watched, on_sign_in)),
+                .map(|el| {
+                    if watched.missing.is_some() {
+                        // Nothing to open. Its files first, so moving across Home's clusters
+                        // never lands on the button that forgets one.
+                        el.child(kubeconfig_paths_button(cluster, shown))
+                            .child(stop_missing_button(cluster, shown))
+                    } else {
+                        el.child(open_button(format!("home-open-{cluster}"), cluster, shown))
+                            .child(watched_actions(watched, on_sign_in))
+                    }
+                }),
         )
 }
 
@@ -1524,6 +1568,22 @@ fn focus_problems(
     }
 }
 
+/// The hint while no cluster is kept watching. Not while `settings.toml` is not in force: some
+/// may be, and the notice on top says why none shows.
+fn no_watched(view: &HomeView<'_>, theme: &Theme) -> Option<impl IntoElement + use<>> {
+    view.paused.is_none().then(|| {
+        div()
+            .id("home-no-watched")
+            .text_sm()
+            .text_color(theme.muted_foreground)
+            .child(
+                "No cluster is kept watching. Keep one watching to see its health here \
+                 without selecting it.",
+            )
+            .test_support()
+    })
+}
+
 /// Draws the home screen. A click on a card performs what `actions` names, from `focus`.
 pub(super) fn render(
     view: &HomeView<'_>,
@@ -1567,6 +1627,21 @@ pub(super) fn render(
                 cx,
             ),
         )
+        .when_some(view.paused, |el, why| {
+            el.child(
+                reveals.block(
+                    "settings-paused",
+                    div()
+                        .id("home-settings-paused")
+                        .aria_label(why)
+                        .text_sm()
+                        .text_color(theme.danger)
+                        .child(why)
+                        .test_support(),
+                    cx,
+                ),
+            )
+        })
         .when(view.coverage.watched > 0, |el| {
             el.child(
                 v_flex()
@@ -1650,17 +1725,7 @@ pub(super) fn render(
     }
     let mut card_handles = Vec::with_capacity(view.watched.len());
     if view.total_watched == 0 && !view.filter.is_active() {
-        content = content.child(
-            div()
-                .id("home-no-watched")
-                .text_sm()
-                .text_color(theme.muted_foreground)
-                .child(
-                    "No cluster is kept watching. Keep one watching to see its health here \
-                     without selecting it.",
-                )
-                .test_support(),
-        );
+        content = content.children(no_watched(view, theme));
     } else {
         let severity_btn = {
             let active = view.filter.severity != SeverityFilter::All;
@@ -1781,17 +1846,7 @@ pub(super) fn render(
             .child(reveals.block(TOOLBAR_BLOCK, toolbar, cx));
 
         if view.total_watched == 0 {
-            watched_section = watched_section.child(
-                div()
-                    .id("home-no-watched")
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child(
-                        "No cluster is kept watching. Keep one watching to see its health here \
-                         without selecting it.",
-                    )
-                    .test_support(),
-            );
+            watched_section = watched_section.children(no_watched(view, theme));
         } else if view.watched.is_empty() {
             watched_section = watched_section.child(
                 div()
@@ -2544,6 +2599,7 @@ mod tests {
                 waiting_for: None,
                 cancel: false,
                 unreachable: None,
+                missing: None,
             })
             .collect()
     }
@@ -2634,6 +2690,7 @@ mod tests {
                         healthy_expanded: true,
                         filter: Default::default(),
                         since_last_looked: None,
+                        paused: None,
                         error: None,
                         sign_ins: Default::default(),
                     },
@@ -2829,6 +2886,7 @@ mod tests {
                         healthy_expanded: true,
                         filter: Default::default(),
                         since_last_looked: None,
+                        paused: None,
                         error: None,
                         sign_ins: Default::default(),
                     },
@@ -2997,6 +3055,7 @@ mod tests {
                         healthy_expanded: true,
                         filter: Default::default(),
                         since_last_looked: None,
+                        paused: None,
                         error: None,
                         sign_ins: Default::default(),
                     },
@@ -3175,6 +3234,7 @@ mod tests {
                         healthy_expanded: true,
                         filter: Default::default(),
                         since_last_looked: None,
+                        paused: None,
                         error: None,
                         sign_ins: Default::default(),
                     },
@@ -3630,6 +3690,7 @@ mod tests {
             waiting_for: None,
             cancel: false,
             unreachable: unreachable.map(str::to_owned),
+            missing: None,
         };
         // A healthy card first in the sidebar, a sign-in row after it: "2 watched" lands on the
         // row, which is drawn first.
@@ -3717,6 +3778,7 @@ mod tests {
             waiting_for: None,
             cancel: false,
             unreachable: unreachable.map(str::to_owned),
+            missing: None,
         };
         let coverage = FleetCoverage::of(&[
             card(

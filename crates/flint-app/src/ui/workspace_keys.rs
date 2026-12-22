@@ -277,7 +277,8 @@ impl Workspace {
 
     fn move_sidebar_cursor(&mut self, step: isize, cx: &mut Context<Self>) {
         let model = self.model.read(cx);
-        let before = usize::from(model.settings_error.is_some());
+        let before =
+            super::watch_gaps::blocks_before_clusters(model, self.panes.clusters_collapsed);
         let rows = self.sidebar_rows(&model.names(), cx);
         let Some(at) = self.cursor_in(&rows, cx) else {
             return;

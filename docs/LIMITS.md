@@ -21,6 +21,8 @@ Behaviour that is accepted for now. Each entry says what happens and what stays 
   closing the last window leaves Flint running (UP-159). The macOS menu bar or Linux tray item shows the worst
   current problem severity and count across those clusters and lists clusters waiting for sign-in. A kept
   cluster that is paused, unreachable or not read yet counts as not checked, so the count is a lower bound.
+  While none of them is watched, it says monitoring is blocked and why. Choosing a cluster that waits for a sign-in
+  opens Home at its row.
   Choose Open Flint to bring back the window, Alerts to open the inbox, or Quit to stop watching and exit. On
   Linux without a tray host, launch Flint again to show its window. Clicking a notification on Linux does not
   bring the window back because `notify-send` reports no click to Flint. A launch that cannot reach the running app's socket

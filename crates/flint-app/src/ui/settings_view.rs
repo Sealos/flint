@@ -45,6 +45,8 @@ use super::settings_thresholds::{
 use super::settings_webhook::{self as webhook, WebhookFields, WebhookStop, WebhookView};
 #[cfg(any(test, feature = "automation"))]
 use super::view_state::SettingsState;
+use super::watch_gaps::{SettingsProblem, UNTIL_RESTART};
+use super::workspace::without_settings_path;
 
 /// The key context of the Settings view, outside any text field.
 pub const SETTINGS_KEYS: &str = "SettingsView && !Input";
@@ -84,6 +86,10 @@ actions!(
         NextSettingsControl,
         /// Move the keyboard cursor to the previous control in Settings, round the view.
         PreviousSettingsControl,
+        /// Show `settings.toml` in the file manager.
+        RevealSettingsFile,
+        /// Copy the path of `settings.toml` to the clipboard.
+        CopySettingsPath,
         /// Work the control under the keyboard cursor, as a click does.
         ActivateSettingsControl
     ]
@@ -222,6 +228,9 @@ impl Section {
 pub enum Stop {
     /// The header's close button.
     Close,
+    /// The invalid-file banner's buttons.
+    RevealFile,
+    CopyPath,
     Reload,
     SaveAnyway,
     Section(Section),
@@ -250,6 +259,8 @@ impl Stop {
     pub fn id(self) -> SharedString {
         match self {
             Stop::Close => "settings-close".into(),
+            Stop::RevealFile => "settings-reveal-file".into(),
+            Stop::CopyPath => "settings-copy-path".into(),
             Stop::Reload => "settings-reload".into(),
             Stop::SaveAnyway => "settings-save-anyway".into(),
             Stop::Section(section) => section.id().into(),
@@ -275,18 +286,30 @@ impl Stop {
     }
 }
 
-/// The controls in the order Tab visits them, with `section` shown, the on-disk banner shown or
-/// not, Cluster overrides drawn as `overrides` says, `kubeconfigs` files in the Paths list and
+/// Which banners over the sections have buttons drawn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Banners {
+    /// Over a file that is not in force, whose path is known.
+    pub file: bool,
+    /// Over a file changed under a pending draft.
+    pub changed: bool,
+}
+
+/// The controls in the order Tab visits them, with `section` shown, the banners' buttons drawn as
+/// `banners` says, Cluster overrides drawn as `overrides` says, `kubeconfigs` files in the Paths list and
 /// `webhooks` saved.
 pub fn stops(
     section: Section,
-    banner: bool,
+    banners: Banners,
     overrides: OverridesLayout,
     kubeconfigs: usize,
     webhooks: usize,
 ) -> Vec<Stop> {
     let mut stops = vec![Stop::Close];
-    if banner {
+    if banners.file {
+        stops.extend([Stop::RevealFile, Stop::CopyPath]);
+    }
+    if banners.changed {
         stops.extend([Stop::Reload, Stop::SaveAnyway]);
     }
     stops.extend(Section::ALL.map(Stop::Section));
@@ -480,9 +503,44 @@ pub const CHANGED_ON_DISK: &str = "settings.toml was modified outside Settings. 
 /// The footer while a value typed is not accepted.
 pub const REJECTED: &str = "Some values are not accepted. Fix the fields marked in red to save.";
 
-/// The banner while the file cannot be read.
-pub const INVALID: &str =
-    "settings.toml is invalid. Fix it to save settings; until then Flint uses safe defaults.";
+/// What the banner adds while the file cannot be read.
+pub const FIX_TO_SAVE: &str = "Settings can't be saved until it is fixed.";
+
+/// A `settings.toml` that is not in force, for the banner.
+pub struct InvalidFile {
+    pub problem: SettingsProblem,
+    /// Why, as one line that quotes no value of the file.
+    pub reason: String,
+    /// Where it is, if known.
+    pub path: Option<std::path::PathBuf>,
+    /// Its path was just copied.
+    pub copied: bool,
+}
+
+impl InvalidFile {
+    /// The reason with the whole path, which a long reason was cut before.
+    fn reason_with_path(&self) -> String {
+        let Some(path) = &self.path else {
+            return self.reason.clone();
+        };
+        let path = flint_core::display::single_line(&path.display().to_string());
+        if self.reason.contains(&path) {
+            return self.reason.clone();
+        }
+        format!("{} in {path}", without_settings_path(&self.reason))
+    }
+
+    /// The banner's lines.
+    fn lines(&self) -> [String; 2] {
+        let heading = self.problem.heading();
+        match self.problem {
+            SettingsProblem::Invalid => {
+                [format!("{heading} {FIX_TO_SAVE}"), self.reason_with_path()]
+            }
+            SettingsProblem::RestartNeeded => [heading.to_owned(), UNTIL_RESTART.to_owned()],
+        }
+    }
+}
 
 /// The sidebar's entry, which opens Settings. It needs no unsaved-edits dot: closing Settings
 /// never leaves edits behind.
@@ -561,12 +619,13 @@ impl AlertsNotes {
 pub fn render(
     page: &SettingsPage,
     file: &Settings,
-    invalid: bool,
+    invalid_file: Option<InvalidFile>,
     clusters: &[KnownCluster],
     keep: &KeepWatchingColumn,
     notes: AlertsNotes,
     theme: &Theme,
 ) -> AnyElement {
+    let invalid = invalid_file.is_some();
     let draft = &page.draft;
     let shown = draft.shown(file);
     let changed = banner_shown(page, file);
@@ -576,12 +635,39 @@ pub fn render(
         .track_focus(&page.focus)
         .size_full()
         .child(header(page, theme))
-        .when(invalid, |el| {
+        .when_some(invalid_file, |el, file| {
+            let [heading, detail] = file.lines();
+            let buttons = file.path.is_some().then(|| {
+                let copy = if file.copied { "Copied" } else { "Copy Path" };
+                h_flex()
+                    .flex_none()
+                    .gap_1()
+                    .child(ring(
+                        page,
+                        Stop::RevealFile,
+                        theme,
+                        Button::new("settings-reveal-file")
+                            .xsmall()
+                            .label("Reveal File")
+                            .on_click(registry::on_click(RevealSettingsFile)),
+                    ))
+                    .child(ring(
+                        page,
+                        Stop::CopyPath,
+                        theme,
+                        Button::new("settings-copy-path")
+                            .xsmall()
+                            .label(copy)
+                            .on_click(registry::on_click(CopySettingsPath)),
+                    ))
+                    .into_any_element()
+            });
             el.child(banner(
                 "settings-invalid",
-                INVALID,
+                heading,
+                Some(detail),
                 theme.danger,
-                None,
+                buttons,
                 theme,
             ))
         })
@@ -611,6 +697,7 @@ pub fn render(
             el.child(banner(
                 "settings-changed-on-disk",
                 CHANGED_ON_DISK,
+                None,
                 theme.warning,
                 Some(buttons.into_any_element()),
                 theme,
@@ -667,14 +754,17 @@ fn header(page: &SettingsPage, theme: &Theme) -> impl IntoElement {
 
 fn banner(
     id: &'static str,
-    text: &'static str,
+    text: impl Into<SharedString>,
+    detail: Option<String>,
     color: Hsla,
     buttons: Option<AnyElement>,
     theme: &Theme,
 ) -> impl IntoElement {
+    let text = text.into();
     h_flex()
         .id(id)
-        .aria_label(text)
+        .aria_label(text.clone())
+        .when_some(detail.clone(), |el, detail| el.aria_description(detail))
         .flex_none()
         .gap_3()
         .px_3()
@@ -688,7 +778,10 @@ fn banner(
                 .flex_1()
                 .min_w_0()
                 .text_color(theme.foreground)
-                .child(text),
+                .child(text)
+                .when_some(detail, |el, detail| {
+                    el.child(div().text_color(theme.muted_foreground).child(detail))
+                }),
         )
         .children(buttons)
         .test_support()

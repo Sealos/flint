@@ -99,6 +99,7 @@ pub(super) enum Held {
         coverage: KeptCoverage,
     },
     SignIn,
+    Missing,
     Lost,
     NotWatched,
 }
@@ -120,6 +121,7 @@ impl Held {
                 coverage,
             },
             (Reading::SignIn, _) => Self::SignIn,
+            (Reading::Missing, _) => Self::Missing,
             (Reading::Lost, _) => Self::Lost,
             // A feed always comes with its snapshot.
             (Reading::NotWatched | Reading::Feed { .. } | Reading::Kept { .. }, _) => {
@@ -148,6 +150,7 @@ impl Held {
                 coverage: *coverage,
             },
             Self::SignIn => Reading::SignIn,
+            Self::Missing => Reading::Missing,
             Self::Lost => Reading::Lost,
             Self::NotWatched => Reading::NotWatched,
         }
@@ -288,6 +291,8 @@ pub struct AlertJudge {
     /// The clusters [`Self::quiet_engine`] follows.
     pub(super) quiet: HashSet<Arc<str>>,
     pub(super) origins: HashMap<Arc<str>, AlertOrigin>,
+    /// The clusters whose context was not in kubeconfig in their last pass.
+    missing: HashSet<Arc<str>>,
     unwatched_since: HashMap<Arc<str>, Timestamp>,
     /// [`Standing::turned_off`] of each cluster in its last pass.
     turned_off: HashMap<Arc<str>, u64>,
@@ -303,6 +308,7 @@ impl AlertJudge {
             quiet_engine: AlertEngine::new(config),
             quiet: HashSet::new(),
             origins: HashMap::new(),
+            missing: HashSet::new(),
             unwatched_since: HashMap::new(),
             turned_off: HashMap::new(),
             #[cfg(test)]
@@ -319,6 +325,7 @@ impl AlertJudge {
         self.engine.forget(cluster);
         self.quiet_engine.forget(cluster);
         self.origins.remove(cluster);
+        self.missing.remove(cluster);
         self.unwatched_since.remove(cluster);
     }
 
@@ -369,6 +376,7 @@ impl AlertJudge {
         }
         self.quiet.retain(|known| listed.contains(&**known));
         self.turned_off.retain(|known, _| listed.contains(&**known));
+        self.missing.retain(|known| listed.contains(&**known));
         found.checked.clear();
         for input in clusters {
             let Some((then, held)) = before.get(&*input.cluster) else {
@@ -383,6 +391,16 @@ impl AlertJudge {
                 input.to_mut().watching = false;
             }
             let input = &*input;
+            // Back in kubeconfig on the same server, it goes on with its history in a new slot, so
+            // the outage reported meanwhile ends with its next full check.
+            if matches!(reading, Reading::Missing) {
+                self.missing.insert(Arc::clone(&input.cluster));
+            } else if self.missing.remove(&input.cluster)
+                && let Some(origin) = self.origins.get_mut(&input.cluster)
+                && origin.pin.server == input.origin.pin.server
+            {
+                *origin = input.origin.clone();
+            }
             // A context that now means another cluster shares no history with the old one.
             if self
                 .origins
@@ -405,7 +423,7 @@ impl AlertJudge {
                     self.note_unwatched(&input.cluster, now);
                     continue;
                 }
-                Reading::Lost | Reading::NotWatched | Reading::SignIn => {
+                Reading::Lost | Reading::NotWatched | Reading::SignIn | Reading::Missing => {
                     self.unwatched_since.remove(&input.cluster);
                     self.unavailable(input, reading, now)
                 }
@@ -529,6 +547,7 @@ impl AlertJudge {
         if input.watching {
             let reason = match reading {
                 Reading::SignIn => CoverageLoss::SignIn,
+                Reading::Missing => CoverageLoss::NotInKubeconfig,
                 Reading::Feed { snapshot, .. } | Reading::Kept { snapshot, .. } => {
                     coverage_loss(snapshot)
                 }

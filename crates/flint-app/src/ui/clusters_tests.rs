@@ -433,9 +433,7 @@ async fn a_malformed_settings_file_shows_a_banner_and_disables_the_toggles(
     let banner = t.find(cx, "settings-error").unwrap();
     assert_eq!(
         banner.label(),
-        Some(
-            "settings.toml is invalid. Until it is fixed, nothing is trusted, and clusters on this machine are protected too."
-        )
+        Some(crate::ui::watch_gaps::SETTINGS_INVALID)
     );
     assert!(!banner.description().unwrap_or_default().is_empty());
     t.activate(cx, "kind-alpha").await;
@@ -454,6 +452,7 @@ async fn a_malformed_settings_file_shows_a_banner_and_disables_the_toggles(
         Event::SettingsChanged {
             settings: Arc::new(Settings::default()),
             error: None,
+            restart_needed: false,
             trust_settled: 0,
         },
     );

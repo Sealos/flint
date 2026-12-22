@@ -1,9 +1,10 @@
 use flint_core::problem_objects::SeverityCounts;
 use gpui_kit::{TestAppContext, VisualTestContext};
 
-use super::{Choice, Icon, alert_center, rebuild_sign_in_rows, state};
+use super::{Choice, Icon, SignInRow, State, Stopped, alert_center, rebuild_sign_in_rows};
 use crate::ui::closing::Quits;
 use crate::ui::support_tests::{open_fake_shell_in, open_workspace};
+use crate::ui::watch_gaps::SettingsProblem;
 
 fn counts(critical: u32, warning: u32, incomplete: bool) -> SeverityCounts {
     SeverityCounts {
@@ -13,9 +14,94 @@ fn counts(critical: u32, warning: u32, incomplete: bool) -> SeverityCounts {
     }
 }
 
+fn rows(clusters: &[&str]) -> Vec<SignInRow> {
+    let row = |cluster: &&str| SignInRow {
+        cluster: (*cluster).to_owned(),
+        label: (*cluster).to_owned(),
+    };
+    clusters.iter().map(row).collect()
+}
+
+/// [`super::state`] with nothing stopped but by sign-ins.
+fn state(
+    watching: usize,
+    checked: impl Iterator<Item = SeverityCounts>,
+    sign_in: Vec<SignInRow>,
+) -> Option<State> {
+    super::state(watching, checked, sign_in, Stopped::default())
+}
+
+// covers UP-159: with nothing watched and something meant to be, the item stays and says why.
+#[test]
+fn blocked_watches_keep_the_item_and_say_why() {
+    let blocked = |sign_in: &[&str], stopped| {
+        super::state(0, std::iter::empty(), rows(sign_in), stopped).map(|state| {
+            assert_eq!(state.icon, Icon::Blocked);
+            assert_eq!(state.count, "!");
+            assert_eq!(state.sign_in, rows(sign_in));
+            state.summary
+        })
+    };
+    assert_eq!(blocked(&[], Stopped::default()), None);
+    assert_eq!(
+        blocked(&["alpha", "beta"], Stopped::default()).unwrap(),
+        "Flint · Monitoring blocked · 2 clusters need sign-in"
+    );
+    let missing = Stopped {
+        missing: 1,
+        settings: None,
+    };
+    assert_eq!(
+        blocked(&["alpha"], missing).unwrap(),
+        "Flint · Monitoring blocked · 1 cluster needs sign-in · 1 cluster not in kubeconfig"
+    );
+    let settings = |problem| Stopped {
+        missing: 0,
+        settings: Some(problem),
+    };
+    assert_eq!(
+        blocked(&[], settings(SettingsProblem::Invalid)).unwrap(),
+        "Flint · Monitoring blocked · settings.toml is invalid"
+    );
+    assert!(
+        blocked(&[], settings(SettingsProblem::RestartNeeded))
+            .unwrap()
+            .contains("restart Flint")
+    );
+
+    // Beside a quiet watched cluster, a missing one is never a green zero.
+    let mixed = super::state(1, [counts(0, 0, false)].into_iter(), rows(&[]), missing).unwrap();
+    assert_eq!(mixed.icon, Icon::NotChecked);
+    assert_eq!(mixed.summary, "Flint · Not checked · 1 cluster not checked");
+}
+
+// covers UP-159: a sign-in row opens a window on that cluster's row on Home, and selects nothing.
+#[gpui_kit::test]
+async fn a_sign_in_row_opens_home_at_its_cluster(cx: &mut TestAppContext) {
+    use crate::ui::background_tests::installed;
+    use flint_core::keep_watching::KeepWatching::SignInNeeded;
+
+    let dir = tempfile::tempdir().unwrap();
+    let statuses = [("kind-alpha", SignInNeeded), ("kind-beta", SignInNeeded)];
+    let (t, _) = installed(cx, dir.path(), &statuses).await;
+    t.dispatch(cx, "workspace::ShowRecordings", serde_json::Value::Null)
+        .unwrap();
+    cx.update(|cx| Choice::SignIn("kind-beta".to_owned()).perform(cx));
+    cx.run_until_parked();
+    assert!(t.find(cx, "home-attention-kind-beta").is_some());
+    assert_eq!(
+        t.find(cx, "home-open-kind-beta").unwrap().focused(),
+        Some(true),
+        "on Open, never on a sign-in"
+    );
+    assert_eq!(t.model.read_with(cx, |m, _| m.active.clone()), None);
+    let sent = t.model.read_with(cx, |m, _| m.sent.len());
+    assert_eq!(sent, 0, "the core is asked for nothing");
+}
+
 #[test]
 fn only_changed_sign_in_names_rebuild_the_menu_rows() {
-    let names = vec!["alpha".to_owned(), "beta".to_owned()];
+    let names = rows(&["alpha", "beta"]);
     let mut next = state(1, [counts(0, 1, false)].into_iter(), names.clone()).unwrap();
     assert!(!rebuild_sign_in_rows(&names, &next));
     next.sign_in.reverse();
@@ -26,7 +112,7 @@ fn only_changed_sign_in_names_rebuild_the_menu_rows() {
 
 #[test]
 fn the_item_follows_kept_watches_and_the_worst_problem() {
-    let sign_in = vec!["alpha".to_owned(), "beta".to_owned()];
+    let sign_in = rows(&["alpha", "beta"]);
     assert_eq!(state(0, std::iter::empty(), sign_in.clone()), None);
 
     let quiet = state(1, [counts(0, 0, false)].into_iter(), sign_in.clone()).unwrap();
@@ -157,13 +243,27 @@ async fn the_item_tracks_changes_even_after_the_last_window_closes(cx: &mut Test
     });
     let pending = changes.borrow().last().unwrap().clone().unwrap();
     assert_eq!(pending.sign_in.len(), 2);
-    assert!(pending.sign_in.iter().any(|label| label.contains("beta")));
-    assert!(pending.sign_in.iter().any(|label| label.contains("gamma")));
+    assert!(pending.sign_in.iter().any(|row| row.label.contains("beta")));
+    assert!(
+        pending
+            .sign_in
+            .iter()
+            .any(|row| row.label.contains("gamma"))
+    );
 
     cx.update(|cx| Choice::Open.perform(cx));
     assert_eq!(cx.windows().len(), 1);
     t.model.update(cx, |model, cx| {
         model.set_keep_watching_for_test(views(&[("kind-beta", SignInNeeded)]));
+        cx.notify();
+    });
+    let blocked = changes.borrow().last().unwrap().clone().unwrap();
+    assert_eq!(blocked.icon, Icon::Blocked);
+    assert_eq!(blocked.sign_in.len(), 1);
+
+    // It goes only when no cluster is meant to be kept watching.
+    t.model.update(cx, |model, cx| {
+        model.set_keep_watching_for_test(views(&[("kind-beta", Off)]));
         cx.notify();
     });
     assert_eq!(changes.borrow().last(), Some(&None));

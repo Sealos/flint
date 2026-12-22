@@ -4,11 +4,13 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use flint_core::ClusterId;
 use flint_core::keep_watching::KeepWatching;
 use flint_core::problem_objects::SeverityCounts;
 use gpui_kit::{App, Entity};
 
 use super::clusters::{ClustersModel, ProblemBadge, problem_count_label};
+use super::watch_gaps::SettingsProblem;
 use super::{alert_center, background, registry};
 use crate::notifications::distinct_labels;
 
@@ -22,6 +24,8 @@ enum Icon {
     Watching,
     /// Some kept watch is not read now, and nothing read shows a problem.
     NotChecked,
+    /// Clusters are meant to be kept watching, and none is until someone acts.
+    Blocked,
     Warning,
     Critical,
 }
@@ -31,12 +35,68 @@ struct State {
     icon: Icon,
     count: String,
     summary: String,
-    sign_in: Vec<String>,
+    sign_in: Vec<SignInRow>,
+}
+
+/// A kept watch that waits for a sign-in. Choosing it goes to the cluster on Home and signs in to
+/// nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SignInRow {
+    cluster: ClusterId,
+    label: String,
+}
+
+impl SignInRow {
+    fn text(&self) -> String {
+        format!("Sign in needed: {}", self.label)
+    }
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn rebuild_sign_in_rows(previous: &[String], next: &State) -> bool {
+fn rebuild_sign_in_rows(previous: &[SignInRow], next: &State) -> bool {
     previous != next.sign_in
+}
+
+/// What stops watches until someone acts, besides sign-ins.
+#[derive(Clone, Copy, Debug, Default)]
+struct Stopped {
+    /// Saved watches whose context kubeconfig does not list.
+    missing: usize,
+    /// Why no saved watch is in force, if `settings.toml` is not.
+    settings: Option<SettingsProblem>,
+}
+
+fn clusters(count: usize) -> String {
+    match count {
+        1 => "1 cluster".to_owned(),
+        n => format!("{n} clusters"),
+    }
+}
+
+/// The item while nothing is watched and something is meant to be. `None` when nothing is.
+fn blocked(sign_in: Vec<SignInRow>, stopped: Stopped) -> Option<State> {
+    let mut why = Vec::new();
+    match stopped.settings {
+        Some(SettingsProblem::Invalid) => why.push("settings.toml is invalid".to_owned()),
+        Some(SettingsProblem::RestartNeeded) => {
+            why.push("restart Flint to apply settings.toml".to_owned());
+        }
+        None => {}
+    }
+    match sign_in.len() {
+        0 => {}
+        1 => why.push("1 cluster needs sign-in".to_owned()),
+        n => why.push(format!("{n} clusters need sign-in")),
+    }
+    if stopped.missing > 0 {
+        why.push(format!("{} not in kubeconfig", clusters(stopped.missing)));
+    }
+    (!why.is_empty()).then(|| State {
+        icon: Icon::Blocked,
+        count: "!".to_owned(),
+        summary: format!("Flint · Monitoring blocked · {}", why.join(" · ")),
+        sign_in,
+    })
 }
 
 /// The item for `watching` kept watches, of which `checked` gave counts. Raw counts, so a zero
@@ -45,11 +105,14 @@ fn rebuild_sign_in_rows(previous: &[String], next: &State) -> bool {
 fn state(
     watching: usize,
     checked: impl Iterator<Item = SeverityCounts>,
-    sign_in: Vec<String>,
+    sign_in: Vec<SignInRow>,
+    stopped: Stopped,
 ) -> Option<State> {
     if watching == 0 {
-        return None;
+        return blocked(sign_in, stopped);
     }
+    // A saved watch that is not listed is checked by nothing either.
+    let watching = watching + stopped.missing;
     let mut total = ProblemBadge::default();
     let mut read = 0;
     for counts in checked {
@@ -79,12 +142,7 @@ fn state(
         ));
     }
     if not_checked > 0 {
-        let noun = if not_checked == 1 {
-            "cluster"
-        } else {
-            "clusters"
-        };
-        summary.push_str(&format!(" · {not_checked} {noun} not checked"));
+        summary.push_str(&format!(" · {} not checked", clusters(not_checked)));
     }
     let count = if total.count() == 0 && not_checked > 0 {
         "?".to_owned()
@@ -102,9 +160,6 @@ fn state(
 fn snapshot(model: &ClustersModel) -> Option<State> {
     let views = model.keep_watching_views();
     let watching = background::kept_watching(&views);
-    if watching == 0 {
-        return None;
-    }
     let checked = model.clusters.iter().filter_map(|cluster| {
         let view = model.keep_watching(&cluster.info.name)?;
         if view.status != KeepWatching::Watching {
@@ -124,12 +179,25 @@ fn snapshot(model: &ClustersModel) -> Option<State> {
         })
         .map(|(id, _)| (id.as_ref(), names.with_real(id)))
         .collect();
-    state(watching, checked, distinct_labels(&pending))
+    let sign_in = (pending.iter())
+        .zip(distinct_labels(&pending))
+        .map(|((id, _), label)| SignInRow {
+            cluster: (*id).to_owned(),
+            label,
+        })
+        .collect();
+    let stopped = Stopped {
+        missing: model.missing_watches().len(),
+        settings: (model.settings_problem()).filter(|_| model.settings_stop_watches()),
+    };
+    state(watching, checked, sign_in, stopped)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Choice {
     Open,
+    /// The row of a cluster that needs a sign-in, on Home.
+    SignIn(ClusterId),
     Alerts,
     Quit,
 }
@@ -138,6 +206,7 @@ impl Choice {
     fn perform(self, cx: &mut App) {
         match self {
             Self::Open => background::show_window(cx),
+            Self::SignIn(cluster) => show_sign_in(cluster, cx),
             Self::Alerts => alert_center::open_inbox(cx),
             Self::Quit => {
                 // Bring any confirmation forward without opening a window just to quit.
@@ -146,6 +215,22 @@ impl Choice {
                 }
                 cx.dispatch_action(&registry::Quit);
             }
+        }
+    }
+}
+
+/// Shows `cluster`'s row on Home, where its sign-in is asked for. Nothing connects or signs in: that
+/// takes a click there.
+fn show_sign_in(cluster: ClusterId, cx: &mut App) {
+    background::show_window(cx);
+    for handle in cx.windows() {
+        let shown = handle.update(cx, |_, window, cx| {
+            let workspace = super::closing::workspace(window, cx)?;
+            workspace.update(cx, |ws, cx| ws.show_home_cluster(&cluster, window, cx));
+            Some(())
+        });
+        if matches!(shown, Ok(Some(()))) {
+            return;
         }
     }
 }

@@ -140,6 +140,10 @@ pub struct ClustersModel {
     pub(in crate::ui) trust_settled: u64,
     /// Why `settings.toml` could not be read. While set, nothing is trusted.
     pub settings_error: Option<String>,
+    /// [`Self::settings_error`] is only that the file, readable again, waits for a restart.
+    pub(in crate::ui) settings_restart_needed: bool,
+    /// What stopped being watched without anyone choosing it.
+    pub(in crate::ui) gaps: super::watch_gaps::WatchGaps,
     /// The last error not tied to a cluster connection (for example a settings write). Cleared
     /// when the user issues the next command; if that one fails, its error replaces it.
     pub last_error: Option<String>,
@@ -249,6 +253,8 @@ impl ClustersModel {
             stopping_trust: HashMap::new(),
             trust_settled: 0,
             settings_error: None,
+            settings_restart_needed: false,
+            gaps: Default::default(),
             last_error: None,
             discovery: HashMap::new(),
             ahead: HashMap::new(),
@@ -282,6 +288,13 @@ impl ClustersModel {
     fn apply(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
             Event::ClustersChanged(snapshot) => {
+                let counted = self.problem_counts.get_mut();
+                self.gaps.clusters_changed(
+                    &self.clusters,
+                    &snapshot.clusters,
+                    |name| counted.get(name).and_then(|(_, counts)| *counts),
+                    jiff::Timestamp::now(),
+                );
                 replace_clusters(
                     &mut self.discovery,
                     &mut self.ahead,
@@ -297,6 +310,7 @@ impl ClustersModel {
                 self.kubeconfig_errors = snapshot.errors.clone();
                 self.kubeconfig_paths = snapshot.paths.clone();
                 self.loaded = true;
+                self.forget_dismissal_once_read();
                 if let Some(requested) = self.startup_cluster.take() {
                     match startup_cluster(&requested, &self.clusters) {
                         Some(id) => {
@@ -323,6 +337,7 @@ impl ClustersModel {
                     .push_back((self.next_auto_recording, started));
             }
             Event::ActiveChanged(active) => self.active = active,
+            Event::ActiveRemoved(cluster) => self.gaps.active_removed(cluster),
             Event::ConnectionChanged { cluster, state } => {
                 if let Some(c) = self.clusters.iter_mut().find(|c| c.info.name == cluster) {
                     c.state = state;
@@ -342,8 +357,15 @@ impl ClustersModel {
             Event::SettingsChanged {
                 settings,
                 error,
+                restart_needed,
                 trust_settled,
             } => {
+                self.gaps.settings_changed(
+                    self.settings.watched_clusters.len(),
+                    self.settings_error.is_none(),
+                    error.is_none(),
+                );
+                self.settings_restart_needed = restart_needed;
                 self.settings = settings;
                 self.settings_error = error;
                 self.trust_settled = trust_settled;
@@ -518,9 +540,10 @@ impl ClustersModel {
         self.keep_watching.clone()
     }
 
-    /// Whether any cluster is kept watching now, a session-only watch included.
+    /// Whether any cluster is meant to be kept watching: a session-only watch, and a saved one
+    /// that kubeconfig no longer lists, included.
     pub fn any_kept_watching(&self) -> bool {
-        any_watching(&self.keep_watching)
+        any_watching(&self.keep_watching) || !self.missing_watches().is_empty()
     }
 
     /// The sign-ins of several watched clusters asked for at once, until dismissed.

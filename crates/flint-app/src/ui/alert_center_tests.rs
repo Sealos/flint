@@ -1678,6 +1678,55 @@ fn a_cluster_not_kept_watching_that_never_connects_reports_nothing() {
     }
 }
 
+// covers UP-124: a watched cluster whose context leaves kubeconfig is told as a coverage loss, and
+// stopping its watch takes that away.
+#[gpui_kit::test]
+async fn a_watched_context_that_leaves_kubeconfig_is_told(cx: &mut TestAppContext) {
+    use flint_core::keep_watching::WatchedCluster;
+    let dir = tempfile::tempdir().unwrap();
+    let t = crate::ui::support_tests::open_workspace(cx, dir.path()).await;
+    t.model.update(cx, |model, _| model.stop_core_events());
+    let sender = Arc::new(CountingSender::default());
+    let model = t.model.clone();
+    let center = cx.update(|cx| cx.new(|cx| AlertCenter::new(model, sender, cx)));
+    let saved = |watched_clusters| flint_core::Event::SettingsChanged {
+        settings: Arc::new(flint_core::Settings {
+            watched_clusters,
+            ..Default::default()
+        }),
+        error: None,
+        restart_needed: false,
+        trust_settled: 0,
+    };
+    t.feed(
+        cx,
+        saved(vec![WatchedCluster::new("kind-beta", t.server.clone())]),
+    );
+    center.update(cx, |center, _| center.grace = SignedDuration::ZERO);
+    let mut clusters = t.model.read_with(cx, |model, _| model.clusters.clone());
+    clusters.retain(|c| c.info.name != "kind-beta");
+    let snapshot = flint_core::ClustersSnapshot {
+        clusters,
+        ..Default::default()
+    };
+    t.feed(cx, flint_core::Event::ClustersChanged(Arc::new(snapshot)));
+    let lost = |center: &AlertCenter| {
+        center.tracker.recent().any(|r| {
+            &*r.notification.cluster == "kind-beta"
+                && matches!(
+                    r.event,
+                    AlertEvent::ClusterUnavailable {
+                        reason: Some(CoverageLoss::NotInKubeconfig),
+                        ..
+                    }
+                )
+        })
+    };
+    pass_until(cx, &center, "the missing cluster is told", lost);
+    t.feed(cx, saved(Vec::new()));
+    pass_until(cx, &center, "its alert goes", |center| !lost(center));
+}
+
 // covers #210
 #[gpui_kit::test]
 async fn a_kept_cluster_unreachable_from_launch_raises_cluster_unavailable(

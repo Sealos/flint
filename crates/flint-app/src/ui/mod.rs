@@ -141,6 +141,7 @@ mod validated_field;
 mod version_skew;
 #[cfg(any(test, feature = "automation"))]
 mod view_state;
+mod watch_gaps;
 mod workspace;
 mod write_binding;
 mod write_confirm;

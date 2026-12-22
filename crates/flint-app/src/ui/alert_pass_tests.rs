@@ -107,6 +107,56 @@ impl Late {
     }
 }
 
+// covers UP-124: a watched cluster whose context leaves kubeconfig is told as a coverage loss after
+// the grace period, once, and that ends with its first full check back on the same server, though
+// in a new slot. On another server nothing of it carries over.
+#[test]
+fn a_context_that_leaves_kubeconfig_is_a_coverage_loss_until_it_is_back() {
+    use flint_core::alerts::CoverageLoss;
+    for same_server in [true, false] {
+        let prod = connected(PROD);
+        let discovery = complete();
+        let mut tracker = tracker();
+        let healthy = snapshot(PROD, Vec::new(), at(0));
+        tracker.observe(&[kept(&prod, feed_of(&healthy, &discovery))], at(0));
+
+        let gone = || [kept(&prod, Reading::Missing)];
+        let grace = tracker.grace.as_secs();
+        assert!(tracker.observe(&gone(), at(10)).is_empty(), "in its grace");
+        assert_eq!(tracker.observe(&gone(), at(10 + grace)).len(), 1);
+        assert!(tracker.observe(&gone(), at(20 + grace)).is_empty(), "once");
+        assert!(matches!(
+            tracker.recent().next().unwrap().event,
+            AlertEvent::ClusterUnavailable {
+                reason: Some(CoverageLoss::NotInKubeconfig),
+                ..
+            }
+        ));
+
+        let mut back = prod.clone();
+        back.generation += 1;
+        back.definition += 1;
+        if !same_server {
+            back.info.server = Some("https://elsewhere.example".into());
+        }
+        // Connecting again is not a check yet.
+        assert!(
+            tracker
+                .observe(&[kept(&back, Reading::Lost)], at(30 + grace))
+                .is_empty()
+        );
+        let healthy = snapshot(PROD, Vec::new(), at(40 + grace));
+        tracker.observe(
+            &[kept(&back, feed_of(&healthy, &discovery))],
+            at(40 + grace),
+        );
+        let closed = tracker
+            .recent()
+            .any(|r| matches!(r.event, AlertEvent::ClusterAvailable { .. }));
+        assert_eq!(closed, same_server);
+    }
+}
+
 /// How many entries of the inbox raise a problem.
 fn raises(tracker: &AlertTracker) -> usize {
     tracker

@@ -28,9 +28,10 @@ use super::super::registry::{Bind, Forward, Guards, OnView};
 use super::super::settings_draft::{Change, SettingsDraft};
 use super::super::settings_keep_watching::KeepWatchingColumn;
 use super::super::settings_view::{
-    self, ActivateSettingsControl, AlertsNotes, CloseSettings, EditAppearance,
+    self, ActivateSettingsControl, AlertsNotes, CloseSettings, CopySettingsPath, EditAppearance,
     EditDesktopNotifications, EditKeymap, EditWatchMode, NextSettingsControl, OpenSettings,
-    PreviousSettingsControl, RevertSettings, SaveSettings, Saving, ShowSettingsSection, Stop, Then,
+    PreviousSettingsControl, RevealSettingsFile, RevertSettings, SaveSettings, Saving,
+    ShowSettingsSection, Stop, Then,
 };
 #[cfg(any(test, feature = "automation"))]
 use super::super::view_state::SettingsState;
@@ -155,6 +156,8 @@ impl Workspace {
             ws.finish_threshold_entry(false, window, cx);
             ws.revert_settings(cx)
         })
+        .bind::<RevealSettingsFile>(|ws, _, _, cx| ws.reveal_settings_file(cx))
+        .bind::<CopySettingsPath>(|ws, _, _, cx| ws.copy_settings_path(cx))
         .bind::<NextSettingsControl>(|ws, _, window, cx| ws.move_settings_cursor(true, window, cx))
         .bind::<PreviousSettingsControl>(|ws, _, window, cx| {
             ws.move_settings_cursor(false, window, cx)
@@ -539,13 +542,13 @@ impl Workspace {
             return;
         }
         self.follow_threshold_rows(cx);
-        let banner = self.settings_banner_shown(cx);
+        let banners = self.settings_banners(cx);
         let layout = self.overrides_layout(cx);
         let kubeconfigs = self.settings_kubeconfigs(cx);
         let webhooks = super::super::alert_webhook::destinations(cx).len();
         let stops = settings_view::stops(
             self.settings_page.section,
-            banner,
+            banners,
             layout,
             kubeconfigs,
             webhooks,
@@ -574,13 +577,13 @@ impl Workspace {
             return;
         };
         // Only a control drawn now: never one of a section no longer shown.
-        let banner = self.settings_banner_shown(cx);
+        let banners = self.settings_banners(cx);
         let layout = self.overrides_layout(cx);
         let kubeconfigs = self.settings_kubeconfigs(cx);
         let webhooks = super::super::alert_webhook::destinations(cx).len();
         if !settings_view::stops(
             self.settings_page.section,
-            banner,
+            banners,
             layout,
             kubeconfigs,
             webhooks,
@@ -591,6 +594,8 @@ impl Workspace {
         }
         match stop {
             Stop::Close => self.close_settings(window, cx),
+            Stop::RevealFile => self.reveal_settings_file(cx),
+            Stop::CopyPath => self.copy_settings_path(cx),
             Stop::Reload | Stop::Revert => {
                 self.finish_threshold_entry(false, window, cx);
                 self.revert_settings(cx)
@@ -624,9 +629,13 @@ impl Workspace {
         }
     }
 
-    /// Whether the "modified outside Settings" banner shows.
-    fn settings_banner_shown(&self, cx: &App) -> bool {
-        settings_view::banner_shown(&self.settings_page, &self.model.read(cx).settings)
+    /// Which banners show, with their buttons.
+    fn settings_banners(&self, cx: &App) -> settings_view::Banners {
+        let model = self.model.read(cx);
+        settings_view::Banners {
+            file: model.settings_error.is_some() && super::watch_gaps::settings_path(cx).is_some(),
+            changed: settings_view::banner_shown(&self.settings_page, &model.settings),
+        }
     }
 
     /// The Settings view, drawn in its modal, while it is open. `workspace` is this one, for the
@@ -654,7 +663,7 @@ impl Workspace {
         Some(settings_view::render(
             &self.settings_page,
             &model.settings,
-            model.settings_error.is_some(),
+            self.invalid_settings_file(cx),
             &clusters,
             &keep,
             AlertsNotes::from_center(cx),

@@ -73,8 +73,9 @@ use super::super::registry::{
     RestartAcrossSet, ScaleAcrossSet, ShowFleetRun, StopFleetRun,
 };
 use super::super::registry::{
-    BackToList, CancelSignIn, DisconnectCluster, Handler, KeepWatchingForSession, ShowHelmReleases,
-    StopWatchingForSession, ToggleKeepWatching, UseSavedKeepWatching,
+    BackToList, CancelSignIn, DisconnectCluster, DismissKubeconfigNotice, DismissRemovedCluster,
+    Handler, KeepWatchingForSession, ShowHelmReleases, StopWatchingForSession,
+    StopWatchingMissingCluster, ToggleKeepWatching, UseSavedKeepWatching,
 };
 use super::super::registry::{
     ClearClusterTag, LockCluster, RenameCluster, SetClusterPinned, SetClusterTag, TrustCluster,
@@ -200,6 +201,9 @@ impl Workspace {
         .bind::<ToggleHomeProblems>(|ws, _, _, cx| ws.toggle_home_problems(cx))
         .bind::<SelectCluster>(Self::select_cluster)
         .bind::<ToggleKeepWatching>(Self::toggle_keep_watching)
+        .bind::<StopWatchingMissingCluster>(|ws, a, _, cx| ws.stop_missing_watch(&a.cluster, cx))
+        .bind::<DismissKubeconfigNotice>(|ws, _, _, cx| ws.dismiss_kubeconfig_notice(cx))
+        .bind::<DismissRemovedCluster>(|ws, _, _, cx| ws.dismiss_removed_cluster(cx))
         .bind::<KeepWatchingForSession>(|ws, a, _, cx| {
             ws.keep_watching_for_session(&a.cluster, cx);
         })
@@ -464,6 +468,19 @@ impl Workspace {
                 |_, _| true,
                 |ws, a, cx| ws.check_cluster::<SelectCluster>(&a.cluster, cx),
             )
+            .add::<StopWatchingMissingCluster>(Self::settings_ok, |ws, a, cx| {
+                if ws.is_missing_watch(&a.cluster, cx) {
+                    Ok(())
+                } else {
+                    Err(ActionError::rejected::<StopWatchingMissingCluster>(
+                        "the cluster is in kubeconfig or not kept watching",
+                    ))
+                }
+            })
+            .when::<DismissKubeconfigNotice>(|ws, cx| {
+                !ws.model.read(cx).unread_files_to_show().is_empty()
+            })
+            .when::<DismissRemovedCluster>(|ws, cx| ws.model.read(cx).removed_active().is_some())
             .add::<ToggleKeepWatching>(Self::settings_ok, |ws, a, cx| {
                 ws.check_cluster::<ToggleKeepWatching>(&a.cluster, cx)
             })

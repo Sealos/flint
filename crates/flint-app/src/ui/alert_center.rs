@@ -60,6 +60,7 @@ use serde::Serialize;
 use super::clusters::{ClustersModel, Discovered, PickedCluster};
 use super::dashboard::HELM_RELEASES_KIND;
 use super::quit_flush::QuitFlush;
+use super::watch_gaps::MissingWatch;
 use super::workspace::SettingsDir;
 use super::workspace::forwards::{self, AlertSwitch};
 use super::{menu_fit, pending_threshold, registry};
@@ -243,6 +244,21 @@ impl AlertOrigin {
         }
     }
 
+    /// The origin of a watched cluster that kubeconfig no longer lists: the slot it had, or one no
+    /// slot matches if it left before this run.
+    fn of_missing(missing: &MissingWatch) -> Self {
+        missing.last.as_ref().map_or_else(
+            || Self {
+                pin: ReadPin {
+                    definition: 0,
+                    server: Some(missing.server.clone()),
+                },
+                generation: 0,
+            },
+            Self::of,
+        )
+    }
+
     fn holds(&self, summary: &ClusterSummary) -> bool {
         *self == Self::of(summary)
     }
@@ -354,6 +370,8 @@ pub enum Reading<'a> {
     },
     /// Its kept connection needs the user to sign in.
     SignIn,
+    /// It is kept watching, and its context left kubeconfig: nothing can read it.
+    Missing,
     /// Its connection failed or is starting.
     Lost,
     /// It has no feed: it is neither selected, in the running set nor kept watching, or its
@@ -1594,26 +1612,26 @@ impl AlertCenter {
         }
         let watching = model.any_kept_watching();
         let global = model.settings.global_alerts_while(watching).is_on() && readable;
-        let muted: HashSet<String> = model
-            .clusters
-            .iter()
-            .filter(|c| {
-                !readable
-                    || !model.settings.alerts_on_while(
-                        &c.info.name,
-                        c.info.server.as_deref(),
-                        watching,
-                    )
+        let missing = model.missing_watches();
+        let known = || {
+            (model.clusters.iter())
+                .map(|c| (&c.info.name, c.info.server.as_deref()))
+                .chain((missing.iter()).map(|m| (&m.cluster, Some(m.server.as_str()))))
+        };
+        let muted: HashSet<String> = known()
+            .filter(|(name, server)| {
+                !readable || !model.settings.alerts_on_while(name, *server, watching)
             })
-            .map(|c| c.info.name.clone())
+            .map(|(name, _)| name.clone())
             .collect();
-        let enabled = global || (readable && muted.len() < model.clusters.len());
+        let known = known().count();
+        let enabled = global || (readable && muted.len() < known);
         let exceptions = if !readable {
             0
         } else if global {
             muted.len()
         } else {
-            model.clusters.len() - muted.len()
+            known - muted.len()
         };
         if global != self.global || exceptions != self.exceptions {
             self.exceptions = exceptions;
@@ -1706,18 +1724,26 @@ impl AlertCenter {
         let rules = core.problem_suppressions();
         let any_watching = model.any_kept_watching();
         let turned_off = &self.muted.lock().expect("the muted set").turned_off;
-        let labels: Vec<(&str, String)> = model
-            .clusters
-            .iter()
-            .map(|summary| {
-                let id = summary.info.name.as_str();
-                (id, names.with_real(id))
-            })
+        // One an unreadable file may still define is paused, as a listed one is: no outage.
+        let missing: Vec<MissingWatch> = (model.missing_watches().into_iter())
+            .filter(|missing| !missing.unreadable)
             .collect();
-        let (clusters, held) = model
+        let labels: Vec<(&str, String)> = (model.clusters.iter())
+            .map(|summary| summary.info.name.as_str())
+            .map(|id| (id, names.with_real(id)))
+            .chain((missing.iter()).map(|m| (m.cluster.as_str(), names.exact(&m.cluster))))
+            .collect();
+        let mut labels = distinct_labels(&labels).into_iter();
+        let rules_of = |id: &str| -> Vec<_> {
+            (rules.iter())
+                .filter(|rule| rule.cluster == id)
+                .cloned()
+                .collect()
+        };
+        let (mut clusters, mut held): (Vec<_>, Vec<_>) = model
             .clusters
             .iter()
-            .zip(distinct_labels(&labels))
+            .zip(labels.by_ref())
             .map(|(summary, label)| {
                 let id = summary.info.name.as_str();
                 let server = summary.info.server.as_deref();
@@ -1747,15 +1773,28 @@ impl AlertCenter {
                     watching,
                     deliver: on && self.enabled,
                     turned_off: turned_off.get(id).copied().unwrap_or_default(),
-                    rules: (rules.iter())
-                        .filter(|rule| rule.cluster == id)
-                        .cloned()
-                        .collect(),
+                    rules: rules_of(id),
                     thresholds: model.settings.thresholds_for(id, server),
                 };
                 (standing, held)
             })
             .unzip();
+        for (missing, label) in missing.iter().zip(labels) {
+            let id = missing.cluster.as_str();
+            let server = Some(missing.server.as_str());
+            clusters.push(Standing {
+                cluster: Arc::from(id),
+                origin: AlertOrigin::of_missing(missing),
+                label,
+                left: false,
+                watching: true,
+                deliver: model.settings.alerts_on_while(id, server, any_watching) && self.enabled,
+                turned_off: turned_off.get(id).copied().unwrap_or_default(),
+                rules: rules_of(id),
+                thresholds: model.settings.thresholds_for(id, server),
+            });
+            held.push(Held::Missing);
+        }
         let grace = self.grace;
         (View { grace, clusters }, held)
     }
@@ -2901,6 +2940,7 @@ pub fn render_button(cx: &App) -> Option<impl IntoElement + use<>> {
     let center = cx.try_global::<Alerts>()?.0.clone();
     let state = center.read(cx);
     let setting = match state.failing_since {
+        _ if state.model.read(cx).settings_error.is_some() => "Alerts: paused".to_owned(),
         Some(_) => "Alerts: checks failing".to_owned(),
         None => alerts_label(state.global, state.exceptions),
     };

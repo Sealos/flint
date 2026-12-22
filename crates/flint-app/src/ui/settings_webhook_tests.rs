@@ -30,10 +30,16 @@ fn the_consent_names_the_host_and_what_is_sent_never_the_path() {
 
 #[test]
 fn the_keyboard_reaches_every_control() {
-    let ids: Vec<String> = stops(Section::Webhook, false, Default::default(), 0, 2)
-        .into_iter()
-        .map(|stop| stop.id().to_string())
-        .collect();
+    let ids: Vec<String> = stops(
+        Section::Webhook,
+        Default::default(),
+        Default::default(),
+        0,
+        2,
+    )
+    .into_iter()
+    .map(|stop| stop.id().to_string())
+    .collect();
     for id in [
         "settings-webhook-preset-generic",
         "settings-webhook-preset-slack",

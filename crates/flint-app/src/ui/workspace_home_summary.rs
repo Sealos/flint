@@ -174,6 +174,24 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Opens Home and goes to `cluster`'s row there, for the menu bar. Selects and connects
+    /// nothing.
+    pub(in crate::ui) fn show_home_cluster(
+        &mut self,
+        cluster: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_home(window, cx);
+        // A screen over Home gives way to it now, not at the next draw: the row is looked for here.
+        self.recordings_follow_main(cx);
+        self.action_log_follow_main(cx);
+        let action = FocusHomeCluster {
+            cluster: cluster.to_owned(),
+        };
+        self.focus_home_cluster(&action, window, cx);
+    }
+
     /// Goes to the first problem of a severity, showing every row first if none of it is shown.
     pub(in crate::ui::workspace) fn show_home_problems(
         &mut self,

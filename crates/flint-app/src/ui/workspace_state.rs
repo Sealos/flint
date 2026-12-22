@@ -82,6 +82,20 @@ impl Workspace {
                 format!("{}: {}", display::file_name(path), error_text(error)),
             ));
         }
+        for (id, notice) in [
+            (
+                "kubeconfig-notice",
+                super::watch_gaps::kubeconfig_notice(model).map(|(headline, _)| headline),
+            ),
+            (
+                "cluster-removed",
+                super::watch_gaps::removed_notice(model).map(|(headline, _)| headline),
+            ),
+        ] {
+            if let Some(text) = notice {
+                banners.push(Banner::new(id, Level::Warning, text));
+            }
+        }
         if let Some(error) = &model.last_error {
             banners.push(Banner::new("last-error", Level::Danger, error_text(error)));
         }
@@ -115,7 +129,7 @@ impl Workspace {
         // The main area's state, as the store names it: the same as the sidebar's and Home's.
         let coverage = model.active_coverage();
         let main = match (active_cluster, &coverage) {
-            (None, _) if model.loaded && model.clusters.is_empty() => Main::NoContexts,
+            (None, _) if model.nothing_listed() => Main::NoContexts,
             (None, _) | (_, None) => self.home_state(cx),
             (Some(_), Some(Coverage::Failed(e))) => Main::Failed {
                 error: connection_error_text(e),
