@@ -1307,6 +1307,11 @@ impl FakeForward {
         self.0.out.send_modify(|s| s.warning = Some(why.to_owned()));
     }
 
+    /// Says `open` connections go through it now.
+    pub fn connect(&self, open: usize) {
+        self.0.out.send_modify(|s| s.connections = open);
+    }
+
     /// Says it ended in `state`, as the core does when a switch or a failure ends it.
     pub fn end(&self, state: ForwardState) {
         self.0.out.send_modify(|s| s.state = state);
