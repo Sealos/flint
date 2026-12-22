@@ -441,6 +441,7 @@ mod tests {
             waiting: 1,
             capped: 2,
             max_streams: 32,
+            ..Default::default()
         });
         assert_eq!(
             serde_json::to_value(counts).unwrap(),

@@ -76,8 +76,8 @@ impl LogView {
                     view.list.remeasure();
                 }
                 // The search covers sources only while they are shown, and so does Exclude.
+                view.apply_exclude(None, cx);
                 view.requery(cx);
-                view.reread_exclude(cx);
             })
             .bind::<ToggleGrouped>(|view, _, _, cx| {
                 let grouped = !view.grouped;
@@ -85,8 +85,8 @@ impl LogView {
             })
             .bind::<ToggleLogRegex>(|view, _, _, cx| {
                 view.regex = !view.regex;
+                view.apply_exclude(None, cx);
                 view.requery(cx);
-                view.reread_exclude(cx);
             })
             .bind::<ToggleWrap>(|view, _, _, cx| {
                 view.wrap = !view.wrap;

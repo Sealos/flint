@@ -24,6 +24,9 @@ pub(super) struct Exclude {
     input: Entity<InputState>,
     /// Why the text, read as a pattern, cannot be used: it hides nothing then.
     error: Option<String>,
+    /// What the filter excludes: nothing while the field is closed or empty, or its pattern cannot
+    /// be used.
+    query: Option<SearchQuery>,
 }
 
 impl Exclude {
@@ -40,6 +43,7 @@ impl Exclude {
             text: String::new(),
             input,
             error: None,
+            query: None,
         };
         (exclude, changes)
     }
@@ -52,11 +56,7 @@ impl Exclude {
 impl LogView {
     /// What the filter excludes now, if anything.
     pub(super) fn exclude_query(&self) -> Option<SearchQuery> {
-        (self.exclude.on && !self.exclude.text.is_empty()).then(|| SearchQuery {
-            sources: self.format().source,
-            regex: self.regex,
-            ..SearchQuery::new(self.exclude.text.clone())
-        })
+        self.exclude.query.clone()
     }
 
     fn set_exclude(&mut self, text: String, cx: &mut Context<Self>) {
@@ -67,20 +67,28 @@ impl LogView {
         self.apply_exclude(Some(SEARCH_DELAY), cx);
     }
 
-    /// Filters again for the text to exclude, after `delay` while it is being typed.
-    fn apply_exclude(&mut self, delay: Option<std::time::Duration>, cx: &mut Context<Self>) {
-        self.exclude.error = self
-            .exclude_query()
-            .and_then(|query| query.pattern_error())
+    /// Reads the field again after it, or how it is read (Regex, the prefixes shown), changed, and
+    /// filters again if that changes what is excluded: after `delay` while it is being typed.
+    pub(super) fn apply_exclude(
+        &mut self,
+        delay: Option<std::time::Duration>,
+        cx: &mut Context<Self>,
+    ) {
+        let query = (self.exclude.on && !self.exclude.text.is_empty()).then(|| SearchQuery {
+            sources: self.format().source,
+            regex: self.regex,
+            ..SearchQuery::new(self.exclude.text.clone())
+        });
+        self.exclude.error = query
+            .as_ref()
+            .and_then(SearchQuery::pattern_error)
             .map(|error| error.to_string());
-        self.refilter(delay, cx);
-    }
-
-    /// Filters again after how the text is read changed (Regex, or the prefixes shown).
-    pub(super) fn reread_exclude(&mut self, cx: &mut Context<Self>) {
-        if self.exclude_query().is_some() {
-            self.apply_exclude(None, cx);
+        let query = query.filter(|_| self.exclude.error.is_none());
+        if query != self.exclude.query {
+            self.exclude.query = query;
+            self.refilter(delay, cx);
         }
+        cx.notify();
     }
 
     /// Opens the field, focused, or closes it and shows the lines it hid.

@@ -479,22 +479,69 @@ fn from_words(text: &str) -> Classification {
 }
 
 /// Where the thread's name ends in a line such as logback's `12:00:00 [main] INFO …`: one word in
-/// brackets, right after the time. `before` and `tail` are the line's text on either side of the
-/// first word that is not a number. Without a time the brackets are ordinary text. Called at most
-/// once for a line, so it may read all of it.
+/// brackets, padded or not, after a time. `before` and `tail` are the line's text on either side
+/// of the first word that is not a number. Without a time the brackets are ordinary text. Called
+/// at most once for a line, so it may read all of it.
 fn thread_name_end(before: &str, tail: &str) -> Option<usize> {
-    let open = before.rfind(|c: char| c == '[' || c.is_whitespace())?;
-    let time = &before.as_bytes()[..open];
-    let has_time = time.windows(4).any(|w| {
-        w[0].is_ascii_digit() && w[1] == b':' && w[2].is_ascii_digit() && w[3].is_ascii_digit()
+    let (time, opened) = before.split_at(before.rfind('[')?);
+    let start = opened[1..].trim_start();
+    let close = tail.find(']')?;
+    let one_word = !start.contains(|c: char| c.is_whitespace() || c == ']')
+        && !tail[..close].trim_end().contains(char::is_whitespace);
+    (one_word && time.split_whitespace().any(is_time)).then(|| before.len() + close + 1)
+}
+
+/// Whether `word` is a time of day such as `12:00`, `12:00:00,123` or `12:00:00.5+02:00`, alone or
+/// with a date joined before it, in brackets or not. An address (`10.0.0.1:8080`) is none.
+fn is_time(word: &str) -> bool {
+    let word = word.trim_matches(['[', ']', '(', ')']);
+    let Some(hour) = word.find(':').and_then(|colon| colon.checked_sub(2)) else {
+        return false;
+    };
+    let Some((date, time)) = word.split_at_checked(hour) else {
+        return false;
+    };
+    let is_date = date.strip_suffix(['T', '-', '_', '/']).is_some_and(|date| {
+        date.contains(['-', '/'])
+            && date
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'/'))
     });
-    if !has_time || !before[open..].starts_with('[') {
-        return None;
+    (date.is_empty() || is_date) && is_time_of_day(time)
+}
+
+/// `HH:MM`, then maybe seconds, a fraction and a zone, and nothing else.
+fn is_time_of_day(text: &str) -> bool {
+    /// `text` after two digits that count below `limit`.
+    fn pair(text: &str, limit: u8) -> Option<&str> {
+        let (digits, rest) = text.split_at_checked(2)?;
+        let two = digits.bytes().all(|b| b.is_ascii_digit());
+        (two && digits.parse::<u8>().is_ok_and(|n| n < limit)).then_some(rest)
     }
-    let close = tail.find(|c: char| c == ']' || c.is_whitespace())?;
-    tail[close..]
-        .starts_with(']')
-        .then(|| before.len() + close + 1)
+    let Some(mut rest) = pair(text, 24)
+        .and_then(|rest| rest.strip_prefix(':'))
+        .and_then(|rest| pair(rest, 60))
+    else {
+        return false;
+    };
+    if let Some(seconds) = rest.strip_prefix(':') {
+        let Some(after) = pair(seconds, 61) else {
+            return false;
+        };
+        rest = after;
+    }
+    if let Some(fraction) = rest.strip_prefix(['.', ',']) {
+        rest = fraction.trim_start_matches(|c: char| c.is_ascii_digit());
+        if rest.len() == fraction.len() {
+            return false;
+        }
+    }
+    match rest.strip_prefix(['+', '-']) {
+        Some(zone) => pair(zone, 24)
+            .map(|rest| rest.strip_prefix(':').unwrap_or(rest))
+            .is_some_and(|rest| rest.is_empty() || pair(rest, 60) == Some("")),
+        None => rest.is_empty() || rest == "Z",
+    }
 }
 
 /// `[crit]`, or Apache's `[core:crit]`.
@@ -858,6 +905,19 @@ mod tests {
             ("12:00:00 [main] SEVERE c.e.App - down", Error, true),
             ("12:00:00 [main] WARN c.e.App - slow", Warning, true),
             ("12:00:00 [main] ERROR c.e.App - down", Error, true),
+            // A name padded to a fixed width is one word too.
+            ("12:00:00 [      main] INFO  c.e.App - x", Normal, true),
+            ("12:00:00 [main      ] DEBUG c.e.App - x", Normal, true),
+            ("12:00:00 [  1-worker  ] INFO x", Normal, true),
+            ("[2024-05-01 12:00:00,123] [main] INFO x", Normal, true),
+            ("2024-05-01T12:00:00.5+02:00 [main] INFO x", Normal, true),
+            ("12:00:00 [a  b] INFO x", Normal, false),
+            // An address, a ratio or a count is no time.
+            ("10.0.0.1:8080 [audit] ALERT rule saved", Normal, false),
+            ("10.0.0.10:20 [audit] ALERT rule saved", Normal, false),
+            ("10:8080 [audit] ALERT rule saved", Normal, false),
+            ("99:99 [audit] ALERT rule saved", Normal, false),
+            ("1:23 [audit] ALERT rule saved", Normal, false),
             // Without a time before it, or with more than one word, the brackets are ordinary text.
             ("[main] error handling enabled", Error, true),
             ("[main] INFO page loaded", Normal, false),

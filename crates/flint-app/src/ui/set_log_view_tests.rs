@@ -245,6 +245,53 @@ fn containers_not_read_are_counted_in_the_members_status() {
     );
 }
 
+// covers UP-45: the merged tab is not live while a member's streams failed or are not read, or a
+// member is not read at all, and says how many.
+#[gpui_kit::test]
+fn a_member_with_unread_streams_makes_the_tab_live_only_in_part(cx: &mut TestAppContext) {
+    use crate::ui::dock::{DockItem as _, TabStatus};
+    let (view, _core, _dir) = open(cx);
+    let with = |pods| snapshot(Default::default(), LogState::Streaming, pods);
+    let ended = |error| snapshot(Default::default(), ended(error), PodSetStatus::default());
+    let two = PodSetStatus {
+        capped: 2,
+        ..Default::default()
+    };
+    view.update(cx, |view, cx| {
+        let mut check = |west, east, status, gap: Option<&str>| {
+            view.set_snapshot(0, west, cx);
+            view.set_snapshot(1, east, cx);
+            assert_eq!(
+                (view.tab_status(), view.tab_gap().as_deref()),
+                (status, gap)
+            );
+            let text = view.tab_status_text();
+            assert!(text.ends_with(gap.unwrap_or("2 clusters")), "{text}");
+        };
+        let ok = || streaming(Default::default());
+        check(ok(), ok(), TabStatus::Live, None);
+        check(
+            ok(),
+            with(one_failed(PodSetStatus::default())),
+            TabStatus::Partial,
+            Some("1 stream failed"),
+        );
+        check(
+            with(one_failed(PodSetStatus::default())),
+            with(one_failed(two)),
+            TabStatus::Partial,
+            Some("2 streams failed, 2 not read"),
+        );
+        check(
+            ok(),
+            ended(Some("disconnected")),
+            TabStatus::Partial,
+            Some("1 cluster not read"),
+        );
+        check(ended(Some("a")), ended(Some("b")), TabStatus::Failed, None);
+    });
+}
+
 // Retry failed streams is offered only while a retry can reach the member's session.
 #[gpui_kit::test]
 fn retry_is_not_offered_once_the_members_session_ended(cx: &mut TestAppContext) {

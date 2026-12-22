@@ -230,9 +230,21 @@ async fn a_save_after_a_failed_range_says_the_lines_are_older(cx: &mut TestAppCo
     assert_eq!(button(cx).as_deref(), Some("Last 5 min, not applied yet"));
     let text = confirmation(cx, window, "all").await;
     assert!(
-        text.contains("from an earlier read: the range now chosen (Last 5 min)"),
+        text.contains("from an earlier read, not from the range now chosen (Last 5 min)"),
         "{text}"
     );
+    assert!(text.ends_with("Range change failed."), "{text}");
+
+    // Paused, the range may have lines: they are held, not missing.
+    view.update(cx, |v, _| v.user_paused = true);
+    let held = Feed::new(10).snapshot(LogState::Streaming, true, 7);
+    feed(cx, &view, held);
+    let text = confirmation(cx, window, "all").await;
+    assert!(
+        text.ends_with("Tab paused. New lines are held until resumed."),
+        "{text}"
+    );
+    view.update(cx, |v, _| v.user_paused = false);
 
     feed(cx, &view, Feed::new(10).push(50, 52).streaming());
     assert_eq!(button(cx).as_deref(), Some("Last 5 min"));
@@ -281,4 +293,53 @@ async fn a_refused_log_names_who_was_refused_where(cx: &mut TestAppContext) {
     ] {
         assert!(copied.contains(name), "{name}: {copied}");
     }
+}
+
+// covers UP-45: Retry alone does not make a tab complete: it stays amber until the stream it
+// asked for again is read.
+#[gpui_kit::test]
+async fn a_tab_stays_amber_until_a_retried_stream_is_read(cx: &mut TestAppContext) {
+    use flint_e2e::fake_api::{FakePod, Fault, Gvr};
+    let talkers = LogSubject::Workload(WorkloadTarget {
+        namespace: "demo".into(),
+        pods: PodSet::Selector("app=talker".into()),
+        container: None,
+    });
+    let log = |fault: Fault| {
+        fault
+            .on(&Gvr::new("", "v1", "pods"))
+            .named("refused")
+            .subresource("log")
+    };
+    let (server, _dir, _window, view) = on_fake_api_with(cx, talkers, |server| {
+        server.add_pod(FakePod::new("demo", "refused", &["app"]).label("app", "talker"));
+        server.inject(log(Fault::forbidden()));
+    });
+    let status = |cx: &mut TestAppContext| {
+        view.update(cx, |v, cx| {
+            let snapshot = v.session.peek();
+            v.set_snapshot(snapshot, cx);
+            (v.tab_status(), v.tab_status_text())
+        })
+    };
+    until_pods(cx, &view, |p| p.failed() == 1 && p.live() == 1).await;
+    assert_eq!(status(cx).0, TabStatus::Partial);
+
+    let (hold, held) = Fault::hold();
+    server.clear_faults();
+    server.inject(log(hold));
+    let uid = view.read_with(cx, |v, _| {
+        let pods = v.session.peek().pods.clone().unwrap();
+        let refused = pods.streams.iter().find(|s| s.source.pod() == "refused");
+        refused.unwrap().uid.clone()
+    });
+    view.read_with(cx, |v, _| v.retry_stream("refused", &uid, "app"));
+    until_pods(cx, &view, |p| p.failed() == 0 && p.live() == 1).await;
+    let (dot, text) = status(cx);
+    assert_eq!(dot, TabStatus::Partial, "{text}");
+    assert!(text.ends_with(", 1 stream being retried"), "{text}");
+
+    held.release();
+    until_pods(cx, &view, |p| p.live() == 2).await;
+    assert_eq!(status(cx), (TabStatus::Live, "Streaming".into()));
 }

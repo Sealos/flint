@@ -13,6 +13,9 @@ mod text;
 
 pub use text::{Redacted, credential_flag, credential_name, redact_credentials};
 
+use std::sync::LazyLock;
+
+use regex::Regex;
 use serde_json::Value;
 
 use crate::table::{Column, ColumnRole, wire_role};
@@ -241,6 +244,30 @@ pub fn hide_server_values(text: &str) -> String {
 /// hidden and the rest kept, quoted names included, so an RBAC message stays readable.
 pub fn hide_server_credentials(text: &str) -> String {
     hide_bearer_values(&redact_credentials(text).text)
+}
+
+/// A refusal as Kubernetes' own access control words it: `pods "web" is forbidden: User "jane"
+/// cannot get resource "pods/log" in API group "" in the namespace "demo"`, or `… at the cluster
+/// scope`. The names have to look like names, so a value of another kind is not taken for one.
+static ACCESS_REFUSAL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r#"^(?:Forbidden: )?[a-z0-9.-]+(?: "[A-Za-z0-9.:_-]{1,253}")? is forbidden: "#,
+        r#"User "(?:[^"\\[:cntrl:]]|\\.)*" cannot [a-z]+ resource "[a-z0-9./-]+""#,
+        r#"(?: in API group "[A-Za-z0-9.-]*")?"#,
+        r#"(?: in the namespace "[a-z0-9-]{1,63}"| at the cluster scope)"#,
+    ))
+    .expect("the refusal pattern builds")
+});
+
+/// An API server's error text, whole, as [`hide_server_values`] shows it, except that a refusal
+/// of the known form ([`ACCESS_REFUSAL`]) keeps its names: who was refused what, and where, is
+/// what fixing the access needs. Credentials are hidden in it all the same, and so are the quoted
+/// values of a reason added after it.
+pub fn hide_refusal_values(text: &str) -> String {
+    let text = hide_server_credentials(text);
+    let known = ACCESS_REFUSAL.find(&text).map_or(0, |found| found.end());
+    let (known, rest) = text.split_at(known);
+    format!("{known}{}", redact_quoted(rest))
 }
 
 /// Stands for a value hidden after `Bearer`.

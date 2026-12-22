@@ -30,6 +30,7 @@ use gpui_kit::*;
 use jiff::Timestamp;
 
 use super::dock::{DockItem, TabKey, TabStatus};
+use super::log_model::Unread;
 use super::registry::{self, RetrySetLogStreams};
 use super::text_size::at_base;
 
@@ -207,6 +208,25 @@ pub fn merge<'a>(members: impl IntoIterator<Item = &'a [SetLine]>) -> Vec<SetLin
     merged
 }
 
+/// What a member's session does not read.
+fn unread_by(member: &Member) -> Unread {
+    let mut unread = Unread::default();
+    match member.snapshot.as_ref().map(|s| &s.state) {
+        None | Some(LogState::Ended { error: Some(_), .. } | LogState::PodReplaced { .. }) => {
+            unread.clusters = 1;
+        }
+        Some(LogState::Reconnecting { .. }) => unread.reconnecting = 1,
+        Some(_) => {}
+    }
+    if let Some(snapshot) = &member.snapshot
+        && !snapshot.state.has_ended()
+        && let Some(pods) = &snapshot.pods
+    {
+        unread.add(Unread::of(pods));
+    }
+    unread
+}
+
 /// Whether a pod stream ended on an error and is not already waiting to be read again: what
 /// Retry failed streams starts again.
 fn failed_stream(stream: &flint_core::StreamStatus) -> bool {
@@ -215,9 +235,6 @@ fn failed_stream(stream: &flint_core::StreamStatus) -> bool {
 
 /// What a member's session says of itself, in a few words.
 pub fn member_status(snapshot: &LogSnapshot) -> String {
-    let failed = snapshot.pods.as_ref().map_or(0, |pods| {
-        pods.streams.iter().filter(|s| failed_stream(s)).count()
-    });
     let base = match &snapshot.state {
         LogState::Connecting => "connecting".to_owned(),
         LogState::Streaming => match snapshot.pods.as_ref() {
@@ -235,11 +252,14 @@ pub fn member_status(snapshot: &LogSnapshot) -> String {
         LogState::Ended { .. } => "ended".to_owned(),
     };
     let mut parts = vec![base];
-    match failed {
-        0 => {}
-        1 => parts.push("1 stream failed".to_owned()),
-        n => parts.push(format!("{n} streams failed")),
-    }
+    // The containers past the stream limit are said below, with the limit.
+    parts.extend(snapshot.pods.as_ref().and_then(|pods| {
+        let unread = Unread {
+            capped: 0,
+            ..Unread::of(pods)
+        };
+        unread.text()
+    }));
     // Containers with no stream at all: what is not read is said, never left out.
     if let Some(pods) = &snapshot.pods
         && !snapshot.state.has_ended()
@@ -257,7 +277,8 @@ pub fn member_status(snapshot: &LogSnapshot) -> String {
     parts.join(", ")
 }
 
-/// The tab's status from its members': live while any reads, failed once none can.
+/// The tab's status from its members': live while any reads, but only in part while something of
+/// any member is not read, and failed once none can.
 fn combined_status(members: &[Member]) -> TabStatus {
     let mut any = (false, false, false, false);
     for member in members {
@@ -273,12 +294,20 @@ fn combined_status(members: &[Member]) -> TabStatus {
         }
     }
     match any {
+        (_, true, _, _) if unread(members).text().is_some() => TabStatus::Partial,
         (_, true, _, _) => TabStatus::Live,
         (_, _, true, _) => TabStatus::Retrying,
         (true, _, _, _) => TabStatus::Starting,
         (_, _, _, true) => TabStatus::Ended,
         _ => TabStatus::Failed,
     }
+}
+
+/// What the tab does not read, all members together.
+fn unread(members: &[Member]) -> Unread {
+    let mut all = Unread::default();
+    members.iter().for_each(|member| all.add(unread_by(member)));
+    all
 }
 
 pub struct SetLogView {
@@ -632,7 +661,19 @@ impl DockItem for SetLogView {
     }
 
     fn tab_status_text(&self) -> String {
-        self.status_text()
+        let text = self.status_text();
+        match self.tab_gap() {
+            Some(gap) => format!("{text}, {gap}"),
+            None => text,
+        }
+    }
+
+    fn tab_gap(&self) -> Option<String> {
+        // Once it ended or failed as a whole, its status says so.
+        match combined_status(&self.members) {
+            TabStatus::Ended | TabStatus::Failed => None,
+            _ => unread(&self.members).text(),
+        }
     }
 
     fn tab_focus(&self) -> FocusHandle {

@@ -1280,8 +1280,10 @@ pub struct MenuFacts {
     pub regex: bool,
     /// Only the lines matching the search are shown.
     pub matching_only: bool,
-    /// The lines containing the text to exclude are hidden.
+    /// The field for the text to exclude is open.
     pub excluding: bool,
+    /// Its text hides lines.
+    pub excluded: bool,
     /// Lines of context, while a filter picks lines.
     pub context: Option<usize>,
     /// How far back the tab reads.
@@ -1387,7 +1389,7 @@ pub fn active_filter_chip(f: &MenuFacts) -> Option<String> {
     if f.matching_only {
         parts.push("Matching".to_owned());
     }
-    if f.excluding {
+    if f.excluded {
         parts.push("Exclude".to_owned());
     }
     if f.levels != LevelChoice::All {
@@ -1434,17 +1436,67 @@ pub fn streams_text(status: &PodSetStatus) -> String {
     parts.join(" · ")
 }
 
-/// What a workload session should read and does not, in a few words: "1 stream failed, 2 not
-/// read". `None` when every stream it knows of is read, or will be.
-pub fn unread_text(status: &PodSetStatus) -> Option<String> {
-    let mut parts = Vec::new();
-    if status.failed() > 0 {
-        parts.push(format!("{} failed", plural(status.failed(), "stream")));
+/// What a log tab should read and does not: one workload's streams, or those of the clusters of a
+/// set together. A stream counts once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Unread {
+    pub failed: usize,
+    /// Failed streams opened again and not read yet.
+    pub retrying: usize,
+    /// Containers past the stream limit.
+    pub capped: usize,
+    /// Clusters that were refused or whose session failed.
+    pub clusters: usize,
+    /// Clusters whose session is reconnecting.
+    pub reconnecting: usize,
+}
+
+impl Unread {
+    pub fn of(status: &PodSetStatus) -> Self {
+        Unread {
+            failed: status.failed(),
+            retrying: status.retrying,
+            capped: status.capped,
+            ..Unread::default()
+        }
     }
-    if status.capped > 0 {
-        parts.push(format!("{} not read", thousands(status.capped as u64)));
+
+    pub fn add(&mut self, other: Unread) {
+        self.failed += other.failed;
+        self.retrying += other.retrying;
+        self.capped += other.capped;
+        self.clusters += other.clusters;
+        self.reconnecting += other.reconnecting;
     }
-    (!parts.is_empty()).then(|| parts.join(", "))
+
+    /// How many streams are not read.
+    pub fn streams(&self) -> usize {
+        self.failed + self.retrying + self.capped
+    }
+
+    /// In a few words: "1 stream failed, 2 not read". `None` when nothing is missing.
+    pub fn text(&self) -> Option<String> {
+        let parts: Vec<String> = [
+            (self.failed, plural(self.failed, "stream"), "failed"),
+            (
+                self.retrying,
+                plural(self.retrying, "stream"),
+                "being retried",
+            ),
+            (self.capped, thousands(self.capped as u64), "not read"),
+            (self.clusters, plural(self.clusters, "cluster"), "not read"),
+            (
+                self.reconnecting,
+                plural(self.reconnecting, "cluster"),
+                "reconnecting",
+            ),
+        ]
+        .into_iter()
+        .filter(|(count, ..)| *count > 0)
+        .map(|(_, what, state)| format!("{what} {state}"))
+        .collect();
+        (!parts.is_empty()).then(|| parts.join(", "))
+    }
 }
 
 /// One pod container's stream in the list the tab's streams button opens.
@@ -2832,6 +2884,7 @@ mod tests {
             regex: false,
             matching_only: false,
             excluding: false,
+            excluded: false,
             context: None,
             range: LogRange::Buffer,
             range_pending: false,
@@ -2875,6 +2928,7 @@ mod tests {
             regex: false,
             matching_only: false,
             excluding: false,
+            excluded: false,
             context: None,
             range: LogRange::Buffer,
             range_pending: false,
@@ -2892,9 +2946,18 @@ mod tests {
         assert_eq!(
             active_filter_chip(&MenuFacts {
                 excluding: true,
+                excluded: true,
                 ..base
             }),
             Some("Exclude".to_owned())
+        );
+        // An open field that hides nothing is no filter.
+        assert_eq!(
+            active_filter_chip(&MenuFacts {
+                excluding: true,
+                ..base
+            }),
+            None
         );
         assert_eq!(
             active_filter_chip(&MenuFacts {

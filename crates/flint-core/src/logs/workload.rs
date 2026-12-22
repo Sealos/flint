@@ -54,8 +54,11 @@ pub struct PodSetStatus {
     pub streams: Vec<StreamStatus>,
     /// Selected containers that have not started yet (following only).
     pub waiting: usize,
+    /// Streams that failed and are opened again, by a retry or because their container restarted,
+    /// but not read yet: a retry alone does not make up for what is missing.
+    pub retrying: usize,
     /// Containers not read because [`PodSetStatus::max_streams`] streams are already running.
-    /// They start as other streams end.
+    /// They start as other streams end. Failed streams waiting to be read again are among them.
     pub capped: usize,
     /// Most streams read at once.
     pub max_streams: usize,
@@ -92,9 +95,13 @@ impl PodSetStatus {
         })
     }
 
-    /// Streams that ended on an error.
+    /// Streams that ended on an error. One waiting for its turn to be read again counts in
+    /// [`PodSetStatus::capped`] instead.
     pub fn failed(&self) -> usize {
-        self.count(|s| matches!(s, LogState::Ended { error: Some(_), .. }))
+        self.streams
+            .iter()
+            .filter(|s| !s.queued && matches!(s.state, LogState::Ended { error: Some(_), .. }))
+            .count()
     }
 
     /// Streams that ended without one (the container finished, or everything was read).
@@ -146,6 +153,19 @@ struct Key {
 struct Entry {
     key: Key,
     stream: Stream,
+    /// It failed and has not been read since.
+    failed: bool,
+}
+
+impl Entry {
+    /// Takes in how the stream is doing now.
+    fn note_failure(&mut self) {
+        match self.stream.state() {
+            LogState::Ended { error, .. } => self.failed = error.is_some(),
+            LogState::Streaming => self.failed = false,
+            _ => {}
+        }
+    }
 }
 
 /// A request to read one failed stream again: the pod container as the status listed it, so a
@@ -479,7 +499,11 @@ impl WorkloadFeed {
             self.config.backoff,
             Some(member),
         );
-        self.streams.push(Entry { key, stream });
+        self.streams.push(Entry {
+            key,
+            stream,
+            failed: false,
+        });
         self.status_dirty = true;
     }
 
@@ -590,6 +614,11 @@ impl WorkloadFeed {
             pods: self.known.len(),
             streams: streams.into_iter().map(|(_, s)| s).collect(),
             waiting,
+            retrying: self
+                .streams
+                .iter()
+                .filter(|e| e.failed && !e.stream.is_done())
+                .count(),
             capped: self.queue.len(),
             max_streams: self.config.max_streams,
         }
@@ -600,6 +629,7 @@ impl WorkloadFeed {
         out.set_state(&self.state);
         if self.status_dirty {
             self.status_dirty = false;
+            self.streams.iter_mut().for_each(Entry::note_failure);
             out.set_pods(Arc::new(self.status()));
         }
     }
@@ -1370,6 +1400,7 @@ mod tests {
         ask(&retry, "web-a", "a");
         let s = run.until(|s| stream_of(&pods_of(s), "web-a").queued).await;
         assert_eq!(pods_of(&s).capped, 1);
+        assert_eq!(pods_of(&s).failed(), 0, "counted once, as not read");
         assert!(
             matches!(
                 stream_of(&pods_of(&s), "web-a").state,
@@ -1382,11 +1413,19 @@ mod tests {
         run.opened("web-a/app").await;
         let s = run
             .until(|s| {
+                let pods = pods_of(s);
+                assert!(
+                    pods.capped == 1 || pods.retrying == 1 || {
+                        let a = stream_of(&pods, "web-a");
+                        !a.queued && a.state == LogState::Streaming
+                    },
+                    "never complete before it reads: {pods:?}"
+                );
                 let a = stream_of(&pods_of(s), "web-a").clone();
                 !a.queued && a.state == LogState::Streaming
             })
             .await;
-        assert_eq!(pods_of(&s).capped, 0);
+        assert_eq!((pods_of(&s).capped, pods_of(&s).retrying), (0, 0));
     }
 
     // covers UP-45

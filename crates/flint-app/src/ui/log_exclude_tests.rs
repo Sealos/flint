@@ -168,3 +168,40 @@ async fn a_tab_with_every_line_excluded_says_why(cx: &mut TestAppContext) {
     spec.levels = flint_core::LevelChoice::Errors;
     assert_eq!(text(&spec), "No errors · excluded lines are hidden");
 }
+
+// covers UP-48: an open field that is empty, or whose pattern cannot be used, is no filter: it
+// starts no new scan and is not named as one beside the search.
+#[gpui_kit::test]
+async fn a_field_that_excludes_nothing_is_no_filter(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, view) = open_sized(cx, core, request(), 860.);
+    let mut lines = Feed::new(100);
+    feed(cx, &view, lines.push(0, 10).streaming());
+    run(cx, window, "logs::CycleLogLevels", serde_json::Value::Null);
+    until_rows(cx, window, &view, 2).await;
+    let scans = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.filter_generation);
+    let before = scans(cx);
+    let excluded = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.menu_facts().excluded);
+
+    let toggle = |cx: &mut TestAppContext| {
+        run(cx, window, "logs::ToggleExclude", serde_json::Value::Null);
+        cx.run_until_parked();
+    };
+    toggle(cx);
+    assert!(!excluded(cx));
+    toggle(cx);
+    assert_eq!(scans(cx), before, "opened and closed empty");
+
+    toggle(cx);
+    type_text(cx, window, "zzz");
+    assert!(excluded(cx));
+    assert_eq!(scans(cx), before + 1);
+    press(cx, window, "escape");
+    run(cx, window, "logs::ToggleLogRegex", serde_json::Value::Null);
+    let before = scans(cx);
+    type_text(cx, window, "(");
+    assert!(shown(cx, window, "log-exclude-error"));
+    assert!(!excluded(cx));
+    toggle(cx);
+    assert_eq!(scans(cx), before, "a pattern that cannot be used");
+}

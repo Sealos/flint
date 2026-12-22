@@ -69,8 +69,9 @@ pub(crate) type RawLines = BoxStream<'static, Result<RawLine, LogError>>;
 
 /// A failure to read logs. The message is safe to show: kube errors go through
 /// [`ClusterError::kube`] and [`crate::cluster::error_chain`], which summarise exec auth plugin errors instead of
-/// quoting their command, environment, or output. A refused permission keeps the names it quotes
-/// ([`LogError::from_kube`]); any other server text has its quoted values hidden.
+/// quoting their command, environment, or output. A refused permission of the known form keeps the
+/// names it quotes ([`redact::hide_refusal_values`]); any other server text has its quoted values
+/// hidden.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LogError {
     pub message: String,
@@ -175,8 +176,8 @@ impl LogError {
         self.kind == ErrorKind::Cluster
     }
 
-    /// What `err` means for the stream. A refused permission (403) says who was refused what and
-    /// where, which is what fixing the access needs, so only credentials are hidden in it.
+    /// What `err` means for the stream. A refused permission (403) of the known form is kept in
+    /// full, credentials aside ([`redact::hide_refusal_values`]).
     pub fn from_kube(err: kube::Error) -> Self {
         let forbidden =
             ApiError::from_kube(&err).is_some_and(|api| api.kind() == ApiErrorKind::Forbidden);
@@ -198,7 +199,7 @@ impl LogError {
         let hop = FailedHop::of(&error.to_string());
         let message = match &error {
             ClusterError::Api(message) if forbidden => {
-                redact::first_line(&redact::hide_server_credentials(message), REFUSAL_CHARS)
+                redact::first_line(&redact::hide_refusal_values(message), REFUSAL_CHARS)
             }
             _ => error.summary().to_string(),
         };
@@ -715,13 +716,28 @@ mod tests {
         }
         assert!(error.is_fatal());
 
+        // A list has no pod's name, and a cluster-wide one no namespace.
+        for known in [
+            "pods is forbidden: User \"jane\" cannot list resource \"pods\" in API group \"\" in the \
+             namespace \"demo\"",
+            "pods is forbidden: User \"jane\" cannot watch resource \"pods\" in API group \"\" at the \
+             cluster scope",
+            "deployments.apps \"web\" is forbidden: User \"a\\\"b\" cannot get resource \
+             \"deployments\" in API group \"apps\" in the namespace \"demo\"",
+        ] {
+            let error = LogError::from_kube(status(403, "Forbidden", known));
+            assert_eq!(error.message, format!("Forbidden: {known}"));
+        }
+
         let token = "abcdefghijklmnop0123456789";
         let error = LogError::from_kube(status(
             403,
             "Forbidden",
-            &format!("User \"viewer\" is refused, sent Authorization: Bearer {token}"),
+            &format!(
+                "pods is forbidden: User \"Bearer {token}\" cannot list resource \"pods\" in API \
+                 group \"\" in the namespace \"demo\""
+            ),
         ));
-        assert!(error.message.contains("\"viewer\""), "{}", error.message);
         assert!(!error.message.contains(token), "{}", error.message);
 
         let endless = LogError::from_kube(status(403, "Forbidden", &"x ".repeat(5_000)));
@@ -729,6 +745,35 @@ mod tests {
         // Other server errors keep their quoted values hidden.
         let other = LogError::from_kube(status(500, "InternalError", "object \"abc\" failed"));
         assert!(!other.message.contains("abc"), "{}", other.message);
+    }
+
+    // covers UP-40: only a refusal of the known form is shown in full. Any other has its quoted
+    // values hidden, and so has a reason added after the known part.
+    #[test]
+    fn a_refusal_of_another_form_hides_its_quoted_values() {
+        for other in [
+            "admission webhook \"policy.example\" denied the request: value \"hunter2\"",
+            "pods \"web\" is forbidden: value \"hunter2\" is not allowed",
+            "note \"hunter2\": pods is forbidden: User \"jane\" cannot list resource \"pods\" in API \
+             group \"\" in the namespace \"demo\"",
+            "pods is forbidden: User \"jane\" cannot list resource \"hunter2 x\" in API group \"\" in \
+             the namespace \"demo\"",
+        ] {
+            let error = LogError::from_kube(status(403, "Forbidden", other));
+            assert!(!error.message.contains("hunter2"), "{}", error.message);
+            assert!(!error.message.contains("jane"), "{}", error.message);
+        }
+        let known = "pods is forbidden: User \"jane\" cannot list resource \"pods\" in API group \"\" in \
+                     the namespace \"demo\"";
+        let error = LogError::from_kube(status(
+            403,
+            "Forbidden",
+            &format!("{known}: RBAC: role \"hunter2\" not found"),
+        ));
+        assert_eq!(
+            error.message,
+            format!("Forbidden: {known}: RBAC: role \"…\" not found")
+        );
     }
 
     // covers UP-40

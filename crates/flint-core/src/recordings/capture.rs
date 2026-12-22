@@ -206,6 +206,7 @@ impl Logs {
         let why = match self.tap.state() {
             LogState::Ended {
                 error: Some(error), ..
+            // Names a tab may show, such as a refused user's, are not stored.
             } => crate::redact::hide_server_values(error),
             LogState::PodReplaced { .. } => "the pod was replaced".to_owned(),
             _ => return None,

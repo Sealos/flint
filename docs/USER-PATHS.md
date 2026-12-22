@@ -297,7 +297,7 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   says whether it is connecting, streaming, reconnecting (and which attempt), waiting for a pod that isn't scheduled
   yet or a container that hasn't started (and why, such as `ImagePullBackOff`), waiting for a crash-looping container
   to restart (back-off) or ended, and why in plain words (no permission, can't reach the API server). Show details
-  reveals the full error with credentials hidden, and Copy Error copies it. For a permission refusal that is who was
+  reveals the full error with credentials hidden, and Copy Error copies it. For a permission refusal in the usual form that is who was
   refused which resource in which namespace, as the API server says it. A permission refusal offers Copy Error
   instead of Reconnect. The tab distinguishes an unreachable node from an unreachable API server. Once a stream has
   ended there is nothing to pause. A previous instance whose log cannot be read says so (the container may have
@@ -429,7 +429,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   full pod and container are on hover and in copies, and the prefix can be hidden. Pods that start, restart or replace deleted ones are followed without
   reopening the tab. A pod whose stream fails does not stop the others, and the tab shows how many streams are
   live, failed or over the limit. While some failed or are over the limit, the tab's dot is amber, not green, and its
-  tooltip and the tab list say how many ("Streaming, 1 stream failed"), also while another tab is shown; it is green
+  tooltip and the tab list say how many ("Streaming, 1 stream failed"), also while another tab is shown. Retry alone does
+  not clear it ("1 stream being retried"), and the merged tab of a cluster set says it for all its clusters; it is green
   again once they are read. In a dock too narrow for the counts, a warning sign with the number of streams not read
   stays on the toolbar and opens the list of streams with Retry, which the "⋯" menu has too. Search, severity, timestamps and selection work as for one pod.
 - Tests: unit, cluster, ui.

@@ -108,9 +108,8 @@ pub struct LogFilter {
     passed: VecDeque<LineKey>,
     /// The lines shown: passing lines and their context, in the order shown.
     rows: VecDeque<LineKey>,
-    /// The lines the text to exclude leaves out, by id (scanned in that order): context skips
-    /// them.
-    excluded: VecDeque<LineId>,
+    /// The lines the text to exclude leaves out, in the order shown: context skips them.
+    excluded: VecDeque<LineKey>,
     /// The lines left out for their severity that state no level, by id (scanned in that
     /// order).
     unleveled: VecDeque<LineId>,
@@ -187,9 +186,7 @@ impl LogFilter {
         &self,
         keys: impl Iterator<Item = LineKey>,
     ) -> impl Iterator<Item = LineKey> {
-        keys.filter(|key| {
-            self.excluded.is_empty() || self.excluded.binary_search(&key.id()).is_err()
-        })
+        keys.filter(|key| self.excluded.is_empty() || self.excluded.binary_search(key).is_err())
     }
 
     /// How many lines the severity filter left out that state no level: they may be of any.
@@ -216,6 +213,7 @@ impl LogFilter {
         let mut reached = lines.end_id();
         let cancel = std::mem::take(&mut self.cancel);
         let mut passing = Vec::new();
+        let mut excluded = Vec::new();
         let mut arrived = Vec::new();
         let mut lowest: Option<LineKey> = None;
         for (id, line) in lines.range(from, lines.end_id()) {
@@ -229,7 +227,7 @@ impl LogFilter {
                 arrived.push(key);
             }
             if self.excludes(line) {
-                self.excluded.push_back(id);
+                excluded.push(key);
                 continue;
             }
             // Context aside: a line is shown for its severity, or as Flint's own notice.
@@ -248,6 +246,7 @@ impl LogFilter {
         }
         self.scanned_to = self.scanned_to.max(reached);
         merge_keys(&mut self.passed, &mut passing);
+        merge_keys(&mut self.excluded, &mut excluded);
         let context = self.spec.context;
         // The rows that can change: `context` either side of where an evicted row stood, and of
         // each new line (which brings its window if it passes, and moves its neighbours apart
@@ -462,8 +461,6 @@ impl LogFilter {
         let passes = self.passed.len();
         let before = self.rows.len();
         let context = self.spec.context > 0;
-        let gone = self.excluded.partition_point(|id| *id < first);
-        self.excluded.drain(..gone);
         // The evicted lines shown as context are no longer counted among them.
         let gone = self.unleveled.partition_point(|id| *id < first);
         if self.unleveled_shown > 0 {
@@ -478,6 +475,8 @@ impl LogFilter {
         if self.order == LogOrder::Arrival {
             let drop = self.passed.partition_point(|key| key.id() < first);
             self.passed.drain(..drop);
+            let drop = self.excluded.partition_point(|key| key.id() < first);
+            self.excluded.drain(..drop);
             let drop = self.rows.partition_point(|key| key.id() < first);
             // The context an evicted passing line brought goes with it: the rows at the front
             // are found again. An evicted row before a passing line still present changes
@@ -494,6 +493,15 @@ impl LogFilter {
             }
         } else {
             self.passed.retain(|key| key.id() >= first);
+            // An excluded line took a place in its neighbours' context without being a row.
+            let mut left = Vec::new();
+            self.excluded.retain(|key| {
+                let stays = key.id() >= first;
+                if !stays && context {
+                    left.push(*key);
+                }
+                stays
+            });
             let mut kept = VecDeque::with_capacity(before);
             let mut run = 0;
             for key in self.rows.drain(..) {
@@ -501,11 +509,7 @@ impl LogFilter {
                     // In a display order the oldest line is not the first row: an evicted row
                     // can leave a neighbour that was shown for it, or hidden because of it.
                     if context {
-                        if self.gaps.len() < MAX_GAPS {
-                            self.gaps.push(key);
-                        } else {
-                            self.whole = true;
-                        }
+                        left.push(key);
                     }
                     run += 1;
                     continue;
@@ -526,11 +530,24 @@ impl LogFilter {
                 });
             }
             self.rows = kept;
+            for key in left {
+                self.keep_gap(key);
+            }
         }
         if self.rows.len() != before {
             self.revision += 1;
         }
         before - self.rows.len()
+    }
+
+    /// Has the rows around an evicted line found again at the next update, or every row once there
+    /// are too many such lines.
+    fn keep_gap(&mut self, key: LineKey) {
+        if self.gaps.len() < MAX_GAPS {
+            self.gaps.push(key);
+        } else {
+            self.whole = true;
+        }
     }
 
     /// The steps the rows took since the last call, in order: each one's position is in the
@@ -1114,9 +1131,18 @@ mod tests {
             seed % below
         };
         for order in [LogOrder::Arrival, LogOrder::Merged, LogOrder::Grouped] {
-            for context in [0, 1, 3] {
+            for (context, exclude) in [
+                (0, None),
+                (1, None),
+                (3, None),
+                (1, Some("skip")),
+                (3, Some("skip")),
+            ] {
                 let mut buffer = LogBuffer::new(300);
-                let spec = matching("hit", context);
+                let spec = FilterSpec {
+                    exclude: exclude.and_then(excluding),
+                    ..matching("hit", context)
+                };
                 let mut filter = LogFilter::new(spec.clone());
                 let mut n = 0u64;
                 // Where a trim cut the session: later snapshots never bring those lines back.
@@ -1126,7 +1152,11 @@ mod tests {
                         let pod = ["a", "b", "c"][next(3) as usize];
                         // Mostly forward in time, some late lines.
                         let secs = (n + 50).saturating_sub(next(60));
-                        let text = if next(6) == 0 { "hit" } else { "no" };
+                        let text = match next(6) {
+                            0 => "hit",
+                            1 | 2 => "skip",
+                            _ => "no",
+                        };
                         buffer.push(sourced(pod, secs, text));
                         n += 1;
                     }
@@ -1142,7 +1172,7 @@ mod tests {
                     assert_eq!(
                         rows(&filter),
                         fresh_rows(&spec, &lines),
-                        "{order:?}, context {context}, round {round}"
+                        "{order:?}, context {context}, exclude {exclude:?}, round {round}"
                     );
                 }
             }

@@ -955,6 +955,7 @@ impl LogView {
             regex: self.regex,
             matching_only: self.matching_only,
             excluding: self.exclude.on,
+            excluded: self.exclude_query().is_some(),
             context: self.filter_spec().picks_lines().then_some(self.context),
             range: self.range,
             range_pending: self.retaining_range,
@@ -1157,10 +1158,10 @@ impl LogView {
         if let Some(retention) = log_model::retention_text(&save.held.lines, &self.tz) {
             description.push_str(&format!("\n{retention}."));
         }
-        if self.retaining_range {
+        if let Some(result) = self.range_result() {
             description.push_str(&format!(
-                "\nThese lines are from an earlier read: the range now chosen ({}) has not \
-                 delivered any.",
+                "\nThese lines are from an earlier read, not from the range now chosen ({}). \
+                 {result}.",
                 self.range_text()
             ));
         }
@@ -1821,7 +1822,7 @@ impl LogView {
                     .when_some(
                         self.snapshot.pods.as_ref().filter(|_| !fit.counts),
                         |el, pods| {
-                            el.when(log_model::unread_text(pods).is_some(), |el| {
+                            el.when(log_model::Unread::of(pods).streams() > 0, |el| {
                                 el.child(Self::streams_button(
                                     pods,
                                     self.session.can_retry(),
@@ -2061,8 +2062,8 @@ impl LogView {
         compact: bool,
         theme: &Theme,
     ) -> impl IntoElement {
-        let unread = log_model::unread_text(pods);
-        let color = if unread.is_some() {
+        let unread = log_model::Unread::of(pods);
+        let color = if unread.streams() > 0 {
             theme.warning
         } else {
             theme.muted_foreground
@@ -2072,11 +2073,12 @@ impl LogView {
             .ghost()
             .text_color(color);
         let button = if compact {
-            let unread = unread.unwrap_or_default();
+            let count = unread.streams();
+            let unread = unread.text().unwrap_or_default();
             button
                 .flex_none()
                 .icon(IconName::TriangleAlert)
-                .label(log_model::thousands((pods.failed() + pods.capped) as u64))
+                .label(log_model::thousands(count as u64))
                 .accessibility_label(format!("Streams: {unread}"))
                 .tooltip(format!("Streams: {unread}. Click for each pod's stream."))
         } else {
@@ -2117,15 +2119,14 @@ impl LogView {
             .label(self.range_text())
             .selected(current != LogRange::default())
             .map(|button| {
-                if self.retaining_range {
+                if let Some(result) = self.range_result() {
                     button
                         .icon(IconName::TriangleAlert)
                         .text_color(theme.warning)
                         .accessibility_label(format!("{}, not applied yet", self.range_text()))
-                        .tooltip(
-                            "Not applied yet: the lines shown are from an earlier read, and stay \
-                             until this range delivers lines.",
-                        )
+                        .tooltip(format!(
+                            "Not applied yet. {result}. Earlier lines are kept."
+                        ))
                 } else {
                     button.tooltip(
                         "How far back to read. Earlier lines stay until the new range delivers \
@@ -2208,24 +2209,35 @@ impl LogView {
         }
     }
 
-    fn range_notice(&self) -> Option<String> {
-        self.retaining_range.then(|| {
-            if let Some(reason) = self.workload_failure() {
-                return format!("Range change failed. {reason} Earlier lines are kept.");
+    /// While the lines shown are from an earlier read than the range chosen: what became of that
+    /// range so far. The notice, the range button and a save's confirmation all say this.
+    fn range_result(&self) -> Option<String> {
+        if !self.retaining_range {
+            return None;
+        }
+        if let Some(reason) = self.workload_failure() {
+            return Some(format!(
+                "Range change failed. {}",
+                reason.trim_end_matches('.')
+            ));
+        }
+        let result = match &self.snapshot.state {
+            LogState::PodReplaced { .. }
+            | LogState::Ended { error: Some(_), .. }
+            | LogState::Reconnecting { error: Some(_), .. } => "Range change failed",
+            LogState::Ended { .. } if self.snapshot.held_back == 0 => {
+                "No lines found in this range"
             }
-            let result = match &self.snapshot.state {
-                LogState::PodReplaced { .. }
-                | LogState::Ended { error: Some(_), .. }
-                | LogState::Reconnecting { error: Some(_), .. } => "Range change failed",
-                LogState::Ended { .. } if self.snapshot.held_back == 0 => {
-                    "No lines found in this range"
-                }
-                _ if self.user_paused => "Tab paused. New lines are held until resumed",
-                LogState::Streaming if self.snapshot.held_back == 0 => "No lines in this range yet",
-                _ => "Waiting for lines in this range",
-            };
-            format!("{result}. Earlier lines are kept.")
-        })
+            _ if self.user_paused => "Tab paused. New lines are held until resumed",
+            LogState::Streaming if self.snapshot.held_back == 0 => "No lines in this range yet",
+            _ => "Waiting for lines in this range",
+        };
+        Some(result.to_owned())
+    }
+
+    fn range_notice(&self) -> Option<String> {
+        self.range_result()
+            .map(|result| format!("{result}. Earlier lines are kept."))
     }
 
     /// What the notice says while `selection` is selected: the keys act on it alone, which Save
@@ -2639,7 +2651,7 @@ impl DockItem for LogView {
         if self.has_ended() || self.snapshot.workload_stream_error().is_some() {
             return None;
         }
-        log_model::unread_text(self.snapshot.pods.as_ref()?)
+        log_model::Unread::of(self.snapshot.pods.as_ref()?).text()
     }
 
     fn tab_focus(&self) -> FocusHandle {
