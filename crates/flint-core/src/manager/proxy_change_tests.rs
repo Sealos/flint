@@ -684,6 +684,18 @@ async fn child_an_unreadable_start_keeps_the_setting_until_a_restart() {
     assert!(!settings_file(dir.path()).exists());
     assert!(proxy::setting_unreadable_at_startup());
     assert_eq!(proxy::generation(), 0);
+
+    // A file still broken is that, and a fixed one only waits for the restart. Neither is trusted.
+    let fixed = Settings {
+        protect_local_clusters: false,
+        ..Settings::default()
+    };
+    for (read, waits) in [(Err("bad".to_owned()), false), (Ok(fixed), true)] {
+        manager.apply_settings(read).await;
+        assert!(manager.settings_error.is_some());
+        assert_eq!(manager.settings_restart_needed, waits);
+        assert!(manager.settings.protect_local_clusters);
+    }
 }
 
 fn version() -> ServerVersion {

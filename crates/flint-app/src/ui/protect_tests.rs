@@ -983,6 +983,7 @@ async fn a_merged_settings_event_ends_stop_trusting(cx: &mut TestAppContext) {
             Event::SettingsChanged {
                 settings,
                 error: None,
+                restart_needed: false,
                 trust_settled: request,
             },
             cx,

@@ -84,8 +84,10 @@ use k8s_openapi::jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 mod hidden;
+mod outage;
 
 pub use hidden::HiddenChange;
+pub use outage::OutageChange;
 
 use crate::external_secrets::EsKind;
 use crate::problems::{
@@ -647,6 +649,10 @@ pub enum CoverageLoss {
     Unreachable,
     Forbidden,
     Incomplete,
+    /// Its context left the kubeconfig files.
+    NotInKubeconfig,
+    /// Its context points at another server or proxy than the one it is kept watching on.
+    Moved,
 }
 
 impl CoverageLoss {
@@ -657,6 +663,14 @@ impl CoverageLoss {
             Self::Forbidden => "Permission denied. Restore list and watch access.",
             Self::Incomplete => {
                 "Checks incomplete. Open the cluster overview to review failed checks."
+            }
+            Self::NotInKubeconfig => {
+                "No longer in kubeconfig, so it is not watched. Restore its context or stop \
+                 watching it on Home."
+            }
+            Self::Moved => {
+                "Its server or proxy changed, so it is not watched. Turn Keep Watching off and on \
+                 again to watch it there."
             }
         }
     }
@@ -907,6 +921,13 @@ struct ClusterState {
     unavailable_reported: bool,
     /// When it was last reported unavailable, so a flapping cluster reports once per window.
     unavailable_announced: Option<Timestamp>,
+    /// Since when nothing is known of the cluster, if so: time that does not count for the grace of
+    /// its outage.
+    unknown_since: Option<Timestamp>,
+    /// Why the outage reported goes on, while it is one of a watched cluster: see [`outage`].
+    outage_reason: Option<CoverageLoss>,
+    /// What happened to it and was not taken yet.
+    outage_changes: Vec<OutageChange>,
     /// How many groups of each kind did not fit when it was last checked, so only growth is
     /// reported. A kind that cannot be checked keeps its count.
     last_untracked: HashMap<ProblemKind, u32>,
@@ -927,6 +948,12 @@ enum Policy {
     /// A kept feed: only a full check (`None`) ends an outage, and a loss reports after
     /// [`AlertConfig::coverage_loss_after`].
     Kept(Option<CoverageLoss>),
+    /// As [`Self::Kept`] with a loss, which is not told yet: whether to tell it is not known.
+    KeptUntold(CoverageLoss),
+    /// Whether it is still kept watching is not known. An outage of a kept feed is neither
+    /// reported nor over, except by a full check. Any other cluster is judged as
+    /// [`Self::Ordinary`].
+    Unsure,
 }
 
 /// Availability changes sent across all clusters in the current window. A change held back here
@@ -1091,6 +1118,7 @@ impl ClusterState {
         {
             self.unavailable_reported = true;
             self.unavailable_announced = Some(now);
+            self.outage_reason = reason;
             return Some(AlertEvent::ClusterUnavailable {
                 cluster: Arc::clone(cluster),
                 open: saturating_u32(
@@ -1118,6 +1146,9 @@ impl ClusterState {
             unavailable_since: None,
             unavailable_reported: false,
             unavailable_announced: None,
+            unknown_since: None,
+            outage_reason: None,
+            outage_changes: Vec::new(),
             last_untracked: HashMap::new(),
             read: false,
             kept: false,
@@ -1128,8 +1159,8 @@ impl ClusterState {
     /// Moves to `policy`. A switch restarts any pending outage, so neither policy's grace counts
     /// time spent under the other. Returns whether the cluster just left Keep Watching.
     fn enter(&mut self, policy: Policy) -> bool {
-        let kept = matches!(policy, Policy::Kept(_));
-        if self.kept == kept {
+        let kept = matches!(policy, Policy::Kept(_) | Policy::KeptUntold(_));
+        if self.kept == kept || policy == Policy::Unsure {
             return false;
         }
         self.kept = kept;
@@ -1142,6 +1173,7 @@ impl ClusterState {
         self.window.start = self.window.start.min(now);
         self.unavailable_since = self.unavailable_since.map(|since| since.min(now));
         self.unavailable_announced = self.unavailable_announced.map(|at| at.min(now));
+        self.unknown_since = self.unknown_since.map(|since| since.min(now));
         for first in self.first_seen.values_mut() {
             *first = (*first).min(now);
         }
@@ -1206,9 +1238,7 @@ impl AlertEngine {
     pub fn mark_unknown(&mut self, cluster: &str) {
         if let Some(state) = self.clusters.get_mut(cluster) {
             state.unavailable_since = None;
-            for entry in state.tracked.values_mut() {
-                entry.status = Status::Unknown;
-            }
+            state.mark_groups_unknown();
         }
     }
 
@@ -1249,6 +1279,17 @@ impl AlertEngine {
         self.observe_pass(cluster, now, snapshot, Policy::Kept(Some(reason)))
     }
 
+    /// A pass over a cluster of which it is not known now whether it is still kept watching, as a
+    /// file that says so can't be read. Only a full check changes anything of its outage: it ends it.
+    pub fn observe_unsure(
+        &mut self,
+        cluster: &Arc<str>,
+        now: Timestamp,
+        snapshot: ClusterSnapshot<'_>,
+    ) -> Result<Vec<AlertEvent>, ClusterLimitReached> {
+        self.observe_pass(cluster, now, snapshot, Policy::Unsure)
+    }
+
     fn observe_pass(
         &mut self,
         cluster: &Arc<str>,
@@ -1256,14 +1297,33 @@ impl AlertEngine {
         snapshot: ClusterSnapshot<'_>,
         policy: Policy,
     ) -> Result<Vec<AlertEvent>, ClusterLimitReached> {
+        let kept = self.clusters.get(cluster).is_some_and(|state| state.kept);
+        let policy = if policy == Policy::Unsure && !kept {
+            Policy::Ordinary
+        } else {
+            policy
+        };
+        if let Some(state) = self.clusters.get_mut(cluster) {
+            match policy {
+                Policy::Unsure => state.pause(now),
+                _ => state.go_on(now),
+            }
+        }
         match snapshot {
             ClusterSnapshot::Unavailable => {
-                if let Policy::Kept(loss) = policy {
+                let kept = match policy {
+                    Policy::Kept(loss) => {
+                        let loss = loss.unwrap_or(CoverageLoss::Unreachable);
+                        Some(Policy::Kept(Some(loss)))
+                    }
+                    Policy::KeptUntold(_) => Some(policy),
+                    Policy::Ordinary | Policy::Unsure => None,
+                };
+                if let Some(policy) = kept {
                     self.admit(cluster, now)?;
-                    let loss = loss.unwrap_or(CoverageLoss::Unreachable);
-                    return Ok(self.observe_unavailable(cluster, now, Policy::Kept(Some(loss))));
+                    return Ok(self.observe_unavailable(cluster, now, policy));
                 }
-                if self.expected_only(cluster) {
+                if policy != Policy::Unsure && self.expected_only(cluster) {
                     self.forget(cluster);
                 }
                 Ok(self.observe_unavailable(cluster, now, policy))
@@ -1394,7 +1454,8 @@ impl AlertEngine {
         state.verified_any = false;
         let reason = match policy {
             Policy::Kept(loss) => loss,
-            Policy::Ordinary => None,
+            Policy::KeptUntold(loss) => Some(loss),
+            Policy::Ordinary | Policy::Unsure => None,
         };
         state.clamp_times(now);
         state.window.roll(now, self.config.burst_window);
@@ -1403,13 +1464,18 @@ impl AlertEngine {
             entry.status = Status::Unknown;
         }
         let mut events = Vec::new();
-        events.extend(state.report_loss(
-            cluster,
-            now,
-            reason,
-            &self.config,
-            &mut self.availability,
-        ));
+        if policy != Policy::Unsure {
+            state.miss(now, reason);
+        }
+        if !matches!(policy, Policy::Unsure | Policy::KeptUntold(_)) {
+            events.extend(state.report_loss(
+                cluster,
+                now,
+                reason,
+                &self.config,
+                &mut self.availability,
+            ));
+        }
         events.extend(self.fleet.route(state.window.take_summary(cluster)));
         events
     }
@@ -1428,7 +1494,8 @@ impl AlertEngine {
         let left_kept = state.enter(policy);
         let loss = match policy {
             Policy::Kept(loss) => loss,
-            Policy::Ordinary => None,
+            Policy::KeptUntold(loss) => Some(loss),
+            Policy::Ordinary | Policy::Unsure => None,
         };
         state.clamp_times(now);
         state.window.roll(now, config.burst_window);
@@ -1442,20 +1509,22 @@ impl AlertEngine {
         let unchecked = coverage.unchecked.as_slice();
         // A kept feed must pass a full check. Other feeds recover on any verified kind.
         let verified_any = ALL_KINDS.iter().any(|kind| !unchecked.contains(kind));
-        let readable = loss.is_none() && verified_any;
+        let full = unchecked.is_empty() && pass.unverified.is_empty();
+        let readable = loss.is_none() && verified_any && (policy != Policy::Unsure || full);
         if readable {
             state.unavailable_since = None;
         }
         // Turning Keep Watching off on a cluster that was already partly read, and still is,
         // changes the policy, not the cluster: the coverage loss reported under it closes without
         // a recovery. A full check is a real recovery.
-        let full = unchecked.is_empty() && pass.unverified.is_empty();
         if left_kept && readable && state.verified_any && !full {
+            state.end_outage();
             state.unavailable_reported = false;
         }
         state.verified_any = verified_any;
         if state.unavailable_reported && readable && self.availability.take(now, &config) {
             state.unavailable_reported = false;
+            state.outage_reason = None;
             events.push(AlertEvent::ClusterAvailable {
                 cluster: Arc::clone(cluster),
             });
@@ -1594,7 +1663,11 @@ impl AlertEngine {
             }
         }
         if loss.is_some() {
-            events.extend(state.report_loss(cluster, now, loss, &config, &mut self.availability));
+            state.miss(now, loss);
+            if !matches!(policy, Policy::KeptUntold(_)) {
+                let budget = &mut self.availability;
+                events.extend(state.report_loss(cluster, now, loss, &config, budget));
+            }
         }
         events.extend(self.fleet.route(state.window.take_summary(cluster)));
         events

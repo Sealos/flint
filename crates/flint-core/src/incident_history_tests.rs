@@ -332,6 +332,27 @@ fn the_whole_history_is_bounded_and_oldest_first() {
     assert!(kept.is_sorted_by_key(|i| i.at));
 }
 
+// A full history lets older entries go, but not one that is still needed.
+#[test]
+fn a_full_history_keeps_open_outages_and_suppressed_entries() {
+    let outage = AlertEvent::ClusterUnavailable {
+        cluster: Arc::from("prod"),
+        open: 0,
+        reason: Some(crate::alerts::CoverageLoss::SignIn),
+    };
+    let outage = incident("prod", 0, outage);
+    let mut hidden = plain("prod", 1);
+    hidden.suppressed = true;
+    let newer = (2..MAX_INCIDENTS as i64 + 10).map(|minute| plain("c", minute));
+    let mut all = vec![outage.clone(), hidden.clone()];
+    all.extend(newer);
+    let last = all.last().unwrap().id.clone();
+    let kept = bounded_at(all, at(MAX_INCIDENTS as i64 + 10), DEFAULT_MAX_AGE);
+    assert_eq!(kept.len(), MAX_INCIDENTS);
+    assert_eq!(kept[..2], [outage, hidden]);
+    assert_eq!(kept.last().unwrap().id, last, "the oldest of the others go");
+}
+
 #[test]
 fn a_late_older_save_does_not_replace_a_newer_one() {
     let dir = tempfile::tempdir().unwrap();
@@ -479,6 +500,25 @@ fn a_suppressed_entry_outlives_the_age_limit() {
     let old = plain("prod", 1);
     let kept = bounded_at(vec![hidden.clone(), old], at(60 * 24 * 40), DEFAULT_MAX_AGE);
     assert_eq!(kept, [hidden]);
+}
+
+#[test]
+fn an_open_outage_outlives_the_age_limit_until_it_is_over() {
+    let outage = |minute, reason| {
+        let event = AlertEvent::ClusterUnavailable {
+            cluster: Arc::from("prod"),
+            open: 0,
+            reason,
+        };
+        incident("prod", minute, event)
+    };
+    let open = outage(0, Some(crate::alerts::CoverageLoss::SignIn));
+    let mut over = outage(1, Some(crate::alerts::CoverageLoss::SignIn));
+    over.history.resolved_at = Some(at(2));
+    // Of a cluster only looked at: nothing goes on from it.
+    let looked_at = outage(3, None);
+    let all = vec![open.clone(), over, looked_at];
+    assert_eq!(bounded_at(all, at(60 * 24 * 40), DEFAULT_MAX_AGE), [open]);
 }
 
 /// As the version before entries could be suppressed wrote it.
