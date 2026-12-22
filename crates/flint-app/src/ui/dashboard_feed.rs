@@ -671,6 +671,7 @@ fn waiting_snapshot(cluster: &str, now: Timestamp) -> TelemetrySnapshot {
         counts: ProblemSummariser::default().summarise(&ProblemSnapshot::unavailable(), now),
         metrics: MetricsCheck::Waiting,
         capacity: None,
+        unready_nodes: Default::default(),
         pods: None,
         inventory: Inventory::default(),
         rollouts: Arc::default(),

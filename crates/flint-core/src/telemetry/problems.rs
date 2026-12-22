@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 use jiff::Timestamp;
 use tokio::sync::watch;
 
-use super::capacity::{Inventory, capacity_of};
+use super::capacity::{Inventory, capacity_of, unready_of};
 use super::checked::CheckedObjects;
 use super::objects::{Stores, Tracked};
 use super::pods::PodIndex;
@@ -335,6 +335,7 @@ fn evaluate(
         grouped_external_secrets: grouped_external_secrets.into(),
         metrics,
         capacity: capacity_of(stores),
+        unready_nodes: unready_of(stores),
         pods: PodIndex::of(&stores.pods, &stores.replica_sets, &stores.jobs),
         inventory: Inventory::of(stores),
         rollouts: stores

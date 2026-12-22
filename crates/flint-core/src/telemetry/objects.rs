@@ -15,8 +15,8 @@ use k8s_openapi::api::autoscaling::v2::{
 };
 use k8s_openapi::api::batch::v1::{Job, JobStatus};
 use k8s_openapi::api::core::v1::{
-    ConfigMap, Container, ContainerState, ContainerStatus, Node, NodeStatus, Pod, PodSpec,
-    PodStatus, Secret,
+    ConfigMap, Container, ContainerState, ContainerStatus, Node, NodeSpec, NodeStatus, Pod,
+    PodSpec, PodStatus, Secret,
 };
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::core::PartialObjectMeta;
@@ -571,7 +571,14 @@ impl Tracked for Node {
 
     fn trim(&mut self) {
         trim_meta(&mut self.metadata);
-        self.spec = None;
+        self.spec = self
+            .spec
+            .take()
+            .filter(|spec| spec.unschedulable == Some(true))
+            .map(|_| NodeSpec {
+                unschedulable: Some(true),
+                ..NodeSpec::default()
+            });
         self.status = self.status.take().map(|status| {
             let mut conditions = status.conditions;
             for condition in conditions.iter_mut().flatten() {

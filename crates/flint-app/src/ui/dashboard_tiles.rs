@@ -15,6 +15,7 @@ use super::overview::{
     ProblemsPanel,
 };
 use super::sparkline::sparkline_keyboard;
+use super::unready::UnreadyNodes;
 use super::{
     DashboardModel, DashboardStatus, DrawnLinks, HistoryRange, INSTALL_HINT, INSTALL_NEEDS_RENAME,
     MAX_WARNING_ROWS, METRICS_WAITING, MetricTile, MetricsPanel, NO_WARNINGS, OpenProblemList,
@@ -534,7 +535,12 @@ fn problem_row(
 }
 
 /// What is left of each resource, then the nodes, most allocated first.
-pub fn capacity_section(panel: &CapacityPanel, starting: bool, theme: &Theme) -> impl IntoElement {
+pub fn capacity_section(
+    panel: &CapacityPanel,
+    unready: &UnreadyNodes,
+    starting: bool,
+    theme: &Theme,
+) -> impl IntoElement {
     let body = match panel {
         CapacityPanel::Unknown => note(
             "dashboard-capacity-unknown",
@@ -564,11 +570,14 @@ pub fn capacity_section(panel: &CapacityPanel, starting: bool, theme: &Theme) ->
                         .map(|(index, card)| capacity_card(index, card, theme)),
                 ),
             )
+            .when_some(unready.note.clone(), |el, text| {
+                el.child(note("dashboard-unready-note", text, theme.warning))
+            })
             .when_some(usage_note.clone(), |el, text| {
                 el.child(note("dashboard-usage-note", text, theme.warning))
             })
             .when(!rows.is_empty(), |el| {
-                el.child(allocation_table(rows, theme))
+                el.child(allocation_table(rows, unready, theme))
             })
             .when(*total_nodes > MAX_NODE_ROWS, |el| {
                 el.child(note(
@@ -660,7 +669,20 @@ fn table_cell(text: impl Into<SharedString>) -> Div {
     div().flex_1().min_w_0().truncate().child(text.into())
 }
 
-fn allocation_table(rows: &[NodeRow], theme: &Theme) -> impl IntoElement {
+/// The node's name, after why it takes no new pods.
+fn node_cell(name: &str, mark: Option<&'static str>, theme: &Theme) -> Div {
+    let Some(mark) = mark else {
+        return table_cell(name.to_owned());
+    };
+    h_flex()
+        .flex_1()
+        .min_w_0()
+        .gap_1()
+        .child(div().flex_none().text_color(theme.warning).child(mark))
+        .child(table_cell(name.to_owned()))
+}
+
+fn allocation_table(rows: &[NodeRow], unready: &UnreadyNodes, theme: &Theme) -> impl IntoElement {
     let header = h_flex()
         .w_full()
         .min_w_0()
@@ -681,15 +703,20 @@ fn allocation_table(rows: &[NodeRow], theme: &Theme) -> impl IntoElement {
         .min_w_0()
         .child(header)
         .children(rows.iter().enumerate().map(|(index, row)| {
+            let mark = unready.marks.get(&row.name).copied();
+            let label = match mark {
+                Some(mark) => format!("{}, {mark}", row.label()),
+                None => row.label(),
+            };
             h_flex()
                 .id(("dashboard-node", index))
-                .aria_label(row.label())
+                .aria_label(label)
                 .w_full()
                 .min_w_0()
                 .gap_3()
                 .h(crate::ui::text_size::at_base(24.))
                 .text_xs()
-                .child(table_cell(row.name.clone()))
+                .child(node_cell(&row.name, mark, theme))
                 .child(table_cell(row.cpu_requested.clone()))
                 .child(table_cell(row.memory_requested.clone()))
                 .child(table_cell(row.pods.clone()))

@@ -80,6 +80,7 @@ fn snapshot_judging(
         counts: ProblemSummariser::default().summarise(&ProblemSnapshot::unavailable(), at),
         metrics: Default::default(),
         capacity: None,
+        unready_nodes: Default::default(),
         pods: None,
         inventory: Default::default(),
         rollouts: Default::default(),

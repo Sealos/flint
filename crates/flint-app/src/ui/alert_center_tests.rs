@@ -115,6 +115,7 @@ pub(super) fn snapshot(cluster: &str, problems: Vec<Problem>, now: Timestamp) ->
         counts,
         metrics: MetricsCheck::Waiting,
         capacity: None,
+        unready_nodes: Default::default(),
         pods: None,
         inventory: Default::default(),
         rollouts: Default::default(),

@@ -436,6 +436,34 @@ pub struct NodeCapacity {
     pub pods: Option<u64>,
 }
 
+/// A node no new pod can use: cordoned, not ready, or both.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnreadyNode {
+    pub name: String,
+    /// `spec.unschedulable`, which `kubectl cordon` and `drain` set.
+    pub cordoned: bool,
+    /// Its `Ready` condition is not `True`, or it reports none.
+    pub not_ready: bool,
+}
+
+impl UnreadyNode {
+    /// `None` for a node that takes pods.
+    fn of(node: &Node) -> Option<Self> {
+        let name = node.metadata.name.as_ref()?;
+        let cordoned = node.spec.as_ref().and_then(|s| s.unschedulable) == Some(true);
+        let not_ready = !node
+            .status
+            .iter()
+            .flat_map(|status| status.conditions.iter().flatten())
+            .any(|c| c.type_ == "Ready" && c.status == "True");
+        (cordoned || not_ready).then(|| Self {
+            name: name.clone(),
+            cordoned,
+            not_ready,
+        })
+    }
+}
+
 /// Capacity per node. A cluster with no readable nodes has no value of this type.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClusterCapacity {
@@ -450,6 +478,19 @@ impl ClusterCapacity {
             .binary_search_by(|node| node.name.as_str().cmp(name))
             .ok()
             .map(|at| &self.nodes[at])
+    }
+
+    /// Only the nodes not in `unready`, which is sorted by name as [`unready_of`] gives it: the
+    /// ones whose free capacity a new pod can use.
+    pub fn without(&self, unready: &[UnreadyNode]) -> Self {
+        let takes_pods = |node: &&NodeCapacity| {
+            unready
+                .binary_search_by(|other| other.name.cmp(&node.name))
+                .is_err()
+        };
+        Self {
+            nodes: self.nodes.iter().filter(takes_pods).cloned().collect(),
+        }
     }
 
     /// What every node offers, each `None` unless all of them report it.
@@ -540,6 +581,17 @@ pub(super) fn capacity_of(stores: &Stores) -> Option<ClusterCapacity> {
     Some(ClusterCapacity { nodes: rows.into() })
 }
 
+/// The held nodes no new pod can use, sorted by name. Empty while nodes cannot be relied on,
+/// when there is no capacity either.
+pub(super) fn unready_of(stores: &Stores) -> Arc<[UnreadyNode]> {
+    let Some(nodes) = stores.nodes.current() else {
+        return Arc::default();
+    };
+    let mut unready: Vec<UnreadyNode> = nodes.iter().filter_map(UnreadyNode::of).collect();
+    unready.sort_by(|a, b| a.name.cmp(&b.name));
+    unready.into()
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
@@ -589,6 +641,83 @@ mod tests {
         .unwrap();
         node.trim();
         (node, ())
+    }
+
+    /// A node as a feed holds it, with the given `Ready` status and `spec.unschedulable`.
+    fn node_in_state(name: &str, ready: Option<&str>, cordoned: bool) -> (Node, ()) {
+        let conditions: Vec<Value> = ready
+            .map(|status| json!({"type": "Ready", "status": status}))
+            .into_iter()
+            .collect();
+        let mut node: Node = serde_json::from_value(json!({
+            "metadata": {"name": name},
+            "spec": {"unschedulable": cordoned, "podCIDR": "10.0.0.0/24"},
+            "status": {"conditions": conditions, "allocatable": {
+                "cpu": "4", "memory": "4Gi", "pods": "110"
+            }},
+        }))
+        .unwrap();
+        node.trim();
+        (node, ())
+    }
+
+    #[test]
+    fn a_cordoned_node_takes_no_pods() {
+        let stores = stores(
+            vec![
+                node_in_state("a", Some("True"), false),
+                node_in_state("b", Some("True"), true),
+            ],
+            vec![pod("on-b", Some("b"), "Running", "1")],
+        );
+        let unready = unready_of(&stores);
+        assert_eq!(
+            *unready,
+            [UnreadyNode {
+                name: "b".into(),
+                cordoned: true,
+                not_ready: false
+            }]
+        );
+        let capacity = capacity_of(&stores).unwrap();
+        let usable = capacity.without(&unready);
+        assert_eq!(usable.allocatable().cpu, cores(4));
+        assert_eq!(usable.requests().cpu, cores(0));
+        assert_eq!(capacity.allocatable().cpu, cores(8), "the totals keep it");
+    }
+
+    #[test]
+    fn a_node_is_not_ready_unless_it_says_it_is() {
+        let stores = stores(
+            vec![
+                node_in_state("false", Some("False"), false),
+                node_in_state("silent", None, false),
+                node_in_state("unknown", Some("Unknown"), true),
+                node_in_state("well", Some("True"), false),
+            ],
+            vec![],
+        );
+        let unready: Vec<(String, bool, bool)> = unready_of(&stores)
+            .iter()
+            .map(|n| (n.name.clone(), n.cordoned, n.not_ready))
+            .collect();
+        assert_eq!(
+            unready,
+            [
+                ("false".to_owned(), false, true),
+                ("silent".to_owned(), false, true),
+                ("unknown".to_owned(), true, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_cluster_with_no_usable_node_has_nothing_left() {
+        let stores = stores(vec![node_in_state("a", Some("False"), false)], vec![]);
+        let usable = capacity_of(&stores).unwrap().without(&unready_of(&stores));
+        assert!(usable.nodes.is_empty());
+        assert_eq!(usable.allocatable().cpu, cores(0));
+        assert_eq!(usable.allocatable().pods, Some(0));
     }
 
     fn stores(nodes: Vec<(Node, ())>, pods: Vec<(Pod, <Pod as Tracked>::Extra)>) -> Stores {

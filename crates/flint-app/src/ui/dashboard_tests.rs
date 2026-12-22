@@ -8,7 +8,7 @@ use flint_core::cluster::SafeErrorText;
 use flint_core::dashboard::{ProblemSnapshot, ProblemSummariser};
 use flint_core::metrics::{Cpu, Memory, MetricsList, NodeMetrics, POLL_INTERVAL, Usage};
 use flint_core::telemetry::{
-    Allocatable, ClusterCapacity, ClusterTelemetry, NodeCapacity, SideRead,
+    Allocatable, ClusterCapacity, ClusterTelemetry, NodeCapacity, SideRead, UnreadyNode,
 };
 use flint_core::thresholds::ThresholdOverrides;
 use gpui_kit::test::TestWindowExt as _;
@@ -68,6 +68,7 @@ fn snapshot(availability: Availability, metrics: MetricsCheck) -> TelemetrySnaps
         counts,
         metrics,
         capacity: None,
+        unready_nodes: Default::default(),
         pods: None,
         inventory: Default::default(),
         rollouts: Default::default(),
@@ -1453,6 +1454,47 @@ async fn draws_capacity_and_inventory_with_usage_unavailable(cx: &mut TestAppCon
         label(cx, window, ("dashboard-count-unknown", 1usize)).as_deref(),
         Some("Pods: unknown")
     );
+}
+
+#[gpui_kit::test]
+async fn capacity_left_leaves_out_nodes_that_take_no_pods(cx: &mut TestAppContext) {
+    let snapshot = TelemetrySnapshot {
+        capacity: Some(ClusterCapacity {
+            nodes: Arc::from([
+                node_capacity("cordoned", 4_000_000_000),
+                node_capacity("well", 2_000_000_000),
+            ]),
+        }),
+        unready_nodes: Arc::from([UnreadyNode {
+            name: "cordoned".into(),
+            cordoned: true,
+            not_ready: false,
+        }]),
+        ..checked()
+    };
+    let model = build(&snapshot, &TrendStore::new(), None, None);
+    let (window, _) = open(cx, model);
+    let card = label(cx, window, ("dashboard-capacity", 0usize)).unwrap();
+    assert!(
+        card.starts_with("CPU: 2.00 cores left of 6.00 cores,"),
+        "{card}"
+    );
+    assert_eq!(
+        label(cx, window, "dashboard-unready-note").as_deref(),
+        Some(
+            "What is left excludes 1 cordoned or NotReady node. The other figures count every node."
+        )
+    );
+    let rows: Vec<String> = (0..2usize)
+        .map(|index| label(cx, window, ("dashboard-node", index)).unwrap())
+        .collect();
+    for row in rows {
+        assert_eq!(
+            row.ends_with(", Cordoned"),
+            row.starts_with("cordoned:"),
+            "{row}"
+        );
+    }
 }
 
 #[test]
