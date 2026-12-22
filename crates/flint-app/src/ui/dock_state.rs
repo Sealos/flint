@@ -53,9 +53,10 @@ impl Dock {
                                 pod_deleted: false,
                             },
                             TabStatus::Starting => TabStatusState::Connecting,
-                            TabStatus::Live | TabStatus::Read | TabStatus::Retrying => {
-                                TabStatusState::Watching
-                            }
+                            TabStatus::Live
+                            | TabStatus::Partial
+                            | TabStatus::Read
+                            | TabStatus::Retrying => TabStatusState::Watching,
                         };
                         (status, text, None, None)
                     }

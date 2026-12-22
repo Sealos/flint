@@ -586,6 +586,8 @@ pub enum Focus {
     Log,
     /// A log tab's search field.
     LogSearch,
+    /// A log tab's field for the text to exclude.
+    LogExclude,
     /// A shell tab's terminal.
     Shell,
     /// A dialog.
@@ -1307,6 +1309,8 @@ pub struct FilterState {
     pub matching_only: bool,
     /// Which severities are shown, as the menu words it.
     pub levels: &'static str,
+    /// The text whose lines are hidden, while one is.
+    pub exclude: Option<String>,
     /// Lines the severity filter left out that state no level.
     pub without_level: usize,
     /// Lines shown around each line that passes.
