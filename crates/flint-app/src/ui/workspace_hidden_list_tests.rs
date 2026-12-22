@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use super::tests::{connect, open_both, open_quiet_workspace};
 use crate::ui::alert_center;
 use crate::ui::background_tests::close_all;
-use crate::ui::list::ResourceList;
+use crate::ui::list::{ListEvent, ResourceList};
 use crate::ui::support_tests::{TestWorkspace, WAIT, objects};
 
 /// What stands over the cluster's list.
@@ -205,18 +205,70 @@ async fn a_covered_list_asks_for_no_redraw_as_time_passes(cx: &mut TestAppContex
 async fn an_object_deleted_behind_home_is_gone_when_its_details_show(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (t, list) = open_list(cx, dir.path(), many(3, 0, 1)).await;
-    t.dispatch(
-        cx,
-        "resource_list::SelectRow",
-        json!({ "namespace": "demo", "name": "pod-00002" }),
-    )
-    .unwrap();
-    settle(cx, &t);
+    select(cx, &t, "pod-00002");
     cover(cx, &t, Cover::Home);
     feed(cx, &list, many(2, 0, 2));
     uncover(cx, &t);
     let gone = t.detail(cx).unwrap().read_with(cx, |d, _| d.is_gone());
     assert!(gone);
+}
+
+/// Opens the details of the pod `name`.
+fn select(cx: &mut TestAppContext, t: &TestWorkspace, name: &str) {
+    t.dispatch(
+        cx,
+        "resource_list::SelectRow",
+        json!({ "namespace": "demo", "name": name }),
+    )
+    .unwrap();
+    settle(cx, t);
+}
+
+// The deletion comes while an older sort still runs, and the list is covered before that ends.
+#[gpui_kit::test]
+async fn an_object_deleted_just_before_home_opens_is_gone_when_its_details_show(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, list) = open_list(cx, dir.path(), many(3, 0, 1)).await;
+    select(cx, &t, "pod-00002");
+    let gate = list.update(cx, |list, _| list.hold_computes());
+    feed(cx, &list, many(3, 1, 2));
+    feed(cx, &list, many(2, 1, 3));
+    cover(cx, &t, Cover::Home);
+    let gone = |cx: &mut TestAppContext| {
+        let detail = t.detail(cx).unwrap();
+        detail.read_with(cx, |detail, _| detail.is_gone())
+    };
+    assert!(gone(cx), "covered");
+    uncover(cx, &t);
+    assert!(gone(cx), "in the first frame");
+    drop(gate);
+}
+
+// The details behind Home are not fetched for each version of the object: once, when they show.
+#[gpui_kit::test]
+async fn a_covered_object_is_fetched_once_when_it_shows_again(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, list) = open_list(cx, dir.path(), many(3, 0, 1)).await;
+    select(cx, &t, "pod-00001");
+    let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = asked.clone();
+    let _counting = cx.update(|cx| {
+        cx.subscribe(&list, move |_, event, _| {
+            if let ListEvent::SelectedChanged = event {
+                count.set(count.get() + 1);
+            }
+        })
+    });
+    cover(cx, &t, Cover::Home);
+    for version in 2..7 {
+        feed(cx, &list, many(3, 0, version));
+    }
+    assert_eq!(asked.get(), 0, "covered");
+    uncover(cx, &t);
+    has(cx, &t, 6, 3).await;
+    assert_eq!(asked.get(), 1);
 }
 
 // Recordings, an open set and the like take the list's place: it is closed, not covered.

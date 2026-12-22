@@ -3451,6 +3451,29 @@ async fn a_covered_list_reads_its_usage_once_when_it_is_shown(cx: &mut TestAppCo
     assert_eq!(shown.computes, covered.computes + 1);
 }
 
+// A signal of the cluster's telemetry that brings the list nothing new leaves its rows alone.
+#[gpui_kit::test]
+async fn a_covered_list_keeps_its_rows_while_its_readings_stay_the_same(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, list) = open(cx, core);
+    list.update(cx, |list, cx| list.set_snapshot(some_pods(3, 1), cx));
+    current(cx, window, &list, (1, 3)).await;
+    cx.run_until_parked();
+    let before = list.update(cx, |list, cx| {
+        assert_eq!(*list.usage.source(), UsageSource::NoFeed);
+        list.set_shown(false, cx);
+        list.follow_usage_again(cx);
+        list.costs
+    });
+    cx.run_until_parked();
+    list.update(cx, |list, cx| {
+        assert_eq!(list.shown().1, 3, "covered");
+        list.set_shown(true, cx);
+        assert!(!list.is_stale());
+        assert_eq!(list.costs, before);
+    });
+}
+
 // Covered, changed, shown and covered in any order: once it is shown and its work is done, the
 // list has the newest rows, and at no time a row older than the feed's while it was covered.
 #[gpui_kit::test]

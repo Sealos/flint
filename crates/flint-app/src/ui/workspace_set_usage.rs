@@ -436,7 +436,7 @@ mod tests {
         let shown = t.workspace.read_with(cx, |ws, cx| {
             ws.sets.running.as_ref().unwrap().list.read(cx).is_shown()
         });
-        assert!(!shown, "{cover:?} covers the list");
+        assert_eq!(shown, matches!(cover, Cover::Settings), "{cover:?}");
     }
 
     fn uncover_the_set_list(cx: &mut TestAppContext, t: &TestWorkspace, cover: Cover) {
@@ -543,9 +543,24 @@ mod tests {
         a_covered_set_list_merges_nothing_until_it_is_shown(cx, Cover::Dashboard).await;
     }
 
+    // Settings leaves the list in view around its modal, so the list stays live.
     #[gpui_kit::test]
-    async fn settings_over_the_set_list_merge_nothing_until_it_is_shown(cx: &mut TestAppContext) {
-        a_covered_set_list_merges_nothing_until_it_is_shown(cx, Cover::Settings).await;
+    async fn settings_over_the_set_list_leaves_it_live(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_quiet_workspace(cx, dir.path()).await;
+        for cluster in ["kind-alpha", "kind-beta"] {
+            connect(cx, &t, cluster);
+        }
+        open_both(cx, &t).await;
+        t.dispatch(cx, "flint::OpenSettings", Value::Null).unwrap();
+        redraw(cx, &t);
+        feed(cx, &t, "kind-alpha", &[("default", "api", 1)]);
+        let names: Vec<_> = listed(cx, &t)
+            .into_iter()
+            .map(|(cluster, name, _)| (cluster, name))
+            .collect();
+        let pair = |cluster: &str, name: &str| (cluster.to_owned(), name.to_owned());
+        assert_eq!(names, [pair("kind-alpha", "api"), pair("kind-beta", "web")]);
     }
 
     // Not parked after it is shown: the merge has not landed, so no old row is current.
