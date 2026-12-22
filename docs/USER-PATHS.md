@@ -1086,7 +1086,8 @@ Deferred until cluster sets are scheduled (#199).
   list says both how many such rows it has and which clusters could not be checked. "No problems found" is said only of
   the clusters whose rows and problems were read; the others are named.
 - Under each row, a line says why it is shown, in the overview's words: each of its problems once, the worst first, or
-  that it was not checked. So does a list opened from a problem count. A line cut by the pane is whole in its tooltip
+  that it was not checked. So does a list opened from a problem count, where an object that has recovered says that no
+  problem is found now. A list opened from Show Pods or from a count of held objects says nothing of problems. A line cut by the pane is whole in its tooltip
   and, for the selected row, under the list, where the keyboard reaches it.
 - When a kind could not be checked, the note over the rows says why: no permission to list and watch it, still
   loading, too many objects, or the error. It names the kind that is in the way: HorizontalPodAutoscalers for a list
@@ -1454,7 +1455,8 @@ Deferred until cluster sets are scheduled (#199).
   a count of 0 to 100000, the maximum and the held count 1 or more, and the minimum no larger than the maximum. On an
   HPA whose annotation or range can't be read this way, neither action is offered and its header says so as a warning:
   correct or remove it in its YAML. When the range was changed during the hold, the header, the dialog and the
-  confirmation lead with the range it scales in now and say that its hold was overridden. A
+  confirmation lead with the range it has now, or the count it is fixed at, and say that its hold was overridden. They
+  do not say that it scales: Kubernetes keeps an HPA off while its target has no replicas. A
   hold above 100000 replicas, or of an HPA whose maximum is above it, is refused.
 - **KEDA.** An HPA a KEDA ScaledObject owns (by owner reference; labels are not read) offers neither action: KEDA
   writes its range back, so hold the ScaledObject instead (UP-134).
@@ -1661,7 +1663,7 @@ Deferred until cluster sets are scheduled (#199).
 - **Shown.** A protected node's detail header says "Protected from Karpenter disruption" without opening the menu,
   and its row in the Nodes list carries a **Protected** marker, read from the list's own metadata. A paused or held
   ScaledObject or HPA says so in its header, and its row carries a **Paused** or **Held** marker. A list does not read
-  an HPA's range, so its marker's tooltip says that a hold is saved, not that it is in force. As a warning, the header
+  an HPA's range, so its marker reads **Hold saved**, which is true whether the hold is in force or was overridden. As a warning, the header
   also says when the annotation holds another value, which does not protect the node, and when Karpenter has already
   chosen the node for disruption, protected or not. A cluster set's list draws the marker too, and a
   row that a GitOps tool manages shows both markers.

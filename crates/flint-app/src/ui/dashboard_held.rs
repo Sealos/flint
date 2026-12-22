@@ -16,7 +16,7 @@ use gpui_kit::*;
 use serde::{Deserialize, Deserializer, de};
 
 use super::super::focus::Reveals;
-use super::super::list::{CountedObjects, ObjectFilter};
+use super::super::list::{CountedObjects, FoundBy, ObjectFilter};
 use super::super::registry;
 use super::{CATEGORY_NAMES, ProblemList, SHORT_WORKLOAD_KINDS};
 
@@ -179,7 +179,7 @@ pub(in crate::ui) fn list(held: &HeldObjects, kind: &str) -> Option<ProblemList>
     Some(ProblemList {
         kind: list_kind(kind),
         filter: ObjectFilter {
-            found_by: Default::default(),
+            found_by: FoundBy::Held,
             label: list_label(kind).to_owned(),
             objects: Arc::new(objects),
         },

@@ -1211,7 +1211,6 @@ fn a_row_says_why_it_is_shown() {
     );
     let filter = filter_of("c", ClusterProblems::read(Some(&read)));
     let keep = filter.row_filter(&KindId::pods(), "c").unwrap();
-    assert!(keep.says_why());
     let reason = |name: &str, uid: &str| keep.reason(&row(name, uid)).to_string();
     let said = reason("web", "uid-web");
     assert_eq!(said, expected.join("; "));
@@ -1228,10 +1227,10 @@ fn a_row_says_why_it_is_shown() {
     let crash = settling.problems[1].summary();
     assert_eq!(keep.reason(&row("web", "uid-web")).as_ref(), crash);
 
-    // Nothing was checked: the banner says so once, not every row.
     let filter = filter_of("c", ClusterProblems::unchecked());
     let keep = filter.row_filter(&KindId::pods(), "c").unwrap();
-    assert!(!keep.says_why());
+    let said = keep.reason(&row("web", "uid-web"));
+    assert_eq!(said.as_ref(), "Not checked for problems");
 }
 
 /// A NodeClaim of the NodePool `general`, registered two hours ago, initialized as `initialized`

@@ -123,8 +123,17 @@ pub(super) fn reason_line(
 /// read from the keyboard.
 pub(super) fn reason_note(name: &str, reason: &str, theme: &Theme) -> AnyElement {
     let text = SharedString::from(format!("{name}: {reason}"));
-    super::notice("list-selected-reason", text.clone(), theme.info)
-        .aria_label(text)
+    // Not a notice, which cuts and scrolls a long text: only the mouse would reach the rest.
+    div()
+        .id("list-selected-reason")
+        .flex_none()
+        .px_3()
+        .py_1()
+        .text_xs()
+        .text_color(theme.info)
+        .bg(theme.info.opacity(0.08))
+        .aria_label(text.clone())
+        .child(text)
         .test_support()
         .into_any_element()
 }
@@ -910,19 +919,9 @@ impl RowFilter {
         self.problems.awaits_check(self.kind, row)
     }
 
-    /// Whether the rows say why each is shown: not when none was checked, which the banner says.
-    pub(super) fn says_why(&self) -> bool {
-        self.problems.checked(self.kind)
-    }
-
     /// Why `row` is shown.
     pub(super) fn reason(&self, row: &Row) -> SharedString {
         self.problems.reason(self.kind, row)
-    }
-
-    /// Whether something is known to be wrong with `row`.
-    pub(super) fn has_problem(&self, row: &Row) -> bool {
-        self.problems.problem_of(self.kind, row).is_some()
     }
 }
 
@@ -954,12 +953,6 @@ impl MemberFilter {
             .is_some_and(|problems| problems.awaits_check(self.kind, row))
     }
 
-    /// Whether the rows say why each is shown: not when no member was checked, which the banner
-    /// says.
-    pub(super) fn says_why(&self) -> bool {
-        self.members.iter().any(|m| m.checked(self.kind))
-    }
-
     /// Why `row` of `member` is shown.
     pub(super) fn reason(&self, member: usize, row: &Row) -> SharedString {
         self.members
@@ -967,12 +960,5 @@ impl MemberFilter {
             .map_or(SharedString::new_static(NOT_CHECKED), |problems| {
                 problems.reason(self.kind, row)
             })
-    }
-
-    /// Whether something is known to be wrong with `row` of `member`.
-    pub(super) fn has_problem(&self, member: usize, row: &Row) -> bool {
-        self.members
-            .get(member)
-            .is_some_and(|problems| problems.problem_of(self.kind, row).is_some())
     }
 }

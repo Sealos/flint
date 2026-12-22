@@ -932,6 +932,9 @@ fn hold_done(change: HoldChange, from: HoldState, name: &str) -> String {
                 )
             }
         }
+        (HoldChange::Resume, HoldState::Held(count)) => {
+            format!("Removed the hold of {name} at {count} replicas.")
+        }
         (HoldChange::Resume, _) => format!("Removed the pause of {name}."),
     }
 }
@@ -1545,7 +1548,7 @@ mod tests {
             lines(hold, range(2, 10), None),
             [
                 "Scales StatefulSet checkout. Replicas now: 4.",
-                "Now: scaling from 2 to 10 replicas.",
+                "Now: its range is 2 to 10 replicas.",
                 "Sets minReplicas and maxReplicas to 3, so it stops scaling.",
                 "StatefulSet checkout moves to 3 replicas when the autoscaler next acts. A target scaled to \
                  0 stays at 0: Kubernetes keeps the autoscaler off until it is scaled up.",
@@ -1667,6 +1670,10 @@ mod tests {
         assert_eq!(
             say(change(HoldChange::Resume, HoldState::Paused)),
             "Removed the pause of web."
+        );
+        assert_eq!(
+            say(change(HoldChange::Resume, HoldState::Held(3))),
+            "Removed the hold of web at 3 replicas."
         );
         // A resume of an HPA says which range it left: the saved one, or the one set since.
         let range = |min, max| ReplicaRange { min, max };

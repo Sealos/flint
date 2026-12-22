@@ -280,6 +280,8 @@ pub enum FoundBy {
     /// A problem tile of the overview.
     #[default]
     Overview,
+    /// A count of what is paused, held or protected, which is no problem.
+    Held,
     /// The Show Pods entry of a workload's row: the workload's name.
     Workload(String),
 }
@@ -770,17 +772,17 @@ impl ResourceList {
     }
 
     /// What the rows say of their problems, each on a line of its own: with Problems on, or when
-    /// narrowed to objects a count found and something is wrong with one of them.
+    /// a problem count opened the list. It depends on nothing that changes by itself, so that no
+    /// row moves under the pointer when a problem comes or goes.
     fn find_why(&self) -> Option<problems::RowFilter> {
-        if let Some(problems) = self.problems.row_filter(&self.kind, &self.cluster) {
-            return Some(problems).filter(|problems| problems.says_why());
-        }
-        self.query.only.as_ref()?;
-        let known = self.problems.known(&self.kind, &self.cluster)?;
-        self.rows
-            .iter()
-            .any(|&at| known.has_problem(&self.shown.rows[at as usize]))
-            .then_some(known)
+        let counted = self
+            .query
+            .only
+            .as_ref()
+            .is_some_and(|only| only.found_by == FoundBy::Overview);
+        (counted || self.problems.is_on())
+            .then(|| self.problems.known(&self.kind, &self.cluster))
+            .flatten()
     }
 
     fn row_height(&self) -> f32 {
@@ -2587,7 +2589,7 @@ impl ResourceList {
                 ", in any namespace"
             };
             let text = match &only.found_by {
-                FoundBy::Overview => format!(
+                FoundBy::Overview | FoundBy::Held => format!(
                     "Showing the {} the overview found{across}. Open {} in the navigation to see all.",
                     only.label, self.label
                 ),

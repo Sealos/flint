@@ -181,6 +181,12 @@ pub(crate) fn review(
             let Some(from) = autoscaler_hold::state(&kind.id(), live) else {
                 return refuse("paused or held");
             };
+            let workload = autoscaler_hold::workload(&kind.id(), live);
+            if let Some(why) = autoscaler_hold::paused_by_status(change.action(), from, &workload) {
+                return Err(WriteError::Rejected(format!(
+                    "Nothing to change: it {why}."
+                )));
+            }
             if let Some(why) = autoscaler_hold::no_change(change, from) {
                 return Err(WriteError::Rejected(format!("Nothing to change: {why}.")));
             }
@@ -192,7 +198,7 @@ pub(crate) fn review(
             Ok(ResourceChange::Autoscaler {
                 change,
                 from,
-                workload: autoscaler_hold::workload(&kind.id(), live),
+                workload,
             })
         }
         WriteProposal::Disruption(_) if !is_node(resource) => refuse("protected from disruption"),
@@ -2607,6 +2613,18 @@ mod tests {
                 from: HoldState::Unreadable,
                 workload: Default::default(),
             })
+        );
+        let mut reported = scaling.clone();
+        reported["status"] = json!({"conditions": [{"type": "Paused", "status": "True"}]});
+        let refused = review(
+            &scaled,
+            &reported,
+            WriteProposal::Autoscaler(HoldChange::Resume),
+        );
+        assert!(
+            matches!(&refused, Err(WriteError::Rejected(why))
+                if why.contains("though KEDA reports it paused")),
+            "{refused:?}"
         );
         assert_eq!(
             review(&scaled, &scaling, hold(3)),

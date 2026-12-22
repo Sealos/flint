@@ -290,24 +290,37 @@ async fn each_row_says_why_it_is_shown_with_problems_on(cx: &mut TestAppContext)
     assert_eq!(label(cx, window, "list-selected-reason"), None);
     assert_eq!(height(cx), plain);
 
-    // Opened from a count, the list is narrowed to its objects without the toggle.
-    let narrow = |cx: &mut TestAppContext, uid: &str| {
+    // Opened from a count, each row says why without the toggle, and keeps its height when the
+    // first problem comes and the last one goes.
+    let objects = || {
         let mut objects = flint_core::combined::CombinedObjects::default();
-        objects.extend("ctx-prod", [uid.to_owned()], []);
-        list.update(cx, |list, cx| {
-            list.show_objects("failing pods".into(), Arc::new(objects), cx)
-        });
+        let uids = ["uid-web", "uid-api"].map(str::to_owned);
+        objects.extend("ctx-prod", uids, []);
+        Arc::new(objects)
     };
-    narrow(cx, "uid-web");
-    let narrowed = label(cx, window, "reason-ctx-prod/uid-web");
-    assert_eq!(narrowed, None, "nothing is known of it");
+    list.update(cx, |list, cx| {
+        list.show_counted("failing pods".into(), objects(), cx)
+    });
+    let why = |cx: &mut TestAppContext| label(cx, window, "reason-ctx-prod/uid-web");
+    assert_eq!(why(cx).as_deref(), Some("Not checked for problems"));
+    let tall = height(cx);
+    assert!(tall > plain);
     let web = || checked_with_pod("web", "uid-web", &["uid-api"]);
     set_problems(cx, &list, false, vec![("ctx-prod", web())]);
-    let narrowed = label(cx, window, "reason-ctx-prod/uid-web");
-    assert_eq!(narrowed.as_deref(), Some(reason.as_str()));
-    // Held objects, say: none has a problem, so no row has a line about them.
-    narrow(cx, "uid-api");
-    assert_eq!(label(cx, window, "reason-ctx-prod/uid-api"), None);
+    assert_eq!(why(cx).as_deref(), Some(reason.as_str()));
+    assert_eq!(height(cx), tall);
+    let healthy = no_problems(&["uid-web", "uid-api"]);
+    set_problems(cx, &list, false, vec![("ctx-prod", healthy)]);
+    assert_eq!(why(cx).as_deref(), Some("No problem found now"));
+    assert_eq!(height(cx), tall);
+
+    // Show Pods and a count of held objects ask for no problems: no row speaks of them.
+    list.update(cx, |list, cx| {
+        list.show_objects("pods of web".into(), objects(), cx)
+    });
+    set_problems(cx, &list, false, vec![("ctx-prod", web())]);
+    assert_eq!(why(cx), None);
+    assert_eq!(height(cx), plain);
 }
 
 // #1454: a set's rows say what manages them, each on its own cluster, with room for it.

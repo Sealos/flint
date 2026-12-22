@@ -1097,8 +1097,9 @@ impl DetailView {
         let Fetch::Loaded { detail, .. } = &self.fetch else {
             return None;
         };
-        let super::held::Note { text, uncertain } =
-            super::held::note(&self.object.kind, &detail.object)?;
+        let note = super::held::note(&self.object.kind, &detail.object)?;
+        let color = note.color(theme);
+        let text = note.text;
         Some(
             div()
                 .id("detail-held")
@@ -1106,11 +1107,7 @@ impl DetailView {
                 .pb_1()
                 .min_w_0()
                 .text_xs()
-                .text_color(if uncertain {
-                    theme.warning
-                } else {
-                    theme.muted_foreground
-                })
+                .text_color(color)
                 .aria_label(text.clone())
                 .child(text.clone())
                 .test_text(text)

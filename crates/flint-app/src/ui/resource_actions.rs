@@ -561,16 +561,9 @@ fn pause_refusal(action: ResourceAction, detail: &DetailView) -> Option<String> 
     match detail.hold_state() {
         Err(why) => Some(why),
         Ok(Some(state)) => {
-            let why = match autoscaler_hold::refused(hold, state)? {
-                // Not "not paused": KEDA says it is.
-                _ if hold == HoldAction::Resume
-                    && state == HoldState::Scaling
-                    && detail.scaled_workload().reports_paused =>
-                {
-                    autoscaler_hold::PAUSED_BY_STATUS
-                }
-                why => why,
-            };
+            let workload = detail.scaled_workload();
+            let why = autoscaler_hold::paused_by_status(hold, state, &workload)
+                .or_else(|| autoscaler_hold::refused(hold, state))?;
             Some(format!("{} {why}", detail.object().name))
         }
         Ok(None) => None,
@@ -1400,9 +1393,7 @@ pub(in crate::ui) fn hold_state_text(state: HoldState) -> String {
             "marked by a pause annotation that does not say for certain whether KEDA pauses it"
                 .to_owned()
         }
-        HoldState::Range { now, saved: None } => {
-            format!("scaling from {}", range_text(now))
-        }
+        HoldState::Range { now, saved: None } => range_now(now),
         HoldState::Range {
             now,
             saved: Some(saved),
@@ -1416,8 +1407,8 @@ pub(in crate::ui) fn hold_state_text(state: HoldState) -> String {
             now,
             saved: Some(saved),
         } => format!(
-            "scaling from {}; its hold at {} was overridden. Resume only removes the saved hold",
-            range_text(now),
+            "{}; its hold at {} was overridden. Resume only removes the saved hold",
+            range_now(now),
             saved.held
         ),
         HoldState::UnreadableRange => format!(
@@ -1425,6 +1416,15 @@ pub(in crate::ui) fn hold_state_text(state: HoldState) -> String {
              ({HPA_HELD})"
         ),
         HoldState::ScaledByKeda => "run by a KEDA ScaledObject".to_owned(),
+    }
+}
+
+/// What an HPA's range is, without saying that it scales in it: Kubernetes keeps it off while its
+/// target has no replicas.
+fn range_now(range: ReplicaRange) -> String {
+    match range.fixed() {
+        Some(count) => format!("fixed at {count} replicas"),
+        None => format!("its range is {}", range_text(range)),
     }
 }
 
@@ -2092,7 +2092,7 @@ mod tests {
                 now: range(2, 10),
                 saved: None
             }),
-            "scaling from 2 to 10 replicas"
+            "its range is 2 to 10 replicas"
         );
         assert_eq!(
             hold_state_text(HoldState::Range {
@@ -2107,8 +2107,23 @@ mod tests {
         };
         assert_eq!(
             hold_state_text(changed),
-            "scaling from 1 to 4 replicas; its hold at 3 was overridden. Resume only removes the \
+            "its range is 1 to 4 replicas; its hold at 3 was overridden. Resume only removes the \
              saved hold"
+        );
+        // A range with one count does not scale, and is not the hold's.
+        assert_eq!(
+            hold_state_text(HoldState::Range {
+                now: range(5, 5),
+                saved
+            }),
+            "fixed at 5 replicas; its hold at 3 was overridden. Resume only removes the saved hold"
+        );
+        assert_eq!(
+            hold_state_text(HoldState::Range {
+                now: range(5, 5),
+                saved: None
+            }),
+            "fixed at 5 replicas"
         );
         assert_eq!(
             hold_state_text(HoldState::ScaledByKeda),

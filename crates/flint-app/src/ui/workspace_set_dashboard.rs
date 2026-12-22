@@ -805,7 +805,7 @@ impl Workspace {
         self.show_set_kind(id, kind_label.to_owned(), window, cx);
         if let Some(run) = &self.sets.running {
             run.list.update(cx, |list, cx| {
-                list.show_objects(label, Arc::new(objects), cx)
+                list.show_counted(label, Arc::new(objects), cx)
             });
         }
     }

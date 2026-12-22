@@ -42,6 +42,16 @@ pub(super) struct Note {
     pub uncertain: bool,
 }
 
+impl Note {
+    pub(super) fn color(&self, theme: &Theme) -> Hsla {
+        if self.uncertain {
+            theme.warning
+        } else {
+            theme.muted_foreground
+        }
+    }
+}
+
 /// The line a detail header shows for `object` of `kind`, if something holds it, or says so
 /// without it being certain: Karpenter protection on a node, or a pause or hold on an autoscaler.
 pub(super) fn note(kind: &KindId, object: &Value) -> Option<Note> {
@@ -99,7 +109,9 @@ pub(super) fn marker_text(row: &Row) -> Option<&'static str> {
     }
     Some(match row.hold()? {
         RowHold::Paused => "Paused",
-        RowHold::Held(_) | RowHold::Saved(_) => "Held",
+        RowHold::Held(_) => "Held",
+        // The list gives no range, so the hold may have been overridden since.
+        RowHold::Saved(_) => "Hold saved",
     })
 }
 
@@ -111,7 +123,6 @@ pub(super) fn row_tip(row: &Row) -> Option<Cow<'static, str>> {
     Some(match row.hold()? {
         RowHold::Paused => capitalized(&hold_state_text(HoldState::Paused)).into(),
         RowHold::Held(count) => capitalized(&hold_state_text(HoldState::Held(count))).into(),
-        // The list gives no range, so the hold may have been overridden since.
         RowHold::Saved(count) => format!(
             "A hold at {count} replicas is saved on it ({HPA_HELD}). Open it to see its range now"
         )
@@ -285,13 +296,29 @@ mod tests {
         assert_eq!(
             note(&hpas, &hpa(1, 4, saved)),
             sure(
-                "Scaling from 1 to 4 replicas; its hold at 3 was overridden. Resume only removes \
+                "Its range is 1 to 4 replicas; its hold at 3 was overridden. Resume only removes \
                  the saved hold"
             )
         );
         let (text, uncertain) = note(&hpas, &hpa(1, 4, "three")).unwrap();
         assert!(text.starts_with("Marked by a saved hold"), "{text}");
         assert!(uncertain);
+    }
+
+    // #1468: what may not hold stands out in the header, and a plain hold does not.
+    #[gpui_kit::test]
+    fn an_uncertain_note_is_drawn_as_a_warning(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            let theme = gpui_kit::component::Theme::global(cx);
+            let color = |uncertain| {
+                let text = String::new();
+                super::Note { text, uncertain }.color(theme)
+            };
+            assert_eq!(color(true), theme.warning);
+            assert_eq!(color(false), theme.muted_foreground);
+            assert_ne!(color(true), color(false));
+        });
     }
 
     #[test]
@@ -331,7 +358,7 @@ mod tests {
         let held = |text| row(&[(flint_core::autoscaler_hold::ROW_HELD_KEY, text)]);
         assert_eq!(marker_text(&held("paused")), Some("Paused"));
         assert_eq!(marker_text(&held("held:3")), Some("Held"));
-        assert_eq!(marker_text(&held("saved:3")), Some("Held"));
+        assert_eq!(marker_text(&held("saved:3")), Some("Hold saved"));
         assert_eq!(marker_text(&row(&[])), None);
         let tip = row_tip(&held("saved:3")).unwrap();
         assert!(tip.starts_with("A hold at 3 replicas is saved"), "{tip}");

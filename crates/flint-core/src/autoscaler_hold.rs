@@ -398,7 +398,7 @@ pub const SCALED_BY_KEDA: &str =
     "is run by a KEDA ScaledObject, which writes its range back: hold the ScaledObject instead";
 
 /// Why Resume is not offered on a ScaledObject KEDA reports paused with no pause annotation on it.
-pub const PAUSED_BY_STATUS: &str =
+const PAUSED_BY_STATUS: &str =
     "has no pause annotation for Resume to remove, though KEDA reports it paused";
 
 /// Why `action` is not offered on an object in `state`, before any count is asked for, after
@@ -415,6 +415,17 @@ pub fn refused(action: HoldAction, state: HoldState) -> Option<&'static str> {
         (HoldAction::Resume, HoldState::Range { saved: None, .. }) => Some("is not held"),
         _ => None,
     }
+}
+
+/// Why Resume has nothing to do on an object in `state`, after its name, where [`refused`] would
+/// say that it is not paused though KEDA, by `workload`, reports it paused.
+pub fn paused_by_status(
+    action: HoldAction,
+    state: HoldState,
+    workload: &ScaledWorkload,
+) -> Option<&'static str> {
+    (action == HoldAction::Resume && state == HoldState::Scaling && workload.reports_paused)
+        .then_some(PAUSED_BY_STATUS)
 }
 
 /// Why `change` does nothing to an object in `state`, if it does nothing.
@@ -943,6 +954,14 @@ mod tests {
         assert!(no_change(HoldChange::Hold { replicas: 2 }, HoldState::Paused).is_none());
         assert!(no_change(HoldChange::Resume, HoldState::Scaling).is_some());
         assert!(no_change(HoldChange::Resume, HoldState::Unreadable).is_none());
+        let reported = ScaledWorkload {
+            reports_paused: true,
+            ..ScaledWorkload::default()
+        };
+        let by_status = |action, state| paused_by_status(action, state, &reported);
+        assert!(by_status(HoldAction::Resume, HoldState::Scaling).is_some());
+        assert_eq!(by_status(HoldAction::Resume, HoldState::Paused), None);
+        assert_eq!(by_status(HoldAction::Pause, HoldState::Scaling), None);
         assert_eq!(
             refused(HoldAction::Pause, HoldState::Unreadable),
             Some(UNREADABLE_PAUSE)

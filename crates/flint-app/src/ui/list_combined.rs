@@ -200,6 +200,8 @@ pub struct CombinedResourceList {
     pub(in super::super) query: CombinedQuery,
     /// What `query.objects` holds, for the notice above the rows.
     objects_label: Option<String>,
+    /// Whether a problem count narrowed it to them.
+    counted: bool,
     /// Moves when the narrowing or the members change: a result of an earlier one is discarded.
     filter_revision: u64,
     /// The search text left in the field when a dashboard narrowed the list. It does not apply
@@ -350,6 +352,7 @@ impl CombinedResourceList {
                 ..CombinedQuery::default()
             },
             objects_label: None,
+            counted: false,
             filter_revision: 0,
             suspended_text: None,
             suspended_collapsed: Vec::new(),
@@ -945,6 +948,7 @@ impl CombinedResourceList {
         }
         self.suspended_text = Some(self.query.text.clone());
         self.objects_label = Some(label);
+        self.counted = false;
         // The row already shown stays selected when it is one of them: leaving it would ask
         // about an edit of it that is not being left.
         let keeps = self.selected_in(&objects);
@@ -960,6 +964,17 @@ impl CombinedResourceList {
         self.remeasure = true;
         self.recompute(cx);
         cx.notify();
+    }
+
+    /// [`Self::show_objects`] for the objects a problem count counted: each row says why.
+    pub fn show_counted(
+        &mut self,
+        label: String,
+        objects: Arc<CombinedObjects>,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_objects(label, objects, cx);
+        self.counted = true;
     }
 
     /// Whether the selected row is one of `objects`.
@@ -1004,6 +1019,7 @@ impl CombinedResourceList {
             return false;
         }
         self.objects_label = None;
+        self.counted = false;
         self.suspended_text = None;
         self.query.collapsed = std::mem::take(&mut self.suspended_collapsed);
         self.filter_revision += 1;
@@ -1338,25 +1354,16 @@ impl CombinedResourceList {
     }
 
     /// What the rows say of their problems, each on a line of its own: with Problems on, or when
-    /// narrowed to chosen objects and something is wrong with one of them.
+    /// a problem count opened the list. It depends on nothing that changes by itself, so that no
+    /// row moves under the pointer when a problem comes or goes.
     fn find_why(&self) -> Option<MemberFilter> {
-        if let Some(keep) = &self.applied.keep {
-            return keep.says_why().then(|| keep.clone());
+        if self.counted {
+            let members = self.shown.list.members().iter().map(|m| m.cluster());
+            return self
+                .problems
+                .members_known(self.shown.kind.as_ref(), members);
         }
-        self.query.objects.as_ref()?;
-        let members = self.shown.list.members();
-        let known = self.problems.members_known(
-            self.shown.kind.as_ref(),
-            members.iter().map(|m| m.cluster()),
-        )?;
-        self.view
-            .rows()
-            .iter()
-            .any(|at| {
-                let row = members[at.member()].snapshot().rows.get(at.row());
-                row.is_some_and(|row| known.has_problem(at.member(), row))
-            })
-            .then_some(known)
+        self.applied.keep.clone()
     }
 
     fn row_height(&self) -> f32 {

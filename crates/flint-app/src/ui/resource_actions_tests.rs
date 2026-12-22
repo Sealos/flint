@@ -649,6 +649,27 @@ async fn a_scalers_actions_follow_its_loaded_pause(cx: &mut TestAppContext) {
         show_fetched(cx, &t, scaler(annotations.clone()));
         assert_eq!(offered(cx), expected, "{annotations}");
     }
+
+    // #1468: KEDA reports it paused with no annotation: Resume is refused for that, not as "not
+    // paused", and Hold's dialog does not say that it scales.
+    let reported = json!({
+        "apiVersion": "keda.sh/v1alpha1",
+        "kind": "ScaledObject",
+        "metadata": {"name": "web", "namespace": "demo", "uid": "uid-web"},
+        "status": {"conditions": [{"type": "Paused", "status": "True"}]},
+    });
+    show_fetched(cx, &t, fetched(reported));
+    let refused = t.dispatch(cx, "workspace::ResumeAutoscaler", Value::Null);
+    let refused = format!("{:?}", refused.unwrap_err());
+    assert!(
+        refused.contains("though KEDA reports it paused"),
+        "{refused}"
+    );
+    t.dispatch(cx, "workspace::HoldReplicas", Value::Null)
+        .unwrap();
+    t.wait_for_element(cx, "hold-input").await;
+    let text = t.label(cx, "hold-description").unwrap();
+    assert!(text.contains("Now: KEDA reports it paused"), "{text}");
 }
 
 // covers UP-160, UP-161: a CronJob offers Suspend, or Resume Schedule once suspended, and
@@ -845,10 +866,23 @@ async fn an_hpas_actions_follow_its_loaded_hold(cx: &mut TestAppContext) {
         draw(cx, &t);
         let text = t.label(cx, "hold-description").unwrap();
         let expected = format!(
-            "Scales Deployment checkout. Replicas now: {says}. Now: scaling from 2 to 10 replicas."
+            "Scales Deployment checkout. Replicas now: {says}. Now: its range is 2 to 10 replicas."
         );
         assert!(text.starts_with(&expected), "{text}");
         assert_eq!(focused_text(cx, &t), start);
+        // #1468: a count an HPA can't hold at is refused here, before any review.
+        for outside in ["0", "100001"] {
+            t.press(cx, "secondary-a");
+            t.type_text(cx, outside);
+            t.click(cx, "ok");
+            draw(cx, &t);
+            let why = t.label(cx, "hold-error").unwrap_or_default();
+            assert!(
+                why.contains("from 1 to 100000 replicas"),
+                "{outside}: {why}"
+            );
+            assert!(t.has_dialog(cx), "it stays open");
+        }
         t.press(cx, "escape");
         t.wait_for_no_confirmation(cx).await;
     }

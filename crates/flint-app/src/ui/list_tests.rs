@@ -2535,6 +2535,54 @@ async fn a_row_not_judged_yet_is_marked_with_problems_on(cx: &mut TestAppContext
     );
 }
 
+// #1468: a list narrowed by a problem count says why each row is in it, whatever its problems
+// are now; one narrowed by a count of held objects or by Show Pods says nothing of problems.
+#[gpui_kit::test]
+async fn only_a_problem_counts_list_says_why(cx: &mut TestAppContext) {
+    use super::{CountedObjects, FoundBy, ObjectFilter};
+    let (core, _dir) = core();
+    let (window, list) = open(cx, core);
+    show_pod_with_problems_on(cx, &list, "web");
+    let mut objects = CountedObjects::default();
+    objects.insert(Some("default"), "web", Some("uid-web"));
+    let objects = Arc::new(objects);
+    let mut said = |found_by: FoundBy, healthy: bool| {
+        let problems = if healthy {
+            super::problems_tests::healthy(&["uid-web"])
+        } else {
+            super::problems_tests::checked_with_pod("web", "uid-web", &[])
+        };
+        cx.update_window(window, |_, window, cx| {
+            list.update(cx, |list, cx| {
+                list.set_problems([("test".to_owned(), problems)].into(), cx);
+                let counted = ObjectFilter {
+                    label: "pods".into(),
+                    found_by,
+                    objects: objects.clone(),
+                };
+                list.show_counted(counted, window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let height = f32::from(window.find("row-uid-web").bounds().size.height);
+            let reason = window.try_find("reason-uid-web");
+            (reason.is_some(), height)
+        })
+        .unwrap()
+    };
+    let (failing, tall) = said(FoundBy::Overview, false);
+    assert!(failing);
+    assert_eq!(said(FoundBy::Overview, true), (true, tall));
+    for by in [FoundBy::Held, FoundBy::Workload("web".into())] {
+        let (says, height) = said(by.clone(), false);
+        assert!(!says, "{by:?}");
+        assert!(height < tall, "{by:?}");
+    }
+}
+
 #[gpui_kit::test]
 async fn a_missing_namespace_keeps_its_way_out_with_problems_on(cx: &mut TestAppContext) {
     let (core, _dir) = core();
