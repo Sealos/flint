@@ -676,3 +676,26 @@ async fn a_cluster_past_the_cap_is_not_missing(cx: &mut TestAppContext) {
     let missing: Vec<&str> = missing.iter().map(|m| m.cluster.as_str()).collect();
     assert_eq!(missing, gone[..MAX_WATCHED_CLUSTERS - 1]);
 }
+
+// covers UP-06: a context that pointed at another server when it left was not the watched cluster:
+// the row, its counts and its alerts are those of the saved server.
+#[gpui_kit::test]
+async fn a_moved_context_that_left_is_not_the_watched_cluster(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = fed(cx, dir.path()).await;
+    let saved = |server: &str| vec![WatchedCluster::new("kind-beta", server)];
+    report(cx, &t, saved("https://a.example"), None, false);
+    without(cx, &t, "kind-beta");
+    let missing = |cx: &mut TestAppContext| {
+        t.model
+            .read_with(cx, |model, _| model.missing_watches().remove(0))
+    };
+    let moved = missing(cx);
+    assert_eq!(moved.server, "https://a.example");
+    assert!(moved.last.is_none() && moved.counts.is_none());
+    assert!(moved.since.is_some(), "the context left all the same");
+
+    // The saved server but for a trailing slash is the same one.
+    report(cx, &t, saved(&format!("{}/", t.server)), None, false);
+    assert!(missing(cx).last.is_some());
+}

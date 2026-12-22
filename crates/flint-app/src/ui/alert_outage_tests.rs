@@ -313,3 +313,53 @@ fn what_is_not_known_changes_nothing() {
         assert_eq!(never.state(), (vec![], 0, 0), "{way:?}");
     }
 }
+
+// Back on the same server, it waits for its turn to connect: nothing is known of it meanwhile, and
+// the grace runs on. It is told at the first check it misses after that.
+#[test]
+fn a_grace_runs_on_while_nothing_is_known() {
+    for way in [Way::Plain, Way::Drops] {
+        let mut outage = Outage::new(way);
+        outage.miss(0, Reading::Missing);
+        outage.new_slot();
+        for second in [GRACE - 60, GRACE - 20, GRACE + 60] {
+            let waiting = TrackerInput {
+                unsure: true,
+                ..input(&outage.prod.clone(), Reading::NotWatched)
+            };
+            outage.step(second, waiting);
+            assert_eq!(outage.state(), (vec![], 0, 0), "{way:?}");
+        }
+        outage.miss(GRACE + 61, Reading::Lost);
+        assert_eq!(outage.state(), (vec![Unreachable], 1, 1), "{way:?}");
+    }
+}
+
+// A saved watch behind a proxy lost the slash its server ends in. After a restart it is the same
+// cluster, and its outage stays told and acknowledged.
+#[test]
+fn a_trailing_slash_is_no_other_server_after_a_restart() {
+    let mut outage = Outage::new(Way::Plain);
+    outage.prod.info.server = Some("https://prod.example/".into());
+    outage.miss(0, Reading::Missing);
+    outage.miss(GRACE, Reading::Missing);
+    let tag = outage
+        .tracker
+        .recent()
+        .next()
+        .unwrap()
+        .notification
+        .tag
+        .clone();
+    assert!(outage.tracker.acknowledge(&tag));
+
+    let mut next = tracker();
+    next.restore(outage.tracker.incidents());
+    outage.tracker = next;
+    outage.prod.info.server = Some("https://prod.example".into());
+    for grace in 2..5 {
+        outage.miss(grace * GRACE, Reading::Missing);
+    }
+    assert_eq!(outage.state(), (vec![NotInKubeconfig], 1, 1));
+    assert!(outage.tracker.recent().all(|r| r.acknowledged));
+}

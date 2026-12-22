@@ -1911,6 +1911,44 @@ async fn a_broken_settings_file_keeps_a_missing_clusters_alert(cx: &mut TestAppC
     }
 }
 
+// covers UP-12, UP-124: a watch for this session goes on while settings.toml can't be read. Whether
+// to notify is in that file, so an outage waits for it, and is told after the repair if it lasts.
+#[gpui_kit::test]
+async fn an_outage_while_settings_are_broken_is_told_after_the_repair(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, center) = told_by_hand(cx, dir.path()).await;
+    let mut view = keep_view(KeepWatching::Watching);
+    (view.session, view.saved) = (Some(true), false);
+    let views = [("kind-beta".to_owned(), view)].into();
+    t.feed(cx, flint_core::Event::KeepWatchingChanged(Arc::new(views)));
+    let settings = |error: Option<&str>| flint_core::Event::SettingsChanged {
+        settings: Arc::default(),
+        error: error.map(str::to_owned),
+        restart_needed: false,
+        trust_settled: 0,
+    };
+    // Broken before any pass could miss it.
+    center.update(cx, |center, _| {
+        center.grace = SignedDuration::from_secs(3600);
+    });
+    t.feed(cx, settings(Some("bad")));
+    center.update(cx, |center, _| center.grace = SignedDuration::ZERO);
+    passes(cx, &center);
+    let while_broken = center.read_with(cx, |center, _| outages(center, "kind-beta").len());
+
+    t.feed(cx, settings(None));
+    passes(cx, &center);
+    center.read_with(cx, |center, _| {
+        let told: Vec<_> = (center.tracker.recent())
+            .filter(|r| &*r.notification.cluster == "kind-beta")
+            .map(|r| r.delivery.clone())
+            .collect();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_ne!(told[0], super::Delivery::Off, "it notifies");
+    });
+    assert_eq!(while_broken, 0, "it waited");
+}
+
 // covers UP-124: while an unrelated file can't be read, what was told of a missing cluster stays,
 // and its repair tells nothing twice.
 #[gpui_kit::test]
