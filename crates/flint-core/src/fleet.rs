@@ -227,8 +227,8 @@ impl FleetPlan {
 struct ReviewedMember {
     intent: WriteIntent,
     warnings: Vec<WriteWarning>,
-    /// What a delete takes with it on this member, read live by its review, as a delete of one
-    /// object reads it. Only for the confirmation to say.
+    /// What a delete takes with it on this member, or the autoscalers that may override a scale
+    /// there, read live by its review, as for one object. Only for the confirmation to say.
     blast: BlastRadius,
 }
 
@@ -265,7 +265,7 @@ impl FleetPreviewEntry {
     }
 
     /// What the action reaches beyond its object on this cluster, read live by its review: for
-    /// a delete, what [`CoreHandle::review_write_with_blast`] reads for a delete of one object,
+    /// a delete or a scale, what [`CoreHandle::review_write_with_blast`] reads for one object,
     /// gaps included. [`BlastRadius::None`] for any other action, or a refused review.
     pub fn blast(&self) -> &BlastRadius {
         static NONE: BlastRadius = BlastRadius::None;
@@ -647,9 +647,10 @@ async fn review_member(
         uid,
         resource_version: None,
     };
-    // A delete says what it takes with it on each member, as a delete of one object does.
+    // A delete says what it takes with it on each member, and a scale which autoscalers may
+    // override it there, as for one object.
     let review = match action {
-        FleetAction::Delete => {
+        FleetAction::Delete | FleetAction::Scale { .. } => {
             bound
                 .review_write_with_blast(target, action.proposal())
                 .await?

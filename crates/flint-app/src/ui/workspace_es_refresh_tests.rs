@@ -20,9 +20,12 @@ use super::{
 use crate::ui::detail::protected_reason;
 use crate::ui::external_secrets::{Input, Loaded, OpenScope, Opened, ScreenModel};
 use crate::ui::external_secrets_batches::Batch;
+use crate::ui::resource_actions::WriteKey;
 use crate::ui::support_tests::{
     TestWorkspace, WAIT, entry, open_workspace, open_workspace_with, section, standard_sections,
 };
+use crate::ui::write_confirm::Tone;
+use crate::ui::write_notices::{self, Written};
 
 fn now() -> Timestamp {
     "2026-11-30T12:00:00Z".parse().unwrap()
@@ -835,6 +838,17 @@ async fn a_confirmed_refresh_is_remembered_and_runs_alone(cx: &mut TestAppContex
     reviewing.release();
     t.wait_for_element(cx, "external-secrets-refresh-description")
         .await;
+    // Earlier refreshes that did not end well: of one it covers, and of the one it leaves out.
+    let covered = |name: String| Written {
+        key: WriteKey::new(CONTEXT, &EsKind::ExternalSecret.id(), Some("demo"), &name),
+        server: Some(api.url()),
+    };
+    for on in [
+        covered("es000".into()),
+        covered(format!("es{MAX_TARGETS:03}")),
+    ] {
+        cx.update(|cx| write_notices::keep(&on, "not kept.".to_owned(), Tone::Warning, cx));
+    }
     let (hold, held) = Fault::hold();
     api.inject(hold.on(&secrets).verb(Verb::Other));
     t.click(cx, "ok");
@@ -865,6 +879,12 @@ async fn a_confirmed_refresh_is_remembered_and_runs_alone(cx: &mut TestAppContex
     });
     assert_eq!((next.targets.len(), next.refreshed), (1, MAX_TARGETS));
     assert_eq!(next.targets[0].name, format!("es{MAX_TARGETS:03}"));
+    let kept = cx.update(|cx| {
+        let (id, _) = write_notices::kept(cx)[0].clone();
+        (write_notices::kept(cx).len(), write_notices::object(id, cx))
+    });
+    assert_eq!(kept.0, 1, "the notice of the one it refreshed is gone");
+    assert_eq!(kept.1.unwrap().name, next.targets[0].name);
     let action = serde_json::from_value(args).unwrap();
     let one = serde_json::from_value(one).unwrap();
     t.workspace.read_with(cx, |ws, cx| {
