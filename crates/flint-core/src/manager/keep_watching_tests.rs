@@ -1469,7 +1469,16 @@ async fn a_click_from_before_a_sleep_runs_nothing() {
 
     assert!(plugin.starts().is_empty(), "the plugin ran");
     let access = manager.cluster("dev").unwrap().access.clone();
-    assert!(!access.grant(CredentialSource::Plugin).allowed(), "used up");
+    let lease = access.grant(CredentialSource::Plugin).lease();
+    assert!(lease.once_used(), "the click is used up");
+    while let Ok(message) = manager.internal_rx.as_mut().unwrap().try_recv() {
+        manager.handle_internal(message).await;
+    }
+    let state = dev_state(&manager);
+    assert!(
+        matches!(state, MemberState::SignInNeeded { .. }),
+        "asks for another click: {state:?}"
+    );
 }
 
 // A click made on a view that no longer shows the definition is refused, and runs nothing.
