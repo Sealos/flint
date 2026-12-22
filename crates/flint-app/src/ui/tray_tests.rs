@@ -1,5 +1,5 @@
 use flint_core::problem_objects::SeverityCounts;
-use gpui_kit::{TestAppContext, VisualTestContext};
+use gpui_kit::{AppContext as _, TestAppContext, VisualTestContext};
 
 use super::{Choice, Icon, SignInRow, State, Stopped, alert_center, rebuild_sign_in_rows};
 use crate::ui::closing::Quits;
