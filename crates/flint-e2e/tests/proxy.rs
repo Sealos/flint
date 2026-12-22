@@ -14,6 +14,10 @@ use kube::config::Kubeconfig;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+/// A local port nothing listens on: the system never hands out one this low, so no other test's
+/// server gets it.
+const CLOSED_PORT: u16 = 1;
+
 #[allow(dead_code)]
 mod core_support;
 
@@ -123,10 +127,7 @@ async fn a_proxy_that_leads_to_another_server_fails_tls() {
 #[tokio::test]
 async fn a_proxy_that_is_down_does_not_fall_back_to_a_direct_connection() {
     let api = FakeApiServer::start().await.unwrap();
-    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = closed.local_addr().unwrap().port();
-    drop(closed);
-    let url = format!("http://user:proxy-secret@127.0.0.1:{port}");
+    let url = format!("http://user:proxy-secret@127.0.0.1:{CLOSED_PORT}");
     let (kubeconfig, context) = through(api.kubeconfig(None), &url);
 
     let error = match cluster::connect(&kubeconfig, &context).await {
@@ -468,13 +469,10 @@ async fn settings_proxy_down_child() {
         return;
     }
     let api = FakeApiServer::start().await.unwrap();
-    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = closed.local_addr().unwrap().port();
-    drop(closed);
     let dir = tempfile::tempdir().unwrap();
     use_proxy_setting(
         dir.path(),
-        &format!("url = \"http://user:proxy-secret@127.0.0.1:{port}\"\n"),
+        &format!("url = \"http://user:proxy-secret@127.0.0.1:{CLOSED_PORT}\"\n"),
     );
 
     let kubeconfig = api.kubeconfig(None);
@@ -690,10 +688,7 @@ async fn a_socks5_server_name_that_does_not_resolve_says_so() {
 #[tokio::test]
 async fn a_socks_proxy_that_is_down_does_not_fall_back_to_a_direct_connection() {
     let api = FakeApiServer::start().await.unwrap();
-    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = closed.local_addr().unwrap().port();
-    drop(closed);
-    let url = format!("socks5h://user:proxy-secret@127.0.0.1:{port}");
+    let url = format!("socks5h://user:proxy-secret@127.0.0.1:{CLOSED_PORT}");
     let (kubeconfig, context) = through(api.kubeconfig(None), &url);
 
     let error = match cluster::connect(&kubeconfig, &context).await {
