@@ -876,7 +876,8 @@ async fn a_namespace_filter_with_no_rows_says_so(cx: &mut TestAppContext) {
     let shown = state(cx, &list);
     assert_eq!(shown.shown, 0);
     assert_eq!(shown.count, "0 of 4");
-    assert_eq!(shown.placeholder, Some("no_match"));
+    // Staging is reconnecting, so a match may be missing there.
+    assert_eq!(shown.placeholder, Some("no_match_in_part"));
 }
 
 #[gpui_kit::test]
