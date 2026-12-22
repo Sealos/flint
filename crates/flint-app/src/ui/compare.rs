@@ -1168,48 +1168,52 @@ impl Render for CompareView {
                                     .on_click(registry::on_click(ToggleCompareVolatile)),
                             ),
                     ),
-            )
-            .child(
-                h_flex()
-                    .items_start()
-                    .px_3()
-                    .pb_2()
-                    .gap_3()
-                    .text_xs()
-                    .border_b_1()
-                    .border_color(theme.border)
-                    // The rows' own border, so headers and cells line up.
-                    .border_x_1()
-                    .child(div().w(at_base(PATH_WIDTH)).flex_none().child("Field"))
-                    .child(self.columns("compare-headers", headers)),
-            )
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .child(
-                        uniform_list("compare-rows", rows, cx.processor(Self::render_rows))
-                            .track_scroll(&self.scroll)
-                            .size_full(),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .bottom_0()
-                            .h(px(SCROLLBAR_HEIGHT))
-                            // Under the cluster columns alone: past the field and its spacing.
-                            .left(at_base(PATH_WIDTH + 2. * CELL_GAP))
-                            .right(at_base(CELL_GAP))
-                            .child(
-                                Scrollbar::horizontal(&self.hscroll)
-                                    .id("compare-hscrollbar")
-                                    .mode(ScrollbarMode::Always)
-                                    .viewport_from_layout(),
-                            ),
-                    ),
-            )
-            .children(detail);
+            );
+        // A field opened in full takes the table's place: a dock is too short for both.
+        let element = match detail {
+            Some(detail) => element.child(detail),
+            None => element
+                .child(
+                    h_flex()
+                        .items_start()
+                        .px_3()
+                        .pb_2()
+                        .gap_3()
+                        .text_xs()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        // The rows' own border, so headers and cells line up.
+                        .border_x_1()
+                        .child(div().w(at_base(PATH_WIDTH)).flex_none().child("Field"))
+                        .child(self.columns("compare-headers", headers)),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .child(
+                            uniform_list("compare-rows", rows, cx.processor(Self::render_rows))
+                                .track_scroll(&self.scroll)
+                                .size_full(),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .bottom_0()
+                                .h(px(SCROLLBAR_HEIGHT))
+                                // Under the cluster columns alone: past the field and its spacing.
+                                .left(at_base(PATH_WIDTH + 2. * CELL_GAP))
+                                .right(at_base(CELL_GAP))
+                                .child(
+                                    Scrollbar::horizontal(&self.hscroll)
+                                        .id("compare-hscrollbar")
+                                        .mode(ScrollbarMode::Always)
+                                        .viewport_from_layout(),
+                                ),
+                        ),
+                ),
+        };
         Self::bind_actions(registry::OnView::new(element, cx)).into_element()
     }
 }

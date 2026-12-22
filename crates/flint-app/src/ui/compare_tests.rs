@@ -854,6 +854,13 @@ fn a_field_opens_from_the_keyboard_and_copies_in_full(cx: &mut TestAppContext) {
         assert_eq!(opened.path, "data.mode");
         assert_eq!(opened.sides[0].lines[0].text, long);
     });
+    // The opened field takes the table's place, with room for more than the first value.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let opened = window.find("compare-detail").bounds();
+        assert!(opened.size.height > px(200.), "{opened:?}");
+    })
+    .unwrap();
     view.update(cx, |view, cx| view.copy_value(0, cx));
     assert_eq!(
         cx.read_from_clipboard().and_then(|item| item.text()),

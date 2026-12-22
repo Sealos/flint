@@ -31,8 +31,6 @@ const BEFORE_DIFFERENCE: usize = 200;
 /// The most characters and lines of a value a tooltip holds.
 const TOOLTIP_CHARS: usize = 600;
 const TOOLTIP_LINES: usize = 12;
-/// How much of the tab's height the opened field takes before it scrolls.
-const DETAIL_SHARE: f32 = 0.6;
 /// Ends a line of a value that goes on to another, so a trailing or extra newline shows.
 const NEWLINE: char = '⏎';
 
@@ -348,9 +346,9 @@ impl CompareView {
         Some(
             v_flex()
                 .id("compare-detail")
-                .flex_none()
+                .flex_1()
+                .min_h_0()
                 .w_full()
-                .max_h(relative(DETAIL_SHARE))
                 .overflow_y_scroll()
                 .track_scroll(&self.detail_scroll)
                 .px_3()
