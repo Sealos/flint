@@ -70,8 +70,9 @@ pub(in crate::ui) const MARKER_CHARS: usize = 1;
 pub(in crate::ui) struct UsageWidths {
     /// The characters of the widest known value.
     widest: [usize; 2],
-    /// Whether some row has a bar. Without one no room is kept for bars and their marker.
-    bars: [bool; 2],
+    /// Whether some row has a bar: `None` when no reading could say. Without one no room is kept
+    /// for bars and their marker.
+    bars: [Option<bool>; 2],
 }
 
 impl UsageWidths {
@@ -83,12 +84,12 @@ impl UsageWidths {
     pub(in crate::ui) fn for_tests(widest: [usize; 2], bars: bool) -> Self {
         Self {
             widest,
-            bars: [bars; 2],
+            bars: [Some(bars); 2],
         }
     }
 
     pub(in crate::ui) fn has_bars(&self, role: ColumnRole) -> bool {
-        self.bars[Self::at(role)]
+        self.bars[Self::at(role)] == Some(true)
     }
 
     /// The width, in characters, of a usage column's values: its widest value and, beside bars,
@@ -109,11 +110,26 @@ impl UsageWidths {
         (self.slot_chars(column.role) + bar).max(column.name.chars().count() + 2)
     }
 
+    /// These widths, read after `before`: what this reading could not say stays as it was, so a
+    /// failed read moves no column.
+    pub(in crate::ui) fn after(mut self, before: Self) -> Self {
+        for i in 0..2 {
+            self.bars[i] = self.bars[i].or(before.bars[i]);
+            if self.widest[i] == 0 {
+                self.widest[i] = before.widest[i];
+            }
+        }
+        self
+    }
+
     /// Room for both, for a list over several clusters.
     pub(in crate::ui) fn merge(&mut self, other: Self) {
         for i in 0..2 {
             self.widest[i] = self.widest[i].max(other.widest[i]);
-            self.bars[i] |= other.bars[i];
+            self.bars[i] = match (self.bars[i], other.bars[i]) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (one, other) => one.or(other),
+            };
         }
     }
 }
@@ -573,7 +589,10 @@ impl UsageValues {
         values.widths.bars = roles.map(|role| {
             // Whether a row has a bar does not depend on when it turns to a warning.
             let thresholds = Thresholds::default();
-            (0..len).any(|row| values.bar(role, row, &thresholds).is_some())
+            let has = (0..len).any(|row| values.bar(role, row, &thresholds).is_some());
+            // Only a row compared with its budget says there is no bar.
+            let judged = values.known.contains(&Reading::Measured);
+            (has || judged).then_some(has)
         });
         values
     }
@@ -724,6 +743,8 @@ pub(in crate::ui) struct ListUsage {
     /// The columns were open before, so they show blank until the first poll answers rather
     /// than popping in (see [`ListUsage::reserving`]).
     reserved: bool,
+    /// What the columns have to hold, by the last readings that could say.
+    widths: UsageWidths,
     /// See [`ListUsage::note_drawn`].
     last_drawn: [usize; 2],
 }
@@ -764,6 +785,9 @@ impl ListUsage {
             self.generation += 1;
             self.values = Arc::default();
         }
+        if source == UsageSource::NotInstalled {
+            self.widths = UsageWidths::default();
+        }
         self.source_revision += 1;
         self.source = source;
         true
@@ -789,7 +813,7 @@ impl ListUsage {
 
     /// What the columns of the snapshot drawn have to hold.
     pub(in crate::ui) fn widths(&self) -> UsageWidths {
-        self.values.widths
+        self.widths
     }
 
     /// Notes how wide, in characters, the list drew the usage column `role`.
@@ -852,6 +876,7 @@ impl ListUsage {
 
     pub(in crate::ui) fn set_values(&mut self, revision: u64, values: Arc<UsageValues>) {
         self.values_revision = Some(revision);
+        self.widths = values.widths.after(self.widths);
         self.values = values;
     }
 
@@ -1727,6 +1752,31 @@ mod tests {
         assert_eq!(widths_of(&values), [20, cpu, headers[1]]);
         assert!(values.widths().has_bars(ColumnRole::CpuUsage));
         assert!(!values.widths().has_bars(ColumnRole::MemoryUsage));
+    }
+
+    // A read that fails, or comes back without budgets, takes no bar's room away.
+    #[test]
+    fn a_failed_read_keeps_the_room_for_bars() {
+        let rows = [row(None, "n1")];
+        let limited = |limit| {
+            UsageValues::collect(
+                [RowUsage::measured(usage(250, 15), limit, Scale::default())].into_iter(),
+                false,
+            )
+        };
+        let bars = |list: &ListUsage| list.widths().has_bars(ColumnRole::CpuUsage);
+        let mut list = ListUsage::default();
+        list.set_source(nodes(&[("n1", 250, 15)]));
+        list.set_values(1, Arc::new(limited(Scale::new(None, Some(1_000_000_000)))));
+        assert!(bars(&list));
+        let before = list.widths();
+        list.set_source(UsageSource::Unknown);
+        assert_eq!(list.widths(), before, "before the rows are read again");
+        list.set_values(2, Arc::new(UsageSource::Unknown.values(&rows)));
+        assert_eq!(list.widths(), before);
+        // A read that compares the row and finds no limit says there is no bar.
+        list.set_values(3, Arc::new(limited(Scale::default())));
+        assert!(!bars(&list));
     }
 
     #[test]

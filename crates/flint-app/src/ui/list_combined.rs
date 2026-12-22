@@ -1264,6 +1264,12 @@ impl CombinedResourceList {
         }
     }
 
+    /// The members' names, in the order rows number them.
+    fn member_names(&self) -> Vec<&str> {
+        let members = self.shown.list.members();
+        members.iter().map(|m| m.display_name()).collect()
+    }
+
     /// The columns to draw and their widths, by the rules of a single cluster's list
     /// ([`layout::Fit`]). Spare width goes to the Name column.
     fn layout(&self, available: Option<f32>) -> Vec<(usize, f32)> {
@@ -1288,7 +1294,10 @@ impl CombinedResourceList {
             .and_then(|sort| self.shown.list.column_index(&sort.column));
         layout::Fit {
             columns,
-            cluster: Some(CLUSTER_COLUMN),
+            cluster: Some(layout::ClusterColumn {
+                at: CLUSTER_COLUMN,
+                min: layout::cluster_min(&self.member_names(), self.shown.any_tag()),
+            }),
             room,
             beside_detail,
             rules: list_model::ShedRules {
@@ -1625,6 +1634,13 @@ impl CombinedResourceList {
         let theme = cx.theme();
         let now = unix_now();
         let ready_col = list_model::ready_column(&self.shown.columns);
+        let cluster_width = self
+            .drawn
+            .iter()
+            .find(|&&(col, _)| col == CLUSTER_COLUMN)
+            .map_or(0., |&(_, width)| width);
+        let tagged = self.shown.any_tag();
+        let labels = layout::cluster_labels(&self.member_names(), tagged, cluster_width);
         let mut elements = Vec::with_capacity(range.len());
         for ix in range {
             match self.view.line(ix) {
@@ -1632,7 +1648,10 @@ impl CombinedResourceList {
                     elements.push(self.render_group(group, theme));
                 }
                 Some(CombinedLine::Row(at)) => {
-                    elements.push(self.render_row(&this, ix, at, ready_col, now, focused, theme));
+                    let label = labels.get(at.member()).map_or("", String::as_str);
+                    elements.push(
+                        self.render_row(&this, ix, at, label, ready_col, now, focused, theme),
+                    );
                 }
                 None => break,
             }
@@ -1697,6 +1716,7 @@ impl CombinedResourceList {
         list_entity: &WeakEntity<Self>,
         ix: usize,
         at: RowRef,
+        cluster_label: &str,
         ready_col: Option<usize>,
         now: i64,
         focused: bool,
@@ -1841,15 +1861,13 @@ impl CombinedResourceList {
             let tooltip = hover
                 .map(SharedString::from)
                 .or_else(|| ready_tooltip(ready, &shown, tooltip));
-            // Two clusters' names often differ at the end alone, which must stay in view.
-            let shown = match &tooltip {
-                Some(full) if col == CLUSTER_COLUMN => {
-                    let tag = if dot.is_some() { 2 } else { 0 };
-                    let room = ((width - CELL_PADDING) / CHAR_WIDTH) as usize;
-                    list_model::fit_name(full, room.saturating_sub(tag))
-                        .map_or(shown, SharedString::from)
-                }
-                _ => shown,
+            // Cut so that no two clusters of the list read the same.
+            let (shown, tooltip) = if col == CLUSTER_COLUMN {
+                let full = member.display_name();
+                let tip = (cluster_label != full).then(|| SharedString::from(full.to_owned()));
+                (SharedString::from(cluster_label.to_owned()), tip)
+            } else {
+                (shown, tooltip)
             };
             let tooltip = match info.namespace {
                 Some(namespace) if namespace_hidden && role == flint_core::ColumnRole::Name => {
@@ -1909,8 +1927,13 @@ impl CombinedResourceList {
                     .into_any_element(),
             );
         }
-        let kept = layout::pinned(&self.drawn, columns, Some(CLUSTER_COLUMN));
-        el.children(pinned::cells(cells, kept, &self.hscroll))
+        let pins = layout::pins(
+            &self.drawn,
+            columns,
+            Some(CLUSTER_COLUMN),
+            self.laid_out_width,
+        );
+        el.children(pinned::cells(cells, pins, &self.hscroll))
             .child(div().flex_1())
             .children(long_press.map(long_press_area))
             .test_support()
@@ -1962,9 +1985,14 @@ impl CombinedResourceList {
                 .into_any_element(),
             );
         }
-        let kept = layout::pinned(&self.drawn, &self.shown.columns, Some(CLUSTER_COLUMN));
+        let pins = layout::pins(
+            &self.drawn,
+            &self.shown.columns,
+            Some(CLUSTER_COLUMN),
+            self.laid_out_width,
+        );
         header
-            .children(pinned::cells(cells, kept, &self.hscroll))
+            .children(pinned::cells(cells, pins, &self.hscroll))
             .child(div().flex_1())
     }
 

@@ -1833,7 +1833,7 @@ impl ResourceList {
             .drawn
             .iter()
             .any(|&(col, _)| self.shown_columns[col].role == ColumnRole::Namespace);
-        let kept = layout::pinned(&self.drawn, &self.shown_columns, None);
+        let pins = layout::pins(&self.drawn, &self.shown_columns, None, self.laid_out_width);
         let mut elements = Vec::with_capacity(range.len());
         for ix in range {
             let Some(&row_ix) = self.rows.get(ix) else {
@@ -2002,7 +2002,7 @@ impl ResourceList {
                 cells.push(cell.into_any_element());
             }
             let el = el
-                .children(pinned::cells(cells, kept, &self.hscroll))
+                .children(pinned::cells(cells, pins, &self.hscroll))
                 .child(div().flex_1())
                 .test_support();
             elements.push(match self.row_menus.has_builder() {
@@ -2073,9 +2073,9 @@ impl ResourceList {
                 .into_any_element(),
             );
         }
-        let kept = layout::pinned(&self.drawn, &self.shown_columns, None);
+        let pins = layout::pins(&self.drawn, &self.shown_columns, None, self.laid_out_width);
         header
-            .children(pinned::cells(cells, kept, &self.hscroll))
+            .children(pinned::cells(cells, pins, &self.hscroll))
             .child(div().flex_1())
     }
 
@@ -3162,13 +3162,15 @@ fn keep_rank(column: &flint_core::Column) -> Option<u8> {
 /// `mins` are the least widths of Name, Namespace and Status. Columns are left out by
 /// [`keep_rank`], the rightmost of equals first, except the one `sorted` names: hiding it would
 /// reorder the rows. They leave while Status still has its whole text. Then Namespace, Status and
-/// Name narrow to their minimums, and a pane still too small shrinks every column in proportion.
+/// Name narrow to their minimums, and a pane still too small shrinks every column but `cluster`,
+/// a set's Cluster column, in proportion.
 /// Cut names stay whole in their tooltips.
 fn fit_beside_detail(
     drawn: &mut Vec<(usize, f32)>,
     columns: &[flint_core::Column],
     room: f32,
     mins: [f32; 3],
+    cluster: Option<usize>,
     sorted: impl Fn(usize) -> bool,
 ) {
     let [name_min, namespace_min, status_min] = mins;
@@ -3218,8 +3220,25 @@ fn fit_beside_detail(
     }
     let total: f32 = drawn.iter().map(|(_, w)| w).sum();
     if total > room {
-        let scale = room.max(0.) / total;
-        drawn.iter_mut().for_each(|(_, width)| *width *= scale);
+        // The Cluster column is at its least already: narrower, two clusters could read the
+        // same. It gives way only past half the pane.
+        let kept = drawn
+            .iter()
+            .find(|&&(i, _)| cluster == Some(i))
+            .map_or(0., |&(_, width)| width.min(room.max(0.) / 2.));
+        let others: f32 = drawn
+            .iter()
+            .filter(|&&(i, _)| cluster != Some(i))
+            .map(|(_, w)| w)
+            .sum();
+        let scale = (room.max(0.) - kept) / others.max(1.);
+        for (i, width) in drawn.iter_mut() {
+            *width = if cluster == Some(*i) {
+                kept
+            } else {
+                *width * scale
+            };
+        }
     }
 }
 

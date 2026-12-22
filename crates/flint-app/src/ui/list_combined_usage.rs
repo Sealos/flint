@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use flint_core::combined::{CombinedCell, CombinedMember, RowRef};
 use flint_core::thresholds::Thresholds;
-use flint_core::{ClusterId, ColumnRole, KindSnapshot};
+use flint_core::{ClusterId, ColumnRole, KindId, KindSnapshot};
 
 use super::dashboard::NO_METRICS_SERVER;
 use super::list_model::combined::CombinedSource;
@@ -30,6 +30,9 @@ pub(super) struct CombinedUsage {
     pub hint: Option<String>,
     /// What the usage columns have to hold over every member.
     pub widths: UsageWidths,
+    /// Each member's own, kept while its reads fail.
+    member_widths: HashMap<ClusterId, UsageWidths>,
+    kind: Option<KindId>,
 }
 
 impl CombinedUsage {
@@ -40,13 +43,27 @@ impl CombinedUsage {
         sources: &MemberSources,
         previous: Option<&Self>,
     ) -> Self {
-        let mut usage = Self::default();
+        let kind = members.first().map(|m| m.snapshot.kind.clone());
+        let widths_before = previous
+            .filter(|p| p.kind == kind)
+            .map(|p| &p.member_widths);
+        let mut usage = Self {
+            kind,
+            ..Self::default()
+        };
         let mut missing = Vec::new();
         let mut no_feed = Vec::new();
         for member in members {
             let Some((source, thresholds)) = sources.get(&member.snapshot.cluster) else {
                 continue;
             };
+            let before = widths_before.and_then(|all| all.get(&member.snapshot.cluster));
+            if let Some(before) = before
+                && *source != UsageSource::NotInstalled
+            {
+                let cluster = member.snapshot.cluster.clone();
+                usage.member_widths.insert(cluster, *before);
+            }
             match source {
                 UsageSource::NotInstalled => {
                     usage.not_installed.insert(member.snapshot.cluster.clone());
@@ -65,7 +82,10 @@ impl CombinedUsage {
                         || Arc::new(source.values(&member.snapshot.rows)),
                         |kept| kept.shown.0.clone(),
                     );
-                usage.widths.merge(values.widths());
+                let widths = values.widths().after(before.copied().unwrap_or_default());
+                usage.widths.merge(widths);
+                let cluster = member.snapshot.cluster.clone();
+                usage.member_widths.insert(cluster, widths);
                 usage.values.insert(
                     member.snapshot.cluster.clone(),
                     MemberUsage {
