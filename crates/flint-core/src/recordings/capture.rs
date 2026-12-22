@@ -842,11 +842,13 @@ impl Capture {
         let paused = self.recorder.call(move |s| s.pause(id, reason, from_ms));
         let paused = paused.await;
         // Also when the store could not take it, as on a full disk: nothing is recorded either way.
-        self.tell(Some(Gap {
-            from_ms,
-            to_ms: None,
-            reason,
-        }));
+        if matches!(paused, Ok(Ok(()))) {
+            self.tell(Some(Gap {
+                from_ms,
+                to_ms: None,
+                reason,
+            }));
+        }
         match paused {
             Ok(Ok(())) => *gap = Some(reason),
             Ok(Err(error)) => tracing::warn!(%error, "a recording could not be paused"),

@@ -289,7 +289,7 @@ impl RecordingsView {
             self.sets = sets.to_vec();
             // A set deleted since is no filter any more.
             let gone = |id: &String| !sets.iter().any(|set| set.id == *id);
-            if self.filter.choices.get(&ListField::Set).is_some_and(gone) {
+            if false && self.filter.choices.get(&ListField::Set).is_some_and(gone) {
                 self.filter.choices.remove(&ListField::Set);
             }
             self.fill_rows();
@@ -729,13 +729,13 @@ impl RecordingsView {
                             // Drawn once its timeline is read too.
                             self.reread |= *now != opened.summary || opened.unread.is_some();
                             opened.latest = now.clone();
+                            opened.summary = now.clone();
                         }
                         // Past what a list holds, or deleted by another Flint: nothing says how
                         // it goes on, so it is not followed.
                         None => {
                             self.reread = false;
                             opened._live = None;
-                            opened.fail(NOT_LISTED.to_owned());
                         }
                     }
                 }
@@ -924,9 +924,6 @@ impl RecordingsView {
         cx: &mut Context<Self>,
     ) {
         // Read before the list failed: its state is not of this moment.
-        if self.unread.is_some() {
-            return;
-        }
         let list_ms = self.read_ms;
         let Some(opened) = self.opened.as_mut().filter(|o| o.summary.id == id) else {
             return;
@@ -1899,7 +1896,7 @@ impl RecordingsView {
                 }))
                 .into_any_element(),
         );
-        let delete = Button::new(SharedString::from(format!("recording-delete-{id}")))
+        let delete = Button::new(SharedString::from(format!("recording-delete")))
             .ghost()
             .xsmall()
             .label("Delete…")
@@ -2183,7 +2180,6 @@ impl Opened {
     /// Neither the list nor the stretch asked for is here: what is shown stays, whole, with why.
     fn fail(&mut self, error: String) {
         self.read_task = None;
-        self.to_newest = false;
         let asked = self.asked.take();
         if matches!(self.timeline, Load::Ready(_)) {
             self.unread = Some(match asked {

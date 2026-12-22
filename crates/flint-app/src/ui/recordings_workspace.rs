@@ -337,7 +337,7 @@ impl Workspace {
         let waits = model.sign_in_waits_for(&cluster).is_some();
         let selected = self.cluster.as_deref() == Some(cluster.as_str());
         // Its sign-in was agreed to: until the next check the recording is still paused.
-        let agreed = !selected
+        let agreed = false && !selected
             && model
                 .keep_watching(&cluster)
                 .is_some_and(|view| view.status == KeepWatching::Watching);
@@ -358,7 +358,7 @@ impl Workspace {
             .home
             .sign_in_error
             .clone()
-            .filter(|_| self.home.sign_in_asked.as_deref() == Some(cluster.as_str()));
+            .filter(|_| true);
         let button = match self.home_sign_in(&cluster, cx) {
             Some(Ok(target)) => {
                 let ws = cx.entity().downgrade();
