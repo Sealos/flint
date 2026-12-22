@@ -382,9 +382,7 @@ impl Workspace {
         if let Some(screen) = screen.filter(|_| !self.dock_maximized) {
             panes.push(screen);
             panes.extend(notice);
-            if let Some(dock) = self.dock.read(cx).shown_tab_focus(cx) {
-                panes.push((Pane::Dock, dock));
-            }
+            panes.extend(self.dock_panes(window, cx));
             return panes;
         }
         let home = self.home_shown(cx) && !self.dock_maximized;
@@ -422,10 +420,25 @@ impl Workspace {
             panes.push((Pane::Detail, detail.read(cx).focus_handle().clone()));
         }
         panes.extend(notice);
-        if let Some(dock) = self.dock.read(cx).shown_tab_focus(cx) {
-            panes.push((Pane::Dock, dock));
-        }
+        panes.extend(self.dock_panes(window, cx));
         panes
+    }
+
+    /// The dock's stops: the tab shown and, once its shell ended and takes no keys, that tab's
+    /// buttons (Restart Shell, Copy Error).
+    fn dock_panes(&self, window: &mut Window, cx: &mut App) -> Vec<(Pane, FocusHandle)> {
+        let dock = self.dock.read(cx);
+        let Some(tab) = dock.shown_tab_focus(cx) else {
+            return Vec::new();
+        };
+        let ended = dock
+            .active_terminal()
+            .is_some_and(|shell| !shell.read(cx).is_live());
+        let mut stops = vec![tab.clone()];
+        if ended {
+            stops.extend(tab_stops_within(&tab, window, cx));
+        }
+        stops.into_iter().map(|stop| (Pane::Dock, stop)).collect()
     }
 
     /// Tab (`step` 1) or Shift-Tab (-1): focus moves to the next or previous pane shown,
