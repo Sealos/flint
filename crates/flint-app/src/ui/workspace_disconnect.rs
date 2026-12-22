@@ -74,8 +74,7 @@ fn done_note(name: &str, live: LiveSessions, watched: bool) -> String {
         format!("Disconnected {name}.")
     } else {
         format!(
-            "Disconnected {name}, and Flint's connections to {} with it. The output stays in the \
-             dock.{}",
+            "Disconnected {name} and closed {}. The output stays in the dock.{}",
             live.described(),
             live.shells_leave()
         )

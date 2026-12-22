@@ -38,7 +38,14 @@ fn the_note_names_what_ended() {
         "Disconnected dev. Select it to connect again."
     );
     let note = done_note("dev", LiveSessions { shells: 0, logs: 1 }, false);
-    assert!(note.contains("ended 1 log stream"), "{note}");
+    assert!(note.contains("closed 1 log stream"), "{note}");
+    assert!(!note.contains("may go on"), "{note}");
+    let note = done_note("dev", LiveSessions { shells: 2, logs: 0 }, false);
+    assert_eq!(
+        note,
+        "Disconnected dev and closed 2 shells. The output stays in the dock. Commands still \
+         running in the shells may go on in the pods. Select it to connect again."
+    );
 }
 
 // A cluster whose saved Keep Watching is on: the confirmation and the note say it stays watched
