@@ -9,7 +9,9 @@ use flint_core::protection::WriteRefusal;
 use flint_core::rollout_follow::{RolloutEnd, RolloutFailure};
 use flint_core::write::{WriteError, WriteOutcome, WriteProposal, WriteTarget};
 use flint_core::{ConnectionState, KindId};
-use flint_e2e::fake_api::{CONTEXT, FakeApiServer, Fault, Gvr, Options, Verb, WriteRecord};
+use flint_e2e::fake_api::{
+    CONTEXT, FakeApiServer, Fault, Gvr, Options, Rollouts, Verb, WriteRecord,
+};
 use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
 use gpui_kit::{AppContext as _, TestAppContext};
 use serde_json::{Value, json};
@@ -200,7 +202,7 @@ fn fake_api_with(options: Options) -> FakeApiServer {
             "apiVersion": "apps/v1",
             "kind": "Deployment",
             "metadata": {"name": "act", "namespace": "demo", "uid": "uid-act",
-                         "resourceVersion": "5000"},
+                         "resourceVersion": "5000", "generation": 1},
             "spec": {"replicas": 2, "template": {"metadata": {}}},
         }),
     );
@@ -806,7 +808,10 @@ fn kept_rows(cx: &mut TestAppContext, t: &TestWorkspace) -> Vec<String> {
 #[gpui_kit::test]
 async fn a_failed_rollout_stays_until_it_is_dismissed(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let server = fake_api();
+    let server = fake_api_with(Options {
+        rollouts: Rollouts::Finished,
+        ..Options::default()
+    });
     let t = connected_to_fake(cx, dir.path(), &server).await;
     let failed = WriteTarget {
         name: "checkout".to_owned(),
@@ -917,6 +922,7 @@ async fn an_altered_write_stays_until_its_object_is_written_again(cx: &mut TestA
     let dir = tempfile::tempdir().unwrap();
     let server = fake_api_with(Options {
         revert_webhook: Some("/spec/replicas"),
+        rollouts: Rollouts::Finished,
         ..Options::default()
     });
     let t = connected_to_fake(cx, dir.path(), &server).await;
