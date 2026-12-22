@@ -788,7 +788,26 @@ async fn a_big_group_opens_on_its_own_member(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 async fn an_empty_member_counts_zero_only_for_the_kinds_it_listed(cx: &mut TestAppContext) {
-    let (window, view) = open_screen(cx, vec![readable("alpha", "https://alpha.example", None)]);
+    // The cluster serves ExternalSecrets only.
+    let only = discovery(vec![section(
+        GROUP,
+        SectionKind::ApiGroup,
+        vec![entry(
+            GROUP,
+            "externalsecrets",
+            "ExternalSecret",
+            "External Secrets",
+            true,
+        )],
+    )]);
+    let Detection::Served(kinds) = external_secrets::detect(&only) else {
+        panic!("served");
+    };
+    let mut member = readable("alpha", "https://alpha.example", None);
+    if let Access::Readable { kinds: served, .. } = &mut member.access {
+        *served = kinds;
+    }
+    let (window, view) = open_screen(cx, vec![member]);
     feed(
         cx,
         &view,
