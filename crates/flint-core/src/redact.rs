@@ -263,7 +263,7 @@ static ACCESS_REFUSAL: LazyLock<Regex> = LazyLock::new(|| {
 /// of the known form ([`ACCESS_REFUSAL`]) keeps its names: who was refused what, and where, is
 /// what fixing the access needs. Credentials are hidden in it all the same, and so are the quoted
 /// values of a reason added after it.
-pub fn hide_refusal_values(text: &str) -> String {
+pub(crate) fn hide_refusal_values(text: &str) -> String {
     let text = hide_server_credentials(text);
     let known = ACCESS_REFUSAL.find(&text).map_or(0, |found| found.end());
     let (known, rest) = text.split_at(known);
