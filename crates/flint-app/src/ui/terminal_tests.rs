@@ -990,7 +990,7 @@ async fn committed_text_with_a_line_break_asks_like_a_paste(cx: &mut TestAppCont
 async fn the_paste_question_shows_the_clusters_mark(cx: &mut TestAppContext) {
     use crate::ui::cluster_chip::{ClusterChip, TabMark};
     use crate::ui::cluster_tag::ClusterMark;
-    let shell = open(cx);
+    let mut shell = open(cx);
     shell.view.update(cx, |view, cx| {
         let mark = ClusterMark {
             tag: Some(flint_core::settings::ClusterTag::Red),
@@ -1009,6 +1009,8 @@ async fn the_paste_question_shows_the_clusters_mark(cx: &mut TestAppContext) {
         );
     });
     commit(cx, &shell, "rm -rf /data\n");
+    // The session answers the bracketed-paste check once pumped.
+    assert_eq!(shell.sent(cx), b"");
     cx.wait_for(shell.window, WAIT, |window, cx| {
         window.render_frame(cx);
         window
