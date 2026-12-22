@@ -1253,7 +1253,7 @@ async fn a_failing_workload_not_recorded_is_named_with_record(cx: &mut TestAppCo
     assert!(named.starts_with("Deployment web in shop on "), "{named}");
     assert!(named.contains("all 4 automatic recordings"), "{named}");
 
-    t.click(cx, ("recordings-record", 0usize));
+    t.click(cx, "recordings-record-0");
     let workspace = t.workspace.clone();
     cx.wait_for(t.window, WAIT, move |_, cx| {
         let refused = workspace.read(cx).action_error();

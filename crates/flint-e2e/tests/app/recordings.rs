@@ -443,7 +443,7 @@ fn up_111_a_failing_workload_past_the_limit_is_named_and_recorded() -> Result<()
         .next()
         .context("its name")?
         .to_owned();
-    app.click("recordings-record#0")?;
+    app.click("recordings-record-0")?;
     app.wait_for(
         "/main/listed",
         Any(json!({"target": target, "running": true})),

@@ -1073,7 +1073,7 @@ impl RecordingsView {
                             .test_support(),
                     )
                     .children(uncaptured::record_of(left_out).map(|record| {
-                        Button::new(("recordings-record", ix))
+                        Button::new(SharedString::from(format!("recordings-record-{ix}")))
                             .ghost()
                             .xsmall()
                             .label("Record")
