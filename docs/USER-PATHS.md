@@ -686,7 +686,9 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
 - **When** metrics-server is installed and I look at the dashboard's usage tiles.
 - **Then** I see CPU and memory used against allocatable, and requests and limits against capacity, per node and in
   total. I can choose a time window for the CPU and memory sparklines and see how much history this cluster keeps; the chosen range is marked on its button, a dashed line shows the threshold, and the keyboard reads each chart (`Left`, `Right`, `Home`, `End`, `Esc`). Without metrics-server the
-  tiles say how to install it.
+  tiles say how to install it. What is left of each resource leaves out cordoned and NotReady
+  nodes; node taints are not looked at. A note says how many are left out and how many of them the node table does not
+  show, and the table marks the others.
 - Tests: unit (ring buffer, aggregation), e2e (fake API server: `flint-e2e/tests/dashboard_usage.rs`; the growing sparkline:
   `flint-e2e/tests/app/dashboard_usage.rs`), ui.
 
@@ -719,9 +721,12 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
 - **Then** besides Name, Status and Age, each row shows Problems (failing or crash-looping pods, and workloads short of
   replicas that are not rolling out, counted by the dashboard's rules), Pods, and CPU and Memory as "used / requested".
   With nothing requested the cell shows usage alone and says "no requests" on hover. Without metrics-server the used
-  part is blank and says so on hover; when I may not read metrics, the hover says that instead. A namespace Flint
-  cannot watch shows "unavailable", not 0. The list is sorted by name; clicking a column sorts by it, and the choice is
-  remembered per cluster (#205). Counts update live.
+  part is blank and says so on hover; when I may not read metrics, the hover says that instead. Usage is the sum over
+  the running pods. While some have no sample it is marked "≥" and the hover says how many are covered, and when none
+  has been measured the used part is blank and the hover says so. While the pods' requests are loading or cannot be read,
+  the sum of every sample shows marked "≈" and the hover says so. A namespace Flint cannot watch shows "unavailable", not 0. A Problems
+  count above zero is coloured. The list is sorted by name; clicking a column sorts by it, with namespaces without usage
+  after the measured ones, and the choice is remembered per cluster (#205). Counts update live.
 - Tests: unit (aggregation, problem rules, effective requests), ui, e2e (fake API server with full pod objects and
   metrics). See [coverage and gaps](./E2E-COVERAGE.md#m3-and-later).
 

@@ -81,6 +81,7 @@ fn snapshot_judging(
         metrics: Default::default(),
         held: Default::default(),
         capacity: None,
+        unready_nodes: Default::default(),
         pods: None,
         inventory: Default::default(),
         rollouts: Default::default(),
