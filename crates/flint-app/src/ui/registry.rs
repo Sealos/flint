@@ -5890,7 +5890,7 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .of(C::Cluster, S::Dialog)
         .hidden(),
         Spec::with_args::<RunFleetFirst>(
-            "Run Fleet Action First on…",
+            "Run Fleet Action First…",
             "In a fleet plan, put one cluster first in the run. The others keep their order.",
             CLUSTER,
         )

@@ -14,7 +14,7 @@ use flint_core::fleet::{
     wait_text,
 };
 use flint_core::redact::server_origin;
-use flint_core::write::{ResourceChange, ReviewedEdit, WriteError, WriteTarget};
+use flint_core::write::{ResourceChange, ReviewedEdit, WriteTarget};
 use gpui_kit::Action;
 
 use super::blast_text;
@@ -1011,7 +1011,7 @@ pub(in crate::ui) fn record(lines: &mut [ResultLine], result: &FleetResult) {
         FleetStatus::WaitingForRollout => Outcome::RollingOut,
         FleetStatus::RolledOut => Outcome::RolledOut,
         FleetStatus::RolloutNotAwaited => Outcome::NotAwaited,
-        FleetStatus::Failed(error @ WriteError::Failed(_)) => {
+        FleetStatus::Unclear(error) => {
             Outcome::MaybeChanged(maybe_changed_text(&error_text(error)))
         }
         FleetStatus::Failed(error) => Outcome::Failed(error_text(error)),

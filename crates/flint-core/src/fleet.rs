@@ -452,7 +452,11 @@ pub enum FleetStatus {
     WaitingForRollout,
     /// Written, and its rollout finished.
     RolledOut,
+    /// Not written: refused before it was sent, or by the cluster. Stops the run.
     Failed(WriteError),
+    /// Sent, and it failed without a clear answer (none in time, or a server error): the change may
+    /// have been made all the same. Stops the run.
+    Unclear(WriteError),
     /// Written, but the cluster stored something other than what was reviewed (a mutating
     /// admission webhook, say), in these words. Stops the run, whatever the kind.
     Altered(String),
@@ -468,7 +472,7 @@ impl FleetStatus {
     fn stops_run(&self) -> bool {
         matches!(
             self,
-            Self::Failed(_) | Self::Altered(_) | Self::RolloutFailed(_)
+            Self::Failed(_) | Self::Unclear(_) | Self::Altered(_) | Self::RolloutFailed(_)
         )
     }
 }
@@ -628,7 +632,14 @@ impl CoreHandle {
                     // The connection is checked before each turn, so the gate's checks suffice here.
                     let follow = RolloutFollow::stamp(bound.clone(), &intent, None, cancel)
                         .with_timeout(wait.unwrap_or(ROLLOUT_TIMEOUT));
-                    let outcome = bound.run_write_entry(intent, None, Some(turn)).await?;
+                    let (notes, write) = bound.run_write_noted(intent, None, Some(turn));
+                    let outcome = match write.await {
+                        Ok(outcome) => outcome,
+                        Err(error) if notes.may_have_applied(&error) => {
+                            return Ok(Turn::Ended(FleetStatus::Unclear(error)));
+                        }
+                        Err(error) => return Err(error),
+                    };
                     // Whatever the kind: a change the cluster stored otherwise is not the reviewed one.
                     if let Stored::Altered(why) = &outcome.stored {
                         return Ok(Turn::Ended(FleetStatus::Altered(why.clone())));

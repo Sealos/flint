@@ -798,9 +798,24 @@ impl CoreHandle {
         progress: Option<async_channel::Sender<DrainProgress>>,
         turn: Option<FleetTurn>,
     ) -> impl Future<Output = Result<WriteOutcome, WriteError>> + Send + 'static {
+        self.run_write_noted(intent, progress, turn).1
+    }
+
+    /// [`Self::run_write_entry`], with what the write notes as it goes: whether one that failed may
+    /// have been made all the same.
+    pub(crate) fn run_write_noted(
+        &self,
+        intent: WriteIntent,
+        progress: Option<async_channel::Sender<DrainProgress>>,
+        turn: Option<FleetTurn>,
+    ) -> (
+        action_log::WriteNotes,
+        impl Future<Output = Result<WriteOutcome, WriteError>> + Send + 'static,
+    ) {
         let core = self.clone();
         // Before the task starts, so a quit right now knows of the write.
         let entry = self.action_log().begin(&intent, turn);
+        let notes = entry.notes();
         let task = self.on_runtime(async move {
             let write = async move {
                 check_bound(&intent)?;
@@ -813,7 +828,8 @@ impl CoreHandle {
             };
             entry.run(write).await
         });
-        async move { task.await.unwrap_or(Err(WriteRefusal::Stopped.into())) }
+        let write = async move { task.await.unwrap_or(Err(WriteRefusal::Stopped.into())) };
+        (notes, write)
     }
 
     /// Asks the server to validate a reviewed change without storing it, through the same gate

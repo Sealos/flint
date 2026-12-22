@@ -1301,7 +1301,7 @@ fn an_ended_report_leads_with_its_outcome() {
 // covers #1465: a write with no clear answer is not reported as if nothing had changed.
 #[test]
 fn a_write_without_an_answer_may_have_changed_its_cluster() {
-    let failed = FleetStatus::Failed(WriteError::Failed("connection reset".to_owned()));
+    let failed = FleetStatus::Unclear(WriteError::Failed("connection reset".to_owned()));
     let lines = ended_as(&[acts("a", "x")], &[("a", failed)]);
     assert_eq!(
         texts(&lines, true),
@@ -1310,6 +1310,14 @@ fn a_write_without_an_answer_may_have_changed_its_cluster() {
     assert_eq!(
         summary(&restart(), &lines, None),
         "0 of 1 changed, 1 failed and may have changed."
+    );
+    // One the cluster refused is known not to have changed.
+    let refused = FleetStatus::Failed(WriteError::Failed("denied".to_owned()));
+    let refused = ended_as(&[acts("a", "x")], &[("a", refused)]);
+    assert_eq!(texts(&refused, true), ["a: failed: denied"]);
+    assert_eq!(
+        summary(&restart(), &refused, None),
+        "0 of 1 changed, 1 failed."
     );
     assert!(remaining(&lines).is_empty(), "never tried again");
 }

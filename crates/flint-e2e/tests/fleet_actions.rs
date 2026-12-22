@@ -375,7 +375,7 @@ async fn the_first_failure_stops_the_run_and_nothing_reaches_a_skipped_cluster()
 
     let results = statuses(&report);
     assert_eq!(results[0], FleetStatus::Done);
-    assert!(matches!(results[1], FleetStatus::Failed(_)), "{results:?}");
+    assert!(matches!(results[1], FleetStatus::Unclear(_)), "{results:?}");
     assert_eq!(results[2], AFTER_FAILURE);
     assert_eq!(replicas(fleet.server("a")), 5);
     assert_eq!(replicas(b), 2);
@@ -394,6 +394,33 @@ async fn the_first_failure_stops_the_run_and_nothing_reaches_a_skipped_cluster()
         "no request for the object reached the skipped cluster"
     );
     assert_eq!(real_writes(c), 0);
+}
+
+// covers #1465: a write the cluster refused is known not to have been made; one that ended in a
+// server error is not, and the run says so. Neither is sent again, and both stop the run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_write_is_told_from_one_that_may_have_been_made() {
+    for (status, refused) in [(403, true), (500, false)] {
+        let fleet = Fleet::start(&[]).await;
+        let preview = fleet.preview(FleetAction::RolloutRestart).await;
+        let a = fleet.server("a");
+        a.inject(
+            Fault::status(status)
+                .on(&deployments())
+                .verb(Verb::Other)
+                .times(1),
+        );
+        let before = all_writes(a);
+        let results = statuses(&fleet.run(preview).await);
+        let told = match results[0] {
+            FleetStatus::Failed(_) => refused,
+            FleetStatus::Unclear(_) => !refused,
+            _ => false,
+        };
+        assert!(told, "{status}: {results:?}");
+        assert_eq!(results[1..], [AFTER_FAILURE, AFTER_FAILURE]);
+        assert_eq!(all_writes(a), before + 1, "sent once");
+    }
 }
 
 /// Every member skipped because `b`'s connection is not the one reviewed: the run stopped
@@ -893,7 +920,7 @@ async fn a_partial_failure_after_a_refusal_reports_each_member() {
     let report = fleet.run(preview).await;
     let results = statuses(&report);
     assert_eq!(results[0], FleetStatus::Skipped(FleetSkip::Dropped));
-    assert!(matches!(results[1], FleetStatus::Failed(_)), "{results:?}");
+    assert!(matches!(results[1], FleetStatus::Unclear(_)), "{results:?}");
     assert_eq!(results[2], AFTER_FAILURE);
     assert_eq!(all_writes(fleet.server("a")), 0);
     assert_eq!(stored_writes(b), 0);
@@ -1132,7 +1159,7 @@ async fn the_first_failed_apply_stops_the_run() {
     let report = fleet.run(preview).await;
     let results = statuses(&report);
     assert_eq!(results[0], FleetStatus::Done);
-    assert!(matches!(results[1], FleetStatus::Failed(_)), "{results:?}");
+    assert!(matches!(results[1], FleetStatus::Unclear(_)), "{results:?}");
     assert_eq!(results[2], AFTER_FAILURE);
     assert_eq!(replicas(fleet.server("a")), 4);
     assert_eq!(replicas(b), 2);
