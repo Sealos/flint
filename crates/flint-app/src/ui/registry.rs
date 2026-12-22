@@ -485,8 +485,8 @@ actions!(
         ToggleGrouped,
         /// Show only the lines matching the search (with context), or every line.
         ToggleMatchingOnly,
-        /// Show only warnings and errors, or every line.
-        ToggleErrorsOnly,
+        /// Step through all levels, Warn+ (warnings and errors) and errors only.
+        CycleLogLevels,
         /// Read the log search as a regular expression, or as plain text.
         ToggleLogRegex,
         /// Move focus to the log search field.
@@ -1592,6 +1592,15 @@ pub struct SetLogRange {
 #[serde(deny_unknown_fields)]
 pub struct SetLogSince {
     pub since: String,
+}
+
+/// Choose which severities the active log tab shows, by the words of its menu
+/// ([`flint_core::LevelChoice::label`]).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = logs, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct ChooseLogLevels {
+    pub levels: String,
 }
 
 /// Choose one of the ranges the range menu offers for the active log tab, by its word
@@ -3408,6 +3417,11 @@ const LOG_RANGE: &[Arg] = &[
         kind: ArgKind::Text,
     },
 ];
+const LOG_LEVELS: &[Arg] = &[arg(
+    "levels",
+    "which levels to show",
+    ArgKind::Choice(&["All Levels", "Warn+", "Errors Only"]),
+)];
 const LOG_RANGE_CHOICE: &[Arg] = &[arg(
     "range",
     "how far back to read",
@@ -5591,12 +5605,18 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::Logs, S::Logs)
         .keys(&["m"], Some(LOG_PLAIN)),
-        Spec::unit::<ToggleErrorsOnly>(
-            "Toggle Errors Only",
-            "Show only warnings and errors, or every line.",
+        Spec::unit::<CycleLogLevels>(
+            "Cycle Log Levels",
+            "Step through All Levels, Warn+ (warnings and errors) and Errors Only.",
         )
         .of(C::Logs, S::Logs)
         .keys(&["e"], Some(LOG_PLAIN)),
+        Spec::with_args::<ChooseLogLevels>(
+            "Set Log Levels…",
+            "Which lines the log tab shows: All Levels, Warn+ (warnings and errors) or Errors Only.",
+            LOG_LEVELS,
+        )
+        .of(C::Logs, S::Logs),
         Spec::unit::<ToggleLogRegex>(
             "Toggle Regex Search",
             "Read the log search as a regular expression, or as plain text.",

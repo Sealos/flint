@@ -322,7 +322,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   list and the toolbar name the cluster and the namespace the shell runs in, and two clusters never read the same.
   Pasting anything with a line break (one line ending in Return too) into a shell that would run it as it arrives
   asks first, naming the pod, namespace and cluster and showing what runs; Enter cancels. A huge clipboard is
-  refused. If the context is re-pointed at another API server, the shell ends and says why. A command I choose runs as
+  refused. If the context is re-pointed at another API server, Flint ends its connection to the shell and says why;
+  what runs in it may go on in the pod. A command I choose runs as
   typed, with no shell around it: spaces separate its arguments, quotes keep words together, and `$`, `*`, `|` and the
   like mean nothing. An empty command or an unclosed quote is refused in the dialog. The tab names the command, Restart
   shell runs it again, and one that is not in the container fails naming it, with nothing else tried. The dialog
@@ -342,7 +343,10 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - **Then** log and shell tabs keep running when I change views or clusters, and end only when I close them (the tab's
   close button, or Cmd-W wherever focus is while the dock shows a tab; with no tab shown, Cmd-W closes the window,
   and Shift-Cmd-W always does). Closing a tab whose shell still runs asks first, naming its pod, namespace and
-  cluster; Enter and Escape keep it, and only End Shell closes it. A closed tab frees everything it held. Closing the window (Shift-Cmd-W, its close
+  cluster; Enter and Escape keep it, and only Close Shell closes it. Closing ends Flint's
+  connection to the shell and sends the pod nothing, so a command still running in it may go on in the pod: the
+  question says so, and so do the ones before quitting, closing the window, disconnecting a cluster and applying a proxy
+  while a shell runs. A closed tab frees everything it held. Closing the window (Shift-Cmd-W, its close
   button, or Cmd-W with no tab shown) or quitting (Cmd-Q) while a shell runs, a log tab follows or a port forward
   runs asks first, naming how many sessions end and how many forwards stop. An unapplied YAML edit joins the same
   question, so it is one prompt, never two. Enter and Escape cancel, and Cancel keeps everything running; confirming
@@ -374,8 +378,18 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 ### UP-43 Spot errors in a log stream
 - **When** I follow a pod's logs and turn timestamps on and off.
 - **Then** error lines are marked in the error color and warning lines in the warning color, in both themes.
-  Matching ignores case and works on whole words: `ERROR`, `FATAL`, `panic`, and words ending in `Exception` or
-  `Error` are errors, `WARN` and `WARNING` are warnings. Timestamps appear and disappear without reloading the
+  A level the line states decides: a JSON or logfmt `level` or `severity` field (by name, such as `err`, `crit` or
+  `warn`, colour codes aside, or by the syslog or pino number; of several, the most severe) and klog's leading `E`,
+  `F`, `W` or `I`. A number from 0 to 3 is read as syslog's unless the line has a verbosity field `v`; zap's numeric
+  levels, which Flint cannot tell apart from these, are read as syslog too. A JSON line that states no level is
+  judged by its message and error fields only, a non-empty error field being an error. Any other line that states
+  none is judged by its words, ignoring case and on whole words: `ERROR`, `FATAL`, `panic`, words ending in
+  `Exception` or `Error`, and a non-empty `err=` field are errors, `WARN` and `WARNING` are warnings. `CRITICAL`,
+  `crit`, `alert`, `emerg`, `EMERGENCY`, `DPANIC`, `SEVERE` and logrus' `ERRO` count where they stand as a level
+  (`[crit]`, `CRITICAL:root:`), not in running text, and so do `INFO`, `DEBUG`, `TRACE` and `NOTICE`, which anywhere
+  else say nothing about the line. An error field whose whole value is null, empty, false or 0, and "no error
+  found", are not errors. A level field Flint does not understand never makes a line harmless. When in doubt a line
+  is an error, or has no level and is counted (UP-48). Timestamps appear and disappear without reloading the
   stream; they show muted, in local time to the millisecond (the toggle's tooltip names the zone), all one width,
   with the full timestamp on hover and in copies and saves, and a dated separator where a day begins. Wrapped lines hang past the timestamp. Searching keeps the highlighting, and the current match
   stands out from the others.
@@ -430,11 +444,14 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - Tests: unit, cluster, ui.
 
 ### UP-48 Filter a log to what matters
-- **When** I search a log tab and turn on "Matching" (M), turn on "Errors" (E), or both, and choose how many lines
-  of context to keep around each line (0 to 10 from the toolbar, up to 100 from the palette).
-- **Then** the tab shows only the lines that match (and are warnings or errors, with "Errors"), with the context
+- **When** I search a log tab and turn on "Matching" (M), choose the levels to show (All Levels, Warn+ for warnings
+  and errors, or Errors Only; E steps through them), or both, and choose how many lines of context to keep around
+  each line (0 to 10 from the toolbar, up to 100 from the palette).
+- **Then** the tab shows only the lines that match (and are of a level shown), with the context
   around them, and keeps doing so as lines arrive; the toolbar counts them against the buffer ("12 of 1,234
-  lines"). A filtered tab with nothing to show says why and that new lines show as they come. Next and Previous
+  lines"), and says how many lines it left out that state no level at all ("40 with no level"), since they may be of
+  any. Flint's own notice that lines may repeat stays under every level. A filtered tab with nothing to show says
+  why and that new lines show as they come. Next and Previous
   Match, selecting, copying and saving work on the rows shown: Save writes them, Save Matching Lines the matches
   among them. Turning the toggles off shows every line again; so does "Matching" while the search is empty. A full
   buffer (100,000 lines) is filtered without the tab stalling: what was shown stays until the filter is ready, and
@@ -948,9 +965,10 @@ Deferred until cluster sets are scheduled (#199).
   that nothing is saved and nothing runs the command again, or, for a cluster with background sign-in allowed, that
   signing in resumes it. Once over, Home says
   which clusters signed in, which failed, and which are reachable but can't have every kind checked (#1306).
-- Disconnect ends what I opened on the cluster (its views, shells, log follows, port-forwards and edits) and keeps
+- Disconnect closes what I opened on the cluster (its views, shells, log follows, port-forwards and edits; a command
+  running in a shell may go on in its pod) and keeps
   its saved Keep Watching and background sign-in: a cluster saved on goes back to being watched in the background,
-  its home card and alerts go on, and the note (or the confirmation, when a shell would end) says so and names Stop
+  its home card and alerts go on, and the note (or the confirmation, when a shell is open) says so and names Stop
   Watching as the way to stop. A cluster kept watching for this session alone (UP-139) is no longer watched after a
   disconnect and its sign-in ends; one off for this session stays off. A cluster watched in the background with
   nothing open offers no Disconnect.

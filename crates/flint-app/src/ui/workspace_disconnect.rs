@@ -40,16 +40,16 @@ fn what_stays(name: &str, watched: bool) -> String {
 /// lists (when any) by disconnecting `name`, which stays watched in the background if
 /// `watched`.
 fn confirm_dialog(name: &str, live: LiveSessions, forwards: &str, watched: bool) -> DialogText {
-    let (verb, output) = match live.total() {
-        1 => ("ends", "Its"),
-        _ => ("end", "Their"),
+    let (verb, output, back) = match live.total() {
+        1 => ("ends", "Its", "it does not come back by itself"),
+        _ => ("end", "Their", "they do not come back by themselves"),
     };
     let mut text = String::new();
     if !live.is_empty() {
         text.push_str(&format!(
-            "{} on this cluster {verb} now. {output} output stays in the dock, and the commands \
-             do not come back. ",
+            "{} on this cluster {verb} now. {output} output stays in the dock, and {back}.{} ",
             live.described(),
+            live.shells_leave(),
         ));
     }
     if !forwards.is_empty() {
@@ -74,8 +74,9 @@ fn done_note(name: &str, live: LiveSessions, watched: bool) -> String {
         format!("Disconnected {name}.")
     } else {
         format!(
-            "Disconnected {name} and ended {}. The output stays in the dock.",
-            live.described()
+            "Disconnected {name} and closed {}. The output stays in the dock.{}",
+            live.described(),
+            live.shells_leave()
         )
     };
     if watched {
