@@ -34,7 +34,7 @@ use super::super::list::{CountedObjects, ObjectFilter};
 use super::super::registry::{self, OpenObject};
 use super::{
     DashboardEvent, DashboardInput, DashboardModel, DashboardView, HistoryRange, Missing,
-    WarningRow, failure_label, metrics,
+    WarningRow, failure_label, metrics, polled_recently,
 };
 
 /// How often an open dashboard reads again with no change from the feed.

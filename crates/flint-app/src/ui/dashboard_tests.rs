@@ -8,7 +8,7 @@ use flint_core::cluster::SafeErrorText;
 use flint_core::dashboard::{ProblemSnapshot, ProblemSummariser};
 use flint_core::metrics::{Cpu, Memory, MetricsList, NodeMetrics, POLL_INTERVAL, Usage};
 use flint_core::telemetry::{
-    Allocatable, ClusterCapacity, ClusterTelemetry, NodeCapacity, SideRead, UnreadyNode,
+    Allocatable, ClusterCapacity, ClusterTelemetry, NodeCapacity, SideRead, SideReads, UnreadyNode,
 };
 use flint_core::thresholds::ThresholdOverrides;
 use gpui_kit::test::TestWindowExt as _;
