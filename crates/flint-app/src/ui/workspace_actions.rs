@@ -22,6 +22,7 @@ use super::super::registry::{
     FocusHelmFilter, RefreshHelmReleases, SelectHelmRelease, ShowHelmDetails, ShowHelmHistory,
     ShowHelmManifest, ShowHelmValues, ToggleHelmProblemsOnly,
 };
+use super::namespace_summary;
 use flint_core::compare::CompareTarget;
 use flint_core::helm::HelmPin;
 use flint_core::keep_watching::SessionKeepWatching;

@@ -12,7 +12,7 @@ use gpui_kit::*;
 use super::cluster_card::{level_color, sparkline_color};
 use super::cross_cluster::{CrossClusterProblems, showing, view_all_label};
 use super::overview::{
-    CAPACITY_UNKNOWN, CapacityCard, CapacityPanel, InventoryCount, InventoryPanel, MAX_NODE_ROWS,
+    CAPACITY_UNKNOWN, CapacityCard, CapacityPanel, InventoryCount, InventoryPanel,
     MAX_PROBLEM_ROWS, NO_PROBLEMS, NO_PROBLEMS_SO_FAR, NodeRow, PROBLEMS_UNKNOWN, ProblemRow,
     ProblemsPanel, suppressed_note, with_suppressed,
 };

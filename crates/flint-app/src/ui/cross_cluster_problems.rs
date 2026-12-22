@@ -507,6 +507,7 @@ pub(in crate::ui) fn row_id(row: &problem_list::ProblemRow, open: &OpenObject) -
     let kind = format!("{:?}", row.kind);
     let grouped = row.owner.is_some() && row.count > 1;
     let uid = (!grouped).then(|| subject_uid(&row.subject)).flatten();
+    let container = row_container(row);
     // Each field after its length, so no two rows share an id whatever the names hold.
     let fields = [
         open.cluster.as_deref().unwrap_or_default(),
@@ -515,7 +516,7 @@ pub(in crate::ui) fn row_id(row: &problem_list::ProblemRow, open: &OpenObject) -
         &open.kind,
         open.namespace.as_deref().unwrap_or_default(),
         &open.name,
-        row_container(row).as_deref().unwrap_or_default(),
+        container.as_deref().unwrap_or_default(),
         uid.unwrap_or_default(),
     ];
     let mut id = String::from("cross-cluster-problem");
