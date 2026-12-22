@@ -1434,8 +1434,8 @@ async fn closing_a_dialog_over_home_returns_focus_to_home(cx: &mut TestAppContex
 }
 
 // #1157 and #1261: a cluster whose Keep Watching needs confirming, selected and read by its own
-// feed, is connected on Home as in the sidebar, not said to be watched, and its card shows the
-// counts that feed reads.
+// feed, is connected on Home as in the sidebar, not said to be watched but waiting to be
+// confirmed, and its card shows the counts that feed reads.
 // Against the fake API server: `b` is selected, but its Keep Watching was turned on for another
 // server.
 #[gpui_kit::test]
@@ -1500,7 +1500,7 @@ async fn a_selected_cluster_needing_confirmation_is_connected_with_its_counts(
     let workspace = t.workspace.clone();
     cx.wait_for(t.window, WAIT, move |_, cx| {
         matches!(workspace.read(cx).home_state(cx), Main::Home { watched, .. }
-            if watched.iter().any(|w| w.cluster == "b" && w.status == "connected"))
+            if watched.iter().any(|w| w.cluster == "b" && w.status == "connected · watch not confirmed"))
     })
     .await;
     render(cx, &t);
@@ -1512,7 +1512,7 @@ async fn a_selected_cluster_needing_confirmation_is_connected_with_its_counts(
             .iter()
             .map(|card| (card.cluster.as_str(), card.status.as_str()))
             .collect::<Vec<_>>(),
-        [("b", "connected")]
+        [("b", "connected · watch not confirmed")]
     );
     // Its card shows counts, so Home has them read.
     let before = counts_polled(&b);
