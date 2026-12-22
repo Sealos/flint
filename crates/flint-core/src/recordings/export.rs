@@ -14,7 +14,7 @@ use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions, Permissions};
 use std::io::{self, BufWriter, Read as _, Write};
-use std::net::IpAddr;
+use std::net::Ipv6Addr;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
 
@@ -509,7 +509,7 @@ fn ran(
 ) -> Option<(i64, i64)> {
     let start = range.from_ms.max(summary.started_ms);
     let end = match (summary.ended_ms, before) {
-        (Some(ended), _) => ended.min(exported_ms),
+        (Some(ended), _) => ended,
         (None, Some((_, last))) if summary.abandoned => last,
         (None, _) => exported_ms,
     };
@@ -585,10 +585,13 @@ impl Coverage {
                 time(ended)
             ));
         }
-        if self.summary.abandoned && self.before.is_none_or(|(_, last)| last < to) {
+        // Its end is the last it stored: what it had not stored yet can be of a range that ends
+        // a little before that too.
+        let end = self.summary.ended_ms.or(self.before.map(|(_, last)| last));
+        if self.summary.abandoned && end.is_none_or(|end| end < to.saturating_add(QUIET_MS)) {
             missing.push(
-                "The recording was interrupted: Flint stopped without ending it, so its last \
-                 data can be missing."
+                "The recording was interrupted: Flint stopped without ending it, so lines, \
+                 events and usage of its last moments may be missing."
                     .into(),
             );
         }
@@ -914,31 +917,35 @@ fn target(target: &RecordingTarget) -> String {
     }
 }
 
-/// A context's name, hidden when it can be the server's address: by the rule of the incident
-/// handover, and when a part of it reads as a host.
+/// A context's name, hidden as a whole when it can hold the server's address: by the rule of the
+/// incident handover, and when anything in it reads as an address. A name hidden for nothing
+/// costs less than one shown by mistake.
 fn cluster(context: &str) -> String {
     let shown = shared_context(context);
-    if shown != context || shown.split(['/', '@']).any(is_host) {
+    if shown != context || holds_address(shown) {
         return "[redacted] (its name can be the server's address)".to_owned();
     }
     label(shown)
 }
 
-/// Whether `text` reads as a host: an address, a name with a port, or a dotted name that ends as
-/// a domain does.
-fn is_host(text: &str) -> bool {
-    let port =
-        |port: &str| (1..=5).contains(&port.len()) && port.bytes().all(|b| b.is_ascii_digit());
-    let domain = |end: &str| {
-        (end.len() >= 2 && end.bytes().all(|b| b.is_ascii_alphabetic()))
-            || end.to_ascii_lowercase().starts_with("xn--")
-    };
-    if text.parse::<IpAddr>().is_ok() || text.rsplit_once(':').is_some_and(|(_, end)| port(end)) {
-        return true;
-    }
-    text.trim_end_matches('.')
-        .rsplit_once('.')
-        .is_some_and(|(_, end)| domain(end))
+/// Whether anywhere in `name` there is a dot between two letters or digits, a port, or an IPv6
+/// address.
+fn holds_address(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let dotted = bytes.windows(3).any(|around| {
+        around[1] == b'.' && around[0].is_ascii_alphanumeric() && around[2].is_ascii_alphanumeric()
+    });
+    // A longer number after a colon is an account's, not a port.
+    let port = name.split(':').skip(1).any(|after| {
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        let ends = after.as_bytes().get(digits);
+        (1..=5).contains(&digits) && ends.is_none_or(|next| !next.is_ascii_alphanumeric())
+    });
+    let ipv6 = name.contains("::")
+        || name
+            .split(|c: char| !(c.is_ascii_hexdigit() || c == ':'))
+            .any(|part| part.parse::<Ipv6Addr>().is_ok());
+    dotted || port || ipv6
 }
 
 /// A name on one line, redacted as log text is.
