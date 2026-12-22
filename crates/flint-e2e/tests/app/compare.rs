@@ -75,6 +75,24 @@ fn compare_an_object_from_its_row_menu() -> Result<()> {
     assert_eq!(compare["sides"][1]["name"], TwoClusters::B);
     assert_eq!(compare["rows"], json!(["data.mode: blue, green"]));
 
+    assert_eq!(compare["read"], "Read just now");
+
+    app.press_key("down")?;
+    app.press_key("enter")?;
+    let opened = wait_compare(
+        &app,
+        json!({"expanded": [
+            "data.mode",
+            format!("{}: blue", TwoClusters::A),
+            format!("{}: green", TwoClusters::B),
+        ]}),
+    )?;
+    let tab = &opened["dock"]["tabs"][0];
+    assert_eq!(tab["status_text"], "read");
+    app.screenshot("compare_field_open")?;
+    app.press_key("escape")?;
+    wait_compare(&app, json!({"expanded": null}))?;
+
     app.dispatch("compare::ToggleCompareSame", Value::Null)?;
     wait_compare(&app, json!({"show_same": true}))?;
     app.dispatch("compare::ToggleCompareVolatile", Value::Null)?;

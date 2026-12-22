@@ -21,6 +21,8 @@ const CHIP_EXTRA_CHARS: usize = 12;
 pub enum TabStatus {
     Starting,
     Live,
+    /// Read once and not watched since: what the tab shows may have changed on the cluster.
+    Read,
     Retrying,
     Ended,
     Failed,
@@ -32,6 +34,7 @@ impl TabStatus {
         match self {
             TabStatus::Starting => "starting",
             TabStatus::Live => "live",
+            TabStatus::Read => "read",
             TabStatus::Retrying => "reconnecting",
             TabStatus::Ended => "ended",
             TabStatus::Failed => "failed",
@@ -45,7 +48,7 @@ impl TabStatus {
 /// opening the request again opens a fresh tab beside it.
 pub fn reopens(status: TabStatus, reads_to_end: bool) -> bool {
     match status {
-        TabStatus::Starting | TabStatus::Live | TabStatus::Retrying => true,
+        TabStatus::Starting | TabStatus::Live | TabStatus::Read | TabStatus::Retrying => true,
         TabStatus::Ended => reads_to_end,
         TabStatus::Failed => false,
     }

@@ -48,7 +48,10 @@ pub use super::alert_center::{
 };
 use super::compare::COMPARE_VIEW;
 pub use super::compare::{
-    CompareObject, OpenCompare, RefreshCompare, ToggleCompareSame, ToggleCompareVolatile,
+    CollapseCompareRow, CompareObject, CopyComparePath, CopyCompareValue, OpenCompare,
+    PageDownCompareField, PageUpCompareField, RefreshCompare, ScrollToCompareFieldEnd,
+    ScrollToCompareFieldStart, SelectCompareRow, SelectNextCompareRow, SelectPreviousCompareRow,
+    ToggleCompareRow, ToggleCompareSame, ToggleCompareVolatile,
 };
 pub use super::confirm::ConfirmAlternative;
 pub use super::dashboard::set::{OpenSetMember, OpenSetProblem};
@@ -700,6 +703,10 @@ actions!(
     [
         /// Read the releases in the Helm releases tab again.
         RefreshHelmReleases,
+        /// Show only the failed and stuck releases in the Helm releases tab, or all again.
+        ToggleHelmProblemsOnly,
+        /// Move focus to the filter over the Helm releases.
+        FocusHelmFilter,
         /// Start each failed pod stream of the merged log tab shown again.
         RetrySetLogStreams,
         /// Show the selected Helm release's details.
@@ -2759,6 +2766,10 @@ const LIST_FILTER: &str = "ResourceList > Input";
 /// The bottom dock's key context.
 pub const DOCK: &str = "Dock";
 pub const HELM_TEXT: &str = "HelmText";
+/// The Helm releases tab, and the same while it shows text to find in and copy.
+pub const HELM_TAB: &str = "HelmReleases";
+pub const HELM_TAB_TEXT: &str = "HelmReleases HelmText";
+const HELM_LIST: &str = "HelmReleases && !Input";
 const HELM_FIND_INPUT: &str = "HelmText > Input";
 /// A log tab's key context.
 pub const LOG_VIEW: &str = "LogView";
@@ -2790,6 +2801,7 @@ const RECORDINGS_PLAIN: &str = "Recordings && !Input";
 pub const ACTION_LOG: &str = "ActionLog";
 /// The Action Log screen, outside a text field.
 const ACTION_LOG_PLAIN: &str = "ActionLog && !Input";
+const COMPARE_PLAIN: &str = "Compare && !Input";
 /// Tab between panes: outside text fields, and in the cluster filter, which is a stop of its own.
 const PANE_KEYS: &str = "(Workspace && !Input) || (ClusterFilter > Input)";
 /// The sidebar's rows without its filter or buttons, where Space types a space or clicks a button.
@@ -3336,6 +3348,7 @@ const ROW: &[Arg] = &[
     arg("name", "object name", ArgKind::Text),
 ];
 const RECORDING: &[Arg] = &[arg("id", "the recording's number", ArgKind::Number)];
+const COMPARE_ROW: &[Arg] = &[arg("path", "the field's path", ArgKind::Text)];
 const ACTION_LOG_ENTRY: &[Arg] = &[arg("id", "the entry's id", ArgKind::Text)];
 const RECORD_OBJECT: &[Arg] = &[
     arg("cluster", "kubeconfig context name", ArgKind::Cluster),
@@ -4277,6 +4290,17 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Read the releases in the Helm releases tab again.",
         )
         .of(C::Cluster, S::Workspace),
+        Spec::unit::<FocusHelmFilter>(
+            "Filter Helm Releases",
+            "Move focus to the filter over the Helm releases.",
+        )
+        .of(C::Cluster, S::Workspace)
+        .keys(&["/"], Some(HELM_LIST)),
+        Spec::unit::<ToggleHelmProblemsOnly>(
+            "Show Only Helm Problems",
+            "Show only the failed and stuck releases in the Helm releases tab, or all again.",
+        )
+        .of(C::Cluster, S::Workspace),
         Spec::unit::<ShowHelmDetails>("Show Helm Details", "Show the selected release's details.")
             .of(C::Cluster, S::Workspace),
         Spec::unit::<ShowHelmHistory>("Show Helm History", "Show the selected release's history.")
@@ -4300,7 +4324,7 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<PreviousMatchInHelm>("Previous Helm Match", "Go to the previous occurrence.")
             .of(C::Cluster, S::Helm)
             .keys(&["secondary-shift-g"], Some(HELM_TEXT)),
-        Spec::unit::<CopyHelmText>("Copy Helm Text", "Copy the displayed manifest or values with secrets masked.")
+        Spec::unit::<CopyHelmText>("Copy Helm Text", "Copy the displayed manifest or values with secrets masked, or the command for more of a failure reason.")
             .of(C::Cluster, S::Helm)
             .keys(&["secondary-c"], Some("HelmText && !Input")),
         Spec::unit::<CloseHelmFind>("Close Helm Find", "Close the find field and return to the Helm tab.")
@@ -5429,6 +5453,69 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<ToggleCompareVolatile>(
             "Toggle Cluster-Assigned Fields",
             "Include the fields each cluster assigns for itself.",
+        )
+        .of(C::Detail, S::Compare),
+        Spec::with_args::<SelectCompareRow>(
+            "Show Compared Field…",
+            "Read one compared field's path and values in full, or close it.",
+            COMPARE_ROW,
+        )
+        .of(C::Detail, S::Compare)
+        .hidden(),
+        Spec::unit::<SelectNextCompareRow>(
+            "Select Next Compared Field",
+            "Move to the next field of the comparison.",
+        )
+        .of(C::Detail, S::Compare)
+        .keys(&["down"], Some(COMPARE_PLAIN)),
+        Spec::unit::<SelectPreviousCompareRow>(
+            "Select Previous Compared Field",
+            "Move to the previous field of the comparison.",
+        )
+        .of(C::Detail, S::Compare)
+        .keys(&["up"], Some(COMPARE_PLAIN)),
+        Spec::unit::<ToggleCompareRow>(
+            "Toggle Full Field Values",
+            "Read the selected field's path and values in full, or close them.",
+        )
+        .of(C::Detail, S::Compare)
+        .keys(&["enter"], Some(COMPARE_PLAIN)),
+        Spec::unit::<CollapseCompareRow>(
+            "Close Full Field Values",
+            "Close the field read in full.",
+        )
+        .of(C::Detail, S::Compare)
+        .keys(&["escape"], Some(COMPARE_PLAIN)),
+        Spec::unit::<PageUpCompareField>(
+            "Page Up in Full Field Values",
+            "Scroll the field read in full up by a page.",
+        )
+        .of(C::Detail, S::Compare)
+        .keys(&["pageup"], Some(COMPARE_PLAIN)),
+        Spec::unit::<PageDownCompareField>(
+            "Page Down in Full Field Values",
+            "Scroll the field read in full down by a page.",
+        )
+        .of(C::Detail, S::Compare)
+        .keys(&["pagedown"], Some(COMPARE_PLAIN)),
+        Spec::unit::<ScrollToCompareFieldStart>(
+            "Scroll to Start of Field Values",
+            "Scroll to the start of the field read in full.",
+        )
+        .of(C::Detail, S::Compare)
+        .keys(&["home"], Some(COMPARE_PLAIN)),
+        Spec::unit::<ScrollToCompareFieldEnd>(
+            "Scroll to End of Field Values",
+            "Scroll to the end of the field read in full.",
+        )
+        .of(C::Detail, S::Compare)
+        .keys(&["end"], Some(COMPARE_PLAIN)),
+        Spec::unit::<CopyComparePath>("Copy Field Path", "Copy the selected field's full path.")
+            .of(C::Detail, S::Compare),
+        Spec::with_args::<CopyCompareValue>(
+            "Copy Field Value…",
+            "Copy the opened field's full value on one cluster. A hidden value is not copied.",
+            CLUSTER,
         )
         .of(C::Detail, S::Compare),
         Spec::with_args::<ToggleFleetTarget>(

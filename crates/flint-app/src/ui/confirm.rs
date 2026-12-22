@@ -94,6 +94,26 @@ pub fn open(
     });
 }
 
+/// [`open`], led by the marks of the clusters it is about, read on every frame: a question about
+/// a session, which holds no write to a connection.
+pub(in crate::ui) fn open_marked(
+    window: &mut Window,
+    cx: &mut App,
+    dialog: DialogText,
+    marks: impl Fn(&App) -> Vec<ClusterMark> + 'static,
+    on_ok: impl Fn(&mut Window, &mut App) + 'static,
+) {
+    let guards = Guards {
+        marks: Some(Rc::new(marks)),
+        ..Guards::default()
+    };
+    let on_ok = move |window: &mut Window, cx: &mut App| {
+        on_ok(window, cx);
+        true
+    };
+    open_dialog(window, cx, dialog, 0, None, None, guards, on_ok);
+}
+
 /// [`open`], with the last `pinned` lines of the text always on show above the rest, which
 /// scrolls: what a write confirmation names as its target must be read without scrolling.
 #[cfg(test)]
@@ -138,10 +158,15 @@ impl ObjectGuard {
     }
 }
 
+/// Reads the marks of the clusters a confirmation is about.
+type Marks = dyn Fn(&App) -> Vec<ClusterMark>;
+
 /// What an open confirmation must still hold to be answered.
 #[derive(Clone, Default)]
 struct Guards {
     connection: Option<ConnectionGuard>,
+    /// What it shows of the clusters it is about, when no connection guard says. Display only.
+    marks: Option<Rc<Marks>>,
     object: Option<ObjectGuard>,
     /// Told the moment the dialog is answered or dismissed, before any exit animation.
     closed: Option<Rc<dyn Fn()>>,
@@ -171,17 +196,19 @@ pub(in crate::ui) fn open_with_closing(
     open_dialog(window, cx, dialog, 0, content, None, guards, |_, _| true);
 }
 
-/// [`open`], telling `on_cancel` when it is cancelled (Cancel, Escape, or Enter, which cancels a
+/// [`open_marked`], telling `on_cancel` when it is cancelled (Cancel, Escape, or Enter, which cancels a
 /// [`DialogText::default_cancel`] one). Closing any other way, as with its window, tells neither:
 /// a caller that must act unless cancelled watches for that itself.
 pub(in crate::ui) fn open_cancellable(
     window: &mut Window,
     cx: &mut App,
     dialog: DialogText,
+    marks: impl Fn(&App) -> Vec<ClusterMark> + 'static,
     on_ok: impl Fn(&mut Window, &mut App) + 'static,
     on_cancel: impl Fn() + 'static,
 ) {
     let guards = Guards {
+        marks: Some(Rc::new(marks)),
         cancelled: Some(Rc::new(on_cancel)),
         ..Guards::default()
     };
@@ -370,6 +397,7 @@ fn open_dialog(
     let cancelled = guards.cancelled.clone();
     // What it shows of the clusters it would change, read on every frame. Display only.
     let marked = guards.connection.clone();
+    let named = guards.marks.clone();
     let live = LiveDialog::open(window, guards, cx);
     window.open_alert_dialog(cx, move |alert, window, cx| {
         let on_ok = on_ok.clone();
@@ -379,7 +407,11 @@ fn open_dialog(
         let (live_ok, live_cancel) = (live.clone(), live.clone());
         live.drawn(cx);
         let gated = gate.as_ref().map(|gate| gate(cx));
-        let marks: Vec<ClusterMark> = marked.as_ref().map(|g| g.marks(cx)).unwrap_or_default();
+        let marks: Vec<ClusterMark> = match (&marked, &named) {
+            (Some(guard), _) => guard.marks(cx),
+            (None, Some(marks)) => marks(cx),
+            (None, None) => Vec::new(),
+        };
         let marks = (!marks.is_empty()).then(|| marks_row(&marks, cx.theme()).into_any_element());
         // A long text scrolls, so it cannot push the buttons or its last lines out of the dialog.
         let viewport = window.viewport_size().height;
@@ -636,11 +668,16 @@ impl LiveDialog {
         }
     }
 
+    /// Whether [`confirm_keys`] holds for this dialog: one that leads to a write (it is held to a
+    /// connection), or that has a third answer. Any other question takes every key at once.
+    fn minds_keys(&self) -> bool {
+        self.0.connection.is_some() || self.0.has_alternative
+    }
+
     /// Whether a key asks for an answer now that was pressed before this dialog could be read
-    /// ([`confirm_keys`]). For one that leads to a write (it is held to a connection), or that
-    /// has a third answer; not while a text field has focus, where the keys typed are its own.
+    /// ([`confirm_keys`]). Not while a text field has focus, where the keys typed are its own.
     fn key_too_early(&self, window: &mut Window, cx: &mut App) -> bool {
-        (self.0.connection.is_some() || self.0.has_alternative)
+        self.minds_keys()
             && window.focused_input(cx).is_none()
             && confirm_keys::too_early(self.0.drawn.get(), cx)
     }
@@ -648,7 +685,7 @@ impl LiveDialog {
     /// Whether a key asks to cancel now that was down before this dialog was drawn: held on from
     /// answering the one before it, say.
     fn key_held_over(&self, cx: &App) -> bool {
-        confirm_keys::held_over(self.0.drawn.get(), cx)
+        self.minds_keys() && confirm_keys::held_over(self.0.drawn.get(), cx)
     }
 
     /// Whether the connection this dialog is about has changed since it opened.
@@ -2239,6 +2276,7 @@ mod tests {
             tag,
             protection,
             writes_paused: false,
+            session: None,
         };
         let one = ConnectionGuard::always().showing(vec![mark(
             "prod",

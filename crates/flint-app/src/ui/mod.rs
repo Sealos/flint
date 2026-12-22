@@ -28,6 +28,7 @@ mod blast_text;
 mod closing;
 #[cfg(test)]
 mod closing_tests;
+mod cluster_chip;
 mod cluster_name;
 mod cluster_tag;
 mod clusters;

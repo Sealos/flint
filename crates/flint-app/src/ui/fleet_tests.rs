@@ -355,6 +355,7 @@ async fn each_target_row_shows_its_members_mark(cx: &mut TestAppContext) {
         tag,
         protection,
         writes_paused: false,
+        session: None,
     };
     let marks = ConnectionGuard::all(vec![
         ConnectionGuard::always().showing(vec![mark(

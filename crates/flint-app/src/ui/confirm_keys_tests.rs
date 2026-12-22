@@ -347,3 +347,31 @@ async fn a_held_enter_does_not_cancel_the_next_question(cx: &mut TestAppContext)
         assert_eq!(*answers.borrow(), ["Choose"]);
     }
 }
+
+// covers #1404: a question about a session, not a write, takes every key at once, a repeat too,
+// though it is marked with its cluster.
+#[gpui_kit::test]
+async fn a_marked_question_answers_as_before(cx: &mut TestAppContext) {
+    let window = window(cx);
+    for (default_cancel, confirms) in [(false, true), (true, false)] {
+        let confirmed = Rc::new(Cell::new(false));
+        let set = confirmed.clone();
+        down(cx, window, "enter", false);
+        wait(cx, window, Duration::from_millis(50));
+        cx.update_window(window, |_, window, cx| {
+            confirm::open_marked(
+                window,
+                cx,
+                text("End the shell?", default_cancel),
+                |_| Vec::new(),
+                move |_, _| set.set(true),
+            )
+        })
+        .unwrap();
+        draw(cx, window);
+        down(cx, window, "enter", true);
+        up(cx, window, "enter");
+        assert!(!is_open(cx, window), "default_cancel {default_cancel}");
+        assert_eq!(confirmed.get(), confirms);
+    }
+}
