@@ -64,6 +64,11 @@ pub type OnConsent = Rc<dyn Fn(&str, Option<u64>, &mut App)>;
 #[derive(Clone)]
 pub struct KeepWatchingColumn {
     pub views: Arc<BTreeMap<ClusterId, KeepWatchView>>,
+    /// [`ClustersModel::any_kept_watching`](super::clusters::ClustersModel::any_kept_watching),
+    /// which decides alerts never chosen.
+    pub any_watching: bool,
+    /// Why `settings.toml` is not in force, if it is not.
+    pub settings: Option<super::watch_gaps::SettingsProblem>,
     /// For the background sign-in switch alone: records consent for the cluster at the
     /// definition the switch showed (`Some`), or drops it (`None`).
     pub on_consent: OnConsent,

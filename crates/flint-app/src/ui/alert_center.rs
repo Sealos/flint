@@ -61,6 +61,7 @@ use serde::Serialize;
 use super::clusters::{ClustersModel, Discovered, PickedCluster};
 use super::dashboard::HELM_RELEASES_KIND;
 use super::quit_flush::QuitFlush;
+use super::watch_gaps::MissingWatch;
 use super::workspace::SettingsDir;
 use super::workspace::forwards::{self, AlertSwitch};
 use super::{menu_fit, pending_threshold, registry};
@@ -244,6 +245,21 @@ impl AlertOrigin {
         }
     }
 
+    /// The origin of a watched cluster that kubeconfig no longer lists: the slot it had, or one no
+    /// slot matches if it left before this run.
+    fn of_missing(missing: &MissingWatch) -> Self {
+        missing.last.as_ref().map_or_else(
+            || Self {
+                pin: ReadPin {
+                    definition: 0,
+                    server: Some(missing.server.clone()),
+                },
+                generation: 0,
+            },
+            Self::of,
+        )
+    }
+
     fn holds(&self, summary: &ClusterSummary) -> bool {
         *self == Self::of(summary)
     }
@@ -355,6 +371,11 @@ pub enum Reading<'a> {
     },
     /// Its kept connection needs the user to sign in.
     SignIn,
+    /// It is kept watching, and its context left kubeconfig: nothing can read it.
+    Missing,
+    /// It is kept watching on another server or proxy than its context has now: nothing reads it
+    /// until a person confirms that.
+    Moved,
     /// Its connection failed or is starting.
     Lost,
     /// It has no feed: it is neither selected, in the running set nor kept watching, or its
@@ -415,6 +436,46 @@ fn feed_reading<'a>(
 /// a pause has no outage.
 pub fn kept_watching(kept: Option<&KeepWatchView>) -> bool {
     kept.is_some_and(|view| !view.waiting_turn && super::clusters::watch_enabled(view))
+}
+
+/// The watched clusters kubeconfig does not list, each with whether that is not certain: a
+/// kubeconfig file or `settings.toml` can't be read.
+fn unlisted_watches(model: &ClustersModel) -> Vec<(MissingWatch, bool)> {
+    let missing = model.missing_watches().into_iter();
+    let missing = missing.map(|missing| {
+        let unsure = missing.unreadable();
+        (missing, unsure)
+    });
+    let mut unlisted: Vec<_> = missing.collect();
+    for held in model.held_watches() {
+        // One watched for this session as well is known to be.
+        if !unlisted
+            .iter()
+            .any(|(known, _)| known.cluster == held.cluster)
+        {
+            unlisted.push((held, true));
+        }
+    }
+    unlisted
+}
+
+/// Whether it is not known now if the listed `cluster`, which nothing watches, is meant to be kept
+/// watching: not one whose watch was stopped.
+fn watch_unsure(model: &ClustersModel, cluster: &str) -> bool {
+    let Some(view) = model.keep_watching(cluster) else {
+        return true;
+    };
+    match view.status {
+        KeepWatching::Off => {
+            // The core says Off too while it has no settings that read, and does not know the entry
+            // then. One it knows and does not watch was stopped, though that could not be saved, or
+            // is past the cap.
+            let saved = model.settings.watched_cluster(cluster).is_some();
+            view.session.is_none() && !view.saved && (model.settings_error.is_some() || saved)
+        }
+        // It waits for its turn, for a file, or to be confirmed on another route.
+        _ => true,
+    }
 }
 
 /// `reading` as Keep Watching status `status` qualifies it. A live feed is always read: a
@@ -648,10 +709,15 @@ impl RecentAlert {
 
     /// The identity to act on it with now. Slots and definitions are numbered per run, so an
     /// alert of an earlier run follows its context for as long as that has the same server,
-    /// compared exactly.
+    /// compared as [`raised_on`] does.
     fn origin_now(&self, clusters: &[ClusterSummary]) -> AlertOrigin {
         let same_server = |c: &&ClusterSummary| {
-            *c.info.name == *self.notification.cluster && c.info.server == self.origin.pin.server
+            *c.info.name == *self.notification.cluster
+                && raised_on(
+                    &self.event,
+                    self.origin.pin.server.as_deref(),
+                    c.info.server.as_deref(),
+                )
         };
         self.earlier_run
             .then(|| clusters.iter().find(same_server))
@@ -768,7 +834,7 @@ impl AlertTracker {
     /// listed or waiting. `present` gives the server of each context kubeconfig lists now.
     ///
     /// An incident of an earlier run goes only if the context that left had its server, compared
-    /// exactly, when this run last listed it: a context of the same name may belong to another
+    /// exactly (an outage's as [`raised_on`] says), when this run last listed it: a context of the same name may belong to another
     /// process or kubeconfig and point elsewhere. One whose server is not known to match stays,
     /// and one listed whose context no longer shows its server waits again, kept but not shown,
     /// until [`Self::resume`] finds that server again. Returns whether the inbox or the history
@@ -776,11 +842,11 @@ impl AlertTracker {
     fn purge_removed<'a>(&mut self, present: impl Fn(&str) -> Option<Option<&'a str>>) -> bool {
         let before = (self.recent.len(), self.waiting.len());
         let listed = &self.listed;
-        let removed_on = |cluster: &str, server: Option<&str>| {
+        let removed_on = |cluster: &str, server: Option<&str>, event: &AlertEvent| {
             present(cluster).is_none()
                 && listed
                     .get(cluster)
-                    .is_some_and(|last| last.as_deref() == server)
+                    .is_some_and(|last| raised_on(event, server, last.as_deref()))
         };
         let mut unlisted = Vec::new();
         self.recent.retain(|r| {
@@ -790,10 +856,10 @@ impl AlertTracker {
                 return present(cluster).is_some();
             }
             let server = r.origin.pin.server.as_deref();
-            if removed_on(cluster, server) {
+            if removed_on(cluster, server, &r.event) {
                 return false;
             }
-            if present(cluster) == Some(server) {
+            if present(cluster).is_some_and(|now| raised_on(&r.event, server, now)) {
                 return true;
             }
             // Its context left or shows another server: never listed against another cluster.
@@ -801,7 +867,7 @@ impl AlertTracker {
             false
         });
         self.waiting
-            .retain(|i| !removed_on(&i.cluster, Some(i.server.as_str())));
+            .retain(|i| !removed_on(&i.cluster, Some(i.server.as_str()), &i.event));
         if !unlisted.is_empty() {
             self.waiting.extend(unlisted);
             self.waiting.sort_by_key(|i| i.at);
@@ -891,9 +957,11 @@ impl AlertTracker {
         while self.recent.len() > MAX_INCIDENTS {
             // Replay needs each resolution until the raises it closes have aged out,
             // even when the resolution itself was acknowledged.
-            // One still marked is needed once its suppression ends.
+            // One still marked is needed once its suppression ends, and an open outage until it is
+            // over, or it would be told again.
             let first = |wanted: fn(&RecentAlert) -> bool| {
-                self.recent.iter().position(|r| !r.suppressed && wanted(r))
+                let kept = |r: &RecentAlert| r.suppressed || r.is_kept_outage();
+                self.recent.iter().position(|r| !kept(r) && wanted(r))
             };
             let oldest = first(|r| r.acknowledged && !matches!(r.event, AlertEvent::Resolved(_)))
                 .or_else(|| {
@@ -921,9 +989,12 @@ impl AlertTracker {
     ) -> bool {
         let keep = |at| now.duration_since(at) <= incident_history::DEFAULT_MAX_AGE;
         let before = (self.recent.len(), self.waiting.len());
-        // One still hidden is kept, or it could not be told once it shows.
-        self.recent.retain(|r| keep(r.at) || r.suppressed);
-        self.waiting.retain(|i| keep(i.at) || i.suppressed);
+        // One still hidden is kept, or it could not be told once it shows, and an outage until it is
+        // over, or it would be told again.
+        self.recent
+            .retain(|r| keep(r.at) || r.suppressed || r.is_kept_outage());
+        self.waiting
+            .retain(|i| keep(i.at) || i.suppressed || i.is_open_outage());
         let mut resumed = before != (self.recent.len(), self.waiting.len());
         for incident in std::mem::take(&mut self.waiting) {
             let context = present(&incident.cluster);
@@ -931,8 +1002,10 @@ impl AlertTracker {
                 self.listed
                     .insert(Arc::clone(&incident.cluster), context.pin.server.clone());
             }
-            let origin = context
-                .filter(|origin| origin.pin.server.as_deref() == Some(incident.server.as_str()));
+            let origin = context.filter(|origin| {
+                let now = origin.pin.server.as_deref();
+                raised_on(&incident.event, Some(&incident.server), now)
+            });
             let Some(origin) = origin else {
                 self.waiting.push(incident);
                 continue;
@@ -1441,14 +1514,22 @@ impl AlertCenter {
         );
         let observe = cx.observe(&model, |this, model, cx| {
             // At once, and with alerts off too: no pass may come to clear a removed context.
-            let clusters = &model.read(cx).clusters;
-            let purged = this.tracker.purge_removed(|id| {
-                let summary = clusters.iter().find(|c| c.info.name == id)?;
-                Some(summary.info.server.as_deref())
-            });
-            // Nothing is sent for a context that left kubeconfig.
-            this.held
-                .retain(|n| clusters.iter().any(|c| *c.info.name == *n.cluster));
+            let model = model.read(cx);
+            let (clusters, missing) = (&model.clusters, unlisted_watches(model));
+            let known = |id: &str| {
+                let listed = clusters.iter().find(|c| c.info.name == id);
+                // One still meant to be watched keeps its alerts: they say that it is gone.
+                listed.map_or_else(
+                    || {
+                        let (missing, _) = missing.iter().find(|(m, _)| m.cluster == id)?;
+                        Some(Some(missing.server.as_str()))
+                    },
+                    |summary| Some(summary.info.server.as_deref()),
+                )
+            };
+            let purged = this.tracker.purge_removed(known);
+            // Nothing is sent for a context that left kubeconfig unnoticed.
+            this.held.retain(|n| known(&n.cluster).is_some());
             let listed = this.resume(cx);
             if listed {
                 this.link_recordings(cx);
@@ -1530,10 +1611,14 @@ impl AlertCenter {
 
     /// Lists what the history holds for the contexts the model shows now.
     fn resume(&mut self, cx: &mut Context<Self>) -> bool {
-        let clusters = &self.model.read(cx).clusters;
+        let model = self.model.read(cx);
+        let (clusters, missing) = (&model.clusters, unlisted_watches(model));
         self.tracker.resume(Timestamp::now(), |id| {
-            let summary = clusters.iter().find(|c| c.info.name == id)?;
-            Some(AlertOrigin::of(summary))
+            let listed = clusters.iter().find(|c| c.info.name == id);
+            listed.map(AlertOrigin::of).or_else(|| {
+                let (missing, _) = missing.iter().find(|(m, _)| m.cluster == id)?;
+                Some(AlertOrigin::of_missing(missing))
+            })
         })
     }
 
@@ -1643,26 +1728,26 @@ impl AlertCenter {
         }
         let watching = model.any_kept_watching();
         let global = model.settings.global_alerts_while(watching).is_on() && readable;
-        let muted: HashSet<String> = model
-            .clusters
-            .iter()
-            .filter(|c| {
-                !readable
-                    || !model.settings.alerts_on_while(
-                        &c.info.name,
-                        c.info.server.as_deref(),
-                        watching,
-                    )
+        let missing = model.missing_watches();
+        let known = || {
+            (model.clusters.iter())
+                .map(|c| (&c.info.name, c.info.server.as_deref()))
+                .chain((missing.iter()).map(|m| (&m.cluster, Some(m.server.as_str()))))
+        };
+        let muted: HashSet<String> = known()
+            .filter(|(name, server)| {
+                !readable || !model.settings.alerts_on_while(name, *server, watching)
             })
-            .map(|c| c.info.name.clone())
+            .map(|(name, _)| name.clone())
             .collect();
-        let enabled = global || (readable && muted.len() < model.clusters.len());
+        let known = known().count();
+        let enabled = global || (readable && muted.len() < known);
         let exceptions = if !readable {
             0
         } else if global {
             muted.len()
         } else {
-            model.clusters.len() - muted.len()
+            known - muted.len()
         };
         if global != self.global || exceptions != self.exceptions {
             self.exceptions = exceptions;
@@ -1755,18 +1840,24 @@ impl AlertCenter {
         let rules = core.problem_suppressions();
         let any_watching = model.any_kept_watching();
         let turned_off = &self.muted.lock().expect("the muted set").turned_off;
-        let labels: Vec<(&str, String)> = model
-            .clusters
-            .iter()
-            .map(|summary| {
-                let id = summary.info.name.as_str();
-                (id, names.with_real(id))
-            })
+        let untold = model.settings_error.is_some();
+        let missing = unlisted_watches(model);
+        let labels: Vec<(&str, String)> = (model.clusters.iter())
+            .map(|summary| summary.info.name.as_str())
+            .map(|id| (id, names.with_real(id)))
+            .chain((missing.iter()).map(|(m, _)| (m.cluster.as_str(), names.exact(&m.cluster))))
             .collect();
-        let (clusters, held) = model
+        let mut labels = distinct_labels(&labels).into_iter();
+        let rules_of = |id: &str| -> Vec<_> {
+            (rules.iter())
+                .filter(|rule| rule.cluster == id)
+                .cloned()
+                .collect()
+        };
+        let (mut clusters, mut held): (Vec<_>, Vec<_>) = model
             .clusters
             .iter()
-            .zip(distinct_labels(&labels))
+            .zip(labels.by_ref())
             .map(|(summary, label)| {
                 let id = summary.info.name.as_str();
                 let server = summary.info.server.as_deref();
@@ -1775,12 +1866,19 @@ impl AlertCenter {
                 let slot = verified_discovery(found, summary.generation);
                 let on = model.settings.alerts_on_while(id, server, any_watching);
                 let view = model.keep_watching(id);
-                let watching = !summary.paused && kept_watching(view);
+                let provisional = summary.paused || !summary.confirmed;
+                // Only a kubeconfig that could be read says that it moved.
+                let moved = !provisional && view.is_some_and(super::clusters::watch_moved);
+                let watching = !summary.paused && (kept_watching(view) || moved);
                 let reading = kept_reading(
                     view.map(|view| view.status),
-                    watching,
+                    watching && !moved,
                     feed_reading(summary, feed.as_ref(), slot),
                 );
+                let reading = match reading {
+                    Reading::Lost | Reading::NotWatched if moved => Reading::Moved,
+                    reading => reading,
+                };
                 let held = Held::of(
                     reading,
                     feed.as_ref().map(|feed| &feed.snapshot),
@@ -1798,21 +1896,44 @@ impl AlertCenter {
                     cluster: Arc::from(id),
                     origin: AlertOrigin::of(summary),
                     label,
+                    unsure: !watching && watch_unsure(model, id),
+                    untold,
+                    provisional,
                     left: !watching
                         && (summary.paused
                             || matches!(summary.state, ConnectionState::Disconnected)),
                     watching,
                     deliver: on && self.enabled,
                     turned_off: turned_off.get(id).copied().unwrap_or_default(),
-                    rules: (rules.iter())
-                        .filter(|rule| rule.cluster == id)
-                        .cloned()
-                        .collect(),
+                    rules: rules_of(id),
                     thresholds: model.settings.thresholds_for(id, server),
                 };
                 (standing, held)
             })
             .unzip();
+        for ((missing, unsure), label) in missing.iter().zip(labels) {
+            let (id, unsure) = (missing.cluster.as_str(), *unsure);
+            let server = Some(missing.server.as_str());
+            clusters.push(Standing {
+                cluster: Arc::from(id),
+                origin: AlertOrigin::of_missing(missing),
+                label,
+                unsure,
+                untold,
+                provisional: unsure,
+                left: unsure,
+                watching: !unsure,
+                deliver: model.settings.alerts_on_while(id, server, any_watching) && self.enabled,
+                turned_off: turned_off.get(id).copied().unwrap_or_default(),
+                rules: rules_of(id),
+                thresholds: model.settings.thresholds_for(id, server),
+            });
+            held.push(if unsure {
+                Held::NotWatched
+            } else {
+                Held::Missing
+            });
+        }
         let grace = self.grace;
         (View { grace, clusters }, held)
     }
@@ -3018,6 +3139,7 @@ pub fn render_button(cx: &App) -> Option<impl IntoElement + use<>> {
     let center = cx.try_global::<Alerts>()?.0.clone();
     let state = center.read(cx);
     let setting = match state.failing_since {
+        _ if state.model.read(cx).settings_error.is_some() => "Alerts: paused".to_owned(),
         Some(_) => "Alerts: checks failing".to_owned(),
         None => alerts_label(state.global, state.exceptions),
     };
@@ -3100,8 +3222,12 @@ mod hidden;
 #[path = "alert_inbox.rs"]
 pub(super) mod inbox;
 
+#[path = "alert_outage.rs"]
+mod outage;
+
 #[path = "alert_pass.rs"]
 mod pass;
+use outage::raised_on;
 use pass::{AlertJudge, Held, Judged, PassInput, Running, Seen, Standing, View};
 
 #[cfg(test)]

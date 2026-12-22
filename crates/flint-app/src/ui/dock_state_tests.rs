@@ -94,6 +94,7 @@ async fn log_filter_actions_are_guarded(cx: &mut TestAppContext) {
     for name in [
         "logs::CycleLogLevels",
         "logs::ToggleMatchingOnly",
+        "logs::ToggleExclude",
         "logs::ToggleLogRegex",
     ] {
         assert!(dispatch(cx, &t, name, Value::Null).is_err(), "{name}");
@@ -273,6 +274,8 @@ async fn the_state_reports_the_dock_its_tabs_and_focus(cx: &mut TestAppContext) 
                "checked": false, "submenu": []}),
         json!({"label": "Matching Lines Only", "enabled": true, "reason": null,
                "checked": false, "submenu": []}),
+        json!({"label": "Exclude Lines", "enabled": true, "reason": null,
+               "checked": false, "submenu": []}),
         // How far back the tab reads, which a narrow toolbar has no button for.
         json!({"label": "All lines", "enabled": true, "reason": null,
                "checked": true, "submenu": []}),
@@ -362,7 +365,7 @@ async fn the_state_reports_the_dock_its_tabs_and_focus(cx: &mut TestAppContext) 
     assert_eq!(s["dialog"]["title"], "Save logs to a file?");
     let text = s["dialog"]["text"].as_str().unwrap();
     assert!(
-        text.starts_with("2 lines will be written as shown"),
+        text.starts_with("All 2 lines shown will be written as on screen"),
         "{text}"
     );
     assert!(text.contains("not redacted"), "{text}");

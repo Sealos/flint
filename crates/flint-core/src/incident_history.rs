@@ -340,17 +340,25 @@ impl Record {
     }
 }
 
-/// Keep the newest events in the inclusive age window, and those still suppressed. Stable ordering preserves
-/// the order of simultaneous alerts. Replay after merging so saves are idempotent.
+/// Keep the newest events in the inclusive age window, and those still needed whatever their age and
+/// number. Stable ordering preserves the order of simultaneous alerts. Replay after merging so saves are idempotent.
 pub fn bounded_at(
     mut incidents: Vec<Incident>,
     now: Timestamp,
     max_age: SignedDuration,
 ) -> Vec<Incident> {
-    // One still marked is needed once its suppression ends.
-    incidents.retain(|i| i.suppressed || now.duration_since(i.at) <= max_age);
+    // One still marked is needed once its suppression ends, and an outage until it does.
+    let needed = |i: &Incident| i.suppressed || i.is_open_outage();
+    incidents.retain(|i| needed(i) || now.duration_since(i.at) <= max_age);
     incidents.sort_by_key(|i| i.at);
-    incidents.drain(..incidents.len().saturating_sub(MAX_INCIDENTS));
+    let mut over = incidents.len().saturating_sub(MAX_INCIDENTS);
+    incidents.retain(|i| {
+        let goes = over > 0 && !needed(i);
+        over -= usize::from(goes);
+        !goes
+    });
+    // The bound holds even if every one is needed.
+    incidents.drain(..over);
     track(&mut incidents);
     incidents
 }
@@ -419,6 +427,18 @@ pub struct IncidentFilter<'a> {
 }
 
 impl Incident {
+    /// It is the outage of a watched cluster, and not over: see [`crate::alerts::OutageChange`].
+    pub fn is_open_outage(&self) -> bool {
+        let outage = matches!(
+            self.event,
+            AlertEvent::ClusterUnavailable {
+                reason: Some(_),
+                ..
+            }
+        );
+        outage && self.history.resolved_at.is_none()
+    }
+
     fn subject(&self) -> Option<(Option<&str>, &str)> {
         Some(match &alert_of(&self.event)?.key.subject {
             AlertSubject::Workload { namespace, owner } => {

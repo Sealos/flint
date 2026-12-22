@@ -21,6 +21,9 @@ const CHIP_EXTRA_CHARS: usize = 12;
 pub enum TabStatus {
     Starting,
     Live,
+    /// At work, but part of what it should read is missing: some of a workload's log streams
+    /// failed or are not read ([`super::dock::DockItem::tab_gap`] says which).
+    Partial,
     /// Read once and not watched since: what the tab shows may have changed on the cluster.
     Read,
     Retrying,
@@ -34,6 +37,7 @@ impl TabStatus {
         match self {
             TabStatus::Starting => "starting",
             TabStatus::Live => "live",
+            TabStatus::Partial => "live in part",
             TabStatus::Read => "read",
             TabStatus::Retrying => "reconnecting",
             TabStatus::Ended => "ended",
@@ -48,7 +52,11 @@ impl TabStatus {
 /// opening the request again opens a fresh tab beside it.
 pub fn reopens(status: TabStatus, reads_to_end: bool) -> bool {
     match status {
-        TabStatus::Starting | TabStatus::Live | TabStatus::Read | TabStatus::Retrying => true,
+        TabStatus::Starting
+        | TabStatus::Live
+        | TabStatus::Partial
+        | TabStatus::Read
+        | TabStatus::Retrying => true,
         TabStatus::Ended => reads_to_end,
         TabStatus::Failed => false,
     }
@@ -61,7 +69,7 @@ pub fn ends_a_session(status: TabStatus, reads_to_end: bool) -> bool {
     !reads_to_end
         && matches!(
             status,
-            TabStatus::Starting | TabStatus::Live | TabStatus::Retrying
+            TabStatus::Starting | TabStatus::Live | TabStatus::Partial | TabStatus::Retrying
         )
 }
 
@@ -718,7 +726,7 @@ mod tests {
     #[test]
     fn only_live_tabs_answer_for_their_request() {
         use TabStatus::*;
-        for status in [Starting, Live, Retrying] {
+        for status in [Starting, Live, Partial, Retrying] {
             assert!(reopens(status, false), "{status:?}");
         }
         assert!(!reopens(Ended, false));
@@ -732,7 +740,7 @@ mod tests {
     #[test]
     fn only_working_sessions_count_as_live() {
         use TabStatus::*;
-        for status in [Starting, Live, Retrying] {
+        for status in [Starting, Live, Partial, Retrying] {
             assert!(ends_a_session(status, false), "{status:?}");
             assert!(!ends_a_session(status, true), "{status:?} previous logs");
         }
