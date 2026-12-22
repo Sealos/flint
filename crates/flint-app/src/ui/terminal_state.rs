@@ -33,9 +33,9 @@ impl TerminalView {
 
     /// The shell's state, and the status as the toolbar says it.
     pub fn status_state(&self) -> (TabStatusState, String) {
-        let text = terminal_model::toolbar_state(&self.snapshot.state, self.ended.is_some()).1;
+        let text = terminal_model::toolbar_state(&self.snapshot.state, self.ended_by()).1;
         let status = match &self.ended {
-            Some(why) => TabStatusState::Ended {
+            Some((_, why)) => TabStatusState::Ended {
                 reason: Some(why.clone()),
                 pod_deleted: false,
             },

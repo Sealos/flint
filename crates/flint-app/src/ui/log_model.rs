@@ -1822,6 +1822,27 @@ pub fn tab_title(subject: &LogSubject, previous: bool) -> String {
     title
 }
 
+/// What a tab reads and where, in words, for its copied error: `Logs of pod web-1, container app,
+/// in namespace demo on kind-dev`.
+pub fn copied_subject(cluster: &str, subject: &LogSubject, previous: bool) -> String {
+    let (what, container) = match subject {
+        LogSubject::Pod(target) => (format!("pod {}", target.pod), target.container.as_deref()),
+        LogSubject::Workload(WorkloadTarget {
+            pods: PodSet::Workload { kind, name },
+            container,
+            ..
+        }) => (format!("{} {name}", kind.name()), container.as_deref()),
+        LogSubject::Workload(target) => (subject_name(subject).0, target.container.as_deref()),
+    };
+    let container = container.map_or(String::new(), |c| format!(", container {c},"));
+    format!(
+        "{} of {what}{container} in namespace {} on {}",
+        if previous { "Previous logs" } else { "Logs" },
+        subject.namespace(),
+        flint_core::display::single_line(cluster)
+    )
+}
+
 /// The file name suggested for an export, qualified by cluster and namespace.
 pub fn suggested_file_name(cluster: &str, subject: &LogSubject, previous: bool) -> String {
     let (name, container) = subject_name(subject);

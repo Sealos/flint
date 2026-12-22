@@ -28,6 +28,7 @@ use flint_core::keep_watching::SessionKeepWatching;
 
 use super::super::alert_center::inbox::{
     ClearAlertFilters, CloseAlertHistory, SetAlertFilter, ShowAlertHistory,
+    suppressions::{EndSuppression, ShowSuppressed, ToggleSuppressed},
 };
 use super::super::compare::{self, CompareView};
 use super::super::confirm::{self, DialogText};
@@ -53,23 +54,23 @@ use super::super::registry::{
     GoToYamlProblem, Guards, Hide, HideOthers, JumpToEnd, JumpToStart, LeaveSearch, MaximizeDock,
     NextMatch, NextTab, NextYamlProblem, OnView, OpenContainerLogs, OpenContainerShell,
     OpenCrossClusterProblem, OpenHome, OpenHomeProblemList, OpenLogs, OpenObject, OpenPodLogs,
-    OpenPreviousLogs, OpenSelectedRow, OpenSelectorLogs, OpenShell, OpenShellWithCommand, OpenView,
-    PaneName, PasteText, PrevMatch, PrevTab, PreviousYamlProblem, ReconnectLogs, Refresh,
-    RefreshExternalSecret, RefreshExternalSecretsBehindStore, ReloadYamlEdit, RestartShell,
-    RetryConnection, RetryPodStream, ReviewYamlEdit, RunShellCommand, SaveLines, SaveLogs,
-    SaveMatchingLines, SaveScope, SaveSelectedLines, ScrollPageDown, ScrollPageUp, ScrollTabsLeft,
-    ScrollTabsRight, ScrollToBottom, ScrollToTop, SelectAllLines, SelectCluster, SelectFirst,
-    SelectLast, SelectLine, SelectNext, SelectNextLine, SelectPrev, SelectPrevLine, SelectRow,
-    SelectText, SetDockHeight, SetLogContext, SetLogRange, SetLogSince, SetNamespaces,
-    SetPaneWidth, ShowAll, ShowAllNamespaces, ShowOverview, ShowRowMenu, ShowTabList, ShowYaml,
-    SortBy, SortByAscending, SortByDescending, ToggleAnnotations, ToggleClusterSidebar,
-    ToggleClusterSwitcher, ToggleCommandPalette, ToggleExclude, ToggleGrouped, ToggleHomeHealthy,
-    ToggleHomeLayout, ToggleHomeOrder, ToggleHomeProblems, ToggleLabels, ToggleLogRegex,
-    ToggleManagedFields, ToggleMatchingOnly, ToggleNamespace, ToggleNavSection, ToggleNavigation,
-    ToggleOldRevisions, TogglePause, ToggleProblemGroup, ToggleProblemsOnly,
-    ToggleResourceSwitcher, ToggleSecretValue, ToggleSinceLastLookedCluster, ToggleSources,
-    ToggleTabErrorDetails, ToggleTimestamps, ToggleWide, ToggleWrap, UseDefaultWatchMode,
-    WatchAllKinds, WatchOpenViewsOnly,
+    OpenPreviousLogs, OpenSelectedRow, OpenSelectorLogs, OpenShell, OpenShellLogs,
+    OpenShellWithCommand, OpenView, PaneName, PasteText, PrevMatch, PrevTab, PreviousYamlProblem,
+    ReconnectLogs, Refresh, RefreshExternalSecret, RefreshExternalSecretsBehindStore,
+    ReloadYamlEdit, RestartShell, RetryConnection, RetryPodStream, ReviewYamlEdit, RunShellCommand,
+    SaveLines, SaveLogs, SaveMatchingLines, SaveScope, SaveSelectedLines, ScrollPageDown,
+    ScrollPageUp, ScrollTabsLeft, ScrollTabsRight, ScrollToBottom, ScrollToTop, SelectAllLines,
+    SelectCluster, SelectFirst, SelectLast, SelectLine, SelectNext, SelectNextLine, SelectPrev,
+    SelectPrevLine, SelectRow, SelectText, SetDockHeight, SetLogContext, SetLogRange, SetLogSince,
+    SetNamespaces, SetPaneWidth, ShowAll, ShowAllNamespaces, ShowOverview, ShowRowMenu,
+    ShowTabList, ShowYaml, SortBy, SortByAscending, SortByDescending, ToggleAnnotations,
+    ToggleClusterSidebar, ToggleClusterSwitcher, ToggleCommandPalette, ToggleExclude,
+    ToggleGrouped, ToggleHomeHealthy, ToggleHomeLayout, ToggleHomeOrder, ToggleHomeProblems,
+    ToggleLabels, ToggleLogRegex, ToggleManagedFields, ToggleMatchingOnly, ToggleNamespace,
+    ToggleNavSection, ToggleNavigation, ToggleOldRevisions, TogglePause, ToggleProblemGroup,
+    ToggleProblemsOnly, ToggleResourceSwitcher, ToggleSecretValue, ToggleSinceLastLookedCluster,
+    ToggleSources, ToggleTabErrorDetails, ToggleTimestamps, ToggleWide, ToggleWrap,
+    UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
 };
 use super::super::registry::{
     ApplyAcrossSet, ContinueFleetRun, DeleteAcrossSet, DismissFleetRun, FleetFromHomeProblem,
@@ -427,6 +428,7 @@ impl Workspace {
             shell_dialog::open(ws, action, window, cx)
         })
         .bind::<OpenPodLogs>(Self::open_pod_logs)
+        .bind::<OpenShellLogs>(|ws, _, window, cx| ws.open_shell_logs(window, cx))
         .bind::<RetryPodStream>(Self::retry_pod_stream)
         .bind::<SetDockHeight>(|this, action, window, cx| match check_dock_height(action) {
             Ok(()) => {
@@ -490,6 +492,11 @@ impl Workspace {
             .when::<ClearAlertFilters>(alerts_open)
             .when::<ShowAlertHistory>(alerts_open)
             .when::<CloseAlertHistory>(alerts_open)
+            .when::<ToggleSuppressed>(alerts_open)
+            .when::<EndSuppression>(alerts_open)
+            .when::<ShowSuppressed>(|ws, cx| {
+                ws.can_open_alerts() && cx.has_global::<super::super::alert_center::Alerts>()
+            })
             // macOS has these in its app menu; Linux desktops have nothing they would do.
             .when::<BackToList>(|ws, cx| ws.main_panes(cx) == MainPanes::DetailAlone)
             .when::<Hide>(|_, _| cfg!(target_os = "macos"))
@@ -938,6 +945,7 @@ impl Workspace {
                 },
                 |_, a, _| check_pod_logs(a),
             )
+            .when::<OpenShellLogs>(view_open!(shell, TerminalView::offers_logs))
             .add::<RetryPodStream>(
                 |ws, cx| {
                     ws.shown_workload_logs(cx)
@@ -1178,10 +1186,19 @@ impl Workspace {
         cx: &App,
     ) -> ArgInput {
         let model = self.model.read(cx);
-        let choices = |items: Vec<Choice>| ArgInput::Choices { items, free: false };
+        let choices = |items: Vec<Choice>| ArgInput::Choices {
+            items,
+            free: false,
+            covers: None,
+        };
         match arg.kind {
             ArgKind::Text if spec.name == SelectProblem::name_for_type() => {
-                choices(self.problem_choices(cx))
+                let (items, covers) = self.problem_choices(cx);
+                ArgInput::Choices {
+                    items,
+                    free: false,
+                    covers: Some(covers),
+                }
             }
             ArgKind::Cluster => choices({
                 let names = model.names();
@@ -1225,6 +1242,7 @@ impl Workspace {
                 ArgInput::Choices {
                     items: names.into_iter().map(Choice::plain).collect(),
                     free: true,
+                    covers: None,
                 }
             }
             ArgKind::Kind if self.sets.is_open() && spec.name == OpenView::name_for_type() => {
@@ -1736,6 +1754,51 @@ impl Workspace {
         self.open_logs_bound(request, member, server, true, window, cx);
     }
 
+    /// Opens the logs of the container the shown shell tab found no shell in: on the connection
+    /// that shell was opened on, and of the pod it was opened in. Refused when the context changed
+    /// since, its user or certificate authority at the same server too. The session checks both
+    /// again, and reads nothing of a pod that took the name.
+    fn open_shell_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dock = self.dock.read(cx);
+        let Some((id, view)) = dock.shown_tab().zip(dock.active_terminal()) else {
+            return;
+        };
+        let view = view.read(cx);
+        let Some(opened_on) = view.opened_on().filter(|_| view.offers_logs()).cloned() else {
+            return;
+        };
+        let shell = view.request().clone();
+        let member = self.sets.tab_pin(id).cloned();
+        let now = self
+            .cluster_summary(&shell.cluster, cx)
+            .and_then(|cluster| cluster.read_on());
+        let refusal = self
+            .sessions_blocked(&shell.cluster, cx)
+            .or_else(|| {
+                (now.as_ref() != Some(&opened_on.0)).then(|| {
+                    let shown = self.cluster_names(cx).exact(&shell.cluster);
+                    format!(
+                        "{shown} has changed since this shell was opened. Open the logs from the \
+                         pod"
+                    )
+                })
+            })
+            .or_else(|| {
+                member.as_ref()?;
+                self.set_row_refusal(&shell.cluster, cx)
+            });
+        if let Some(why) = refusal {
+            self.refuse(refused(Opening::Logs, &why), cx);
+            return;
+        }
+        let target = flint_core::LogTarget {
+            namespace: shell.namespace,
+            pod: shell.pod,
+            container: shell.container,
+        };
+        self.open_pod_logs_read(shell.cluster, target, member, opened_on, window, cx);
+    }
+
     /// Reads one failed stream of the shown workload tab again, in that tab's own session: so on
     /// the connection it opened on. Refused when the context changed since that tab opened, or
     /// the pod listed was replaced by another of the same name. No other stream restarts.
@@ -1889,7 +1952,7 @@ impl Workspace {
     }
 
     /// Goes ahead with a pick of a cluster, once its questions are answered.
-    fn pick_cluster(
+    pub(super) fn pick_cluster(
         &mut self,
         action: &SelectCluster,
         window: &mut Window,

@@ -297,8 +297,10 @@ async fn a_refused_log_names_who_was_refused_where(cx: &mut TestAppContext) {
     });
     draw(cx, window);
     let copied = cx.read_from_clipboard().and_then(|c| c.text()).unwrap();
+    // Under the line that says what was read, where and when.
+    let (_, copied) = copied.split_once('\n').expect("a line above the error");
     let details = drawn_texts(cx, window);
-    assert!(details.contains(&copied), "{details:?}");
+    assert!(details.iter().any(|text| text == copied), "{details:?}");
     for name in [
         "User \"flint-e2e\"",
         "resource \"pods/log\"",
