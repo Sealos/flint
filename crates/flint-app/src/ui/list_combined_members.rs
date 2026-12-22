@@ -60,13 +60,6 @@ struct Hidden {
     by_problems: usize,
 }
 
-impl Hidden {
-    /// Whether only Problems hides rows, so that an empty list says there are no problems.
-    fn about_problems(self) -> bool {
-        self.by_filters == 0 && self.by_problems > 0
-    }
-}
-
 const OLDER_ROWS: &str = "These rows are the last ones read and may be out of date.";
 
 impl CombinedResourceList {
@@ -90,7 +83,7 @@ impl CombinedResourceList {
         else {
             return gaps;
         };
-        let about_problems = self.hidden().about_problems();
+        let about_problems = self.about_problems(self.hidden());
         for (at, gap) in gaps.iter_mut().enumerate() {
             if gap.is_some() || self.applied.tally(at).is_none_or(|tally| tally.matched > 0) {
                 continue;
@@ -186,6 +179,14 @@ impl CombinedResourceList {
         hidden
     }
 
+    /// Whether only Problems hides rows, so that an empty list says there are no problems. Not
+    /// with a text filter, even one that every row passes: the list is then about matches.
+    fn about_problems(&self, hidden: Hidden) -> bool {
+        self.applied.query.text.trim().is_empty()
+            && hidden.by_filters == 0
+            && hidden.by_problems > 0
+    }
+
     fn no_match_text(&self) -> EmptyText {
         let label = self.kind_label();
         let hidden = self.hidden();
@@ -207,7 +208,7 @@ impl CombinedResourceList {
         let title = if let Some(old) = old_revisions_text(self.old_revisions_hidden) {
             detail.push("Show in the toolbar lists them.".to_owned());
             format!("Only old revisions{scope}: {old}")
-        } else if hidden.about_problems() {
+        } else if self.about_problems(hidden) {
             detail.push("Turn off Problems to see every row.".to_owned());
             format!("No problems found in {label}{scope}")
         } else {

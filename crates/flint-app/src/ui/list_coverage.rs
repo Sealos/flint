@@ -39,14 +39,18 @@ impl Gap {
         cause: Option<MemberCause>,
         unconfirmed: bool,
     ) -> Option<Self> {
+        // The state of a list by namespace is that of its worst one, which may not be chosen.
+        let covered = limit.is_some_and(|limit| {
+            !namespaces.is_empty() && namespaces.iter().all(|name| limit.is_current(name))
+        });
         if state.is_current() {
-            let limit = limit?;
-            let covered =
-                !namespaces.is_empty() && namespaces.iter().all(|name| limit.is_current(name));
-            return (!covered).then_some(Self::SomeNamespaces);
+            return (limit.is_some() && !covered).then_some(Self::SomeNamespaces);
         }
         if let Some(cause) = cause {
             return Some(Self::Member(cause));
+        }
+        if covered {
+            return None;
         }
         Some(match state {
             SyncState::Idle | SyncState::Loading | SyncState::Unavailable if unconfirmed => {
