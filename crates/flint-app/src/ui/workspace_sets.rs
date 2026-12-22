@@ -988,7 +988,9 @@ impl Workspace {
         };
         let view = cx.weak_entity();
         let name = name.to_owned();
-        confirm::open(window, cx, dialog, move |window, cx| {
+        let ends = forwards.as_ref().map(|_| named.forwards().clone());
+        let marks = self.forward_marks(&ends.unwrap_or_default(), cx);
+        confirm::open_marked(window, cx, dialog, marks, move |window, cx| {
             let (name, named) = (name.clone(), named.clone());
             let _ = view.update(cx, |_, cx| {
                 cx.defer_in(window, move |ws, window, cx| {

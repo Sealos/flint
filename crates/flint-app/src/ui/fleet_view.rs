@@ -637,8 +637,10 @@ fn previewed(
         ws.refuse_held(connection_changed_text(), cx);
         return;
     }
-    // Nor over a view that covers the set it was asked for in. Home's own runs start on Home.
-    if matches!(planned.origin, Origin::Set(_)) && ws.selection_covered(cx) {
+    // Nor once the row it was asked for on left the screen, as for one cluster's review. A run
+    // from Home is about no row, nor is a Continue, which its strip offers over any view.
+    let from_row = matches!(planned.origin, Origin::Set(_)) && planned.continues.is_none();
+    if from_row && ws.shown_detail(cx).is_err() {
         ws.refuse(review_dropped(&object.name), cx);
         return;
     }

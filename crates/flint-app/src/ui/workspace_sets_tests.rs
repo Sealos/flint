@@ -2763,6 +2763,68 @@ async fn a_stopped_fleet_run_continues_with_the_rest_after_a_new_review(cx: &mut
     assert!(!continues(cx), "nothing is left");
 }
 
+// covers UP-102, UP-155: a set's preview that comes back once a filter hid its row, in a window
+// showing only the list, opens no question and says so.
+#[gpui_kit::test]
+async fn a_set_preview_is_dropped_once_its_row_left_the_screen(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let row = open_beta_row(cx, dir.path()).await;
+    let t = &row.t;
+    row.hold_alpha.store(true, Ordering::SeqCst);
+    t.dispatch(cx, "cluster_sets::RestartAcrossSet", Value::Null)
+        .unwrap();
+    let alpha = row.alpha_writes.clone();
+    cx.wait_for(t.window, WAIT, move |_, _| {
+        alpha.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    gpui_kit::VisualTestContext::from_window(t.window, cx)
+        .simulate_resize(gpui_kit::size(gpui_kit::px(500.), gpui_kit::px(700.)));
+    t.workspace.update(cx, |ws, cx| {
+        ws.list_in_front = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    t.click(cx, "list-filter");
+    t.type_text(cx, "nothing-is-called-this");
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |window, cx| {
+        window.render_frame(cx);
+        let ws = workspace.read(cx);
+        ws.drawn_panes(cx).list && ws.shown_detail(cx).is_err()
+    })
+    .await;
+    row.hold_alpha.store(false, Ordering::SeqCst);
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        let why = workspace.read(cx).action_error();
+        why.is_some_and(|why| why.contains("no longer on screen"))
+    })
+    .await;
+    assert!(!t.has_confirmation(cx));
+    assert_eq!(row.alpha_writes.load(Ordering::SeqCst), 1, "its dry run");
+}
+
+// covers UP-102: Continue is offered by the run's strip over any view, so its review opens there
+// too, over Home for one.
+#[gpui_kit::test]
+async fn continue_opens_its_review_over_home(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let row = open_beta_row(cx, dir.path()).await;
+    let t = &row.t;
+    start_held_fleet_restart(cx, &row).await;
+    close_fleet_results(cx, t).await;
+    t.dispatch(cx, "cluster_sets::StopFleetRun", Value::Null)
+        .unwrap();
+    row.hold_alpha.store(false, Ordering::SeqCst);
+    wait_for_strip(cx, t, "Restarting web on 2 clusters: Stopped:").await;
+    t.dispatch(cx, "workspace::OpenHome", Value::Null).unwrap();
+    t.dispatch(cx, "cluster_sets::ContinueFleetRun", Value::Null)
+        .unwrap();
+    let plan = keep_restart_targets(cx, t).await;
+    assert_eq!(plan.title, "Restart web on 1 of 1 cluster?");
+}
+
 /// Confirms a fleet restart of the open row and waits until alpha's write is held on its way.
 async fn start_held_fleet_restart(cx: &mut TestAppContext, row: &OpenRow) {
     let t = &row.t;
@@ -6257,4 +6319,40 @@ async fn bottom_sidebar_controls_are_labelled_and_reached_in_focus_order(cx: &mu
         epoch_before,
         "Enter on New Cluster Set did not connect to a cluster"
     );
+}
+
+// covers UP-42: with a set open the shell's toolbar compares with the selected row's cluster, and
+// with none selected, with the set's members.
+#[gpui_kit::test]
+async fn a_shell_beside_a_set_says_where_it_stands(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_quiet_workspace(cx, dir.path()).await;
+    for cluster in ["kind-alpha", "kind-beta"] {
+        connect(cx, &t, cluster);
+    }
+    open_both(cx, &t).await;
+    let (_, _fake) = crate::ui::support_tests::open_fake_shell(cx, &t);
+    let says = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        t.label(cx, "terminal-elsewhere")
+    };
+    assert_eq!(says(cx), None, "its cluster is a member");
+    select_row(cx, &t, "kind-beta");
+    assert_eq!(
+        says(cx).as_deref(),
+        Some("Not the selected object's cluster")
+    );
+    select_row(cx, &t, "kind-alpha");
+    assert_eq!(says(cx), None);
+    t.dispatch(cx, "resource_list::CloseDetail", Value::Null)
+        .unwrap();
+    t.workspace.update(cx, |ws, cx| {
+        let run = ws.sets.running.as_mut().unwrap();
+        run.members
+            .retain(|member| member.context() != "kind-alpha");
+        cx.notify();
+    });
+    assert_eq!(says(cx).as_deref(), Some("Not in the open set"));
 }
