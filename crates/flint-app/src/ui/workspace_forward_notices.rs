@@ -13,7 +13,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::super::cluster_chip::cluster_chip;
-use super::super::port_forward_view::ForwardFailed;
+use super::super::port_forward_row::ForwardFailed;
 use super::super::registry::{self, DismissForwardFailures, ShowForwardFailure, ShowPortForward};
 use super::super::tooltip_text::{SHOW_DELAY, cap_width};
 use super::Workspace;
