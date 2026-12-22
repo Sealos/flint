@@ -148,7 +148,9 @@ fn cut(bounds: Bounds<Pixels>, scrolled: Pixels) -> Option<ContentMask<Pixels>> 
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use gpui_kit::{Bounds, point, px, size};
+
+    use super::cut;
 
     #[test]
     fn the_scrolled_part_is_cut_where_the_kept_part_ends() {
