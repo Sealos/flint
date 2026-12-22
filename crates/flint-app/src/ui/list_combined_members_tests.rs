@@ -284,6 +284,8 @@ async fn each_row_says_why_it_is_shown_with_problems_on(cx: &mut TestAppContext)
     assert_eq!(full, format!("web on prod: {reason}"));
 
     set_problems(cx, &list, true, vec![]);
+    // As turning the toggle off does.
+    list.update(cx, |list, cx| list.recompute(cx));
     assert_eq!(label(cx, window, "reason-ctx-prod/uid-web"), None);
     assert_eq!(label(cx, window, "list-selected-reason"), None);
     assert_eq!(height(cx), plain);
