@@ -640,6 +640,15 @@ pub(crate) enum Request {
         target: crate::recordings::RecordingTarget,
         reply: oneshot::Sender<Result<crate::recordings::RecordingId, String>>,
     },
+    /// Record what automatic recording did not ([`crate::CoreHandle::record_unrecorded`]).
+    RecordUnrecorded {
+        cluster: ClusterId,
+        /// The whole definition it was found failing on: anything else refuses the start.
+        definition: u64,
+        namespace: String,
+        target: crate::recordings::RecordingTarget,
+        reply: oneshot::Sender<Result<crate::recordings::RecordingId, String>>,
+    },
     /// End a running recording ([`crate::CoreHandle::stop_recording`]).
     StopRecording {
         id: crate::recordings::RecordingId,
@@ -2548,6 +2557,33 @@ impl CoreHandle {
         }
     }
 
+    /// Records by hand a failing workload that automatic recording told as not recorded
+    /// ([`Self::auto_recordings`]): its logs from the lead-up on and its failed instances'. It is
+    /// bound to the object found under the name now, as an automatic start is. Refused once it is
+    /// no longer told, or its cluster is on another definition than `definition`.
+    pub fn record_unrecorded(
+        &self,
+        cluster: &str,
+        definition: u64,
+        namespace: &str,
+        target: crate::recordings::RecordingTarget,
+    ) -> impl Future<Output = Result<crate::recordings::RecordingId, String>> + Send + 'static {
+        let (reply, answer) = oneshot::channel();
+        let sent = self.requests.push(Request::RecordUnrecorded {
+            cluster: cluster.to_owned(),
+            definition,
+            namespace: namespace.to_owned(),
+            target,
+            reply,
+        });
+        async move {
+            sent.map_err(|_| "the core is not running".to_owned())?;
+            answer
+                .await
+                .map_err(|_| "the core stopped before answering".to_owned())?
+        }
+    }
+
     /// Ends a running recording; resolves once it has ended. `false` if it was not running.
     pub fn stop_recording(
         &self,
@@ -2621,6 +2657,20 @@ impl CoreHandle {
         &self,
     ) -> tokio::sync::watch::Receiver<Arc<[crate::recordings::RunningRecording]>> {
         self._runtime.1.watch()
+    }
+
+    /// Counts up whenever what a recording did not capture has changed (rows lost, a starred
+    /// recording full, pods left out), so a list on screen can be read again.
+    pub fn recording_losses(&self) -> tokio::sync::watch::Receiver<u64> {
+        self._runtime.1.watch_losses()
+    }
+
+    /// How automatic recording stands, as it changes: how many of its recordings run, and the
+    /// workloads that fail now and are not recorded, with why.
+    pub fn auto_recordings(
+        &self,
+    ) -> tokio::sync::watch::Receiver<crate::recordings::AutoRecordings> {
+        self._runtime.1.watch_auto()
     }
 
     /// Every recording, newest first ([`Self::query_recordings`]).

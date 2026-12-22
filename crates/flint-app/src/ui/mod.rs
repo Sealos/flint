@@ -91,6 +91,7 @@ mod recordings;
 mod recordings_model;
 #[cfg(test)]
 mod recordings_tests;
+mod recordings_uncaptured;
 mod registry;
 mod resource_actions;
 mod row_menu;

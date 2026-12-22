@@ -14,7 +14,7 @@ use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 use crossbeam_queue::ArrayQueue;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 use super::identity::ConnectionIdentity;
 use super::scrub::LogSource;
@@ -187,6 +187,16 @@ impl Recorder {
         dir: PathBuf,
         retention: Retention,
     ) -> impl Future<Output = Result<Self, RecordingError>> + Send + 'static {
+        Self::open_telling(dir, retention, Arc::new(watch::channel(0).0))
+    }
+
+    /// [`Self::open`], counting up in `losses` whenever what a recording did not capture has
+    /// changed: rows lost, a starred one full, pods left out.
+    pub(crate) fn open_telling(
+        dir: PathBuf,
+        retention: Retention,
+        losses: Arc<watch::Sender<u64>>,
+    ) -> impl Future<Output = Result<Self, RecordingError>> + Send + 'static {
         let shared = Arc::new(Shared::new());
         let (ready, opened) = oneshot::channel();
         let spawned = std::thread::Builder::new()
@@ -205,7 +215,7 @@ impl Recorder {
                             return;
                         }
                     };
-                    let (stopped, rows) = run(&mut store, &shared);
+                    let (stopped, rows) = run(&mut store, &shared, &losses);
                     settle_unplaced(&mut store, &shared);
                     store.flush_dropped_counts();
                     let uncounted =
@@ -349,11 +359,20 @@ impl Drop for Recorder {
 }
 
 /// Runs until stopped: who to answer, and how many accepted rows could not be saved.
-fn run(store: &mut Store, shared: &Arc<Shared>) -> (Option<Stopped>, u64) {
+fn run(
+    store: &mut Store,
+    shared: &Arc<Shared>,
+    losses: &watch::Sender<u64>,
+) -> (Option<Stopped>, u64) {
+    let mut told = store.losses();
     let mut last_retention = Instant::now();
     let mut unsaved = 0u64;
     loop {
         settle_unplaced(store, shared);
+        if told != store.losses() {
+            told = store.losses();
+            losses.send_modify(|n| *n = n.wrapping_add(1));
+        }
         if last_retention.elapsed() >= RETENTION_EVERY {
             last_retention = Instant::now();
             if let Err(error) = store.apply_retention(now_ms()) {

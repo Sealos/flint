@@ -745,6 +745,22 @@ pub struct RecordObject {
     pub name: String,
 }
 
+/// Record a failing workload that automatic recording left out, as the Recordings screen lists
+/// it: by hand, with the logs that led up to its failure. Reads only. Bound to the whole
+/// connection `definition` it was found failing on, and to the object found under the name when
+/// it starts, as an automatic recording is; refused once it is no longer left out.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Action)]
+#[action(namespace = recordings, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct RecordUnrecorded {
+    pub cluster: String,
+    pub definition: u64,
+    /// The Kubernetes kind: `Pod`, or a workload kind such as `Deployment`.
+    pub kind: String,
+    pub namespace: String,
+    pub name: String,
+}
+
 /// End one running recording; what was recorded stays.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Action)]
 #[action(namespace = recordings, no_json)]
@@ -3369,6 +3385,21 @@ const RECORD_OBJECT: &[Arg] = &[
     arg("namespace", "namespace name", ArgKind::Namespace),
     arg("name", "the workload's or pod's name", ArgKind::Text),
 ];
+const RECORD_UNRECORDED: &[Arg] = &[
+    arg("cluster", "kubeconfig context name", ArgKind::Cluster),
+    arg(
+        "definition",
+        "the connection definition it was found failing on",
+        ArgKind::Number,
+    ),
+    arg(
+        "kind",
+        "Pod, or a workload kind such as Deployment",
+        ArgKind::Text,
+    ),
+    arg("namespace", "namespace name", ArgKind::Namespace),
+    arg("name", "the workload's or pod's name", ArgKind::Text),
+];
 const RECORDING_EVENT: &[Arg] = &[arg(
     "index",
     "the event's place on the timeline, from 0",
@@ -4379,6 +4410,14 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             RECORD_OBJECT,
         )
         .of(C::Detail, S::Workspace)
+        .hidden(),
+        Spec::with_args::<RecordUnrecorded>(
+            "Record Failing Workload…",
+            "Record a failing workload that automatic recording left out, with the logs that \
+             led up to its failure. Reads only.",
+            RECORD_UNRECORDED,
+        )
+        .of(C::View, S::Workspace)
         .hidden(),
         Spec::unit::<StopSelectedRecording>(
             "Stop Recording",

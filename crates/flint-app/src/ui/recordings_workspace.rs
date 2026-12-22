@@ -210,6 +210,8 @@ impl Workspace {
             listed: view.listed_state(),
             visible_lines: view.visible_log_lines(),
             selected: view.selected().map(|summary| summary.id.0),
+            notes: view.notes_state(),
+            not_recorded: view.not_recorded_state(),
         })
     }
 
