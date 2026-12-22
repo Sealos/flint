@@ -1510,23 +1510,24 @@ impl DetailView {
                 self.render_retry(),
             ));
         }
+        let mut notices: Vec<AnyElement> = notices
+            .into_iter()
+            .map(IntoElement::into_any_element)
+            .collect();
         if self.is_secret && self.tab == DetailTab::Yaml {
             let says = match &self.edit {
                 Some(_) => SECRET_EDIT_NOTICE,
                 None => SECRET_YAML_NOTICE,
             };
             let hidden = notice("detail-secret-yaml", says, theme.muted_foreground);
-            notices.push(hidden.aria_label(says).test_support());
+            notices.push(hidden.aria_label(says).test_support().into_any_element());
             if let Some((text, warns)) = self.edit.as_ref().and_then(|edit| edit.secret_data()) {
                 let color = if warns { theme.warning } else { theme.info };
                 let data = notice("detail-secret-data", text.clone(), color);
-                notices.push(data.aria_label(text).test_support());
+                notices.push(data.aria_label(text).test_support().into_any_element());
             }
         }
         notices
-            .into_iter()
-            .map(IntoElement::into_any_element)
-            .collect()
     }
 
     /// The YAML tab's body: the object, the edit, or the edit's diff.

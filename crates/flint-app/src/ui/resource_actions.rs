@@ -2056,9 +2056,12 @@ mod tests {
         );
         // A Hold over a range changed during the hold says Resume would only remove the saved
         // hold now, and that holding again makes it restore the first saved range.
-        let does = super::hold_does(Some(changed));
+        let does = super::hold_does(Some(changed), &Default::default());
         assert!(does.contains("Resume would now only remove"), "{does}");
-        assert!(super::hold_does(Some(HoldState::Scaling)).starts_with("KEDA scales"));
+        assert!(
+            super::hold_does(Some(HoldState::Scaling), &Default::default())
+                .starts_with("KEDA scales")
+        );
     }
 
     // covers UP-53: the replica count is a non-negative whole number the API can hold.
