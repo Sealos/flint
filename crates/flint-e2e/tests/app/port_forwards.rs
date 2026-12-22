@@ -82,7 +82,7 @@ fn up_70_forwards_of_two_clusters_and_a_failure() -> Result<()> {
     app.screenshot_themes("up70-forwards-two-clusters")?;
 
     app.dispatch("dock::ToggleDock", Value::Null)?;
-    two.a.delete_pod("demo", "web");
+    two.a.force_delete_pod("demo", "web");
     // Its next connection finds the pod gone.
     let of_a = listed.iter().find(|r| r.contains(TwoClusters::A));
     let of_a = of_a.and_then(|r| r.split("127.0.0.1:").nth(1)?.split(' ').next());
