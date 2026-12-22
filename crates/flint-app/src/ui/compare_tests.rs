@@ -126,7 +126,7 @@ fn an_unreadable_side_says_so_and_is_not_called_missing() {
     assert!(shown.headers[1].status.contains("is not connected"));
     assert_eq!(
         shown.verdict,
-        "Fewer than two clusters have a readable object."
+        "Fewer than two clusters have a readable object · 0 of 2 clusters compared · 1 unavailable"
     );
     assert!(shown.rows.iter().all(|row| row.cells[1] == UNAVAILABLE));
 }
@@ -652,7 +652,16 @@ fn open_view(
     });
     let core = core(dir);
     let source = cx.new(|cx| ClustersModel::new(core, flint_core::Settings::default(), None, cx));
+    // The core's first load would replace the clusters below, were it still on its way.
+    for _ in 0..500 {
+        cx.run_until_parked();
+        if source.read_with(cx, |model, _| model.loaded) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     source.update(cx, |model, _| {
+        assert!(model.loaded, "the core did not load");
         model.clusters = known.iter().map(|name| connected(name)).collect();
     });
     let columns: Vec<String> = columns.iter().map(|c| (*c).to_owned()).collect();
@@ -673,7 +682,7 @@ fn open_view(
                 let view = cx.new(|cx| {
                     let mut view =
                         CompareView::new(model, origin, target(kind), columns, false, cx);
-                    view.fetches.clear();
+                    drop_reads(&mut view);
                     view
                 });
                 opened = Some(view.clone());
@@ -684,7 +693,12 @@ fn open_view(
         (window, opened.unwrap())
     });
     cx.run_until_parked();
-    (window.into(), source, view)
+    (window, source, view)
+}
+
+/// Drops the reads the view started, for the test to answer in their place.
+fn drop_reads(view: &mut CompareView) {
+    view.fetches = view.clusters.iter().map(|_| Task::ready(())).collect();
 }
 
 fn answer(cx: &mut TestAppContext, view: &Entity<CompareView>, values: &[&str]) {
@@ -807,7 +821,7 @@ fn opening_again_adds_a_cluster_connected_since(cx: &mut TestAppContext) {
 
     view.update(cx, |view, cx| {
         view.reopen(offered(&[EU, US, C]), None, false, cx);
-        view.fetches.clear();
+        drop_reads(view);
         assert_eq!(view.tab_status(), TabStatus::Starting);
     });
     cx.run_until_parked();
