@@ -518,6 +518,14 @@ async fn a_problem_in_a_folded_block_is_reached(cx: &mut TestAppContext) {
         })
         .unwrap()
         .expect("the data line is drawn");
+    // The chevron is painted, and takes a click, only with the pointer over the gutter.
+    VisualTestContext::from_window(t.window, cx).simulate_mouse_move(
+        chevron,
+        None,
+        Modifiers::none(),
+    );
+    cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
     VisualTestContext::from_window(t.window, cx).simulate_click(chevron, Modifiers::none());
     cx.run_until_parked();
     let hidden = |cx: &mut TestAppContext| {
