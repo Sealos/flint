@@ -18,6 +18,7 @@ use flint_core::cluster_sets::{ClusterSet, MAX_OPEN_TOGETHER_MEMBERS};
 use flint_core::display::ClusterNames;
 use flint_core::keep_watching::KeepWatching;
 use flint_core::settings::HomeLayout;
+use flint_core::sign_in_click::SignInClick;
 use flint_core::telemetry::SideNeed;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -1354,7 +1355,7 @@ impl Workspace {
             &target.server,
             target.definition,
             target.shown,
-            std::time::Instant::now(),
+            SignInClick::now(),
         );
         self.await_home_sign_in(asked, cx);
     }
@@ -1367,7 +1368,7 @@ impl Workspace {
         click: SignInsClick,
         cx: &mut Context<Self>,
     ) {
-        let clicked = std::time::Instant::now();
+        let clicked = SignInClick::now();
         let core = self.model.read(cx).core().clone();
         match click {
             SignInsClick::Start(targets) => {

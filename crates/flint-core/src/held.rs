@@ -84,16 +84,19 @@ impl HeldObjects {
     }
 }
 
-/// `held`, the held objects of `kind` if its list is current, as `check` says it stands.
+/// `held`, the held objects of `kind` if its list is current, as `check` says it stands. That a
+/// kind is not served counts only while something on the cluster is `readable`: it may have been
+/// installed since the cluster was last read.
 pub(crate) fn read_of(
     kind: HeldKind,
     check: &KindCheck,
+    readable: bool,
     held: Option<impl Iterator<Item = HeldObject>>,
 ) -> HeldRead {
     match (check, held) {
         (KindCheck::Current, Some(held)) => HeldRead::Known(held.collect()),
         (KindCheck::Starting, _) => HeldRead::Waiting,
-        (check, _) if check.known(kind.watched()) => HeldRead::Known(Vec::new()),
+        (check, _) if readable && check.known(kind.watched()) => HeldRead::Known(Vec::new()),
         _ => HeldRead::Unchecked,
     }
 }
@@ -160,7 +163,7 @@ mod tests {
     fn a_kind_that_could_not_be_read_is_never_counted_as_none() {
         let none = || None::<std::iter::Empty<HeldObject>>;
         let scaled = HeldKind::ScaledObjects;
-        let read = |check: &KindCheck| read_of(scaled, check, none());
+        let read = |check: &KindCheck| read_of(scaled, check, true, none());
         assert_eq!(read(&KindCheck::Starting), HeldRead::Waiting);
         assert_eq!(read(&failed(FailureCause::Forbidden)), HeldRead::Unchecked);
         assert_eq!(read(&KindCheck::TooLarge), HeldRead::Unchecked);
@@ -168,7 +171,7 @@ mod tests {
         let absent = failed(FailureCause::NotServed);
         assert_eq!(read(&absent), HeldRead::Known(Vec::new()));
         assert_eq!(
-            read_of(HeldKind::Hpas, &absent, none()),
+            read_of(HeldKind::Hpas, &absent, true, none()),
             HeldRead::Unchecked
         );
     }

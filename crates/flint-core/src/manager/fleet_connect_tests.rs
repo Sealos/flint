@@ -3,7 +3,7 @@
 //! the same against the fake API.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::sync::oneshot;
 
@@ -19,6 +19,7 @@ use crate::keep_watching::{KeepWatching, SignInTarget};
 use crate::logs::LogError;
 use crate::recheck::ContextPin;
 use crate::settings::ClusterPin;
+use crate::sign_in_click::SignInClick;
 
 const SERVER: &str = "http://127.0.0.1:1";
 
@@ -39,7 +40,7 @@ async fn watched(plugin: &FakePlugin, config: &tempfile::TempDir) -> ClusterMana
     let view = manager.keep_watching_views()["dev"].clone();
     let revoked = manager.kept_grants().revocations("dev");
     let shown = view.shown_sign_in;
-    let now = Instant::now();
+    let now = SignInClick::now();
     manager
         .sign_in_watched("dev", SERVER, view.definition, shown, revoked, now)
         .unwrap();
@@ -210,7 +211,7 @@ async fn a_feed_lost_before_the_sign_in_refuses_the_cluster() {
     manager.kept_failed("dev", attempt);
     assert!(
         manager
-            .sign_in_fleet(opened.id, asked, Instant::now())
+            .sign_in_fleet(opened.id, asked, SignInClick::now())
             .is_err()
     );
     sync(&mut manager);
@@ -228,7 +229,7 @@ async fn a_feed_lost_while_connecting_refuses_the_cluster() {
     let opened = open(&mut manager, &["dev", "plain"]).unwrap();
     let asked = click(&opened, &manager);
     manager
-        .sign_in_fleet(opened.id, asked, Instant::now())
+        .sign_in_fleet(opened.id, asked, SignInClick::now())
         .unwrap();
     sync(&mut manager);
     let access = manager.cluster("dev").unwrap().access.clone();
@@ -274,7 +275,7 @@ async fn a_cluster_left_out_while_signing_in_never_connects() {
     let opened = open(&mut manager, &["dev", "plain"]).unwrap();
     let asked = click(&opened, &manager);
     manager
-        .sign_in_fleet(opened.id, asked, Instant::now())
+        .sign_in_fleet(opened.id, asked, SignInClick::now())
         .unwrap();
     sync(&mut manager);
     let access = manager.cluster("dev").unwrap().access.clone();
@@ -305,7 +306,7 @@ async fn a_cluster_left_out_before_its_turn_starts_nothing() {
     let seen = opened.times_out("dev");
     opened.leave_out("dev");
     manager
-        .start_sign_in_queue(asked, Instant::now(), super::QueueFor::Fleet)
+        .start_sign_in_queue(asked, SignInClick::now(), super::QueueFor::Fleet)
         .unwrap();
     assert_eq!(slot_state(&manager, "dev"), ConnectionState::Disconnected);
 
@@ -496,12 +497,33 @@ async fn connected_for_an_action(
     (manager, opened)
 }
 
-// The action is over, and the manager has not read of that yet: what it handles before that gets
-// nothing of the action's connection.
+/// How `plain` leaves the action, as the manager may see it before the message that says so.
+#[derive(Debug, Clone, Copy)]
+enum Leaves {
+    /// The whole action is over.
+    Ended,
+    /// It is left out, and the action goes on.
+    LeftOut,
+}
+
+impl Leaves {
+    /// What this does first; its message to the manager comes after.
+    fn unread(self, opened: &FleetOpened) {
+        match self {
+            Self::Ended => opened.end.end(),
+            Self::LeftOut => opened.end.leave_out("plain"),
+        }
+    }
+}
+
+// The action is over or goes on without the cluster, and the manager has not read of that yet: what
+// it handles before that gets nothing of the action's connection.
 #[tokio::test]
 async fn nothing_asked_once_the_action_ended_gets_its_connection() {
     let mut given = Vec::new();
-    for asked in ["shell", "write", "forward", "logs"] {
+    let ways = ["shell", "write", "forward", "logs"];
+    let cases = ways.map(|asked| [(asked, Leaves::Ended), (asked, Leaves::LeftOut)]);
+    for (asked, leaves) in cases.into_iter().flatten() {
         let (plugin, config) = (FakePlugin::hanging(), tempfile::tempdir().unwrap());
         let (manager, opened) = connected_for_an_action(&plugin, &config).await;
         let running = Running::start(manager).await;
@@ -517,39 +539,49 @@ async fn nothing_asked_once_the_action_ended_gets_its_connection() {
         assert_eq!(ask().await, Ok(()), "{asked}, while the action holds it");
         assert_eq!(running.write().await.map(drop), Ok(()), "{asked} took none");
 
-        // What dropping it does first; its message to the manager comes after.
-        opened.end.end();
+        leaves.unread(&opened);
         match ask().await {
-            Ok(()) => given.push(asked),
+            Ok(()) => given.push(format!("{asked}, {leaves:?}")),
             Err(refused) => assert!(refused.contains("connected"), "{asked}: {refused}"),
         }
         drop(opened);
     }
-    assert_eq!(given, [""; 0], "given the ended action's connection");
+    assert!(given.is_empty(), "given its connection: {given:?}");
 }
 
-// The same through the drop itself: the lookup is in the queue already, before the message.
+// The same through the drop or the leaving out itself: the lookup is in the queue already, before the message.
 #[tokio::test]
 async fn a_log_lookup_queued_before_the_action_ends_gets_no_client() {
-    let (plugin, config) = (FakePlugin::hanging(), tempfile::tempdir().unwrap());
-    let (manager, opened) = connected_for_an_action(&plugin, &config).await;
-    let running = Running::start(manager).await;
-    assert!(answer(running.ask_logs()).await.is_ok());
-    // Both at once: nothing else runs on this thread in between.
-    let lookup = running.ask_logs();
-    drop(opened);
-    let refused = answer(lookup).await.err().expect("no client");
-    assert!(
-        format!("{refused:?}").contains("disconnected"),
-        "{refused:?}"
-    );
+    for leaves in [Leaves::Ended, Leaves::LeftOut] {
+        let (plugin, config) = (FakePlugin::hanging(), tempfile::tempdir().unwrap());
+        let (manager, opened) = connected_for_an_action(&plugin, &config).await;
+        let running = Running::start(manager).await;
+        assert!(answer(running.ask_logs()).await.is_ok());
+        // Both at once: nothing else runs on this thread in between.
+        let lookup = running.ask_logs();
+        let mut opened = Some(opened);
+        match leaves {
+            Leaves::Ended => opened = None,
+            Leaves::LeftOut => opened.as_ref().unwrap().leave_out("plain"),
+        }
+        let Err(refused) = answer(lookup).await else {
+            panic!("{leaves:?}: given a client");
+        };
+        assert!(
+            format!("{refused:?}").contains("disconnected"),
+            "{leaves:?}: {refused:?}"
+        );
+        drop(opened);
+    }
 }
 
-// The action's end takes no connection from what needs it: a port-forward started meanwhile, or
+// The action's end, or leaving the cluster out, takes no connection from what needs it: a port-forward started meanwhile, or
 // the cluster selected or opened in a set right before.
 #[tokio::test]
 async fn the_end_of_an_action_leaves_a_connection_that_is_needed() {
-    for needs in ["forward", "selected", "selected as shown", "set"] {
+    let needs = ["forward", "selected", "selected as shown", "set"];
+    let cases = needs.map(|needs| [(needs, Leaves::Ended), (needs, Leaves::LeftOut)]);
+    for (needs, leaves) in cases.into_iter().flatten() {
         let (plugin, config) = (FakePlugin::hanging(), tempfile::tempdir().unwrap());
         let (mut manager, opened) = connected_for_an_action(&plugin, &config).await;
         let forward = (needs == "forward").then(|| manager.bound_forward_for_tests("plain", 8080));
@@ -562,7 +594,7 @@ async fn the_end_of_an_action_leaves_a_connection_that_is_needed() {
             panic!("{needs}: not connected");
         };
 
-        opened.end.end();
+        leaves.unread(&opened);
         match needs {
             "selected" => {
                 let select = Command::Activate("plain".to_owned());
@@ -593,10 +625,10 @@ async fn the_end_of_an_action_leaves_a_connection_that_is_needed() {
             _ => {}
         }
         let same = async || running.write().await.map(|now| now.is(&before));
-        assert_eq!(same().await, Ok(true), "{needs}");
+        assert_eq!(same().await, Ok(true), "{needs}, {leaves:?}");
         drop(opened);
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(same().await, Ok(true), "{needs}, once told");
+        assert_eq!(same().await, Ok(true), "{needs}, {leaves:?}, once told");
         assert!(forward.is_none_or(|forward| forward.ended.borrow().is_none()));
     }
 }
@@ -610,9 +642,7 @@ async fn a_skipped_sign_in_says_why() {
     let (asked, before) = (click(&opened, &manager), plugin.starts().len());
     // A changed file waits to be read: nothing starts meanwhile.
     manager.reread = true;
-    let clicked = Instant::now()
-        .checked_sub(Duration::from_millis(59_800))
-        .unwrap();
+    let clicked = SignInClick::aged(Duration::from_millis(59_800));
     manager.sign_in_fleet(opened.id, asked, clicked).unwrap();
     tokio::time::sleep(Duration::from_millis(400)).await;
     manager.reread = false;
@@ -666,8 +696,8 @@ async fn a_click_that_no_longer_holds_runs_nothing() {
     let opened = open(&mut manager, &["dev"]).unwrap();
     let target = sign_in(&opened).target;
     let revoked = manager.kept_grants().revocations("dev");
-    let now = Instant::now();
-    let late = now.checked_sub(Duration::from_secs(61)).unwrap();
+    let now = SignInClick::now();
+    let late = SignInClick::aged(Duration::from_secs(61));
 
     let mut click = |id, target: &SignInTarget, revoked, at| {
         let clicked = manager.sign_in_fleet(id, vec![(target.clone(), revoked)], at);
@@ -698,14 +728,14 @@ async fn a_fleet_sign_in_waits_for_no_other_queue() {
     let revoked = manager.kept_grants().revocations("dev");
     let targets = vec![(target, revoked)];
     manager
-        .sign_in_fleet(opened.id, targets.clone(), Instant::now())
+        .sign_in_fleet(opened.id, targets.clone(), SignInClick::now())
         .unwrap();
     sync(&mut manager);
     assert_eq!(state(&opened, "dev"), FleetSlotState::Connecting);
     let access = manager.cluster("dev").unwrap().access.clone();
     assert!(access.signed_in_once_access() && access.takes_no_input());
     assert!(
-        manager.start_sign_ins(targets, Instant::now()).is_err(),
+        manager.start_sign_ins(targets, SignInClick::now()).is_err(),
         "one queue at a time"
     );
     assert!(manager.sign_in_queue_view().is_none(), "not Home's queue");

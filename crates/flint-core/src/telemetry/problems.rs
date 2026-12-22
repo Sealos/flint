@@ -319,17 +319,17 @@ fn evaluate(
             HeldKind::ScaledObjects => {
                 let items = stores.scaled_objects.current();
                 let held = items.map(|items| items.into_iter().filter_map(held::scaled_object));
-                held::read_of(kind, check, held)
+                held::read_of(kind, check, readable, held)
             }
             HeldKind::Hpas => {
                 let items = stores.hpas.current();
                 let held = items.map(|items| items.into_iter().filter_map(held::hpa));
-                held::read_of(kind, check, held)
+                held::read_of(kind, check, readable, held)
             }
             HeldKind::Nodes => {
                 let items = stores.nodes.current();
                 let held = items.map(|items| items.into_iter().filter_map(held::node));
-                held::read_of(kind, check, held)
+                held::read_of(kind, check, readable, held)
             }
         }
     });
@@ -1299,6 +1299,24 @@ mod tests {
         stores.hpas.invalidate(failure(FailureCause::Forbidden));
         let snapshot = pass(&stores);
         assert_eq!(*snapshot.held.get(HeldKind::Hpas), HeldRead::Unchecked);
+    }
+
+    // Without KEDA nothing is paused, as long as the cluster can be read at all: while it can't,
+    // KEDA may have been installed since.
+    #[test]
+    fn an_absent_kind_holds_nothing_only_while_the_cluster_is_read() {
+        use crate::held::{HeldKind, HeldRead};
+        let absent = || failure(FailureCause::NotServed);
+        let mut stores = all_current();
+        stores.scaled_objects.invalidate(absent());
+        let held = |stores: &Stores| pass(stores).held.get(HeldKind::ScaledObjects).clone();
+        assert_eq!(held(&stores), HeldRead::Known(Vec::new()));
+
+        let mut stores = Stores::default();
+        stores.scaled_objects.invalidate(absent());
+        stores.pods.invalidate(failure(FailureCause::LoginFailed));
+        stores.hpas.invalidate(failure(FailureCause::LoginFailed));
+        assert_eq!(held(&stores), HeldRead::Unchecked);
     }
 
     #[test]

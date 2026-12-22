@@ -72,6 +72,7 @@ pub mod rollout_follow;
 pub mod rollout_undo;
 pub mod secret_edit;
 pub mod settings;
+pub mod sign_in_click;
 mod sleep_clock;
 pub mod store;
 pub mod suppressions;

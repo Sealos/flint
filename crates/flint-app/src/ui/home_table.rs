@@ -380,10 +380,11 @@ pub(super) fn matches_filter(
 /// What is known of the holds on a watched cluster.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Holds {
-    /// Every kind was read, and nothing is held.
+    /// Every kind is read now, and nothing is held.
     None,
     Some,
-    /// Nothing held was found, but not every kind was read.
+    /// Nothing held was found, but not every kind is read now: some could not be, or the values are
+    /// an earlier feed's while its own starts.
     Unchecked,
 }
 
@@ -393,7 +394,7 @@ pub(super) fn holds(watched: &WatchedCard<'_>) -> Holds {
     };
     if held::counts(&card.held).next().is_some() {
         Holds::Some
-    } else if card.state.counts() && held::all_known(&card.held) {
+    } else if card.state.counts() && !card.carried && held::all_known(&card.held) {
         Holds::None
     } else {
         Holds::Unchecked
@@ -1585,6 +1586,12 @@ mod tests {
             .map(|item| matches_filter(item, None, &by_held, None))
             .collect();
         assert_eq!(kept, [true, true, false, true]);
+        // Values carried from an earlier feed, while the cluster reconnects, check nothing now.
+        let mut reconnecting = holding([Some(0), Some(0), Some(0)]);
+        reconnecting.card.carried = true;
+        let item = watched("ctx-a", "Alpha", watching(), Some(&reconnecting));
+        assert!(matches_filter(&item, None, &by_held, None));
+        assert_eq!(HeldClusters::of(&[item]).unchecked, 1);
         assert!(!should_fold_healthy(&by_held, false));
         assert!(by_held.has_local_filters());
         let all = HeldClusters::of(&items);

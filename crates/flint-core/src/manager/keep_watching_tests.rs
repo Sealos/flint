@@ -10,6 +10,7 @@ use crate::protection::SessionUnlocks;
 use crate::read::KindId;
 use crate::settings::ClusterPin;
 use crate::settings::Settings;
+use crate::sign_in_click::SignInClick;
 use crate::watch::HubRegistry;
 
 /// A manager with one context, `dev`, signing in with `plugin`, and nothing selected.
@@ -1344,7 +1345,12 @@ fn dev_member(manager: &ClusterManager) -> AdmittedMember {
 fn click_sign_in(manager: &mut ClusterManager) -> Result<(), String> {
     let view = manager.keep_watching_views()["dev"].clone();
     let member = dev_member(manager);
-    manager.sign_in_member(&member, view.definition, view.shown_sign_in, Instant::now())
+    manager.sign_in_member(
+        &member,
+        view.definition,
+        view.shown_sign_in,
+        SignInClick::now(),
+    )
 }
 
 // The click runs the member's plugin once, with no input, and grants nothing more: no consent
@@ -1545,12 +1551,12 @@ async fn a_sign_in_window_runs_from_the_click() {
     let view = manager.keep_watching_views()["dev"].clone();
     let member = dev_member(&manager);
 
-    let expired = Instant::now().checked_sub(Duration::from_secs(61)).unwrap();
+    let expired = SignInClick::aged(Duration::from_secs(61));
     let refused = manager.sign_in_member(&member, view.definition, view.shown_sign_in, expired);
     assert!(refused.unwrap_err().contains("too long ago"));
     assert!(manager.signing_in.is_empty());
 
-    let clicked = Instant::now().checked_sub(Duration::from_secs(30)).unwrap();
+    let clicked = SignInClick::aged(Duration::from_secs(30));
     manager
         .sign_in_member(&member, view.definition, view.shown_sign_in, clicked)
         .expect("in time");
@@ -1562,9 +1568,7 @@ async fn a_sign_in_window_runs_from_the_click() {
         .lease();
     assert_eq!(
         lease.sign_in_slot().and_then(|slot| slot.by),
-        Some(tokio::time::Instant::from_std(
-            clicked + Duration::from_secs(60)
-        )),
+        Some(tokio::time::Instant::from_std(clicked.window_ends())),
         "not when it arrived"
     );
 }
@@ -1579,9 +1583,7 @@ async fn a_window_ending_before_the_launch_runs_nothing() {
     let ahead = hold_the_slot(&manager, "third").await;
     let view = manager.keep_watching_views()["dev"].clone();
     let member = dev_member(&manager);
-    let clicked = Instant::now()
-        .checked_sub(Duration::from_millis(59_800))
-        .unwrap();
+    let clicked = SignInClick::aged(Duration::from_millis(59_800));
     manager
         .sign_in_member(&member, view.definition, view.shown_sign_in, clicked)
         .expect("in time");
@@ -1596,6 +1598,40 @@ async fn a_window_ending_before_the_launch_runs_nothing() {
     assert!(plugin.starts().is_empty());
 }
 
+// The computer sleeps while a click waits for the sign-in slot: on wake its window is long over,
+// though the timer that waits stood still, and its program does not start.
+#[tokio::test]
+async fn a_click_from_before_a_sleep_runs_nothing() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let (mut manager, _) = signed_out_set(&plugin, config.path().to_owned());
+    let ahead = hold_the_slot(&manager, "third").await;
+    let view = manager.keep_watching_views()["dev"].clone();
+    let member = dev_member(&manager);
+    let clicked = SignInClick::now();
+    manager
+        .sign_in_member(&member, view.definition, view.shown_sign_in, clicked)
+        .expect("in time");
+    until_waiting(&manager, "dev", true).await;
+
+    crate::sleep_clock::fake::sleep(Duration::from_secs(3600));
+    drop(ahead);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    assert!(plugin.starts().is_empty(), "the plugin ran");
+    let access = manager.cluster("dev").unwrap().access.clone();
+    let lease = access.grant(CredentialSource::Plugin).lease();
+    assert!(lease.once_used(), "the click is used up");
+    while let Ok(message) = manager.internal_rx.as_mut().unwrap().try_recv() {
+        manager.handle_internal(message).await;
+    }
+    let state = dev_state(&manager);
+    assert!(
+        matches!(state, MemberState::SignInNeeded { .. }),
+        "asks for another click: {state:?}"
+    );
+}
+
 // A click made on a view that no longer shows the definition is refused, and runs nothing.
 #[tokio::test]
 async fn a_stale_sign_in_click_is_refused() {
@@ -1607,11 +1643,19 @@ async fn a_stale_sign_in_click_is_refused() {
     let shown = view.shown_sign_in.unwrap();
     let definition = view.definition.unwrap();
 
-    let stale_plugin =
-        manager.sign_in_member(&member, view.definition, Some(shown ^ 1), Instant::now());
-    let stale_definition =
-        manager.sign_in_member(&member, Some(definition ^ 1), Some(shown), Instant::now());
-    let no_plugin = manager.sign_in_member(&member, view.definition, None, Instant::now());
+    let stale_plugin = manager.sign_in_member(
+        &member,
+        view.definition,
+        Some(shown ^ 1),
+        SignInClick::now(),
+    );
+    let stale_definition = manager.sign_in_member(
+        &member,
+        Some(definition ^ 1),
+        Some(shown),
+        SignInClick::now(),
+    );
+    let no_plugin = manager.sign_in_member(&member, view.definition, None, SignInClick::now());
 
     for refused in [stale_plugin, stale_definition, no_plugin] {
         assert!(refused.unwrap_err().contains("changed"));
@@ -1656,7 +1700,7 @@ async fn only_a_signed_out_member_in_the_set_signs_in() {
     let (mut manager, _, members) = signed_out_members(&plugin, config.path().to_owned());
     let other = members[1].clone();
     let view = manager.keep_watching_views()["other"].clone();
-    let refused = manager.sign_in_member(&other, view.definition, None, Instant::now());
+    let refused = manager.sign_in_member(&other, view.definition, None, SignInClick::now());
     assert!(
         refused.unwrap_err().contains("not waiting"),
         "other connects"
@@ -1668,7 +1712,12 @@ async fn only_a_signed_out_member_in_the_set_signs_in() {
     manager.set_running_set(Vec::new());
     assert!(manager.signing_in.is_empty(), "leaving forgets it");
     let view = manager.keep_watching_views()["dev"].clone();
-    let gone = manager.sign_in_member(&member, view.definition, view.shown_sign_in, Instant::now());
+    let gone = manager.sign_in_member(
+        &member,
+        view.definition,
+        view.shown_sign_in,
+        SignInClick::now(),
+    );
     assert!(gone.is_err(), "no longer a member");
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(plugin.starts().is_empty());

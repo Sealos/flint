@@ -590,8 +590,12 @@ impl UsageValues {
             // Whether a row has a bar does not depend on when it turns to a warning.
             let thresholds = Thresholds::default();
             let has = (0..len).any(|row| values.bar(role, row, &thresholds).is_some());
-            // Only a row compared with its budget says there is no bar.
-            let judged = values.known.contains(&Reading::Measured);
+            // Only a reading of every row that has one, each compared with its budget, says
+            // there is no bar: one that lacks some may lack the ones with bars.
+            let unread =
+                |reading: &Reading| matches!(reading, Reading::Unknown | Reading::BudgetUnknown);
+            let judged =
+                values.known.contains(&Reading::Measured) && !values.known.iter().any(unread);
             (has || judged).then_some(has)
         });
         values
@@ -715,11 +719,11 @@ fn display(role: ColumnRole, value: u64) -> String {
 
 /// Extends the server columns' measured `widths` to `columns`, with the usage columns' widths,
 /// whose text rows do not hold.
-pub(in crate::ui) fn fit_widths(widths: &mut Vec<usize>, columns: &[Column], usage: &UsageValues) {
+pub(in crate::ui) fn fit_widths(widths: &mut Vec<usize>, columns: &[Column], usage: UsageWidths) {
     widths.resize(columns.len(), 0);
     for (width, column) in widths.iter_mut().zip(columns) {
         if is_usage(column.role) {
-            *width = usage.widths.column_chars(column);
+            *width = usage.column_chars(column);
         }
     }
 }
@@ -1711,7 +1715,7 @@ mod tests {
 
     fn widths_of(values: &UsageValues) -> Vec<usize> {
         let mut widths = vec![20];
-        fit_widths(&mut widths, &columns(), values);
+        fit_widths(&mut widths, &columns(), values.widths());
         widths
     }
 
@@ -1777,6 +1781,30 @@ mod tests {
         // A read that compares the row and finds no limit says there is no bar.
         list.set_values(3, Arc::new(limited(Scale::default())));
         assert!(!bars(&list));
+    }
+
+    // A read that covers only some rows says nothing of the others' bars.
+    #[test]
+    fn a_partial_read_keeps_the_room_for_bars() {
+        let limit = Scale::new(None, Some(1_000_000_000));
+        let measured = |scale| RowUsage::measured(usage(250, 15), scale, Scale::default());
+        let read = |rows: Vec<RowUsage>| UsageValues::collect(rows.into_iter(), false).widths();
+        let bars = |widths: UsageWidths| widths.has_bars(ColumnRole::CpuUsage);
+        let before = read(vec![measured(limit), measured(Scale::default())]);
+        assert!(bars(before));
+        for missing in [
+            RowUsage::unknown(),
+            RowUsage::budget_unknown(usage(250, 15)),
+        ] {
+            let partial = read(vec![missing, measured(Scale::default())]);
+            assert!(bars(partial.after(before)));
+            assert!(!bars(partial), "nothing kept, nothing reserved");
+        }
+        let full = read(vec![RowUsage::idle(), measured(Scale::default())]);
+        assert!(
+            !bars(full.after(before)),
+            "every row read, and none has one"
+        );
     }
 
     #[test]

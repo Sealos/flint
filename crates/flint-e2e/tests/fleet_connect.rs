@@ -4,7 +4,7 @@
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use flint_core::cluster_status::{FeedSource, Presence};
 use flint_core::events::Events;
@@ -18,6 +18,7 @@ use flint_core::keep_watching::{BackgroundSignIn, KeepWatching, SignInTarget};
 use flint_core::logs::{LogOptions, LogState, LogTarget};
 use flint_core::port_forward::{ForwardRequest, ForwardState, ForwardTarget, PortForward};
 use flint_core::settings::ClusterPin;
+use flint_core::sign_in_click::SignInClick;
 use flint_core::{ConnectionIdentity, ConnectionState, KindId, LogSession, Settings};
 use flint_e2e::fake_api::{
     ContainerLog, FakeApiServer, FakePod, Fault, Gvr, Options, Rollouts, Verb,
@@ -183,7 +184,7 @@ impl Kept {
                     &url,
                     view.definition,
                     view.shown_sign_in,
-                    Instant::now(),
+                    SignInClick::now(),
                 )
                 .await
                 .expect("the home card signs it in");
@@ -376,7 +377,7 @@ async fn click(connection: &FleetConnection, names: &[&str]) -> Result<(), Strin
         .iter()
         .map(|name| sign_in(connection, name).target)
         .collect();
-    connection.sign_in(targets, Instant::now()).await
+    connection.sign_in(targets, SignInClick::now()).await
 }
 
 /// Every event since the last look.
@@ -604,7 +605,9 @@ async fn a_click_runs_the_sign_in_once_and_nothing_does_without() {
         .await;
     assert_eq!(replicas(kept.server("b")), 5);
     assert_eq!(kept.runs().len(), before + 1, "one run for one click");
-    let again = connection.sign_in(vec![asks.target], Instant::now()).await;
+    let again = connection
+        .sign_in(vec![asks.target], SignInClick::now())
+        .await;
     assert!(again.is_err(), "it waits for no sign-in");
 
     drop(connection);
@@ -1047,7 +1050,9 @@ async fn a_cluster_no_longer_watched_is_refused_with_why() {
         other => panic!("{other:?}"),
     };
     assert!(why.contains("no longer watched"), "{why}");
-    let clicked = connection.sign_in(vec![asks.target], Instant::now()).await;
+    let clicked = connection
+        .sign_in(vec![asks.target], SignInClick::now())
+        .await;
     assert!(clicked.is_err());
     tokio::time::sleep(QUIET).await;
     assert_eq!(kept.runs().len(), before);
