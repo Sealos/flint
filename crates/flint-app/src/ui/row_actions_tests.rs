@@ -770,11 +770,12 @@ async fn a_workload_rows_logs_merge_its_pods(cx: &mut TestAppContext) {
         line.source = Some(Arc::new(LineSource::new(pod, "app")));
         buffer.push(line);
     }
-    let stream = |pod: &str| StreamStatus {
-        source: Arc::new(LineSource::new(pod, "app")),
-        uid: format!("uid-{pod}"),
-        state: LogState::Streaming,
-        queued: false,
+    let stream = |pod: &str| {
+        StreamStatus::new(
+            Arc::new(LineSource::new(pod, "app")),
+            format!("uid-{pod}"),
+            LogState::Streaming,
+        )
     };
     let status = PodSetStatus {
         selector: Some("app=web".into()),
@@ -2779,6 +2780,52 @@ async fn a_workload_rows_shell_picks_the_pod_then_the_container(cx: &mut TestApp
     );
 }
 
+// covers UP-41: the detail pane's Shell offers a workload's ready pods as its row's menu does, and
+// opens the one picked; the key opens the default at once. With one ready pod it opens at once too.
+#[gpui_kit::test]
+async fn a_workload_panes_shell_picks_the_pod(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let pods = FakePods::install(cx);
+    activate(cx, &t, "kind-alpha").await;
+    open_list(cx, &t, deployments_entry(), deployments(&["web"]), "web").await;
+    select_row(cx, &t, "web");
+    let_pods_list(cx, &t);
+    let listed = || {
+        Ok(vec![
+            workload_pod("web-c", true, &["app", "sidecar"]),
+            workload_pod("web-b", true, &["app"]),
+            workload_pod("web-a", false, &["app"]),
+        ])
+    };
+    pods.answer(cx, &t, listed());
+    draw(cx, &t);
+    t.click(cx, "detail-shell");
+    draw(cx, &t);
+    assert_eq!(
+        menu(cx, &t)[1..],
+        [
+            "web-b (default)",
+            "web-c \u{b7} app",
+            "web-c \u{b7} sidecar"
+        ]
+    );
+    assert_eq!(
+        dock_tabs(cx, &t).0,
+        Vec::<String>::new(),
+        "nothing opened yet"
+    );
+    click_entry(cx, &t, 3);
+    assert_eq!(pods.waiting(), [Freshness::Current], "listed again first");
+    pods.answer(cx, &t, listed());
+    assert_eq!(dock_tabs(cx, &t).0, ["demo/web-c \u{b7} sidecar"]);
+
+    dispatch(cx, &t, "detail::OpenShell", Value::Null).unwrap();
+    pods.answer(cx, &t, listed());
+    assert_eq!(dock_tabs(cx, &t).0.len(), 2);
+    assert!(!menu_open(cx, &t));
+}
+
 // covers #251: Shift-F10 and the Menu key open the menu of the selected row, and focus and
 // Escape behave as with a right-click.
 #[gpui_kit::test]
@@ -2908,12 +2955,11 @@ async fn open_web_workload(
     let pods = PodSetStatus {
         selector: Some("app=web".into()),
         pods: 1,
-        streams: vec![StreamStatus {
-            source: Arc::new(LineSource::new("web-1", "app")),
-            uid: "uid-web-1".into(),
-            state: LogState::Streaming,
-            queued: false,
-        }],
+        streams: vec![StreamStatus::new(
+            Arc::new(LineSource::new("web-1", "app")),
+            "uid-web-1",
+            LogState::Streaming,
+        )],
         ..Default::default()
     };
     view.update(cx, |v, cx| {

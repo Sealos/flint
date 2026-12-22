@@ -575,7 +575,7 @@ adds a `DockTab` and `TabKey` variant; the module documentation lists the steps.
 - **Listing and badges.** The count button, Show Dock Tabs (`dock::ShowTabList`, Shift-Cmd-J, or the button at the
   strip's end) lists every tab with its cluster and status and shows the one picked (`dock::ActivateTab`). A sidebar
   cluster with shells, log streams (a Previous Logs tab still reading too) or port forwards open on it carries a
-  `N live` badge. With no tab, the strip is hidden and the dock says how to open logs or a shell.
+  `N live` badge, and counts the port forwards that failed there apart (`N live, M failed`). With no tab, the strip is hidden and the dock says how to open logs or a shell.
 
 **From rows** (UP-47): Logs (`detail::OpenLogs`, ⌘L), Previous Logs (`detail::OpenPreviousLogs`, ⇧⌘L) and Shell
 (`detail::OpenShell`, ⇧⌘E) act on the selected row, which the detail pane shows, so the keys, the palette, the pane's
@@ -790,10 +790,17 @@ opens in a tab in the bottom dock.
   Ctrl-Shift); Shift-Page Up/Down and Shift-Home/End
   scroll the tab instead of reaching the program; mouse reporting (programs that ask for clicks) is not sent, the
   mouse always selects.
+  Once the shell ended, the context adds `TerminalEnded`, where Tab and Shift-Tab move between the tab's buttons and
+  the panes and Page Up/Down scroll. The other keys stay bound to nothing, so one meant for the program as it ends
+  does not act on the app.
 - **Pasting.** A paste holding any line break (one line ending in Return too) into a program that did not ask for
   bracketed paste (BusyBox `sh` never does) would run each line as it arrives, so the tab asks first ("Paste 3
-  lines?", "Paste and run 1 line?"), naming the pod, container, namespace and cluster and showing the first lines
-  with control characters drawn as symbols. Enter cancels; only Paste sends it. Whether the program has
+  lines?", "Paste and run 1 line?"), keeping the context, namespace, pod and container on show over the whole text
+  (up to 20,000 characters or 1,000 lines, saying what is left out), with control characters drawn as symbols. A
+  control character other than a tab acts as a key even inside a bracketed paste (Ctrl-C), so text holding one is
+  asked about in any mode. Enter cancels; only the paste button sends it, and only to the shell attempt it was asked
+  for, while it still takes pastes the way the question said (`ExecSession::ask_paste`, `paste_confirmed`): as typed
+  lines, or as one paste without its escape characters. Whether the program has
   bracketed paste on is the core's call when the paste arrives (`ExecSession::paste_if_bracketed`), not the tab's
   last snapshot: bash turns it off while it runs a command. A clipboard over 256 KB is refused with a note rather
   than queued: the session's input channel is unbounded (#152).
@@ -880,7 +887,9 @@ metric tracks. A time range can be exported.
 it, and picks another one if that pod goes away. The user picks the local port, or lets Flint choose a free one, and
 can forward several ports of one target at once.
 
-A panel lists the active forwards: target, local and remote port, and state, with stop buttons. Ports named `http`
+One panel per window (`port_forward_view.rs`, `TabKey::Forwards`) lists its forwards, grouped by the context and server
+each was started on: target, local and remote port, and state, with stop buttons. One that fails by itself is announced
+over the dock (`workspace_forward_notices.rs`) until it is dismissed or its row is shown. Ports named `http`
 or `web`, or with `appProtocol` `http`, get an **Open in browser** action for `http://127.0.0.1:<port>`. Ports named
 `https`, or with `appProtocol` `https`, open `https://127.0.0.1:<port>`. Unnamed ports offer Open in browser from the
 row's context menu. Forwards bind to `127.0.0.1` only.

@@ -9,6 +9,7 @@ use flint_core::{
 use gpui_kit::*;
 
 use super::super::super::set_kinds::MemberKinds;
+use super::super::super::set_members::MemberHelp;
 use super::Workspace;
 
 impl Workspace {
@@ -35,7 +36,24 @@ impl Workspace {
             .filter(|(m, found)| run.held.contains(m.context()) && found.vouches_for(&kind))
             .map(|(m, _)| m.clone())
             .collect();
-        let help = self.member_help(run, cx);
+        let model = self.model.read(cx);
+        let unconfirmed = members
+            .iter()
+            .filter(|found| {
+                // One with no discovery at all is still connecting, unless its discovery failed.
+                let failed = || {
+                    model
+                        .discovered(&found.cluster)
+                        .is_some_and(|d| d.error.is_some())
+                };
+                !found.may_subscribe(&kind) || (found.discovery.is_none() && failed())
+            })
+            .map(|found| found.cluster.clone())
+            .collect();
+        let help = MemberHelp {
+            unconfirmed,
+            ..self.member_help(run, cx)
+        };
         let dashboard = run.dashboard.clone();
         let note = self.nav.update(cx, |nav, cx| {
             nav.set_cluster_set(Some(members), selected, cx);
@@ -427,6 +445,28 @@ mod tests {
         };
         // Only the member whose discovery can't vouch for the kind waits.
         assert_eq!(t.workspace.read_with(cx, |ws, _| held(ws)), ["kind-alpha"]);
+        // Nothing is on its way from it, so an empty list names it and does not say "Loading".
+        t.workspace.update(cx, |ws, cx| {
+            let list = ws.sets.running.as_ref().unwrap().list.clone();
+            list.update(cx, |list, cx| {
+                list.toggle_cluster_filter("kind-alpha", cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            t.label(cx, "list-placeholder-title").as_deref(),
+            Some("Could not list Sprockets on every cluster")
+        );
+        assert_eq!(
+            t.label(cx, "list-placeholder-detail").as_deref(),
+            Some("kind-alpha: Not confirmed to serve this kind.")
+        );
+        t.workspace.update(cx, |ws, cx| {
+            let list = ws.sets.running.as_ref().unwrap().list.clone();
+            list.update(cx, |list, cx| {
+                list.toggle_cluster_filter("kind-alpha", cx);
+            });
+        });
 
         discovered(cx, &t, "kind-alpha", true);
         cx.run_until_parked();

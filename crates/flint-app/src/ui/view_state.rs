@@ -588,6 +588,8 @@ pub enum Focus {
     Log,
     /// A log tab's search field.
     LogSearch,
+    /// A log tab's field for the text to exclude.
+    LogExclude,
     /// A shell tab's terminal.
     Shell,
     /// A dialog.
@@ -747,6 +749,8 @@ pub enum Main {
         /// The line on top: how many watched clusters were fully checked, need sign-in or are
         /// unavailable.
         coverage: String,
+        /// Why saved watches and alerts are stopped, if `settings.toml` is not in force.
+        paused: Option<String>,
         /// The cards are ordered worst first, and not in the sidebar's order.
         worst_first: bool,
         /// Whether Home is showing the compact table instead of cards.
@@ -976,7 +980,8 @@ pub struct ListState {
     /// The Problems toggle is on.
     pub problems_only: bool,
     /// What replaces the rows, if anything: `loading`, `unavailable`, `failed`,
-    /// `reconnecting`, `empty` or `no_match`.
+    /// `reconnecting`, `empty`, `no_match`, or `no_match_in_part` when a cluster of a set was
+    /// not read in full.
     pub placeholder: Option<&'static str>,
     pub banners: Vec<Banner>,
 }
@@ -1299,6 +1304,8 @@ pub struct FilterState {
     pub matching_only: bool,
     /// Which severities are shown, as the menu words it.
     pub levels: &'static str,
+    /// The text whose lines are hidden, while one is.
+    pub exclude: Option<String>,
     /// Lines the severity filter left out that state no level.
     pub without_level: usize,
     /// Lines shown around each line that passes.

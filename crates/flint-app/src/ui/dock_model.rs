@@ -21,6 +21,9 @@ const CHIP_EXTRA_CHARS: usize = 12;
 pub enum TabStatus {
     Starting,
     Live,
+    /// At work, but part of what it should read is missing: some of a workload's log streams
+    /// failed or are not read ([`super::dock::DockItem::tab_gap`] says which).
+    Partial,
     /// Read once and not watched since: what the tab shows may have changed on the cluster.
     Read,
     Retrying,
@@ -34,6 +37,7 @@ impl TabStatus {
         match self {
             TabStatus::Starting => "starting",
             TabStatus::Live => "live",
+            TabStatus::Partial => "live in part",
             TabStatus::Read => "read",
             TabStatus::Retrying => "reconnecting",
             TabStatus::Ended => "ended",
@@ -48,7 +52,11 @@ impl TabStatus {
 /// opening the request again opens a fresh tab beside it.
 pub fn reopens(status: TabStatus, reads_to_end: bool) -> bool {
     match status {
-        TabStatus::Starting | TabStatus::Live | TabStatus::Read | TabStatus::Retrying => true,
+        TabStatus::Starting
+        | TabStatus::Live
+        | TabStatus::Partial
+        | TabStatus::Read
+        | TabStatus::Retrying => true,
         TabStatus::Ended => reads_to_end,
         TabStatus::Failed => false,
     }
@@ -61,7 +69,7 @@ pub fn ends_a_session(status: TabStatus, reads_to_end: bool) -> bool {
     !reads_to_end
         && matches!(
             status,
-            TabStatus::Starting | TabStatus::Live | TabStatus::Retrying
+            TabStatus::Starting | TabStatus::Live | TabStatus::Partial | TabStatus::Retrying
         )
 }
 
@@ -221,11 +229,21 @@ impl LiveSessions {
 }
 
 /// What a sidebar cluster's badge says of the sessions open on it: the count, and the tooltip
-/// that names them ("1 shell and 2 log streams, 1 port forward"). `None` with nothing open.
-pub fn live_badge(live: LiveSessions, forwards: usize) -> Option<LiveBadge> {
+/// that names them ("1 shell and 2 log streams, 1 port forward"). `forwards` are those running
+/// and those that failed and are still listed, which it counts apart. `None` with neither.
+pub fn live_badge(live: LiveSessions, (forwards, failed): (usize, usize)) -> Option<LiveBadge> {
     let total = live.total() + forwards;
+    let failure = match failed {
+        0 => None,
+        1 => Some("1 port forward failed: see Port Forwards.".to_owned()),
+        n => Some(format!("{n} port forwards failed: see Port Forwards.")),
+    };
     if total == 0 {
-        return None;
+        return failure.map(|tip| LiveBadge {
+            label: format!("{failed} failed"),
+            tip,
+            failed: true,
+        });
     }
     let ends = match (live.is_empty(), forwards) {
         (_, 0) => "Disconnecting ends Flint's connections to them.",
@@ -246,10 +264,16 @@ pub fn live_badge(live: LiveSessions, forwards: usize) -> Option<LiveBadge> {
         (false, Some(forwards)) => format!("{}, {forwards}", live.described()),
         (_, None) => live.described(),
     };
-    Some(LiveBadge {
+    let mut badge = LiveBadge {
         label: format!("{total} live"),
         tip: format!("{named} open on this cluster. {ends}{leaves}"),
-    })
+        failed: failure.is_some(),
+    };
+    if let Some(failure) = failure {
+        badge.label.push_str(&format!(", {failed} failed"));
+        badge.tip.push_str(&format!(" {failure}"));
+    }
+    Some(badge)
 }
 
 /// A sidebar cluster's badge for the sessions open on it ([`live_badge`]).
@@ -257,6 +281,8 @@ pub fn live_badge(live: LiveSessions, forwards: usize) -> Option<LiveBadge> {
 pub struct LiveBadge {
     pub label: String,
     pub tip: String,
+    /// A port forward on the cluster failed.
+    pub failed: bool,
 }
 
 impl std::ops::AddAssign for LiveSessions {
@@ -667,7 +693,7 @@ mod tests {
     #[test]
     fn only_live_tabs_answer_for_their_request() {
         use TabStatus::*;
-        for status in [Starting, Live, Retrying] {
+        for status in [Starting, Live, Partial, Retrying] {
             assert!(reopens(status, false), "{status:?}");
         }
         assert!(!reopens(Ended, false));
@@ -681,7 +707,7 @@ mod tests {
     #[test]
     fn only_working_sessions_count_as_live() {
         use TabStatus::*;
-        for status in [Starting, Live, Retrying] {
+        for status in [Starting, Live, Partial, Retrying] {
             assert!(ends_a_session(status, false), "{status:?}");
             assert!(!ends_a_session(status, true), "{status:?} previous logs");
         }
@@ -938,19 +964,22 @@ mod tests {
     #[test]
     fn a_cluster_badge_counts_its_sessions() {
         use super::{LiveBadge, live_badge};
-        assert_eq!(live_badge(LiveSessions::default(), 0), None);
-        let LiveBadge { label, tip } = live_badge(LiveSessions { shells: 1, logs: 2 }, 1).unwrap();
+        assert_eq!(live_badge(LiveSessions::default(), (0, 0)), None);
+        let LiveBadge { label, tip, failed } =
+            live_badge(LiveSessions { shells: 1, logs: 2 }, (1, 0)).unwrap();
+        assert!(!failed);
         assert_eq!(label, "4 live");
         assert!(
             tip.starts_with("1 shell and 2 log streams, 1 port forward open"),
             "{tip}"
         );
         assert!(tip.contains("port forwards stay only while"), "{tip}");
-        let LiveBadge { label, tip } = live_badge(LiveSessions::default(), 3).unwrap();
+        let LiveBadge { label, tip, .. } = live_badge(LiveSessions::default(), (3, 0)).unwrap();
         assert_eq!(label, "3 live");
         assert!(tip.starts_with("3 port forwards open"), "{tip}");
         assert!(!tip.contains("Disconnecting ends"), "{tip}");
-        let LiveBadge { tip, .. } = live_badge(LiveSessions { shells: 1, logs: 0 }, 0).unwrap();
+        let LiveBadge { tip, .. } =
+            live_badge(LiveSessions { shells: 1, logs: 0 }, (0, 0)).unwrap();
         assert!(
             tip.ends_with(
                 "Disconnecting ends Flint's connections to them. A command still running in the \
@@ -958,6 +987,21 @@ mod tests {
             ),
             "{tip}"
         );
+    }
+
+    // covers UP-70: the badge counts a failed forward, which is not live, also when it is all
+    // there is.
+    #[test]
+    fn a_cluster_badge_counts_failed_forwards_apart() {
+        use super::live_badge;
+        let badge = live_badge(LiveSessions::default(), (2, 1)).unwrap();
+        assert_eq!(badge.label, "2 live, 1 failed");
+        assert!(badge.failed);
+        assert!(badge.tip.starts_with("2 port forwards open"), "{badge:?}");
+        assert!(badge.tip.contains("1 port forward failed"), "{badge:?}");
+        let badge = live_badge(LiveSessions::default(), (0, 2)).unwrap();
+        assert_eq!(badge.label, "2 failed");
+        assert_eq!(badge.tip, "2 port forwards failed: see Port Forwards.");
     }
 
     // covers UP-41: Restart Shell names both servers when the context moved, credentials left
