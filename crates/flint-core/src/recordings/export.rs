@@ -19,13 +19,14 @@ use std::path::Path;
 
 use jiff::Timestamp;
 
-use super::export_read::{Losses, MAX_NAMED, MissingLog, Page, Rows, StreamLoss};
+use super::export_read::{Losses, MAX_NAMED, MissingLog, Page, Rows, StreamLoss, is_full_marker};
 use super::read::{Answer, Gap, Query, Reader, RecordingSummary};
 use super::scrub::{CUT_MARKER, scrub};
 use super::store::{
-    EventKind, GapReason, RecordingError, RecordingId, RecordingTarget, SampleRow, now_ms,
+    EventKind, FULL_TEXT, GapReason, RecordingError, RecordingId, RecordingTarget, SampleRow,
+    now_ms,
 };
-use super::{Missed, StoredEvent, StoredLine, TrackReads};
+use super::{Missed, ReadWhole, StoredEvent, StoredLine, TrackReads};
 use crate::display::single_line;
 use crate::incident_history::shared_context;
 use crate::logs::strip_controls;
@@ -135,7 +136,7 @@ pub fn export(
 
     // Asked last, so what was lost meanwhile is told too. Fails if the recording was deleted,
     // whose rows then stopped coming.
-    let coverage = Coverage {
+    let mut coverage = Coverage {
         losses: reader.losses(id, range)?,
         pauses: reader.pauses(id, range)?,
         after: bounds(reader, id)?,
@@ -145,7 +146,12 @@ pub fn export(
         exported_ms,
         before,
         markers: files.markers,
+        full_markers: files.full_markers,
+        whole: ReadWhole::default(),
     };
+    if let Some((from_ms, to_ms)) = coverage.ran() {
+        coverage.whole = read_whole(reader, id, from_ms, to_ms)?;
+    }
     let exported = Exported {
         lines: files.lines,
         events: files.events,
@@ -281,6 +287,18 @@ fn bounds(reader: &Reader, id: RecordingId) -> Result<Option<(i64, i64)>, Record
     Ok(bounds)
 }
 
+fn read_whole(
+    reader: &Reader,
+    id: RecordingId,
+    from_ms: i64,
+    to_ms: i64,
+) -> Result<ReadWhole, RecordingError> {
+    let Answer::ReadWhole(whole) = reader.query(Query::ReadWhole { id, from_ms, to_ms })? else {
+        unreachable!("a stretch answers whether it was read");
+    };
+    Ok(whole)
+}
+
 /// Gives `each` every row of one kind in `range`, in time order, a page at a time.
 fn each_page<T>(
     reader: &Reader,
@@ -316,8 +334,10 @@ struct Files {
     lines: u64,
     events: u64,
     samples: u64,
-    /// Loss markers among the lines, not counted as lines.
+    /// Loss markers among the lines, not counted as lines: of streams that then stored nothing,
+    /// and of lines a full recording had no room for.
     markers: u64,
+    full_markers: u64,
     /// The pauses to mark in the logs, and how many are.
     pauses: Vec<Gap>,
     paused: usize,
@@ -349,6 +369,7 @@ impl Files {
             events: 0,
             samples: 0,
             markers: 0,
+            full_markers: 0,
             pauses: Vec::new(),
             paused: 0,
         })
@@ -385,9 +406,11 @@ impl Files {
 
     fn write_line(&mut self, line: &StoredLine) -> io::Result<()> {
         self.write_pauses(line.at_ms)?;
-        if is_marker(line) {
+        if is_marker(line) && is_full_marker(&line.text) {
+            self.full_markers += 1;
+        } else if is_marker(line) {
             self.markers += 1;
-        } else {
+        } else if line.text != FULL_TEXT {
             self.lines += 1;
         }
         // As Save logs writes a line. Redacted again: an older Flint may have known fewer kinds
@@ -456,8 +479,11 @@ struct Coverage {
     before: Option<(i64, i64)>,
     after: Option<(i64, i64)>,
     pauses: Vec<Gap>,
-    /// Loss markers written to the logs.
+    /// Loss markers written to the logs, as [`Files`] counts them.
     markers: u64,
+    full_markers: u64,
+    /// Whether events and usage were read over all of [`Self::ran`].
+    whole: ReadWhole,
     losses: Losses,
 }
 
@@ -474,6 +500,25 @@ impl Coverage {
         self.lost_logs(&mut missing);
         self.uncaptured(&mut missing);
         missing
+    }
+
+    /// The part of the range the recording ran in, if any.
+    fn ran(&self) -> Option<(i64, i64)> {
+        let start = self.range.from_ms.max(self.summary.started_ms);
+        let end = match (self.summary.ended_ms, self.before) {
+            (Some(ended), _) => ended.min(self.exported_ms),
+            (None, Some((_, last))) if self.summary.abandoned => last,
+            (None, _) => self.exported_ms,
+        };
+        let end = end.min(self.range.to_ms);
+        (start < end).then_some((start, end))
+    }
+
+    /// When the recording reached its size limit, if that was before the range ended and it has
+    /// had no room since.
+    fn full_since(&self) -> Option<i64> {
+        let full = self.summary.uncaptured.full_ms;
+        full.filter(|full| *full < self.range.to_ms)
     }
 
     /// Where the recording does not reach over the range.
@@ -506,13 +551,6 @@ impl Coverage {
             );
         }
 
-        // The part of the range the recording ran in.
-        let start = from.max(started);
-        let end = to.min(match (self.summary.ended_ms, self.before) {
-            (Some(ended), _) => ended.min(self.exported_ms),
-            (None, Some((_, last))) if self.summary.abandoned => last,
-            (None, _) => self.exported_ms,
-        });
         let nothing = |from: i64, to: i64| {
             format!(
                 "Nothing is stored from {} to {}: it was removed by the storage limits, or \
@@ -521,10 +559,10 @@ impl Coverage {
                 time(to)
             )
         };
-        match self.before {
-            _ if start >= end => {}
-            None => missing.push(nothing(start, end)),
-            Some((first, last)) => {
+        match (self.ran(), self.before) {
+            (None, _) => {}
+            (Some((start, end)), None) => missing.push(nothing(start, end)),
+            (Some((start, end)), Some((first, last))) => {
                 if first.saturating_sub(start) > QUIET_MS {
                     missing.push(nothing(start, first.min(end)));
                 }
@@ -554,6 +592,27 @@ impl Coverage {
                  loss, that log stream stored nothing until it restarted.",
                 counted(self.markers, "place", "places"),
             ));
+        }
+        // Once for the recording, however many streams it had no room for.
+        if self.full_since().is_none() {
+            if let Some(at_ms) = self.losses.full_before {
+                missing.push(format!(
+                    "The recording was full before this range, noticed at {}, and is not known \
+                     to have had room again before it.",
+                    time(at_ms)
+                ));
+            } else if self.full_markers > 0 {
+                missing.push(format!(
+                    "The recording was full for a time, and log lines lost meanwhile are marked \
+                     in {LOGS_FILE}."
+                ));
+            } else if let Some(at_ms) = self.losses.full_after {
+                missing.push(format!(
+                    "The recording was full, noticed at {}, after this range. Log lines lost \
+                     then may include lines of this range.",
+                    time(at_ms)
+                ));
+            }
         }
         let stream = |loss: &StreamLoss| format!("{}/{}", label(&loss.pod), label(&loss.container));
         for loss in &self.losses.before {
@@ -599,7 +658,7 @@ impl Coverage {
                 counted(lost.dropped_rows, "row", "rows"),
             ));
         }
-        if let Some(full) = lost.full_ms.filter(|full| *full < self.range.to_ms) {
+        if let Some(full) = self.full_since() {
             missing.push(format!(
                 "The recording reached its size limit at {} and stored nothing after.",
                 time(full)
@@ -611,7 +670,22 @@ impl Coverage {
                 counted(lost.pods_left_out, "pod was", "pods were"),
             ));
         }
-        for (what, reads) in [("events", lost.events), ("CPU and memory", lost.usage)] {
+        let Some((from, to)) = self.ran() else {
+            return;
+        };
+        for (what, whole, reads) in [
+            ("events", self.whole.events, lost.events),
+            ("CPU and memory", self.whole.usage, lost.usage),
+        ] {
+            if whole {
+                continue;
+            }
+            missing.push(format!(
+                "The {what} are not known to have been read and kept over all of {} to {}. Where \
+                 none are here, some can still have been missed.",
+                time(from),
+                time(to),
+            ));
             missing.extend(reads.and_then(|reads| self.unread(what, reads)));
         }
     }
@@ -627,6 +701,10 @@ impl Coverage {
             Missed::Failed => "the read failed",
             Missed::NotInstalled => "the cluster has no metrics-server",
             Missed::TooMany => "the list was too long to read whole",
+            Missed::PodsDenied => "access to its pods denied",
+            Missed::PodsFailed => "its pods could not be read",
+            Missed::WorkloadDenied => "access to the workload denied",
+            Missed::WorkloadFailed => "the workload could not be read",
         };
         let since = reads.missing_since_ms.map_or(String::new(), |since| {
             format!(" No check has read them since {}.", time(since))
@@ -638,25 +716,13 @@ impl Coverage {
             time(at_ms),
         ))
     }
-
-    /// What this export cannot tell.
-    fn unknown(&self) -> Vec<&'static str> {
-        let lost = self.summary.uncaptured;
-        let mut unknown = Vec::new();
-        if lost.events.is_none() {
-            unknown
-                .push("Whether the events could be read. None here does not mean there were none.");
-        }
-        if lost.usage.is_none() {
-            unknown.push(
-                "Whether CPU and memory could be read. None here does not mean there was none.",
-            );
-        }
-        unknown.push("Rows lost while the recordings file could not be written, until Flint has saved their count.");
-        unknown.push("The oldest pauses, when a recording paused very often.");
-        unknown
-    }
 }
+
+/// What no export can tell.
+const UNKNOWN: [&str; 2] = [
+    "Rows lost while the recordings file could not be written, until Flint has saved their count.",
+    "The oldest pauses, when a recording paused very often.",
+];
 
 fn gap_note(gap: &Gap, exported_ms: i64) -> String {
     let until = match gap.to_ms {
@@ -724,7 +790,7 @@ fn readme_text(coverage: &Coverage, exported: &Exported) -> String {
         let _ = writeln!(text, "- {sentence}");
     }
     text.push_str("\nNot known to this export\n");
-    for sentence in coverage.unknown() {
+    for sentence in UNKNOWN {
         let _ = writeln!(text, "- {sentence}");
     }
     text

@@ -138,6 +138,12 @@ impl<T> Rows<T> {
     }
 }
 
+/// Whether a loss marker is of lines the full recording had no room for. Its stream was not
+/// closed: it stores lines again as soon as there is room.
+pub(super) fn is_full_marker(text: &str) -> bool {
+    text.ends_with("while the recording was full")
+}
+
 /// A log stream that lost lines, and when that was noticed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct StreamLoss {
@@ -157,6 +163,10 @@ pub(super) struct MissingLog {
 /// marked when it is noticed, which can be long after the time of the lines it took.
 #[derive(Debug, Default)]
 pub(super) struct Losses {
+    /// When lines were lost because the recording was full, once for all its streams: the latest
+    /// before the range that no stored line of its stream followed, and the first after it.
+    pub full_before: Option<i64>,
+    pub full_after: Option<i64>,
     /// Streams that lost lines before the range and are not known to have restarted before it.
     pub before: Vec<StreamLoss>,
     /// The first loss of each stream noticed after the range.
@@ -234,7 +244,7 @@ impl Reader {
         losses: &mut Losses,
     ) -> Result<(), RecordingError> {
         let mut statement = self.conn.prepare_cached(
-            "SELECT id, pod, container, at_ms FROM log_lines
+            "SELECT id, pod, container, at_ms, text FROM log_lines
              WHERE recording_id = ?1 AND at_ms < ?2 AND truncated = 1
              ORDER BY at_ms DESC, id DESC",
         )?;
@@ -251,12 +261,20 @@ impl Reader {
             if !seen.insert((loss.pod.clone(), loss.container.clone())) {
                 continue;
             }
-            if losses.before.len() == MAX_NAMED || seen.len() > MAX_STREAMS {
+            let full = is_full_marker(&row.get::<_, String>(4)?);
+            if (!full && losses.before.len() == MAX_NAMED) || seen.len() > MAX_STREAMS {
                 losses.more = true;
                 break;
             }
-            if !self.restarted(id, &loss, marker, from_ms)? {
-                losses.before.push(loss);
+            if full && losses.full_before.is_some() {
+                continue;
+            }
+            if !self.stored_again(id, &loss, marker, from_ms)? {
+                if full {
+                    losses.full_before = Some(loss.at_ms);
+                } else {
+                    losses.before.push(loss);
+                }
             }
         }
         drop(rows);
@@ -265,8 +283,8 @@ impl Reader {
     }
 
     /// Whether the stream of the loss marked by row `marker` stored a line again before
-    /// `from_ms`. A run stores nothing after its loss, so such a line is of a later run.
-    fn restarted(
+    /// `from_ms`: it restarted, or the recording had room again.
+    fn stored_again(
         &self,
         id: RecordingId,
         loss: &StreamLoss,
@@ -303,7 +321,7 @@ impl Reader {
         losses: &mut Losses,
     ) -> Result<(), RecordingError> {
         let mut statement = self.conn.prepare_cached(
-            "SELECT pod, container, at_ms FROM log_lines
+            "SELECT pod, container, at_ms, text FROM log_lines
              WHERE recording_id = ?1 AND at_ms >= ?2 AND truncated = 1
              ORDER BY at_ms, id",
         )?;
@@ -315,6 +333,10 @@ impl Reader {
                 container: row.get(1)?,
                 at_ms: row.get(2)?,
             };
+            if is_full_marker(&row.get::<_, String>(3)?) {
+                losses.full_after.get_or_insert(loss.at_ms);
+                continue;
+            }
             if !seen.insert((loss.pod.clone(), loss.container.clone())) {
                 continue;
             }

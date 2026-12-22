@@ -5,8 +5,9 @@ use super::super::capture::EARLIER_LOGS_MISSING;
 use super::super::export_read::{PAGE_BYTES, WORK};
 use super::super::identity::ConnectionIdentity;
 use super::super::scrub::LogSource;
+use super::super::scrub::gap_text;
 use super::super::store::{Batch, EventRow, Retention, SampleRow, Store};
-use super::super::uncaptured::{CheckReads, Missed};
+use super::super::uncaptured::{CheckReads, Missed, Since};
 use super::*;
 
 /// More rows than one page holds.
@@ -67,6 +68,21 @@ impl Fixture {
                 .collect(),
             ..Batch::default()
         });
+    }
+
+    /// Notes that events and usage were read from the start up to `until`.
+    fn read_whole(&mut self, until: i64) {
+        let reads = CheckReads {
+            at_ms: T0 + until,
+            events: Some(Ok(())),
+            usage: Some(Ok(())),
+            events_since: Some(Since::Start(T0)),
+            usage_since: Some(Since::Start(T0)),
+            pods_left_out: None,
+        };
+        self.store
+            .append_check(self.id, &identity(), Batch::default(), reads)
+            .unwrap();
     }
 
     fn folder(&self) -> PathBuf {
@@ -137,6 +153,7 @@ fn a_range_is_written_as_text_and_csv() {
         samples: vec![sample(1_500), sample(3_000)],
         ..Batch::default()
     });
+    f.read_whole(4_000);
     f.store.stop(f.id, T0 + 4_000).unwrap();
 
     let exported = f.export(range(1_000, 3_000));
@@ -372,7 +389,7 @@ fn a_range_beyond_the_recording_says_so() {
 
     let exported = f.export(range(-10, 500_000));
 
-    let [started, ended, start, end] = &exported.missing[..] else {
+    let [started, ended, start, end, _events, _usage] = &exported.missing[..] else {
         panic!("{:?}", exported.missing);
     };
     assert!(started.contains("started at 2026-01-01T00:00:00.000Z"));
@@ -600,7 +617,9 @@ fn checks_that_could_not_read_and_pods_left_out_are_said() {
         at_ms: T0 + at,
         events: Some(events),
         usage: Some(usage),
+        usage_since: usage.is_ok().then_some(Since::At(T0 + at - 1_000)),
         pods_left_out: Some(3),
+        ..CheckReads::default()
     };
     for reads in [
         reads(1_000, Err(Missed::Denied), Err(Missed::Failed)),
@@ -858,4 +877,93 @@ fn only_drafts_a_crash_left_are_removed() {
     drop(mark);
     assert_eq!(remove_abandoned_drafts(out.path()).unwrap(), 1);
     assert!(!running.exists());
+}
+
+// None stored means none happened only where every moment was read.
+#[test]
+fn events_and_usage_not_read_over_the_range_are_said() {
+    let mut f = fixture();
+    f.read_whole(10_000);
+    let source = LogSource::new("web-1", "app");
+    f.lines(&source, [(2_000, "quiet".to_owned())]);
+    let whole = f.export(range(1_000, 9_000));
+    assert_eq!(whole.missing, Vec::<String>::new());
+
+    std::fs::remove_dir_all(f.folder()).unwrap();
+    let beyond = f.export(range(1_000, 100_000));
+    for what in [
+        "The events are not known",
+        "The CPU and memory are not known",
+    ] {
+        assert!(says(&beyond, what), "{:?}", beyond.missing);
+    }
+}
+
+#[test]
+fn each_reason_a_check_missed_is_named() {
+    for (why, said) in [
+        (Missed::PodsDenied, "access to its pods denied"),
+        (Missed::PodsFailed, "its pods could not be read"),
+        (Missed::WorkloadDenied, "access to the workload denied"),
+        (Missed::WorkloadFailed, "the workload could not be read"),
+    ] {
+        let mut f = fixture();
+        let missed = CheckReads::missed(T0 + 1_000, why);
+        f.store.note_checks(f.id, &[missed]).unwrap();
+        let exported = f.export(range(0, 2_000));
+        assert!(says(&exported, said), "{:?}", exported.missing);
+    }
+}
+
+// A full recording marks every stream it has no room for. It is one loss, named once.
+#[test]
+fn a_full_recording_is_named_once_for_all_its_streams() {
+    let mut f = with_retention(
+        Retention {
+            max_recording_bytes: 32 * 1024,
+            ..Retention::default()
+        },
+        "dev",
+    );
+    f.store.set_starred(f.id, true).unwrap();
+    let sources = [1, 2, 3].map(|n| LogSource::new(format!("web-{n}"), "app"));
+    f.lines(&sources[0], [(1_000, "one".to_owned())]);
+    f.lines(&sources[0], [(5_000, "x".repeat(60 * 1024))]);
+    for source in &sources[1..] {
+        f.lines(source, [(5_000, "lost".to_owned())]);
+    }
+    let named = |exported: &Exported| {
+        let said = exported.missing.iter();
+        said.filter(|m| m.contains("full") || m.contains("size limit") || m.contains("web-"))
+            .count()
+    };
+
+    // Before it was full, over that time, and after it.
+    for (from, to) in [(0, 2_000), (4_000, 6_000), (6_000, 7_000)] {
+        let exported = f.export(range(from, to));
+        assert_eq!(named(&exported), 1, "{from}: {:?}", exported.missing);
+        std::fs::remove_dir_all(f.folder()).unwrap();
+    }
+    let until_now = f.export(ExportRange {
+        from_ms: T0,
+        to_ms: now_ms() + 1,
+    });
+    assert_eq!(named(&until_now), 1, "{:?}", until_now.missing);
+    assert!(says(&until_now, "reached its size limit"));
+    assert_eq!(until_now.lines, 1, "its end marker is not a log line");
+    std::fs::remove_dir_all(f.folder()).unwrap();
+
+    // With room again before the range, it cost the range nothing.
+    f.store.set_starred(f.id, false).unwrap();
+    for source in &sources {
+        f.lines(source, [(8_000, "again".to_owned())]);
+    }
+    let later = f.export(range(9_000, 10_000));
+    assert_eq!(named(&later), 0, "{:?}", later.missing);
+}
+
+#[test]
+fn only_a_full_recordings_marker_reads_as_one() {
+    assert!(is_full_marker(&gap_text(3, false)));
+    assert!(!is_full_marker(&gap_text(3, true)));
 }
