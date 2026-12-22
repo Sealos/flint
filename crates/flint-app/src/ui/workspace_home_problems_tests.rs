@@ -419,6 +419,54 @@ async fn a_refused_activation_ends_the_click_and_says_so(cx: &mut TestAppContext
     });
 }
 
+// covers #1416: a write notice's Open selects its cluster when another one is open, then waits to
+// open its object there.
+#[gpui_kit::test]
+async fn a_write_notice_opens_on_a_cluster_that_is_not_selected(cx: &mut TestAppContext) {
+    use crate::ui::registry::OpenWriteNotice;
+    use crate::ui::resource_actions::WriteKey;
+    use crate::ui::write_confirm::Tone;
+    use crate::ui::write_notices::{self, Written};
+
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let server = t.workspace.read_with(cx, |ws, cx| {
+        assert_ne!(ws.cluster.as_deref(), Some("kind-beta"));
+        let beta = ws.cluster_summary("kind-beta", cx).unwrap();
+        beta.info.server.clone()
+    });
+    let kind = flint_core::KindId::new("apps", "deployments");
+    let written = Written {
+        key: WriteKey::new("kind-beta", &kind, Some("demo"), "web"),
+        server,
+    };
+    let id = cx.update(|cx| {
+        write_notices::keep(&written, "Rollout failed.".to_owned(), Tone::Failed, cx);
+        write_notices::kept(cx)[0].0
+    });
+    cx.update_window(t.window, |_, window, cx| {
+        t.workspace.update(cx, |ws, cx| {
+            ws.open_write_notice(&OpenWriteNotice { id }, window, cx)
+        });
+    })
+    .unwrap();
+    answered(cx, &t).await;
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        workspace.read(cx).cluster.as_deref() == Some("kind-beta")
+    })
+    .await;
+    t.workspace.read_with(cx, |ws, _| {
+        assert_eq!(ws.action_error, None);
+        let pending = ws
+            .home
+            .opening_problem
+            .as_ref()
+            .expect("waits for discovery");
+        assert_eq!(pending.cluster, "kind-beta");
+    });
+}
+
 #[gpui_kit::test]
 async fn a_waiting_click_is_dropped_when_the_cluster_moves_away(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
