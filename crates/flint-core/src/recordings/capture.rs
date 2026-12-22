@@ -832,7 +832,7 @@ impl Capture {
     /// for a sign-in once that is what it waits for, and stays so until the recording goes on:
     /// trying to connect does not make it another pause.
     async fn pause(&self, gap: &mut Option<GapReason>, reason: GapReason) {
-        if gap.is_some() {
+        if *gap == Some(GapReason::SignInNeeded) || *gap == Some(reason) {
             return;
         }
         let id = self.id;

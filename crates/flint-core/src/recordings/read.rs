@@ -569,7 +569,7 @@ fn recordings(
                     r.cluster_id, {interrupted}
              FROM recordings r JOIN clusters c ON c.id = r.cluster_id
              WHERE ?2 IS NULL OR r.id = ?2
-             ORDER BY r.started_ms DESC, r.id DESC
+             ORDER BY r.ended_ms IS NULL DESC, r.starred DESC, r.started_ms DESC, r.id DESC
              LIMIT ?1"
         ))?
         .query_map(params![MAX_LISTED as i64, only.map(|id| id.0)], |row| {

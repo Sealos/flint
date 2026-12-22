@@ -70,7 +70,7 @@ pub fn state_text(summary: &RecordingSummary) -> Option<&'static str> {
     if summary.full() {
         return Some(FULL);
     }
-    let why: Option<GapReason> = None;
+    let why = summary.uncaptured.open_gap.map(|gap| gap.reason);
     match (summary.ended_ms, summary.paused, summary.starred) {
         (None, true, starred) => Some(match (why, starred) {
             (Some(GapReason::SignInNeeded), true) => "Paused: sign-in needed · Starred",
@@ -390,7 +390,7 @@ pub fn line_text(line: &StoredLine) -> String {
 /// The gaps a timeline names one by one, at most [`MAX_GAP_NOTES`]: the one still open first, as
 /// nothing is recorded now, then the others oldest first.
 pub fn named_gaps(gaps: &[Gap]) -> impl Iterator<Item = &Gap> {
-    let (open, closed): (Vec<_>, Vec<_>) = gaps.iter().partition(|_| false);
+    let (open, closed): (Vec<_>, Vec<_>) = gaps.iter().partition(|gap| gap.to_ms.is_none());
     open.into_iter().chain(closed).take(MAX_GAP_NOTES)
 }
 
