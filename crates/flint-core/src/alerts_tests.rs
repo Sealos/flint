@@ -2317,7 +2317,25 @@ fn mass_incident(quarters: usize) -> (Vec<Problem>, Vec<AlertKey>) {
     (problems, unverified)
 }
 
-/// How long each of the first passes over `mass_incident(quarters)` takes, a minute apart.
+/// The CPU time this thread has used. Unlike the wall clock it does not count the time other
+/// threads and programs take from it.
+fn thread_cpu_time() -> std::time::Duration {
+    let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: `clock_gettime` fills in the timespec when it returns 0, which is asserted.
+    let time = unsafe {
+        assert_eq!(
+            libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, time.as_mut_ptr()),
+            0
+        );
+        time.assume_init()
+    };
+    std::time::Duration::new(
+        u64::try_from(time.tv_sec).unwrap(),
+        u32::try_from(time.tv_nsec).unwrap(),
+    )
+}
+
+/// The CPU time each of the first passes over `mass_incident(quarters)` takes, a minute apart.
 fn pass_times(quarters: usize) -> [std::time::Duration; 5] {
     let (problems, unverified) = mass_incident(quarters);
     let mut engine = AlertEngine::new(config());
@@ -2325,9 +2343,9 @@ fn pass_times(quarters: usize) -> [std::time::Duration; 5] {
     // and the unknown owners fill their index instead of leaving the kind unchecked.
     observe_unverified(&mut engine, 0, &[], &unverified);
     let times = [1, 2, 3, 4, 5].map(|minute| {
-        let started = std::time::Instant::now();
+        let started = thread_cpu_time();
         observe_unverified(&mut engine, minute, &problems, &unverified);
-        started.elapsed()
+        thread_cpu_time() - started
     });
     let open = engine.open(&cluster());
     assert!(
@@ -2349,9 +2367,9 @@ fn a_pass_over_ten_thousand_unverified_external_secrets_and_problems_is_linear()
     // pass alone when only that one scanned the problems it had seen.
     const MOST: f64 = 7.0;
 
-    // The sizes take turns and each minute keeps its fastest run. Other load on the machine can
-    // still slow every run of one size, so growth over the limit is measured again: load passes,
-    // a slow lookup stays.
+    // The sizes take turns and each minute keeps its fastest run. A busy machine can still slow
+    // one size more, through slower cores and cold caches, so growth over the limit is measured
+    // again: load passes, a slow lookup stays.
     let mut fastest = [[std::time::Duration::MAX; 5]; 2];
     let mut growth = [f64::MAX; 5];
     let mut runs = 0;
