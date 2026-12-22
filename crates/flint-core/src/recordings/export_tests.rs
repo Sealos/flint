@@ -617,13 +617,13 @@ fn checks_that_could_not_read_and_pods_left_out_are_said() {
         at_ms: T0 + at,
         events: Some(events),
         usage: Some(usage),
-        usage_since: usage.is_ok().then_some(Since::At(T0 + at - 1_000)),
+        usage_since: usage.is_ok().then_some(Since::At(T0 + at - 3_000)),
         pods_left_out: Some(3),
         ..CheckReads::default()
     };
     for reads in [
         reads(1_000, Err(Missed::Denied), Err(Missed::Failed)),
-        reads(2_000, Err(Missed::Denied), Ok(())),
+        reads(5_000, Err(Missed::Denied), Ok(())),
     ] {
         f.store
             .append_check(f.id, &identity(), Batch::default(), reads)
@@ -637,7 +637,7 @@ fn checks_that_could_not_read_and_pods_left_out_are_said() {
         says(
             &exported,
             "The events of the recording could not be read in 2 of 2 checks, last at \
-             2026-01-01T00:00:02.000Z: access denied."
+             2026-01-01T00:00:05.000Z: access denied."
         ),
         "{:?}",
         exported.missing
@@ -909,7 +909,7 @@ fn each_reason_a_check_missed_is_named() {
     ] {
         let mut f = fixture();
         let missed = CheckReads::missed(T0 + 1_000, why);
-        f.store.note_checks(f.id, &[missed]).unwrap();
+        f.store.note_checks(f.id, &[missed]);
         let exported = f.export(range(0, 2_000));
         assert!(says(&exported, said), "{:?}", exported.missing);
     }
@@ -966,4 +966,108 @@ fn a_full_recording_is_named_once_for_all_its_streams() {
 fn only_a_full_recordings_marker_reads_as_one() {
     assert!(is_full_marker(&gap_text(3, false)));
     assert!(!is_full_marker(&gap_text(3, true)));
+}
+
+// Where a timeline says "No events recorded", the README must not read as if there were none: after
+// a crash, for a recording another Flint runs, and after a stop nobody vouched for.
+#[test]
+fn no_events_is_said_only_where_every_moment_was_read() {
+    for (vouched, crashed, running) in [
+        (true, false, false),
+        (false, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        let mut f = fixture();
+        f.read_whole(10_000);
+        let source = LogSource::new("web-1", "app");
+        f.lines(&source, [(12_000, "after the last check".to_owned())]);
+        if crashed {
+            let Fixture {
+                data,
+                out,
+                store,
+                id,
+            } = f;
+            drop(store);
+            let store = Store::open(data.path(), Retention::default()).unwrap();
+            f = Fixture {
+                data,
+                out,
+                store,
+                id,
+            };
+        } else if !running {
+            f.store.stop(f.id, T0 + 12_000).unwrap();
+            f.store.read_to_end(f.id, vouched, vouched);
+        }
+
+        let exported = f.export(range(1_000, 12_000));
+
+        let case = format!("vouched {vouched}, crashed {crashed}, running {running}");
+        let readme = f.read("README.txt");
+        for (none, unsure) in [
+            ("no Kubernetes events\n", "no Kubernetes events recorded"),
+            (
+                "no CPU and memory samples\n",
+                "no CPU and memory samples recorded",
+            ),
+        ] {
+            assert_eq!(readme.contains(none), vouched, "{case}: {readme}");
+            assert_eq!(readme.contains(unsure), !vouched, "{case}: {readme}");
+        }
+        assert_eq!(
+            says(&exported, "The events are not known to have been read"),
+            !vouched,
+            "{case}: {:?}",
+            exported.missing
+        );
+    }
+}
+
+// A range the recording never ran in was not read at all.
+#[test]
+fn a_range_outside_the_recording_is_not_said_to_be_quiet() {
+    let mut f = fixture();
+    f.read_whole(10_000);
+    f.store.stop(f.id, T0 + 10_000).unwrap();
+    f.store.read_to_end(f.id, true, true);
+    let exported = f.export(range(20_000, 30_000));
+    assert!(says(
+        &exported,
+        "The events are not known to have been read"
+    ));
+    assert!(
+        f.read("README.txt")
+            .contains("no Kubernetes events recorded")
+    );
+}
+
+// The marker of earlier logs a recording left out names the workload, not a pod.
+#[test]
+fn earlier_logs_that_were_left_out_are_said() {
+    let mut f = fixture();
+    f.append(Batch {
+        events: vec![EventRow {
+            object_kind: "Deployment".into(),
+            object_name: "web".into(),
+            reason: EARLIER_LOGS_MISSING.into(),
+            ..event(
+                1_000,
+                "The logs of 7 more containers' instances that failed are not in this recording: \
+                 they are more than one recording reads",
+            )
+        }],
+        ..Batch::default()
+    });
+    let exported = f.export(range(0, 2_000));
+    assert!(
+        says(
+            &exported,
+            "The logs of 7 more failed containers of Deployment web were left out, noticed at \
+             2026-01-01T00:00:01.000Z"
+        ),
+        "{:?}",
+        exported.missing
+    );
 }

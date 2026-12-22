@@ -1128,3 +1128,76 @@ async fn a_starred_recording_that_fills_is_told_and_records_again_unstarred() {
     assert!(again.is_ok(), "the stream records again");
     assert_eq!(server.log_requests().len(), opened, "the same stream");
 }
+
+// covers UP-111: Record on a left-out workload replaced a moment ago reads the failed logs of its
+// own pods only, never those of the earlier object's pod still terminating, and says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replaced_workloads_failed_logs_are_not_read_into_the_new_ones() {
+    let server = FakeApiServer::start().await.unwrap();
+    let failing = |name: &str, set: &str| {
+        let mut pod = FakePod::new("demo", name, &["app"]).label("app", set);
+        for _ in 0..4 {
+            pod = pod.restarted("app");
+        }
+        pod.waiting("app", "CrashLoopBackOff")
+            .owner("StatefulSet", set)
+    };
+    // Four that take every automatic recording, then the one left out.
+    for set in ["a", "b", "c", "d"] {
+        server.add_pod(failing(&format!("{set}-0"), set));
+    }
+    let own = failing("z-1", "z");
+    let uid = own.as_json()["metadata"]["ownerReferences"][0]["uid"].clone();
+    let mut old = failing("z-0", "z").into_json();
+    old["metadata"]["ownerReferences"][0]["uid"] = serde_json::json!("the-earlier-z");
+    server.add_pod(own);
+    server.add_pod(FakePod::from_json(old));
+    let set = serde_json::json!({
+        "apiVersion": "apps/v1", "kind": "StatefulSet",
+        "metadata": {"name": "z", "namespace": "demo", "uid": uid},
+        "spec": {"selector": {"matchLabels": {"app": "z"}}, "serviceName": "z",
+                 "template": {"metadata": {"labels": {"app": "z"}}}},
+    });
+    server.set_object(&server.gvr("statefulsets"), set);
+    let core = Core::start_with(&server, Some("demo"), records_trouble(&server)).await;
+    let z = RecordingTarget::Workload {
+        kind: "StatefulSet".into(),
+        name: "z".into(),
+    };
+    let mut auto = core.handle.auto_recordings();
+    let told = tokio::time::timeout(
+        Duration::from_secs(90),
+        auto.wait_for(|a| a.unrecorded.iter().any(|u| u.target == z)),
+    )
+    .await
+    .expect("z is left out")
+    .expect("the core runs")
+    .clone();
+    let left_out = told.unrecorded.iter().find(|u| u.target == z).unwrap();
+    let id = core
+        .handle
+        .record_unrecorded(CONTEXT, left_out.definition, "demo", z.clone())
+        .await
+        .expect("it is recorded");
+    let contents = until(&core, &server, id, "the marker", |c| {
+        c.events.iter().any(|e| e.reason == "FailedLogsMissing")
+    })
+    .await;
+    let earlier = |pod: &str| {
+        let path = format!("/pods/{pod}/log");
+        let requests = server.log_requests();
+        let mut of_pod = requests.iter().filter(|r| r.path.ends_with(&path));
+        of_pod.any(|r| r.query.contains("previous=true"))
+    };
+    tokio::time::timeout(WAIT, async {
+        while !earlier("z-1") {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("its own pod's failed logs are read");
+    assert!(!earlier("z-0"), "the earlier object's are not");
+    let marker = contents.events.iter().find(|e| e.object_name == "z");
+    let marker = marker.expect("the marker names the workload");
+    assert!(marker.message.contains("1 more"), "{}", marker.message);
+}

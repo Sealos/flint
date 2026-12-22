@@ -433,16 +433,17 @@ history is not taken for a quiet pod (#254).
 - **Severity** is classified once per line on arrival. **Search** (`LogSearch`) remembers how far it scanned, so
   following with a search open scans only new lines; there is no index. A search is plain text, matched in the
   rows drawn as they are drawn. **Filtering** (`LogFilter`, #264) works the same way: "Matching lines only" (with 0
-  to 100 lines of context, as `grep -C`) and "Errors" (warnings and errors, by the severity rules below) keep the
+  to 100 lines of context, as `grep -C`) and a choice of levels (`LevelChoice`: All Levels, Warn+ or Errors Only,
+  by the severity rules below; it counts the lines it leaves out that state no level) keep the
   ids of the lines shown, scan only new lines when the tab is drawn, and run their first scan, and any catch-up of
   more than 20,000 lines, on the core's threads (`CoreHandle::filter_logs`), so a 100k-line buffer filters without
   holding up a frame. The list then has one item per row shown; copies and saves of a filtered tab write the rows
   it shows. **Selection** (`LineSelection`) is a range of line ids that shrinks when its start is evicted, and is
   what copy reads.
 - **Highlighting:** the view colors each line by its severity with the theme's error and warning tokens. The rules
-  live in `logs::classify`: case-insensitive whole words; `ERROR`, `FATAL`, `panic`, and any word ending in
-  `Exception` or `Error` (such as `NullPointerException`) mark an error; `WARN` and `WARNING` mark a warning; an
-  error wins over a warning.
+  live in `logs/level.rs` (UP-43): a level the line states (JSON or logfmt fields, klog's letter) decides, and
+  words decide only for a line that states none. `LogLine::leveled` says which lines did. It runs for every line,
+  so it allocates nothing and is linear in the line.
 - **Copy** puts the selected lines on the clipboard as shown (with timestamps only when they are shown) and without
   redaction. In a workload session copy keeps the
   `[pod/container]` prefix unless the view hides it (`LineSelection::text_as`). "As shown" means the same parts:
@@ -698,6 +699,11 @@ opens in a tab in the bottom dock.
     claim the server moved (`NotStartedStale`, or `EndedStale` once its connection is open). A log
     session opened on a removed context ends at once. Ending drops the exec connection, as closing
     the session does, so no stream stays open on the old server.
+- **A command may outlive its tab (#261).** Closing a shell tab, quitting, disconnecting and a re-pointed context all end
+  Flint's connection and send the pod nothing, as `kubectl exec` does when it is cut off. A shell, and a command
+  running in it, may go on in the pod, and Flint cannot see whether they do, so every question that precedes it says
+  "may go on". Sending Ctrl-C and Ctrl-D on close was tried and dropped: it destroyed tmux and screen sessions with the
+  jobs in them, and still left nested shells, REPLs and full-screen editors behind.
 - **Input budget (#256).** A session holds at most 1 MiB of input (`exec::INPUT_BUDGET`) that the pod has not read:
   what waits for the session task, what is kept for the next shell while the first may turn out not to exist, and
   what waits for the pod's stdin. `ExecSession::write` and `paste` reserve their bytes with an atomic update (never

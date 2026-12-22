@@ -125,7 +125,12 @@ impl Store {
 
     /// Answers a [`Query`]. Reads only.
     pub fn query(&self, query: Query) -> Result<Answer, RecordingError> {
-        let mut found = answer(&self.conn, query, Some(&self.owners_dir), schema::VERSION)?;
+        let live = match query {
+            Query::ReadWhole { id, .. } => self.knows_checks(id)?,
+            _ => false,
+        };
+        let owners = Some(self.owners_dir.as_path());
+        let mut found = answer(&self.conn, query, owners, schema::VERSION, live)?;
         if let Answer::List(listed) = &mut found {
             self.add_deferred_drops(listed);
         }
@@ -199,7 +204,14 @@ impl Reader {
 
     /// Answers a [`Query`].
     pub fn query(&self, query: Query) -> Result<Answer, RecordingError> {
-        answer(&self.conn, query, self.owners.as_deref(), self.version)
+        // Of a recording another process runs, how its last checks went is not known here.
+        answer(
+            &self.conn,
+            query,
+            self.owners.as_deref(),
+            self.version,
+            false,
+        )
     }
 
     /// [`Store::name_servers`].
@@ -305,12 +317,14 @@ pub const MAX_USAGE_SLOTS: usize = 10_000;
 const READ_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// `owners` is the writers' lock files, to tell which open recordings a gone Flint left; `None`
-/// where they can't be told. `version` is the store's schema version.
+/// where they can't be told. `version` is the store's schema version, and `live` whether the asker
+/// knows how the last checks of the running recording asked about went.
 fn answer(
     conn: &Connection,
     query: Query,
     owners: Option<&Path>,
     version: i64,
+    live: bool,
 ) -> Result<Answer, RecordingError> {
     Ok(match query {
         Query::List => Answer::List(recordings(conn, owners, version, None)?),
@@ -358,7 +372,7 @@ fn answer(
         }
         Query::ReadWhole { id, from_ms, to_ms } => {
             known(conn, id)?;
-            Answer::ReadWhole(read_whole(conn, id, (from_ms, to_ms))?)
+            Answer::ReadWhole(read_whole(conn, id, (from_ms, to_ms), live)?)
         }
     })
 }

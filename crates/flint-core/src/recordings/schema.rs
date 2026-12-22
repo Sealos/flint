@@ -112,6 +112,8 @@ const INTERRUPTED: &str = "ALTER TABLE recordings
 /// - `pods_left_out`: the most pods left out at once at an automatic recording's pod limit.
 /// - `events_evicted_ms`, `usage_evicted_ms`: rows up to here made room for newer ones or passed
 ///   their age, so nothing can be said of that time any more.
+/// - `events_to_end`, `usage_to_end`: the recording was stopped while its checks still read the
+///   track, so what the last one had not reached yet is only the time since. Never set by a crash.
 /// - `read_spans`: the times over which every check read a track whole.
 /// - `track_reads`: how reading its events and its usage went, check by check. A recording from
 ///   before this has no row: how its reads went is not known.
@@ -122,6 +124,10 @@ ALTER TABLE recordings
 
 ALTER TABLE recordings ADD COLUMN events_evicted_ms INTEGER;
 ALTER TABLE recordings ADD COLUMN usage_evicted_ms INTEGER;
+ALTER TABLE recordings
+    ADD COLUMN events_to_end INTEGER NOT NULL DEFAULT 0 CHECK (events_to_end IN (0, 1));
+ALTER TABLE recordings
+    ADD COLUMN usage_to_end INTEGER NOT NULL DEFAULT 0 CHECK (usage_to_end IN (0, 1));
 
 CREATE TABLE read_spans (
     id INTEGER PRIMARY KEY,
@@ -144,6 +150,8 @@ CREATE TABLE track_reads (
     missed_ms INTEGER,
     -- When the checks missing now began to; NULL once one reads again.
     missing_since_ms INTEGER,
+    -- When the last check that did not read all of the track was, missed or not.
+    unread_ms INTEGER,
     PRIMARY KEY (recording_id, track)
 ) STRICT, WITHOUT ROWID;
 ";

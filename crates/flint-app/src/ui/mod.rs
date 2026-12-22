@@ -28,6 +28,7 @@ mod blast_text;
 mod closing;
 #[cfg(test)]
 mod closing_tests;
+mod cluster_chip;
 mod cluster_name;
 mod cluster_tag;
 mod clusters;
@@ -44,6 +45,7 @@ mod dock_model;
 #[cfg(test)]
 mod dock_tests;
 mod external_secrets;
+mod external_secrets_rows;
 mod external_secrets_set;
 mod fleet_plan;
 mod fleet_view;

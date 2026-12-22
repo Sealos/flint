@@ -38,7 +38,11 @@ impl Dock {
                         let (status, text) = view.read(cx).status_state();
                         (status, text, None, None)
                     }
-                    DockTab::Compare(_) | DockTab::Forwards(_) => {
+                    DockTab::Compare(view) => {
+                        let (status, text) = view.read(cx).status_state();
+                        (status, text, None, None)
+                    }
+                    DockTab::Forwards(_) => {
                         (TabStatusState::Watching, "Live".to_owned(), None, None)
                     }
                 };
@@ -75,6 +79,8 @@ impl Dock {
                                 .iter()
                                 .map(|row| format!("{}: {}", row.path, row.cells.join(", ")))
                                 .collect(),
+                            read: model.read.clone(),
+                            expanded: view.detail().map(|detail| detail.spoken()),
                         })
                     }
                     _ => None,

@@ -21,6 +21,8 @@ const CHIP_EXTRA_CHARS: usize = 12;
 pub enum TabStatus {
     Starting,
     Live,
+    /// Read once and not watched since: what the tab shows may have changed on the cluster.
+    Read,
     Retrying,
     Ended,
     Failed,
@@ -32,6 +34,7 @@ impl TabStatus {
         match self {
             TabStatus::Starting => "starting",
             TabStatus::Live => "live",
+            TabStatus::Read => "read",
             TabStatus::Retrying => "reconnecting",
             TabStatus::Ended => "ended",
             TabStatus::Failed => "failed",
@@ -45,7 +48,7 @@ impl TabStatus {
 /// opening the request again opens a fresh tab beside it.
 pub fn reopens(status: TabStatus, reads_to_end: bool) -> bool {
     match status {
-        TabStatus::Starting | TabStatus::Live | TabStatus::Retrying => true,
+        TabStatus::Starting | TabStatus::Live | TabStatus::Read | TabStatus::Retrying => true,
         TabStatus::Ended => reads_to_end,
         TabStatus::Failed => false,
     }
@@ -191,6 +194,16 @@ impl LiveSessions {
         self.total() == 0
     }
 
+    /// What ending the shells among them leaves, as a sentence after a space; empty without one.
+    /// Flint ends its connection only, and cannot see what goes on in the pod.
+    pub fn shells_leave(self) -> &'static str {
+        match self.shells {
+            0 => "",
+            1 => " A command still running in the shell may go on in the pod.",
+            _ => " Commands still running in the shells may go on in the pods.",
+        }
+    }
+
     /// "1 shell", "2 log streams", "1 shell and 3 log streams".
     pub fn described(self) -> String {
         let count = |n: usize, one: &str, many: &str| match n {
@@ -215,13 +228,14 @@ pub fn live_badge(live: LiveSessions, forwards: usize) -> Option<LiveBadge> {
         return None;
     }
     let ends = match (live.is_empty(), forwards) {
-        (_, 0) => "Disconnecting ends them.",
+        (_, 0) => "Disconnecting ends Flint's connections to them.",
         (true, _) => "They stay only while the cluster is kept watching.",
         (false, _) => {
-            "Disconnecting ends the shells and log streams; port forwards stay only \
-                       while the cluster is kept watching."
+            "Disconnecting ends Flint's connections to the shells and log streams; port forwards \
+             stay only while the cluster is kept watching."
         }
     };
+    let leaves = live.shells_leave();
     let forwards = match forwards {
         0 => None,
         1 => Some("1 port forward".to_owned()),
@@ -234,7 +248,7 @@ pub fn live_badge(live: LiveSessions, forwards: usize) -> Option<LiveBadge> {
     };
     Some(LiveBadge {
         label: format!("{total} live"),
-        tip: format!("{named} open on this cluster. {ends}"),
+        tip: format!("{named} open on this cluster. {ends}{leaves}"),
     })
 }
 
@@ -514,8 +528,9 @@ fn kind_title(kind: Option<&str>, title: &str) -> String {
 /// Why a shell ended when its context was re-pointed at another server.
 pub fn repointed_note(context: &str) -> String {
     format!(
-        "The context {context} now points at a different API server, so this shell was ended: \
-         it ran on the old one. Open a shell again to reach the new server."
+        "The context {context} now points at a different API server, so Flint ended \
+         its connection to this shell, which ran on the old one. A command still running in it may \
+         go on in the pod. Open a shell again to reach the new server."
     )
 }
 
@@ -936,7 +951,13 @@ mod tests {
         assert!(tip.starts_with("3 port forwards open"), "{tip}");
         assert!(!tip.contains("Disconnecting ends"), "{tip}");
         let LiveBadge { tip, .. } = live_badge(LiveSessions { shells: 1, logs: 0 }, 0).unwrap();
-        assert!(tip.ends_with("Disconnecting ends them."), "{tip}");
+        assert!(
+            tip.ends_with(
+                "Disconnecting ends Flint's connections to them. A command still running in the \
+                 shell may go on in the pod."
+            ),
+            "{tip}"
+        );
     }
 
     // covers UP-41: Restart Shell names both servers when the context moved, credentials left
@@ -987,6 +1008,17 @@ mod tests {
             "the context prod changed since this forward was started (it was re-pointed, or its \
              user or credentials changed), even if it still shows https://10.0.0.1:6443. \
              Forward the port again from the pod or service to reach the new server."
+        );
+    }
+
+    // covers UP-41: a moved context says what ended, Flint's connection, and what may go on.
+    #[test]
+    fn a_repointed_shell_says_that_its_connection_ended() {
+        assert_eq!(
+            super::repointed_note("prod"),
+            "The context prod now points at a different API server, so Flint ended its connection \
+             to this shell, which ran on the old one. A command still running in it may go on in \
+             the pod. Open a shell again to reach the new server."
         );
     }
 }

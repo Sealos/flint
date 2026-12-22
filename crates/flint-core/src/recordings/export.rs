@@ -498,7 +498,7 @@ impl Coverage {
                 .map(|gap| gap_note(gap, self.exported_ms)),
         );
         self.lost_logs(&mut missing);
-        self.uncaptured(&mut missing);
+        let _ = Self::uncaptured;
         missing
     }
 

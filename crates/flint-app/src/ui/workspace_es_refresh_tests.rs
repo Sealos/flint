@@ -4,7 +4,8 @@
 use flint_core::SectionKind;
 use flint_core::external_secrets::refresh::{MAX_TARGETS, RefreshResult, RefreshTarget};
 use flint_core::external_secrets::{
-    ExternalSecret, GROUP, Inventory, KindRead, SecretPresence, SecretStore, StoreKey, StoreScope,
+    ExternalSecret, GROUP, Inventory, KindRead, Readiness, SecretPresence, SecretStore, StoreKey,
+    StoreScope,
 };
 use flint_core::handle::PinnedReadError;
 use flint_core::write::WriteError;
@@ -13,7 +14,7 @@ use jiff::Timestamp;
 use serde_json::{Value, json};
 
 use super::{Entry, Place, nothing_to_refresh_text, result_text, results_text, review_text};
-use crate::ui::external_secrets::{Input, Loaded, OpenScope, ScreenModel};
+use crate::ui::external_secrets::{Input, Loaded, OpenScope, Opened, ScreenModel};
 use crate::ui::support_tests::{TestWorkspace, entry, open_workspace, section, standard_sections};
 
 fn now() -> Timestamp {
@@ -82,6 +83,7 @@ fn model(change: impl FnOnce(&mut Input)) -> ScreenModel {
         refused: None,
         targets_pending: false,
         targets_error: None,
+        opened: &Opened::default(),
         connected: true,
         now: now(),
         scope: &scope,
@@ -366,6 +368,61 @@ async fn a_refresh_is_taken_only_for_what_the_screen_shows(cx: &mut TestAppConte
     });
     assert!(check(&t, cx, ONE, one("api", &cluster)).is_err());
     assert!(check(&t, cx, STORE, vault).is_err());
+}
+
+// covers UP-129: the controls that show a group and more rows are actions the workspace takes.
+#[gpui_kit::test]
+async fn the_workspace_opens_and_closes_a_group(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    screen(cx, &t).await;
+    let view = t
+        .workspace
+        .read_with(cx, |ws, _| ws.external_secrets_view())
+        .unwrap();
+    // `vault` breaks, so what fails behind it is grouped under it.
+    let mut broken = inventory();
+    let KindRead::Listed(stores) = &mut broken.secret_stores else {
+        panic!("stores are listed");
+    };
+    stores[1].ready = Readiness::NotReady { reason: None };
+    view.update(cx, |view, cx| view.apply(Ok(broken), now(), cx));
+    let rows = |cx: &mut TestAppContext| {
+        view.read_with(cx, |view, _| view.model_at(now()).attention.len())
+    };
+    let root = view.read_with(cx, |view, _| {
+        let model = view.model_at(now());
+        let root = model.attention.iter().find(|row| row.group.is_some());
+        root.expect("a root cause").id.clone()
+    });
+    let open = rows(cx);
+    let toggle = |t: &TestWorkspace, cx: &mut TestAppContext| {
+        t.dispatch(
+            cx,
+            "workspace::ToggleExternalSecretsGroup",
+            json!({"row": root}),
+        )
+        .unwrap();
+    };
+    toggle(&t, cx);
+    assert_eq!(rows(cx), open - 2, "the two behind vault are hidden");
+    toggle(&t, cx);
+    assert_eq!(rows(cx), open);
+
+    let many = (0..150)
+        .map(|n| es(&format!("es{n:03}"), "quiet", false, 600))
+        .collect();
+    let mut noisy = inventory();
+    noisy.external_secrets = KindRead::Listed(many);
+    view.update(cx, |view, cx| view.apply(Ok(noisy), now(), cx));
+    assert_eq!(rows(cx), 100);
+    t.dispatch(
+        cx,
+        "workspace::ShowMoreExternalSecrets",
+        json!({"list": "attention"}),
+    )
+    .unwrap();
+    assert_eq!(rows(cx), 150);
 }
 
 // covers UP-131: the screen draws each Refresh, named for what it refreshes, and a click takes
