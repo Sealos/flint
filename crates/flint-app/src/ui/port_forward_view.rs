@@ -25,8 +25,10 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::cluster_chip::{ClusterChip, cluster_chip};
 use super::confirm::DialogText;
 use super::dock::{DockItem, TabKey, TabStatus};
+use super::dock_model;
 use super::registry::{
     self, OpenForwardedPort, RestartPortForward, SelectFirst, SelectLast, SelectNext, SelectPrev,
     ShowRowMenu, StartPortForward, StopPortForward,
@@ -259,6 +261,8 @@ impl Row {
 
 pub struct PortForwardsView {
     cluster: ClusterId,
+    /// The form's cluster chip, as the dock names the tab's cluster.
+    chip: ClusterChip,
     focus: FocusHandle,
     form: Option<FormTarget>,
     /// Set and cleared with `form`.
@@ -298,8 +302,17 @@ impl PortForwardsView {
                 row_menu::dismiss_open_menu(view, cx);
             }),
         ];
+        let chip = ClusterChip {
+            label: dock_model::chip_labels(std::slice::from_ref(&cluster))
+                .remove(&cluster)
+                .unwrap_or_default()
+                .into(),
+            tooltip: format!("Context {cluster}").into(),
+            ..ClusterChip::default()
+        };
         PortForwardsView {
             cluster,
+            chip,
             focus,
             form: None,
             binding: None,
@@ -312,6 +325,14 @@ impl PortForwardsView {
             row_menus: RowMenus::default(),
             menu_unfocused: false,
             _inputs: inputs,
+        }
+    }
+
+    /// Sets the form's cluster chip (the dock calls it as the tab's cluster changes).
+    pub fn set_cluster(&mut self, chip: ClusterChip, cx: &mut Context<Self>) {
+        if chip != self.chip {
+            self.chip = chip;
+            cx.notify();
         }
     }
 
@@ -849,6 +870,8 @@ impl PortForwardsView {
             .border_b_1()
             .border_color(theme.border)
             .text_xs()
+            // The tab, which names the cluster too, may be scrolled out of the strip.
+            .child(cluster_chip("forward-cluster", &self.chip, true, &theme))
             .child(
                 div()
                     .id("forward-target")

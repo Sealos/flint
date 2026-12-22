@@ -13,6 +13,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::clusters::ClustersModel;
+use super::dock_model::TabCluster;
 use super::icons::FlintIcon;
 use super::menu_fit::wrapped_label;
 use super::registry::{self, ClearClusterTag, SetClusterTag};
@@ -35,20 +36,31 @@ fn tag_swatch(tag: ClusterTag, theme: &Theme) -> Div {
 
 /// The colour tag swatch in a cluster's sidebar row, Home card, or combined list.
 pub fn tag_dot(cluster: &str, tag: ClusterTag, theme: &Theme) -> impl IntoElement {
+    let id = SharedString::from(format!("cluster-tag-{cluster}"));
+    tag_mark(id, tag, theme)
+}
+
+/// A colour tag's swatch, named for assistive technology and on hover.
+pub fn tag_mark<I: Into<ElementId>>(
+    id: I,
+    tag: ClusterTag,
+    theme: &Theme,
+) -> impl IntoElement + use<I> {
     let text = SharedString::from(tag_text(tag));
     let tip = text.clone();
     tag_swatch(tag, theme)
-        .id(SharedString::from(format!("cluster-tag-{cluster}")))
+        .id(id)
         .role(Role::Image)
         .aria_label(text)
         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         .test_support()
 }
 
-/// The strip along the top of the detail pane. Put it in a `relative()` pane: it takes no room.
-pub fn tag_strip(tag: ClusterTag, theme: &Theme) -> impl IntoElement {
+/// The strip along the top of the detail pane or a shell tab. Put it in a `relative()` pane: it
+/// takes no room.
+pub fn tag_strip(id: &'static str, tag: ClusterTag, theme: &Theme) -> impl IntoElement + use<> {
     div()
-        .id("detail-cluster-tag")
+        .id(id)
         .absolute()
         .top_0()
         .left_0()
@@ -86,6 +98,24 @@ impl ClusterMark {
                 writes_paused: model.writes_paused(summary),
             },
             None => Self::unknown(cluster),
+        }
+    }
+
+    /// The cluster a session started on `server` runs on. The tag is the one of that server: a
+    /// context that points elsewhere now shows neither the tag nor the access of its new cluster.
+    pub fn of_session(model: &ClustersModel, cluster: &TabCluster) -> Self {
+        let now = model
+            .clusters
+            .iter()
+            .find(|c| c.info.name == cluster.context);
+        if now.is_some_and(|c| cluster.is_at(c.info.server.as_deref())) {
+            return Self::of(model, &cluster.context);
+        }
+        Self {
+            tag: model
+                .settings
+                .cluster_tag(&cluster.context, cluster.server.as_deref()),
+            ..Self::unknown(&cluster.context)
         }
     }
 
@@ -479,7 +509,7 @@ mod tests {
             let theme = cx.theme().clone();
             for node in [
                 node_of(tag_dot("ctx", ClusterTag::Red, &theme)),
-                node_of(tag_strip(ClusterTag::Red, &theme)),
+                node_of(tag_strip("strip", ClusterTag::Red, &theme)),
             ] {
                 let node = node.expect("a node in the accessibility tree");
                 assert_eq!(node.role(), Role::Image);

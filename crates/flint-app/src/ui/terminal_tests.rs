@@ -984,6 +984,43 @@ async fn committed_text_with_a_line_break_asks_like_a_paste(cx: &mut TestAppCont
     assert_eq!(shell.sent(cx), b"rm -rf /data\r");
 }
 
+// covers UP-41, UP-42: the paste question leads with the mark of the shell's cluster, as the dock
+// last said it.
+#[gpui_kit::test]
+async fn the_paste_question_shows_the_clusters_mark(cx: &mut TestAppContext) {
+    use crate::ui::cluster_chip::{ClusterChip, TabMark};
+    use crate::ui::cluster_tag::ClusterMark;
+    let shell = open(cx);
+    shell.view.update(cx, |view, cx| {
+        let mark = ClusterMark {
+            tag: Some(flint_core::settings::ClusterTag::Red),
+            ..ClusterMark::unknown("test")
+        };
+        let mark = TabMark {
+            mark: Some(mark),
+            elsewhere: None,
+        };
+        view.set_cluster(
+            ClusterChip {
+                mark,
+                ..view.chip().clone()
+            },
+            cx,
+        );
+    });
+    commit(cx, &shell, "rm -rf /data\n");
+    cx.wait_for(shell.window, WAIT, |window, cx| {
+        window.render_frame(cx);
+        window
+            .try_find(("confirm-cluster-mark", 0usize))
+            .is_some_and(|mark| {
+                mark.label()
+                    .is_some_and(|label| label.starts_with("test: colour tag Red, "))
+            })
+    })
+    .await;
+}
+
 // Paste goes to the tab only while it has focus; its own button gives it focus first.
 #[gpui_kit::test]
 async fn paste_needs_the_tab_focused(cx: &mut TestAppContext) {

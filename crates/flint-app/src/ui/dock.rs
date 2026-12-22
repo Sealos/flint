@@ -28,6 +28,7 @@ use std::rc::Rc;
 
 use flint_core::ClusterId;
 use flint_core::compare::CompareTarget;
+use flint_core::settings::ClusterTag;
 
 use gpui_kit::base::{TestSupportExt as _, TestTextExt as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -39,6 +40,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::cluster_chip::{ClusterChip, TabMark, cluster_chip};
+use super::cluster_tag::{tag_mark, tag_text};
 use super::compare::CompareView;
 use super::confirm::{self, DialogText};
 pub use super::dock_model::TabStatus;
@@ -203,6 +206,9 @@ struct Tab {
     cluster: TabCluster,
     /// Its context was re-pointed at another server since it opened.
     repointed: bool,
+    /// Its cluster's colour tag, access and place beside the main area, as the workspace last
+    /// said ([`Dock::set_marks`]).
+    mark: TabMark,
     /// Which copy of its session this is: 1 for the first, one more than the highest copy beside
     /// it for a restarted or reconnected one ([`dock_model::copy_title`]).
     copy: u32,
@@ -653,6 +659,7 @@ impl Dock {
                 tab,
                 cluster,
                 repointed: false,
+                mark: TabMark::default(),
                 copy,
                 shown,
             },
@@ -775,19 +782,53 @@ impl Dock {
         }
     }
 
-    /// Tells tab `ix`'s view (a shell's toolbar) its chip: label, tooltip, and whether its
-    /// context points elsewhere now.
+    /// Tells tab `ix`'s view (a shell's toolbar, the port-forward form) its chip.
     fn show_cluster(&self, ix: usize, cx: &mut Context<Self>) {
-        let tab = &self.tabs[ix];
-        if let DockTab::Shell(view) = &tab.tab {
-            let label = self.label(&tab.cluster.context);
-            let removed = self.is_removed(&tab.cluster.context);
-            let mut tooltip = chip_tooltip(&tab.cluster);
-            if removed {
-                tooltip.push_str(&format!("\n{REMOVED}"));
+        let chip = self.chip(&self.tabs[ix]);
+        match &self.tabs[ix].tab {
+            DockTab::Shell(view) => view.update(cx, |view, cx| view.set_cluster(chip, cx)),
+            DockTab::Forwards(view) => view.update(cx, |view, cx| view.set_cluster(chip, cx)),
+            _ => {}
+        }
+    }
+
+    /// The chip of `tab`'s cluster.
+    fn chip(&self, tab: &Tab) -> ClusterChip {
+        let removed = self.is_removed(&tab.cluster.context);
+        let mut tooltip = chip_tooltip(&tab.cluster);
+        if removed {
+            tooltip.push_str(&format!("\n{REMOVED}"));
+        }
+        ClusterChip {
+            label: self.label(&tab.cluster.context).into(),
+            tooltip: tooltip.into(),
+            stale: tab.repointed || removed,
+            mark: tab.mark.clone(),
+        }
+    }
+
+    /// Each tab's id, cluster, and whether its context was re-pointed since it opened.
+    pub fn clusters(&self) -> impl Iterator<Item = (u64, &TabCluster, bool)> {
+        self.tabs.iter().map(|t| (t.id, &t.cluster, t.repointed))
+    }
+
+    /// Whether [`Self::set_marks`] with `marks` would change nothing.
+    pub fn has_marks(&self, marks: &[(u64, TabMark)]) -> bool {
+        marks
+            .iter()
+            .all(|(id, mark)| self.tabs.iter().any(|t| t.id == *id && t.mark == *mark))
+    }
+
+    /// Takes in what each tab's cluster shows now, for its chip and the questions about it.
+    pub fn set_marks(&mut self, marks: Vec<(u64, TabMark)>, cx: &mut Context<Self>) {
+        for (id, mark) in marks {
+            if let Some(ix) = self.tabs.iter().position(|t| t.id == id)
+                && self.tabs[ix].mark != mark
+            {
+                self.tabs[ix].mark = mark;
+                self.show_cluster(ix, cx);
+                cx.notify();
             }
-            let stale = tab.repointed || removed;
-            view.update(cx, |view, cx| view.set_cluster(label, tooltip, stale, cx));
         }
     }
 
@@ -872,6 +913,7 @@ impl Dock {
             tab,
             cluster,
             repointed: false,
+            mark: TabMark::default(),
             copy,
             shown,
         });
@@ -989,7 +1031,15 @@ impl Dock {
             return;
         };
         let dock = cx.weak_entity();
-        confirm::open(window, cx, dialog, move |window, cx| {
+        let marked = dock.clone();
+        let marks = move |cx: &App| {
+            let mark = marked.upgrade().and_then(|dock| {
+                let tabs = &dock.read(cx).tabs;
+                tabs.iter().find(|t| t.id == id)?.mark.mark.clone()
+            });
+            mark.into_iter().collect()
+        };
+        confirm::open_marked(window, cx, dialog, marks, move |window, cx| {
             let _ = dock.update(cx, |dock, cx| dock.close_now(id, had_focus, window, cx));
         });
     }
@@ -1102,12 +1152,12 @@ impl Dock {
             return;
         }
         self.set_visible(true, false, cx);
-        let entries: Vec<(u64, String, bool)> = self
+        let entries: Vec<(u64, String, Option<ClusterTag>, bool)> = self
             .tabs
             .iter()
             .filter_map(|tab| {
                 let label = self.list_entry(tab.id, cx)?;
-                Some((tab.id, label, self.active == Some(tab.id)))
+                Some((tab.id, label, tab.mark.tag(), self.active == Some(tab.id)))
             })
             .collect();
         let menu = PopupMenu::build(window, cx, move |menu, window, cx| {
@@ -1116,16 +1166,16 @@ impl Dock {
             menu_record::record(cx, "dock-tab-list", || {
                 entries
                     .iter()
-                    .map(|(_, label, active)| menu_record::Entry {
+                    .map(|(_, label, _, active)| menu_record::Entry {
                         label: label.clone(),
                         enabled: true,
                         checked: Some(*active),
                     })
                     .collect()
             });
-            entries.iter().fold(menu, |menu, (id, label, active)| {
+            entries.iter().fold(menu, |menu, (id, label, tag, active)| {
                 menu.item(
-                    PopupMenuItem::new(label.clone())
+                    tab_list_item(label.clone().into(), *tag)
                         .checked(*active)
                         .on_click(registry::on_click(ActivateTab { tab: *id })),
                 )
@@ -1234,6 +1284,11 @@ impl Dock {
             &dock_model::copy_title(&title, tab.copy),
             &tab.cluster,
         );
+        let tag = tab.mark.tag();
+        let label = match tag {
+            Some(tag) => format!("{label}, colour tag {}", tag.label()),
+            None => label,
+        };
         let mut tooltip = item.tab_tooltip().to_string();
         if let Some(server) = &tab.cluster.server {
             tooltip.push_str(&format!(" ({})", flint_core::redact::server_origin(server)));
@@ -1244,6 +1299,9 @@ impl Dock {
         let removed = self.is_removed(&tab.cluster.context);
         if removed {
             tooltip.push_str(&format!("\n{REMOVED}"));
+        }
+        if let Some(tag) = tag {
+            tooltip.push_str(&format!("\n{}", tag_text(tag)));
         }
         let dot = match item.tab_status() {
             TabStatus::Starting | TabStatus::Ended => theme.muted_foreground,
@@ -1296,9 +1354,8 @@ impl Dock {
             // The tab's own tooltip names the context and server.
             .child(cluster_chip(
                 ("dock-tab-cluster", id as usize),
-                self.label(&tab.cluster.context),
-                tab.repointed || removed,
-                None,
+                &self.chip(tab),
+                false,
                 theme,
             ))
             .child(
@@ -1326,38 +1383,6 @@ impl Dock {
             .test_support()
             .into_any_element()
     }
-}
-
-/// The cluster a session runs on, as a small outlined label: on a dock tab and in a shell's
-/// toolbar. Struck through in the warning color once its context points elsewhere.
-pub fn cluster_chip(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    repointed: bool,
-    tooltip: Option<SharedString>,
-    theme: &Theme,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .when_some(tooltip, |el, tooltip| {
-            el.tooltip(move |window, cx| cap_width(Tooltip::new(tooltip.clone())).build(window, cx))
-                .tooltip_show_delay(SHOW_DELAY)
-        })
-        .flex_none()
-        .px_1()
-        .rounded_sm()
-        .border_1()
-        .border_color(theme.border)
-        .whitespace_nowrap()
-        .text_size(crate::ui::text_size::at_base(10.))
-        .text_color(if repointed {
-            theme.warning
-        } else {
-            theme.muted_foreground
-        })
-        .when(repointed, |el| el.line_through())
-        .child(label.into())
-        .test_support()
 }
 
 impl Dock {
@@ -1462,6 +1487,20 @@ impl Dock {
             .test_support()
             .into_any_element()
     }
+}
+
+/// A tab's entry in the tab list, with its cluster's colour tag if it has one.
+fn tab_list_item(label: SharedString, tag: Option<ClusterTag>) -> PopupMenuItem {
+    let Some(tag) = tag else {
+        return PopupMenuItem::new(label);
+    };
+    PopupMenuItem::element(move |_, cx| {
+        h_flex()
+            .gap_2()
+            .items_center()
+            .child(tag_mark("dock-tab-list-tag", tag, cx.theme()))
+            .child(menu_fit::wrapped_label(label.clone()))
+    })
 }
 
 /// The room the buttons ending the tab bar take: as measured, else [`dock_model::BAR_BUTTONS`].

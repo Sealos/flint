@@ -1172,8 +1172,8 @@ const STAGING: &str = "arn:aws:eks:eu-west-1:222222222222:cluster/main";
 fn shell_chip(dock: &Entity<Dock>, id: u64, cx: &mut TestAppContext) -> (String, String, bool) {
     dock.read_with(cx, |d, cx| match d.tab(id).unwrap() {
         DockTab::Shell(view) => {
-            let (label, tooltip, repointed) = view.read(cx).chip().clone();
-            (label.to_string(), tooltip.to_string(), repointed)
+            let chip = view.read(cx).chip();
+            (chip.label.to_string(), chip.tooltip.to_string(), chip.stale)
         }
         _ => panic!("a shell"),
     })
