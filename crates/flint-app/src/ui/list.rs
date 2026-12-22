@@ -43,8 +43,8 @@ use super::row_menu::{self, RowMenu, RowMenuHost, RowMenus};
 use flint_core::settings::SavedColumnWidths;
 
 use super::registry::{
-    self, CloseDetail, SelectFirst, SelectLast, SelectNext, SelectPrev, SelectRow,
-    ShowAllNamespaces, SortBy, ToggleOldRevisions, ToggleProblemsOnly, ToggleWide,
+    self, CloseDetail, OpenClusterOverview, SelectFirst, SelectLast, SelectNext, SelectPrev,
+    SelectRow, ShowAllNamespaces, SortBy, ToggleOldRevisions, ToggleProblemsOnly, ToggleWide,
 };
 
 /// The list's key context; the registry binds the list's keys in it.
@@ -2534,13 +2534,27 @@ impl ResourceList {
             );
         }
         if let Some(hint) = self.usage.hint().filter(|_| !self.usage.no_feed()) {
+            // The install command is on the Overview, where it can be copied.
+            let install = hint == list_usage::NOT_INSTALLED_HINT;
             let hint = SharedString::from(hint.into_owned());
-            banners.push(
-                notice("list-usage-hint", hint.clone(), theme.muted_foreground)
-                    .aria_label(hint)
-                    .test_support()
-                    .into_any_element(),
-            );
+            let line = notice("list-usage-hint", hint.clone(), theme.muted_foreground)
+                .aria_label(hint)
+                .test_support();
+            banners.push(if install {
+                h_flex()
+                    .gap_2()
+                    .child(line)
+                    .child(
+                        Button::new("list-open-overview")
+                            .xsmall()
+                            .ghost()
+                            .label("Open Overview")
+                            .on_click(registry::on_click(OpenClusterOverview)),
+                    )
+                    .into_any_element()
+            } else {
+                line.into_any_element()
+            });
         }
         if let Some(only) = &self.query.only {
             let across = if self.query.namespaces.is_empty() {

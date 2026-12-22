@@ -13,6 +13,7 @@ use flint_core::problems::{
     Problem, ProblemDetail, ProblemKind, ProblemSeverity, ProblemSubject, WorkloadKind, describe,
 };
 use flint_core::telemetry::{ClusterCapacity, Inventory, NodeCapacity, UsageRead, VersionCheck};
+use flint_core::thresholds::ThresholdLevel;
 
 use super::super::registry::{OpenObject, OpenView};
 use super::cross_cluster::{age, problem_target, row_container, row_id};
@@ -277,6 +278,12 @@ pub struct CapacityCard {
     pub requested: String,
     /// How much of the bar is requested.
     pub requested_percent: Option<u32>,
+    /// What `left` counts: what no pod requests, or what is free.
+    pub word: &'static str,
+    /// Where the bar marks live usage, only when every node reported it.
+    pub used_percent: Option<u32>,
+    /// `used_percent` against the cluster's threshold.
+    pub used_level: ThresholdLevel,
     /// `None` for a resource with no live usage, such as pod slots.
     pub used: Option<String>,
     /// `None` for a resource with no limits, such as pod slots.
@@ -287,8 +294,8 @@ impl CapacityCard {
     /// The card in one line, for accessibility and tests.
     pub fn description(&self) -> String {
         let mut text = format!(
-            "{}: {} left of {}, requested {}",
-            self.label, self.left, self.allocatable, self.requested
+            "{}: {} {} of {}, requested {}",
+            self.label, self.left, self.word, self.allocatable, self.requested
         );
         if let Some(used) = &self.used {
             text.push_str(&format!(", used {used}"));
@@ -304,6 +311,12 @@ impl CapacityCard {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodeRow {
     pub name: String,
+    /// The node's own name, which `name` is cleaned from.
+    pub node: String,
+    /// "CPU limits 2 cores (50%), memory limits 1 GiB (25%)".
+    pub limits: String,
+    /// What a click opens, once the panel is bound to its cluster.
+    pub open: Option<OpenObject>,
     pub cpu_requested: String,
     pub memory_requested: String,
     pub pods: String,
@@ -315,13 +328,14 @@ impl NodeRow {
     /// The row in one line, for accessibility and tests.
     pub fn label(&self) -> String {
         format!(
-            "{}: CPU requested {}, memory requested {}, pods {}, CPU used {}, memory used {}",
+            "{}: CPU requested {}, memory requested {}, pods {}, CPU used {}, memory used {}, {}",
             self.name,
             self.cpu_requested,
             self.memory_requested,
             self.pods,
             self.cpu_used,
-            self.memory_used
+            self.memory_used,
+            self.limits
         )
     }
 }
@@ -384,6 +398,9 @@ fn card(
         allocatable: allocatable.map_or_else(|| UNKNOWN.to_owned(), format),
         requested: amount(requested, allocatable, format),
         requested_percent: requested.and_then(|part| percent(part, allocatable)),
+        word: "unrequested",
+        used_percent: None,
+        used_level: ThresholdLevel::Unknown,
         used: None,
         limits: None,
     }
@@ -415,6 +432,17 @@ fn node_row(node: &NodeCapacity, usage: Option<Usage>) -> NodeRow {
     let part = |value: Option<u64>| value.map_or_else(|| UNKNOWN.to_owned(), count);
     NodeRow {
         name: cleaned(&node.name),
+        node: node.name.clone(),
+        limits: format!(
+            "CPU limits {}, memory limits {}",
+            amount(node.limits.cpu.map(|c| c.nanos()), cpu_whole, format_cpu),
+            amount(
+                node.limits.memory.map(|m| m.bytes()),
+                memory_whole,
+                format_memory
+            )
+        ),
+        open: None,
         cpu_requested: amount(node.requests.cpu.map(|c| c.nanos()), cpu_whole, format_cpu),
         memory_requested: amount(
             node.requests.memory.map(|m| m.bytes()),
@@ -462,6 +490,7 @@ pub fn capacity_panel(
     let memory_whole = allocatable.memory.map(|memory| memory.bytes());
     let cpu = CapacityCard {
         used: Some(used(total_usage.map(|t| t.0), cpu_whole, format_cpu)),
+        used_percent: total_usage.and_then(|t| percent(t.0, cpu_whole)),
         limits: Some(amount(limits.cpu.map(|c| c.nanos()), cpu_whole, format_cpu)),
         ..card(
             "CPU",
@@ -472,6 +501,7 @@ pub fn capacity_panel(
     };
     let memory = CapacityCard {
         used: Some(used(total_usage.map(|t| t.1), memory_whole, format_memory)),
+        used_percent: total_usage.and_then(|t| percent(t.1, memory_whole)),
         limits: Some(amount(
             limits.memory.map(|m| m.bytes()),
             memory_whole,
@@ -484,7 +514,10 @@ pub fn capacity_panel(
             format_memory,
         )
     };
-    let pods = card("Pod slots", allocatable.pods, capacity.pods(), count);
+    let pods = CapacityCard {
+        word: "left",
+        ..card("Pod slots", allocatable.pods, capacity.pods(), count)
+    };
 
     let mut order: Vec<usize> = (0..nodes.len()).collect();
     order.sort_by_cached_key(|&at| (Reverse(allocated_rank(&nodes[at])), nodes[at].name.clone()));

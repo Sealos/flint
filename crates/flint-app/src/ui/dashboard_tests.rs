@@ -1438,7 +1438,7 @@ async fn draws_capacity_and_inventory_with_usage_unavailable(cx: &mut TestAppCon
     assert_eq!(
         label(cx, window, ("dashboard-capacity", 0usize)).as_deref(),
         Some(
-            "CPU: 3.00 cores left of 4.00 cores, requested 1.00 cores (25%), used unavailable, \
+            "CPU: 3.00 cores unrequested of 4.00 cores, requested 1.00 cores (25%), used unavailable, \
              limits unknown"
         )
     );
@@ -1446,7 +1446,8 @@ async fn draws_capacity_and_inventory_with_usage_unavailable(cx: &mut TestAppCon
         label(cx, window, ("dashboard-node", 0usize)).as_deref(),
         Some(
             "node-1: CPU requested 1.00 cores (25%), memory requested 2.0 GiB (25%), pods 11 / \
-             110, CPU used unavailable, memory used unavailable"
+             110, CPU used unavailable, memory used unavailable, CPU limits unknown, memory limits \
+             unknown"
         )
     );
     assert_eq!(
@@ -1483,7 +1484,7 @@ async fn capacity_left_leaves_out_nodes_that_take_no_pods(cx: &mut TestAppContex
     let (window, _) = open(cx, model);
     let card = label(cx, window, ("dashboard-capacity", 0usize)).unwrap();
     assert!(
-        card.starts_with("CPU: 2.00 cores left of 6.00 cores,"),
+        card.starts_with("CPU: 2.00 cores unrequested of 6.00 cores,"),
         "{card}"
     );
     assert!(

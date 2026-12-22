@@ -355,7 +355,11 @@ actions!(
         /// Move focus to the previous link on the cluster overview.
         FocusPreviousLink,
         /// Show every problem row of the cluster overview, or only its top rows.
-        ToggleOverviewProblems
+        ToggleOverviewProblems,
+        /// Show every node row of the cluster overview, or only the most allocated.
+        ToggleOverviewNodes,
+        /// Copy the command that installs metrics-server.
+        CopyInstallCommand
     ]
 );
 
@@ -372,6 +376,8 @@ pub enum DashboardEvent {
     CannotOpen(String),
     /// Another history range was picked.
     HistoryRangeChanged(HistoryRange),
+    /// Put this command on the clipboard.
+    Copy(String),
 }
 
 /// Why a dashboard read has no current value.
@@ -680,6 +686,7 @@ impl DashboardModel {
             snapshot.capacity.as_ref(),
             &snapshot.unready_nodes,
         );
+        bind_capacity(&mut capacity, &scope, input.thresholds);
         Self {
             status: status(&snapshot.availability, snapshot),
             tiles: ProblemCategory::ALL
@@ -706,6 +713,21 @@ impl DashboardModel {
     }
 }
 
+/// What a capacity panel cannot know by itself: how full each card's usage is against the
+/// cluster's thresholds, and the node each row opens.
+fn bind_capacity(panel: &mut CapacityPanel, scope: &OpenScope, thresholds: &Thresholds) {
+    let CapacityPanel::Known { cards, rows, .. } = panel else {
+        return;
+    };
+    let metrics = [ThresholdMetric::CpuPercent, ThresholdMetric::MemoryPercent];
+    for (card, metric) in cards.iter_mut().zip(metrics) {
+        card.used_level = thresholds.evaluate(metric, card.used_percent.map(u64::from));
+    }
+    for row in rows {
+        row.open = Some(scope.object("nodes".to_owned(), "", &row.node));
+    }
+}
+
 impl DashboardModel {
     /// Says a cluster whose feed never began could not be read, in place of "Checking…" forever.
     /// Nothing that was waiting turns into a value.
@@ -723,6 +745,8 @@ impl DashboardModel {
         matches!(&self.problems, ProblemsPanel::Rows { rows, .. }
             if rows.iter().any(|row| row.open == *action))
             || matches!(&self.warnings, WarningsPanel::Rows { rows, .. }
+                if rows.iter().any(|row| row.open.as_ref() == Some(action)))
+            || matches!(&self.capacity, CapacityPanel::Known { rows, .. }
                 if rows.iter().any(|row| row.open.as_ref() == Some(action)))
     }
 
@@ -1211,8 +1235,7 @@ fn warnings(input: &DashboardInput<'_>, scope: &OpenScope) -> WarningsPanel {
         .iter()
         .filter(|event| event.type_.as_deref() == Some("Warning"))
         .filter_map(|event| Some((last_seen(event)?, event)))
-        .filter(|(seen, _)| input.now.duration_since(*seen) < WARNING_EVENT_WINDOW)
-        .map(|(seen, event)| Entry::Event(seen, event));
+        .filter(|(seen, _)| input.now.duration_since(*seen) < WARNING_EVENT_WINDOW);
     let rollouts = rollouts
         .unwrap_or_default()
         .iter()
@@ -1222,19 +1245,27 @@ fn warnings(input: &DashboardInput<'_>, scope: &OpenScope) -> WarningsPanel {
                 || input.now.duration_since(*at) < COMPLETE_WINDOW
         })
         .map(|(at, rollout)| Entry::Rollout(at, rollout));
-    let mut entries: Vec<_> = recent.chain(rollouts).collect();
+    let mut entries: Vec<_> = by_object(recent).into_iter().chain(rollouts).collect();
     let total = entries.len();
     // Newest first; entries at the same time keep a stable order by what they name.
     entries.sort_by_cached_key(Entry::order);
+    // A rollout under way or stalled may be what the warnings are about, so warnings never push
+    // it out of the list.
+    let live = entries.iter().filter(|entry| entry.is_live()).count();
+    let mut others = MAX_WARNING_ROWS.saturating_sub(live);
+    entries.retain(|entry| {
+        let kept = entry.is_live() || others > 0;
+        if !entry.is_live() {
+            others = others.saturating_sub(1);
+        }
+        kept
+    });
     let mut keys = HashSet::new();
     let rows = entries
         .into_iter()
         .take(MAX_WARNING_ROWS)
         .map(|entry| match entry {
-            Entry::Event(seen, event) => {
-                let key = warning_key(event, &mut keys);
-                warning_row(event, key, seen, input.now, scope)
-            }
+            Entry::Events(events) => object_row(&events, &mut keys, input.now, scope),
             Entry::Rollout(at, rollout) => {
                 let key = unique_key(rollout_key(rollout), &mut keys);
                 rollout_row(rollout, key, at, input.now, scope)
@@ -1272,20 +1303,88 @@ type EntryOrder = (
     Option<String>,
 );
 
+/// The Warning events of each object together, newest first. An event that names no object is
+/// its own.
+fn by_object<'a>(events: impl Iterator<Item = (Timestamp, &'a KubeEvent)>) -> Vec<Entry<'a>> {
+    let mut entries: Vec<Vec<(Timestamp, &KubeEvent)>> = Vec::new();
+    let mut at = std::collections::HashMap::new();
+    for (seen, event) in events {
+        let object = &event.involved_object;
+        let index = match &object.name {
+            Some(name) => *at
+                .entry((&object.kind, &object.namespace, name, &object.uid))
+                .or_insert(entries.len()),
+            None => entries.len(),
+        };
+        if index == entries.len() {
+            entries.push(Vec::new());
+        }
+        entries[index].push((seen, event));
+    }
+    for events in &mut entries {
+        events.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.reason.cmp(&b.1.reason)));
+    }
+    entries.into_iter().map(Entry::Events).collect()
+}
+
+/// One row of an object's `events`, newest first: the latest reason and message, and how often
+/// all of them happened.
+fn object_row(
+    events: &[(Timestamp, &KubeEvent)],
+    keys: &mut HashSet<String>,
+    now: Timestamp,
+    scope: &OpenScope,
+) -> WarningRow {
+    let (seen, latest) = events[0];
+    // The oldest event's key, which stays as newer ones arrive, so focus does too.
+    let key = warning_key(events[events.len() - 1].1, keys);
+    let mut row = warning_row(latest, key, seen, now, scope);
+    let others: HashSet<_> = events
+        .iter()
+        .map(|(_, event)| &event.reason)
+        .filter(|reason| **reason != latest.reason)
+        .collect();
+    if !others.is_empty() {
+        row.reason = format!("{} +{}", row.reason, others.len());
+    }
+    row.occurrences = events
+        .iter()
+        .map(|(_, event)| occurrences(event))
+        .fold(0, u32::saturating_add);
+    row
+}
+
+/// How many times `event` happened.
+fn occurrences(event: &KubeEvent) -> u32 {
+    event
+        .series
+        .as_ref()
+        .and_then(|series| series.count)
+        .or(event.count)
+        .and_then(|count| u32::try_from(count).ok())
+        .unwrap_or(1)
+        .max(1)
+}
+
 /// One line of the activity feed, before it is drawn.
 enum Entry<'a> {
-    Event(Timestamp, &'a KubeEvent),
+    /// The Warning events of one object, newest first, never empty.
+    Events(Vec<(Timestamp, &'a KubeEvent)>),
     Rollout(Timestamp, &'a Rollout),
 }
 
 impl Entry<'_> {
+    fn is_live(&self) -> bool {
+        matches!(self, Entry::Rollout(_, rollout) if rollout.state != RolloutState::Complete)
+    }
+
     fn order(&self) -> EntryOrder {
         match self {
-            Entry::Event(seen, event) => (
-                Reverse(*seen),
-                event.involved_object.namespace.clone(),
-                event.involved_object.name.clone(),
-                event.reason.clone(),
+            Entry::Events(events) => (
+                Reverse(events[0].0),
+                events[0].1.involved_object.namespace.clone(),
+                events[0].1.involved_object.name.clone(),
+                events[0].1.reason.clone(),
             ),
             Entry::Rollout(at, rollout) => (
                 Reverse(*at),
@@ -1429,20 +1528,12 @@ fn warning_row(
         Some(kind) => format!("{} {name}", cleaned(kind)),
         None => name,
     };
-    let occurrences = event
-        .series
-        .as_ref()
-        .and_then(|series| series.count)
-        .or(event.count)
-        .and_then(|count| u32::try_from(count).ok())
-        .unwrap_or(1)
-        .max(1);
     WarningRow {
         age: age(now, seen),
         reason: event.reason.as_deref().map_or_else(String::new, cleaned),
         object,
         message: event.message.as_deref().map_or_else(String::new, cleaned),
-        occurrences,
+        occurrences: occurrences(event),
         open,
         object_uid: warning_object_uid(event),
         key,
@@ -1502,6 +1593,8 @@ pub struct DashboardView {
     range: HistoryRange,
     /// Every problem row is shown, and not only the top ones.
     problems_expanded: bool,
+    /// Every node row is shown, and not only the most allocated ones.
+    nodes_expanded: bool,
     model: DashboardModel,
     /// The objects behind each tile, read together with `model`.
     lists: ProblemLists,
@@ -1520,6 +1613,7 @@ impl DashboardView {
             model,
             range: HistoryRange::default(),
             problems_expanded: false,
+            nodes_expanded: false,
             lists: ProblemLists::new(),
             focus: cx.focus_handle(),
             blocks: RevealBlocks::default(),
@@ -1541,6 +1635,18 @@ impl DashboardView {
             .bind::<ToggleOverviewProblems>(|this, _, _, cx| {
                 this.problems_expanded = !this.problems_expanded;
                 cx.notify();
+            })
+            .bind::<ToggleOverviewNodes>(|this, _, _, cx| {
+                this.nodes_expanded = !this.nodes_expanded;
+                cx.notify();
+            })
+            .bind::<CopyInstallCommand>(|this, _, _, cx| {
+                if let MetricsPanel::NotInstalled {
+                    install_command: Some(command),
+                } = &this.model.metrics
+                {
+                    cx.emit(DashboardEvent::Copy(command.clone()));
+                }
             })
             .bind::<FocusNextLink>(|this, _, window, cx| this.move_focus(true, window, cx))
             .bind::<FocusPreviousLink>(|this, _, window, cx| this.move_focus(false, window, cx))
@@ -1733,6 +1839,15 @@ impl Render for DashboardView {
                 &self.model.metrics,
                 self.range,
                 self.focus.clone(),
+                theme,
+                &mut reveals,
+                cx,
+            ))
+            .children(tiles::nodes_section(
+                &self.model.capacity,
+                &self.model.unready,
+                self.nodes_expanded,
+                &links,
                 theme,
                 &mut reveals,
                 cx,

@@ -4748,6 +4748,16 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::View, S::Dashboard)
         .hidden(),
+        Spec::unit::<super::dashboard::ToggleOverviewNodes>(
+            "Toggle All Overview Nodes",
+            "Show every node row of the cluster overview, or only the most allocated.",
+        )
+        .of(C::View, S::Dashboard),
+        Spec::unit::<super::dashboard::CopyInstallCommand>(
+            "Copy Install Command",
+            "Copy the command that installs metrics-server on this cluster.",
+        )
+        .of(C::View, S::Dashboard),
         Spec::unit::<super::dashboard::ToggleOverviewProblems>(
             "Toggle All Overview Problems",
             "Show every problem row of the cluster overview, or only its top rows.",

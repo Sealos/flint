@@ -1986,6 +1986,11 @@ impl Workspace {
                 self.dashboard_range = *range;
                 return;
             }
+            DashboardEvent::Copy(command) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(command.clone()));
+                self.show_copied("the install command".to_owned(), cx);
+                return;
+            }
         };
         let Some(problems) = problems else {
             return;
@@ -3126,13 +3131,19 @@ impl Workspace {
         let filter = self.ui_state.namespace_filter(&name).to_vec();
         let list = self.list.as_ref().map(|l| l.read(cx));
         let every_namespace = self.external_secrets_open();
+        let overview = self.dashboard.is_some();
         let controls = header_controls(
             &self.model.read(cx).coverage(cluster),
             list,
             every_namespace,
+            overview,
         );
         // What the screen shows, not the filter saved for the lists.
-        let filter = if every_namespace { Vec::new() } else { filter };
+        let filter = if every_namespace || overview {
+            Vec::new()
+        } else {
+            filter
+        };
         let ns_summary = namespace_button_text(&filter, list.and_then(|l| l.limited_to()));
         let ns_label = namespace_label(&filter, &ns_summary);
 
@@ -3538,7 +3549,9 @@ impl Workspace {
                     .accessibility_label(summary.to_owned())
                     .track_focus(&self.namespace_button_focus)
                     .tab_stop(false)
-                    .tooltip(if self.external_secrets_open() {
+                    .tooltip(if self.dashboard.is_some() {
+                        format!("{tooltip_head}\n{OVERVIEW_NAMESPACES}")
+                    } else if self.external_secrets_open() {
                         format!("{tooltip_head}\n{EVERY_NAMESPACE}")
                     } else {
                         format!("{tooltip_head}\nFilter by namespace ({kept})")
@@ -3640,6 +3653,7 @@ impl Workspace {
                 &self.model.read(cx).coverage(cluster),
                 self.list.as_ref().map(|l| l.read(cx)),
                 self.external_secrets_open(),
+                self.dashboard.is_some(),
             )
             .namespaces
         })
@@ -5098,15 +5112,20 @@ struct HeaderControls {
 }
 
 /// A cluster's header: none works while its connection failed (no namespaces to pick, nothing
-/// to watch; the main area offers Retry), and the namespace filter only for a namespaced kind.
+/// to watch; the main area offers Retry), and the namespace filter only for a namespaced kind,
+/// never on the Overview, which covers every namespace.
 fn header_controls(
     coverage: &Coverage,
     list: Option<&super::list::ResourceList>,
     every_namespace: bool,
+    overview: bool,
 ) -> HeaderControls {
     let stopped = connection_stopped(coverage);
     HeaderControls {
-        namespaces: !stopped && !every_namespace && list.is_none_or(|l| l.namespaced()),
+        namespaces: !stopped
+            && !every_namespace
+            && !overview
+            && list.is_none_or(|l| l.namespaced()),
         keep_watching: !stopped,
         watch_mode: !stopped,
     }
@@ -5178,6 +5197,10 @@ pub fn namespace_summary(filter: &[String]) -> String {
 
 /// The External Secrets screens as the header names them.
 const EXTERNAL_SECRETS: &str = "External Secrets";
+
+/// Why the namespace filter is off on the Overview.
+const OVERVIEW_NAMESPACES: &str =
+    "Overview covers all namespaces. A saved filter still applies to lists.";
 
 /// Why the namespace filter is off on an External Secrets screen.
 const EVERY_NAMESPACE: &str = "External Secrets always shows every namespace.";
