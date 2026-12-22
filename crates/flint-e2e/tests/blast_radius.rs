@@ -1,6 +1,6 @@
 //! What a destructive change reaches beyond its object (#1072), as `review_write_with_blast`
 //! reads it from the fake API server: only reads, made through the review's gate, and a read
-//! that fails is said as not read. `review_write`, which fleet reviews use, reads none of it.
+//! that fails is said as not read. `review_write` reads none of it.
 //! No cluster needed.
 
 use flint_core::blast_radius::{AutoscalerKind, BlastRadius, Count, Gap};
@@ -136,7 +136,7 @@ async fn a_scale_names_the_autoscaler_that_overrides_it() {
     assert!(server.writes().iter().all(|w| w.is_dry_run()));
 }
 
-// covers #1072: `review_write`, the review a fleet action makes of each member, reads nothing
+// covers #1072: `review_write`, the review a fleet restart makes of each member, reads nothing
 // beyond its object: no counts, so no latency and no member failed by a refused read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_review_without_blast_reads_nothing_beyond_its_object() {

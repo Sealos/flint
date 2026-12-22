@@ -34,6 +34,7 @@ mod cluster_tag;
 mod clusters;
 mod compare;
 mod confirm;
+mod confirm_keys;
 mod connection_progress;
 mod dashboard;
 #[cfg(test)]
@@ -154,6 +155,7 @@ mod workspace;
 mod write_binding;
 mod write_confirm;
 mod write_follow;
+mod write_notices;
 mod yaml_diff;
 
 use std::cell::Cell;

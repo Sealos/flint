@@ -117,6 +117,7 @@ fn reviewed() -> ReviewedEdit {
         reviewed_spec: None,
         reviewed_metadata: None,
         spec_change: SpecChange::Nothing,
+        secret_data: Vec::new(),
         before: String::new(),
         after: String::new(),
     }
@@ -682,4 +683,34 @@ fn an_apply_to_zero_replicas_is_read_from_the_reviewed_object() {
         "created held at 0"
     );
     assert_eq!(keda_stops(None, paused(None, "a")), No);
+}
+
+// covers #1405: that a cluster serves no KEDA is said only when its discovery vouches for KEDA's
+// group; one that failed to answer, or no discovery at all, leaves it not known.
+#[test]
+fn no_keda_is_claimed_only_when_discovery_vouches_for_it() {
+    use crate::discovery::ClusterDiscovery;
+    let missing = |incomplete: &[&str]| {
+        let incomplete = incomplete.iter().map(|group| (*group).to_owned()).collect();
+        ClusterDiscovery::with_incomplete_groups(vec![kind()], incomplete)
+    };
+    assert!(scaled_objects_in(Some(&missing(&[]))).is_none());
+    assert!(scaled_objects_in(Some(&missing(&["metrics.k8s.io"]))).is_none());
+    for unknown in [
+        scaled_objects_in(Some(&missing(&["keda.sh"]))),
+        scaled_objects_in(None),
+    ] {
+        let Some(Err(gap)) = unknown else {
+            panic!("a gap");
+        };
+        assert_eq!(
+            gap.to_string(),
+            "whether the cluster serves KEDA is not known"
+        );
+    }
+    let mut scaler = kind();
+    scaler.resource.group = "keda.sh".into();
+    scaler.resource.plural = "scaledobjects".into();
+    let served = ClusterDiscovery::with_incomplete_groups(vec![scaler], vec!["keda.sh".to_owned()]);
+    assert!(matches!(scaled_objects_in(Some(&served)), Some(Ok(_))));
 }
