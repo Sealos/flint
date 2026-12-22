@@ -33,7 +33,7 @@ use k8s_openapi::api::core::v1::{Event as KubeEvent, PersistentVolumeClaim};
 use serde::{Deserialize, Deserializer, de};
 
 use super::focus::{RevealBlocks, Reveals, cycle_focus_within};
-use super::registry::{Bind, OnView, OpenObject, OpenView};
+use super::registry::{Bind, OnView, OpenObject, OpenView, RecordObject};
 
 #[path = "cluster_card.rs"]
 pub(in crate::ui) mod cluster_card;
@@ -46,6 +46,10 @@ pub(in crate::ui) mod held;
 #[path = "dashboard_overview.rs"]
 pub(in crate::ui) mod overview;
 pub(in crate::ui) use overview::HELM_RELEASES_KIND;
+#[path = "dashboard_focus.rs"]
+mod row_focus;
+#[path = "dashboard_rows.rs"]
+mod rows;
 #[path = "set_dashboard.rs"]
 pub(in crate::ui) mod set;
 #[cfg(any(test, feature = "automation"))]
@@ -76,6 +80,8 @@ pub(in crate::ui) use overview::ProblemsPanel;
 use overview::{
     CapacityPanel, InventoryPanel, OpenScope, capacity_panel, inventory_panel, problems_panel,
 };
+#[cfg(test)]
+pub(in crate::ui) use rows::overview_for_test;
 use sparkline::SparklineShape;
 
 /// Home cards and the cluster overview resolve a count to the same resource list.
@@ -97,8 +103,12 @@ pub(in crate::ui) fn counted_list<'a>(
 
 /// The most Warning events listed.
 pub const MAX_WARNING_ROWS: usize = 20;
+/// The rows kept for Warning events however many rollouts are under way.
+const WARNING_ROWS_BESIDE_ROLLOUTS: usize = 5;
 /// The longest event message kept, in characters.
 const MAX_MESSAGE_CHARS: usize = 300;
+/// Why a row's actions are off while what it shows is not the running feed's.
+const READING_AGAIN: &str = "Flint is reading this cluster again, so this row may be out of date";
 /// How many of the newest steps may hold the current value. The series allows for one poll still
 /// on its way; a second covers a slow poll without passing off an old sample as current.
 const CURRENT_VALUE_STEPS: usize = 2;
@@ -351,7 +361,11 @@ actions!(
         /// Move focus to the previous link on the cluster overview.
         FocusPreviousLink,
         /// Show every problem row of the cluster overview, or only its top rows.
-        ToggleOverviewProblems
+        ToggleOverviewProblems,
+        /// Show every node row of the cluster overview, or only the most allocated.
+        ToggleOverviewNodes,
+        /// Copy the command that installs metrics-server.
+        CopyInstallCommand
     ]
 );
 
@@ -368,6 +382,8 @@ pub enum DashboardEvent {
     CannotOpen(String),
     /// Another history range was picked.
     HistoryRangeChanged(HistoryRange),
+    /// Put this command on the clipboard.
+    Copy(String),
 }
 
 /// Why a dashboard read has no current value.
@@ -423,6 +439,10 @@ pub struct DashboardModel {
     pub status: DashboardStatus,
     pub tiles: Vec<ProblemTile>,
     pub problems: ProblemsPanel,
+    /// The problem rows as their menu needs them: the same list Home draws, of this cluster.
+    pub actions: cross_cluster::CrossClusterProblems,
+    /// Why the rows' actions are off, while the values are an earlier feed's.
+    pub actions_off: Option<&'static str>,
     pub warnings: WarningsPanel,
     pub capacity: CapacityPanel,
     pub unready: unready::UnreadyNodes,
@@ -668,12 +688,24 @@ impl DashboardModel {
             snapshot.availability,
             Availability::Checked | Availability::Partial
         );
-        let mut capacity = capacity_panel(snapshot.capacity.as_ref(), input.node_usage);
+        // Usage goes with the history tiles: none from a feed that is not being read, such as a
+        // paused or held one, nor once its newest samples are old.
+        let current = readable
+            && [TrendResource::Cpu, TrendResource::Memory]
+                .into_iter()
+                .all(|resource| recent_sample(&total_samples(input, resource)));
+        let usage = if current {
+            input.node_usage
+        } else {
+            &UsageRead::Waiting
+        };
+        let mut capacity = capacity_panel(snapshot.capacity.as_ref(), usage);
         let unready = unready::leave_out(
             &mut capacity,
             snapshot.capacity.as_ref(),
             &snapshot.unready_nodes,
         );
+        bind_capacity(&mut capacity, &scope, input.thresholds);
         Self {
             status: status(&snapshot.availability, snapshot),
             tiles: ProblemCategory::ALL
@@ -689,6 +721,8 @@ impl DashboardModel {
                 &scope,
                 input.now,
             ),
+            actions: Default::default(),
+            actions_off: None,
             warnings: warnings(input, &scope),
             capacity,
             unready,
@@ -696,6 +730,21 @@ impl DashboardModel {
             inventory: inventory_panel(&snapshot.inventory, &snapshot.version, &scope),
             held: Arc::clone(&snapshot.held),
         }
+    }
+}
+
+/// What a capacity panel cannot know by itself: how full each card's usage is against the
+/// cluster's thresholds, and the node each row opens.
+fn bind_capacity(panel: &mut CapacityPanel, scope: &OpenScope, thresholds: &Thresholds) {
+    let CapacityPanel::Known { cards, rows, .. } = panel else {
+        return;
+    };
+    let metrics = [ThresholdMetric::CpuPercent, ThresholdMetric::MemoryPercent];
+    for (card, metric) in cards.iter_mut().zip(metrics) {
+        card.used_level = thresholds.evaluate(metric, card.used_percent.map(u64::from));
+    }
+    for row in rows {
+        row.open = Some(scope.object("nodes".to_owned(), "", &row.node));
     }
 }
 
@@ -716,6 +765,8 @@ impl DashboardModel {
         matches!(&self.problems, ProblemsPanel::Rows { rows, .. }
             if rows.iter().any(|row| row.open == *action))
             || matches!(&self.warnings, WarningsPanel::Rows { rows, .. }
+                if rows.iter().any(|row| row.open.as_ref() == Some(action)))
+            || matches!(&self.capacity, CapacityPanel::Known { rows, .. }
                 if rows.iter().any(|row| row.open.as_ref() == Some(action)))
     }
 
@@ -1229,8 +1280,7 @@ fn warnings(input: &DashboardInput<'_>, scope: &OpenScope) -> WarningsPanel {
         .iter()
         .filter(|event| event.type_.as_deref() == Some("Warning"))
         .filter_map(|event| Some((last_seen(event)?, event)))
-        .filter(|(seen, _)| input.now.duration_since(*seen) < WARNING_EVENT_WINDOW)
-        .map(|(seen, event)| Entry::Event(seen, event));
+        .filter(|(seen, _)| input.now.duration_since(*seen) < WARNING_EVENT_WINDOW);
     let rollouts = rollouts
         .unwrap_or_default()
         .iter()
@@ -1240,19 +1290,33 @@ fn warnings(input: &DashboardInput<'_>, scope: &OpenScope) -> WarningsPanel {
                 || input.now.duration_since(*at) < COMPLETE_WINDOW
         })
         .map(|(at, rollout)| Entry::Rollout(at, rollout));
-    let mut entries: Vec<_> = recent.chain(rollouts).collect();
+    let mut entries: Vec<_> = by_object(recent).into_iter().chain(rollouts).collect();
     let total = entries.len();
     // Newest first; entries at the same time keep a stable order by what they name.
     entries.sort_by_cached_key(Entry::order);
+    // A rollout under way or stalled may be what the warnings are about, so warnings never push
+    // it out of the list.
+    let live = entries.iter().filter(|entry| entry.is_live()).count();
+    let mut others = MAX_WARNING_ROWS.saturating_sub(live);
+    // However many rollouts are under way, some rows stay for the rest.
+    others = others.max(WARNING_ROWS_BESIDE_ROLLOUTS.min(entries.len() - live));
+    let mut rollouts_shown = MAX_WARNING_ROWS - others.min(MAX_WARNING_ROWS);
+    entries.retain(|entry| {
+        let room = if entry.is_live() {
+            &mut rollouts_shown
+        } else {
+            &mut others
+        };
+        let kept = *room > 0;
+        *room = room.saturating_sub(1);
+        kept
+    });
     let mut keys = HashSet::new();
     let rows = entries
         .into_iter()
         .take(MAX_WARNING_ROWS)
         .map(|entry| match entry {
-            Entry::Event(seen, event) => {
-                let key = warning_key(event, &mut keys);
-                warning_row(event, key, seen, input.now, scope)
-            }
+            Entry::Events(events) => object_row(&events, &mut keys, input.now, scope),
             Entry::Rollout(at, rollout) => {
                 let key = unique_key(rollout_key(rollout), &mut keys);
                 rollout_row(rollout, key, at, input.now, scope)
@@ -1290,20 +1354,102 @@ type EntryOrder = (
     Option<String>,
 );
 
+/// The Warning events of each object together, newest first. An event that names no object is
+/// its own.
+fn by_object<'a>(events: impl Iterator<Item = (Timestamp, &'a KubeEvent)>) -> Vec<Entry<'a>> {
+    let mut entries: Vec<Vec<(Timestamp, &KubeEvent)>> = Vec::new();
+    let mut at = std::collections::HashMap::new();
+    for (seen, event) in events {
+        let object = &event.involved_object;
+        let index = match &object.name {
+            Some(name) => *at
+                .entry((&object.kind, &object.namespace, name, &object.uid))
+                .or_insert(entries.len()),
+            None => entries.len(),
+        };
+        if index == entries.len() {
+            entries.push(Vec::new());
+        }
+        entries[index].push((seen, event));
+    }
+    for events in &mut entries {
+        events.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.reason.cmp(&b.1.reason)));
+    }
+    entries.into_iter().map(Entry::Events).collect()
+}
+
+/// One row of an object's `events`, newest first: the latest reason and message, and how often
+/// all of them happened.
+fn object_row(
+    events: &[(Timestamp, &KubeEvent)],
+    keys: &mut HashSet<String>,
+    now: Timestamp,
+    scope: &OpenScope,
+) -> WarningRow {
+    let (seen, latest) = events[0];
+    // The row is its object, so its key holds as events arrive and age out.
+    let object = &latest.involved_object;
+    let key = match &object.name {
+        Some(name) => unique_key(
+            format!(
+                "object-{}/{}/{}/{}/{}",
+                scope.server.as_deref().unwrap_or_default(),
+                object.kind.as_deref().unwrap_or_default(),
+                object.namespace.as_deref().unwrap_or_default(),
+                name,
+                object.uid.as_deref().unwrap_or_default(),
+            ),
+            keys,
+        ),
+        None => warning_key(latest, keys),
+    };
+    let mut row = warning_row(latest, key, seen, now, scope);
+    let others: HashSet<_> = events
+        .iter()
+        .map(|(_, event)| &event.reason)
+        .filter(|reason| **reason != latest.reason)
+        .collect();
+    if !others.is_empty() {
+        row.reason = format!("{} +{}", row.reason, others.len());
+    }
+    row.occurrences = events
+        .iter()
+        .map(|(_, event)| occurrences(event))
+        .fold(0, u32::saturating_add);
+    row
+}
+
+/// How many times `event` happened.
+fn occurrences(event: &KubeEvent) -> u32 {
+    event
+        .series
+        .as_ref()
+        .and_then(|series| series.count)
+        .or(event.count)
+        .and_then(|count| u32::try_from(count).ok())
+        .unwrap_or(1)
+        .max(1)
+}
+
 /// One line of the activity feed, before it is drawn.
 enum Entry<'a> {
-    Event(Timestamp, &'a KubeEvent),
+    /// The Warning events of one object, newest first, never empty.
+    Events(Vec<(Timestamp, &'a KubeEvent)>),
     Rollout(Timestamp, &'a Rollout),
 }
 
 impl Entry<'_> {
+    fn is_live(&self) -> bool {
+        matches!(self, Entry::Rollout(_, rollout) if rollout.state != RolloutState::Complete)
+    }
+
     fn order(&self) -> EntryOrder {
         match self {
-            Entry::Event(seen, event) => (
-                Reverse(*seen),
-                event.involved_object.namespace.clone(),
-                event.involved_object.name.clone(),
-                event.reason.clone(),
+            Entry::Events(events) => (
+                Reverse(events[0].0),
+                events[0].1.involved_object.namespace.clone(),
+                events[0].1.involved_object.name.clone(),
+                events[0].1.reason.clone(),
             ),
             Entry::Rollout(at, rollout) => (
                 Reverse(*at),
@@ -1447,20 +1593,12 @@ fn warning_row(
         Some(kind) => format!("{} {name}", cleaned(kind)),
         None => name,
     };
-    let occurrences = event
-        .series
-        .as_ref()
-        .and_then(|series| series.count)
-        .or(event.count)
-        .and_then(|count| u32::try_from(count).ok())
-        .unwrap_or(1)
-        .max(1);
     WarningRow {
         age: age(now, seen),
         reason: event.reason.as_deref().map_or_else(String::new, cleaned),
         object,
         message: event.message.as_deref().map_or_else(String::new, cleaned),
-        occurrences,
+        occurrences: occurrences(event),
         open,
         object_uid: warning_object_uid(event),
         key,
@@ -1520,7 +1658,14 @@ pub struct DashboardView {
     range: HistoryRange,
     /// Every problem row is shown, and not only the top ones.
     problems_expanded: bool,
+    /// Every node row is shown, and not only the most allocated ones.
+    nodes_expanded: bool,
     model: DashboardModel,
+    row_focus: row_focus::RowFocus,
+    /// The focus of the button that copies the install command.
+    install_focus: FocusHandle,
+    /// The install command is to be brought into view and focused once it is drawn.
+    to_install: bool,
     /// The objects behind each tile, read together with `model`.
     lists: ProblemLists,
     focus: FocusHandle,
@@ -1538,6 +1683,10 @@ impl DashboardView {
             model,
             range: HistoryRange::default(),
             problems_expanded: false,
+            nodes_expanded: false,
+            row_focus: Default::default(),
+            install_focus: cx.focus_handle(),
+            to_install: false,
             lists: ProblemLists::new(),
             focus: cx.focus_handle(),
             blocks: RevealBlocks::default(),
@@ -1559,6 +1708,25 @@ impl DashboardView {
             .bind::<ToggleOverviewProblems>(|this, _, _, cx| {
                 this.problems_expanded = !this.problems_expanded;
                 cx.notify();
+            })
+            .bind::<ToggleOverviewNodes>(|this, _, _, cx| {
+                this.nodes_expanded = !this.nodes_expanded;
+                cx.notify();
+            })
+            .bind::<CopyInstallCommand>(|this, _, _, cx| {
+                cx.emit(match &this.model.metrics {
+                    MetricsPanel::NotInstalled {
+                        install_command: Some(command),
+                    } => DashboardEvent::Copy(command.clone()),
+                    MetricsPanel::NotInstalled { .. } => {
+                        DashboardEvent::CannotOpen(INSTALL_NEEDS_RENAME.to_owned())
+                    }
+                    _ => DashboardEvent::CannotOpen(
+                        "There is no install command: this cluster serves metrics, or has not \
+                         said yet."
+                            .to_owned(),
+                    ),
+                });
             })
             .bind::<FocusNextLink>(|this, _, window, cx| this.move_focus(true, window, cx))
             .bind::<FocusPreviousLink>(|this, _, window, cx| this.move_focus(false, window, cx))
@@ -1586,8 +1754,10 @@ impl DashboardView {
     }
 
     /// Shows `model`, redrawing only if it differs.
-    pub fn set_model(&mut self, model: DashboardModel, cx: &mut Context<Self>) {
+    pub fn set_model(&mut self, mut model: DashboardModel, cx: &mut Context<Self>) {
+        model.actions = model.actions.with_focus(&self.model.actions, cx);
         if self.model != model {
+            self.row_focus.follow(&model, cx);
             self.model = model;
             cx.notify();
         }
@@ -1609,6 +1779,37 @@ impl DashboardView {
         } else {
             cx.propagate();
         }
+    }
+
+    /// Why no row may be acted on now, if none may: the same guard as a click on one.
+    pub(in crate::ui) fn rows_off(&self, cx: &App) -> Option<&'static str> {
+        self.model
+            .actions_off
+            .or_else(|| (!self.shows_current_feed(cx)).then_some(READING_AGAIN))
+    }
+
+    /// Record on a row: refused while the rows' actions are off.
+    fn guard_record(&mut self, _: &RecordObject, _: &mut Window, cx: &mut Context<Self>) {
+        match self.rows_off(cx) {
+            Some(why) => cx.emit(DashboardEvent::CannotOpen(why.to_owned())),
+            None => cx.propagate(),
+        }
+    }
+
+    /// Brings the metrics-server install command into view, once it is known.
+    pub(in crate::ui) fn show_install(&mut self, cx: &mut Context<Self>) {
+        self.to_install = true;
+        cx.notify();
+    }
+
+    /// The problem rows drawn, for their menu.
+    pub(in crate::ui) fn actions(&self) -> &cross_cluster::CrossClusterProblems {
+        &self.model.actions
+    }
+
+    #[cfg(test)]
+    pub fn row_focus_for_test(&self, node: &str) -> Option<FocusHandle> {
+        self.row_focus.of(row_focus::Section::Nodes, node)
     }
 
     #[cfg(test)]
@@ -1682,6 +1883,19 @@ impl Focusable for DashboardView {
 impl Render for DashboardView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.frame_drawn();
+        self.row_focus.hand_over(&self.focus, window, cx);
+        if self.to_install && matches!(self.model.metrics, MetricsPanel::NotInstalled { .. }) {
+            self.to_install = false;
+            window.focus(&self.install_focus, cx);
+            let view = cx.weak_entity();
+            // Once the frame with the focused button is drawn, it can be scrolled to.
+            window.on_next_frame(move |window, cx| {
+                let _ = view.update(cx, |view, cx| {
+                    view.blocks.reveal_focused(&view.scroll, window, cx);
+                    cx.notify();
+                });
+            });
+        }
         let links = self.drawn_links(cx);
         let mut reveals = Reveals::new(&self.blocks, &self.scroll);
         let theme = cx.theme();
@@ -1694,6 +1908,7 @@ impl Render for DashboardView {
             .map(|el| Self::bind_actions(OnView::new(el, cx)).into_element())
             .on_action(cx.listener(Self::guard_object_link))
             .on_action(cx.listener(Self::guard_view_link))
+            .on_action(cx.listener(Self::guard_record))
             .size_full()
             .min_w_0()
             .p_4()
@@ -1719,7 +1934,7 @@ impl Render for DashboardView {
                 cx,
             ))
             .child(tiles::problems_section(
-                &self.model.problems,
+                &self.model,
                 self.problems_expanded,
                 &links,
                 starting,
@@ -1729,6 +1944,7 @@ impl Render for DashboardView {
             ))
             .child(tiles::warnings_section(
                 &self.model.warnings,
+                &self.row_focus,
                 &links,
                 theme,
                 &mut reveals,
@@ -1743,7 +1959,16 @@ impl Render for DashboardView {
             .child(tiles::metrics_section(
                 &self.model.metrics,
                 self.range,
-                self.focus.clone(),
+                (self.focus.clone(), &self.install_focus),
+                theme,
+                &mut reveals,
+                cx,
+            ))
+            .children(tiles::nodes_section(
+                &self.model,
+                &self.row_focus,
+                self.nodes_expanded,
+                &links,
                 theme,
                 &mut reveals,
                 cx,

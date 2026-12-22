@@ -764,6 +764,12 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
 - Under the counts, the problems are listed most severe first, those of one controller as one row with their number.
   The top 20 rows show, and View all shows the rest. Suppressed problems are in neither, so the list says how many
   there are and **Show Suppressed** opens them (UP-124).
+- A row says how long ago its newest problem started only where that is known: a pod, node, Job or workload records
+  it, a crash loop or OOM kill says when the container last exited, and a stale External Secret when it last synced.
+  Autoscaler and GitOps problems give no age yet, nor does a row of several while one of them is undated. A row has the menu a Home row has (the menu button, or `Shift-F10`), and keeps the keyboard
+  focus as other problems rank above it.
+- The namespace filter is off on the Overview, which covers every namespace: the sidebar's problem counts do too,
+  `0` does nothing there, and Set Namespaces says that it changed the lists' filter.
 - Tests: unit (problem rules), ui, e2e (fake API server).
 
 ### UP-66 See how full the cluster is
@@ -771,7 +777,9 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
 - **Then** I see CPU and memory used against allocatable, and requests and limits against capacity, per node and in
   total. I can choose a time window for the CPU and memory sparklines and see how much history this cluster keeps; the chosen range is marked on its button, a dashed line shows the threshold, and the keyboard reads each chart (`Left`, `Right`, `Home`, `End`, `Esc`). Without metrics-server the
   tiles say how to install it. What is left of each resource leaves out cordoned and NotReady
-  nodes; node taints are not looked at. A note says how many are left out and how many of them the node table does not
+  nodes; node taints are not looked at. CPU and memory say what no pod requests ("unrequested"), with a mark on the
+  bar where live usage is; usage is left out once its samples are old, or while the cluster is not being read. The history charts come next, then the nodes: the five most allocated and those left out,
+  until **Show All**. A node's row opens it, and says its limits. A note says how many are left out and how many of them the node table does not
   show, and the table marks the others.
 - Tests: unit (ring buffer, aggregation), e2e (fake API server: `flint-e2e/tests/dashboard_usage.rs`; the growing sparkline:
   `flint-e2e/tests/app/dashboard_usage.rs`), ui.
@@ -796,7 +804,9 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
 - **When** a rollout starts or a Warning event fires while the dashboard is open.
 - **Then** it appears at the top of the activity feed within seconds, and clicking it opens the object. A
   Deployment's rollout is one row that moves from started to progressing to complete (or stalled, once the progress
-  deadline passes) instead of a row per update, and a complete rollout leaves the feed after an hour.
+  deadline passes) instead of a row per update, and a complete rollout leaves the feed after an hour. The Warning
+  events of one object are one row with the latest reason and message and their total; a rollout under way or stalled
+  stays in the feed however many warnings are newer. Hovering a row shows it whole.
 - Tests: ui, e2e.
 
 ### UP-69 Find the namespace that is broken or full
@@ -1076,6 +1086,25 @@ Deferred until cluster sets are scheduled (#199).
 - **Then** an overview shows a card per cluster for `payments` (problems, usage, sparklines) under a totals strip,
   and clicking a card opens that cluster's `payments` overview.
 - Tests: unit (totals), ui, e2e.
+
+### UP-167 Compare an object across clusters
+- **When** I choose Compare Across Clusters in an object's row menu.
+- **Then** a dock tab has a column per connected cluster and lists the fields that differ. It only reads.
+- The sentence above the fields speaks for the configuration alone, and says so when the status was not compared. An
+  object being deleted, not ready or failing is named there and in its column, also when no field differs. Status and
+  the metadata each cluster assigns have a toggle each.
+- A row that differs has a "≠". With a most common value, only the clusters unlike it are marked; with two clusters or
+  a tie, none is. Text that reads like another cluster's number is quoted, and what stands for no value is in italics.
+- A cluster without the object, or that could not be read, is never counted as equal or different. With no field to
+  list, the tab says why: still reading, nothing to compare with, or how many matching fields are hidden.
+- Refresh keeps the last answers, marked as being read again, until every cluster has answered. It never reads a
+  cluster whose connection changed: that column loses its values, says when its context points at another server, and
+  has Reopen, which reads that cluster as it is now. Reopen waits until the cluster is connected, adds and drops no
+  cluster, and the column then keeps naming its new server.
+- Copy Comparison copies the object, the clusters with when each was read, what was covered and the differing fields
+  as Markdown. A Secret's values are hidden in it as on screen, and it never says whether two hidden values are equal.
+- Tests: unit (`crates/flint-core/src/compare_tests.rs`), ui (`crates/flint-app/src/ui/compare_tests.rs`), app e2e
+  (`crates/flint-e2e/tests/app/compare.rs`).
 
 ### UP-122 Show only the rows with problems
 - **When** I turn on Toggle Problems Only in a list of pods, workloads, nodes, HPAs, KEDA ScaledObjects, Karpenter
