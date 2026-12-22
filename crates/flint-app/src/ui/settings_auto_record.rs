@@ -7,6 +7,7 @@
 //! with a server can be turned on; turning it off always can, also for a context gone from the
 //! kubeconfig. It records only while the cluster is kept watching: a row that is not says so.
 
+use flint_core::recordings::{MAX_AUTO_FOR, MAX_AUTO_PODS, MAX_AUTO_RECORDINGS};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _, Theme};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -31,12 +32,19 @@ pub struct EditClusterAutoRecord {
 /// The column's heading.
 pub const HEADING: &str = "Record trouble";
 
-/// What the column's control says it does.
-const TIP: &str = "Record a workload's logs, events and usage by itself when it crash-loops, \
-                   runs out of memory or its Job fails, while this cluster is kept watching. At \
-                   most 10 pods; stops 30 minutes after it is healthy again.";
+/// What the column's control says it does, with every limit it records within.
+fn what_it_does() -> String {
+    format!(
+        "Record a workload's logs, events and usage by itself when it crash-loops, runs out of \
+         memory or its Job fails, while this cluster is kept watching. At most {MAX_AUTO_PODS} \
+         pods each, and {MAX_AUTO_RECORDINGS} such recordings at once over all clusters: \
+         Recordings lists what was left out. Stops 30 minutes after it is healthy again, or \
+         after {} hours.",
+        MAX_AUTO_FOR.as_secs() / 3600
+    )
+}
 
-/// What a row adds to [`TIP`] while it is not kept watching.
+/// What a row adds to [`what_it_does`] while it is not kept watching.
 const NOT_WATCHED: &str = "This cluster is not kept watching: it records once it is.";
 
 /// What a row that can't be turned on says.
@@ -64,9 +72,22 @@ pub fn tip(row: &OverrideRow, on: bool, kept_watching: bool) -> String {
         return NO_SERVER.to_owned();
     }
     if kept_watching {
-        TIP.to_owned()
+        what_it_does()
     } else {
-        format!("{TIP} {NOT_WATCHED}")
+        format!("{} {NOT_WATCHED}", what_it_does())
+    }
+}
+
+/// What the control shows, and what it tells assistive technology: on, but waiting, while the
+/// cluster is not kept watching, since nothing is recorded then.
+fn state(on: bool, kept_watching: bool) -> (&'static str, &'static str) {
+    match (on, kept_watching) {
+        (true, true) => ("On", "On"),
+        (true, false) => (
+            "On, waiting",
+            "On, waiting: records once Keep watching is on",
+        ),
+        (false, _) => ("Off", "Off"),
     }
 }
 
@@ -81,7 +102,7 @@ pub fn cell(
     theme: &Theme,
 ) -> impl IntoElement {
     let stop = ThresholdStop::Record(index);
-    let label = if on { "On" } else { "Off" };
+    let (label, spoken) = state(on, kept_watching);
     ring(
         page,
         Stop::Threshold(stop),
@@ -89,8 +110,9 @@ pub fn cell(
         Button::new(stop.id())
             .small()
             .when(!on, |b| b.ghost())
-            .w(px(width))
-            .accessibility_label(format!("{HEADING} {}: {label}", row.context))
+            // "On, waiting" may need more.
+            .min_w(px(width))
+            .accessibility_label(format!("{HEADING} {}: {spoken}", row.context))
             .label(label)
             .tooltip(tip(row, on, kept_watching))
             // Turning it off always can.
@@ -110,7 +132,7 @@ mod tests {
 
     use super::super::settings_draft::{Field, SettingsDraft};
     use super::super::settings_thresholds::{KnownCluster, OverrideRow, override_rows};
-    use super::{NO_SERVER, NOT_WATCHED, can_turn_on, change, tip};
+    use super::{NO_SERVER, NOT_WATCHED, can_turn_on, change, state, tip};
 
     const GRANT: &str = "https://alpha.example:6443";
 
@@ -186,5 +208,17 @@ mod tests {
         assert!(can_turn_on(&alpha));
         assert!(tip(&alpha, false, false).ends_with(NOT_WATCHED));
         assert!(!tip(&alpha, false, true).contains(NOT_WATCHED));
+    }
+
+    #[test]
+    fn the_tooltip_names_every_limit_and_a_waiting_row_says_so() {
+        let file = Settings::default();
+        let tip = tip(&row(&file, &[known("alpha")], "alpha"), true, true);
+        for limit in ["10 pods", "4 such recordings", "4 hours", "30 minutes"] {
+            assert!(tip.contains(limit), "{limit}: {tip}");
+        }
+        assert_eq!(state(true, true).0, "On");
+        assert_eq!(state(true, false).0, "On, waiting");
+        assert_eq!(state(false, false).0, "Off");
     }
 }

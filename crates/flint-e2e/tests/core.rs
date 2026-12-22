@@ -2312,13 +2312,17 @@ async fn closing_or_dropping_a_shell_closes_its_connection() {
     let server = FakeApiServer::start().await.unwrap();
     let core = Core::start(&server, Some("demo")).await;
 
-    // Dropped, as closing a dock tab does. The shell keeps running; only Flint can end it.
+    // Dropped, as closing a dock tab does. The pod is sent nothing, neither Ctrl-C nor Ctrl-D: only
+    // what was typed before.
     let mut shell = core.handle.exec(ExecRequest::shell(CONTEXT, "demo", WEB));
     until_exec(&mut shell, "bash", |s| s.state == running("bash")).await;
     server.wait_for_exec_sessions(1, WAIT).await.unwrap();
     let fake = server.last_exec().unwrap();
+    shell.write(b"yes\r".to_vec()).unwrap();
+    fake.wait_for_stdin(b"yes\r", WAIT).await.unwrap();
     drop(shell);
     assert_eq!(fake.wait_for_end(WAIT).await.unwrap(), ExecEnd::ClientGone);
+    assert_eq!(fake.stdin(), b"yes\r");
     server.wait_for_exec_sessions(0, WAIT).await.unwrap();
 
     // Closed explicitly.
@@ -2326,8 +2330,11 @@ async fn closing_or_dropping_a_shell_closes_its_connection() {
     until_exec(&mut shell, "bash", |s| s.state == running("bash")).await;
     server.wait_for_exec_sessions(1, WAIT).await.unwrap();
     let fake = server.last_exec().unwrap();
+    shell.write(b"yes\r".to_vec()).unwrap();
+    fake.wait_for_stdin(b"yes\r", WAIT).await.unwrap();
     shell.close();
     assert_eq!(fake.wait_for_end(WAIT).await.unwrap(), ExecEnd::ClientGone);
+    assert_eq!(fake.stdin(), b"yes\r");
     server.wait_for_exec_sessions(0, WAIT).await.unwrap();
     assert_eq!(server.exec_sessions().len(), 2);
 }
@@ -3065,6 +3072,59 @@ async fn a_pause_ending_on_the_same_definition_tells_a_quiet_watch() {
     );
 }
 
+/// The OpenAPI paths `server` was sent for one read of apps/v1, once the read succeeds.
+async fn schema_paths(core: &Core, server: &FakeApiServer) -> Vec<String> {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let before = server.requests().len();
+            if core.handle.fetch_schemas(CONTEXT, "apps/v1").await.is_ok() {
+                return server
+                    .requests()
+                    .split_off(before)
+                    .into_iter()
+                    .map(|r| r.path)
+                    .filter(|path| path.starts_with("/openapi/"))
+                    .collect();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the schema is read")
+}
+
+// covers UP-50: a kept schema document ends with its connection. A reconnect reads it again, and
+// a re-pointed context never gets the old server's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_schema_ends_with_its_connection() {
+    let old = FakeApiServer::start().await.unwrap();
+    let new = FakeApiServer::start().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("kubeconfig");
+    let token = serde_json::json!({ "token": "a" });
+    std::fs::write(&file, kubeconfig_with_user(&old, CONTEXT, token.clone())).unwrap();
+    let core = Core::start_on(dir, vec![file.clone()], Settings::default()).await;
+    let both = ["/openapi/v3", "/openapi/v3/apis/apps/v1"];
+    assert_eq!(schema_paths(&core, &old).await, both);
+    assert_eq!(schema_paths(&core, &old).await, both[..1], "kept");
+
+    core.handle.send(Command::DisconnectCluster(CONTEXT.into()));
+    tokio::time::timeout(WAIT, async {
+        while core.handle.fetch_schemas(CONTEXT, "apps/v1").await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the cluster disconnects");
+    core.handle.send(Command::Activate(CONTEXT.into()));
+    assert_eq!(schema_paths(&core, &old).await, both, "a new connection");
+
+    // Both servers name the same hash: only the connection tells their documents apart.
+    restore_kubeconfig(&core, &file, &kubeconfig_with_user(&new, CONTEXT, token)).await;
+    core.handle.send(Command::Activate(CONTEXT.into()));
+    assert_eq!(schema_paths(&core, &new).await, both, "another server");
+}
+
 // covers UP-06: a pause ending on another definition reuses nothing: what the subscribers see
 // next is a new list, never the old rows published again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3126,6 +3186,20 @@ async fn the_editors_schemas_are_read_by_get_alone() {
         sent.iter().all(|r| r.method == http::Method::GET),
         "{sent:?}"
     );
+    // The same connection keeps the document: only the index, which names its content, is
+    // read again (#31).
+    let before = server.requests().len();
+    core.handle
+        .fetch_schemas(CONTEXT, "apps/v1")
+        .await
+        .expect("the kept apps/v1 schemas");
+    let again = server.requests().split_off(before);
+    let paths: Vec<&str> = again
+        .iter()
+        .map(|r| r.path.as_str())
+        .filter(|path| path.starts_with("/openapi/"))
+        .collect();
+    assert_eq!(paths, ["/openapi/v3"], "{again:?}");
     let yaml = "apiVersion: apps/v1\nkind: Deployment\nspec:\n  replicas: two\n  selector: {}\n  template: {}\n";
     let problems = flint_core::yaml_check::check(yaml, Some(&schemas));
     assert_eq!(problems.len(), 1, "{problems:?}");

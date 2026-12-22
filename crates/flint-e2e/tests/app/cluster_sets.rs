@@ -309,6 +309,45 @@ fn up_82_a_set_rows_menu_opens_on_its_own_cluster() -> Result<()> {
     Ok(())
 }
 
+// covers UP-82: scrolled sideways, each row of a set's list still shows its cluster and name.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn up_82_cluster_and_name_stay_when_scrolled_sideways() -> Result<()> {
+    const POD: &str = "payments-frontend-canary-7b9c8d5f4d-abcde-worker";
+    let two = TwoClusters::start()?;
+    seed_pods(&two.a, &[(POD, "CrashLoopBackOff")]);
+    seed_pods(&two.b, &[(POD, "ImagePullBackOff")]);
+    let app = App::launch(AppOptions::new(two.kubeconfig()))?;
+    app.request("resize_window", json!({"width": 1280.0, "height": 800}))?;
+    connect(&app, A)?;
+    open_together(&app, &[A, B])?;
+    app.wait_for(ROWS, Test::at_least(2))?;
+    let right = |id: &str| -> Result<f32> {
+        let [x, _, width, _] = app.wait_for_stable_bounds(id)?;
+        Ok(x + width)
+    };
+    let pane = right("list-hscroll")?;
+    let restarts = right("sort-server:Restarts-0")?;
+    ensure!(restarts <= pane, "Restarts ends at {restarts} of {pane}");
+    app.screenshot("up82-set-pods-1280")?;
+
+    // Narrower, the table scrolls sideways.
+    app.request("resize_window", json!({"width": 1000.0, "height": 800}))?;
+    let before = right("sort-flint:name-0")?;
+    let restarts = right("sort-server:Restarts-0")?;
+    let [x, y, width, _] = app.wait_for_stable_bounds("list-hscroll")?;
+    ensure!(restarts > x + width, "nothing to scroll at {width}");
+    app.press_key("right")?;
+    let after = right("sort-server:Restarts-0")?;
+    ensure!(after < restarts, "Right scrolled nothing from {x},{y}");
+    ensure!(right("sort-flint:name-0")? == before, "Name moved");
+    app.screenshot("up82-set-pods-scrolled")?;
+    app.quit()?;
+    drain_after_quit();
+    assert_no_writes(&[&two.a, &two.b])?;
+    Ok(())
+}
+
 // covers UP-83
 #[test]
 #[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
@@ -984,6 +1023,20 @@ fn up_85_set_dashboard() -> Result<()> {
         "{}",
         dashboard(&state)["partial"]
     );
+
+    // The set's Helm releases are under the cards. A cell opens that member's release in the
+    // dock, and the dashboard stays.
+    app.wait_for("/sets/open/dashboard/helm", Test::at_least(1))?;
+    app.scroll_into_view("set-dashboard", "set-helm-table")?;
+    app.screenshot("up85-set-helm")?;
+    app.dispatch(
+        "cluster_sets::OpenSetHelmRelease",
+        json!({"cluster": B, "namespace": "demo", "name": "podinfo"}),
+    )?;
+    let state = app.wait_for("/dock/tabs/0/helm/release", Equals("demo/podinfo".into()))?;
+    assert_eq!(state["dock"]["tabs"][0]["kind"], "helm_releases");
+    assert!(state["sets"]["open"]["dashboard"].is_object(), "{state}");
+    app.screenshot("up85-set-helm-release")?;
 
     // A count on a card opens the combined list of what it counted, on that cluster only.
     app.dispatch(

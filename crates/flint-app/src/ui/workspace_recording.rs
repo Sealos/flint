@@ -23,7 +23,7 @@ use gpui_kit::*;
 
 use super::super::detail::{ObjectRef, Subject};
 use super::super::registry::{
-    ActionError, Bind, Guards, RecordObject, RecordSelected, StopRecordingById,
+    ActionError, Bind, Guards, RecordObject, RecordSelected, RecordUnrecorded, StopRecordingById,
     StopSelectedRecording,
 };
 use super::Workspace;
@@ -179,6 +179,7 @@ impl Workspace {
                     None => ws.refuse("the detail pane shows no workload or pod".into(), cx),
                 },
             })
+            .bind::<RecordUnrecorded>(|ws, a, _, cx| ws.record_unrecorded(a, cx))
             .bind::<StopRecordingById>(|ws, a, _, cx| ws.stop_recording(RecordingId(a.id), cx))
             .bind::<StopSelectedRecording>(|ws, _, _, cx| match ws.selected_running(cx) {
                 Some(id) => ws.stop_recording(id, cx),
@@ -195,6 +196,15 @@ impl Workspace {
                         .selected_record(cx)
                         .is_some_and(|a| ws.check_record(&a, cx).is_ok())
             })
+            .add::<RecordUnrecorded>(
+                |_, _| true,
+                |_, a, _| match target_of(&a.kind, &a.name) {
+                    Some(_) => Ok(()),
+                    None => Err(ActionError::rejected::<RecordUnrecorded>(
+                        "only workloads and pods can be recorded",
+                    )),
+                },
+            )
             .add::<StopRecordingById>(
                 |_, _| true,
                 |ws, a, _| match ws.is_running(RecordingId(a.id)) {
@@ -283,23 +293,14 @@ impl Workspace {
         })
     }
 
-    /// Whether the detail pane is what the person sees: no other screen covers it and the dock
-    /// is not maximized over it.
-    fn detail_visible(&self, cx: &App) -> bool {
-        !self.local_screen_open() && !self.home_shown(cx) && !self.dock_maximized
-    }
-
     /// Why Record Selected Object can't record the pane's object, though it shows one: another
     /// screen covers it, so it is not what the person is looking at, or it was deleted, so a
     /// recording by name would follow whatever takes the name next.
     fn selected_record_refused(&self, cx: &App) -> Option<&'static str> {
-        if !self.detail_visible(cx) {
-            return Some("another screen covers the detail pane");
+        match self.shown_detail(cx) {
+            Err(why) => Some(why),
+            Ok(detail) => detail.read(cx).is_gone().then_some("it was deleted"),
         }
-        self.detail
-            .as_ref()
-            .filter(|detail| detail.read(cx).is_gone())
-            .map(|_| "it was deleted")
     }
 
     /// The fingerprint of the whole definition `cluster`'s rows are read on: a set member's
@@ -464,7 +465,7 @@ impl Workspace {
                 .filter(|summary| summary.running())
                 .map(|summary| summary.id);
         }
-        if !self.detail_visible(cx) || !self.detail_same_connection(cx) {
+        if self.shown_detail(cx).is_err() || !self.detail_same_connection(cx) {
             return None;
         }
         self.running_recording(&self.detail_recorded_at(cx)?)
@@ -516,6 +517,29 @@ impl Workspace {
         });
         self.keep_call(task);
         cx.notify();
+    }
+
+    /// Records a failing workload that automatic recording left out. The core checks that it
+    /// still is, on the same connection.
+    fn record_unrecorded(&mut self, a: &RecordUnrecorded, cx: &mut Context<Self>) {
+        let Some(target) = target_of(&a.kind, &a.name) else {
+            return;
+        };
+        let label = format!(
+            "{} in {}",
+            super::super::recordings_model::target_label(&target),
+            a.namespace
+        );
+        let core = self.model.read(cx).core().clone();
+        let started = core.record_unrecorded(&a.cluster, a.definition, &a.namespace, target);
+        let task = cx.spawn(async move |this, cx| {
+            let started = started.await;
+            let _ = this.update(cx, |ws, cx| match started {
+                Ok(_) => ws.show_recording_note(format!("Recording {label}"), cx),
+                Err(why) => ws.refuse(format!("Can't record {label}: {why}"), cx),
+            });
+        });
+        self.keep_call(task);
     }
 
     /// Ends recording `id`; what it recorded stays.

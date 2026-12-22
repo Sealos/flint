@@ -388,11 +388,15 @@ pub struct ResourceList {
     /// The open pane, checked before filtering out its old revision.
     revision_detail: Option<WeakEntity<DetailView>>,
     widths: ColumnWidths,
+    /// The most markers a row drew beside its name while these columns are shown.
+    name_markers: usize,
     /// The widths last saved or reported to be: the newest measurement, not the grown ones.
     saved_widths: SavedColumnWidths,
     selected: Option<Selected>,
     /// The selected row's position in `rows`, if it is shown.
     selected_ix: Option<usize>,
+    /// The selected object's details are drawn beside the list or in its place.
+    details_shown: bool,
     /// The selected object disappeared from a synced list; reported once.
     selected_gone: bool,
     /// Scroll the selection into view once its position in the requested order is known.
@@ -599,6 +603,7 @@ impl ResourceList {
             kind,
             label: entry.label.clone(),
             namespaced: entry.namespaced,
+            name_markers: 0,
             widths: ColumnWidths::seeded(widths.clone(), &shown_columns),
             shown_columns,
             node_pools: list_model::fills_node_pools(
@@ -622,6 +627,7 @@ impl ResourceList {
             saved_widths: widths,
             selected: None,
             selected_ix: None,
+            details_shown: true,
             selected_gone: false,
             reveal_selected: false,
             pending_select: None,
@@ -804,6 +810,28 @@ impl ResourceList {
             self.recompute(cx);
             cx.notify();
         }
+    }
+
+    /// Narrows the list to the objects a count counted, and takes off what would hide some of
+    /// them: the search text and the Problems toggle, whatever the list was left with.
+    pub fn show_counted(
+        &mut self,
+        counted: ObjectFilter,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.query.text.is_empty() {
+            self.query.text.clear();
+            self.filter
+                .update(cx, |input, cx| input.replace_all("", window, cx));
+            self.recompute(cx);
+        }
+        if self.problems.is_on() {
+            self.problems.toggle();
+            self.recompute(cx);
+        }
+        self.show_only(Some(counted), cx);
+        cx.notify();
     }
 
     /// What the list is narrowed to, if anything.
@@ -1085,6 +1113,9 @@ impl ResourceList {
         let namespace_summary = self.namespace_summary.clone();
         let namespaces_list = self.kind == KindId::namespaces();
         let usage_generation = self.usage.generation();
+        // What the drawn columns hold: a failed read says nothing of it, whatever else the job
+        // was started for.
+        let widths_before = self.usage.widths();
         let job_text = self.query.text.clone();
         let namespaces = self.scope().to_vec();
         let job_sort = list_model::resolve_sort(
@@ -1217,8 +1248,15 @@ impl ResourceList {
                     &namespace_summary,
                 );
             } else {
-                list_usage::fit_widths(&mut widths, &job_columns, &usage);
+                let usage_widths = usage.widths().after(widths_before);
+                list_usage::fit_widths(&mut widths, &job_columns, usage_widths);
             }
+            let secrets = is_secret_list(job_snapshot.kind.as_str());
+            let marks = job_snapshot
+                .rows
+                .iter()
+                .map(|r| list_model::markers(r, secrets));
+            let name_markers = marks.max().unwrap_or(0);
             let scoped = list_model::rows_in_namespaces(&job_snapshot, &namespaces);
             let position = selected_uid.as_ref().and_then(|uid| {
                 rows.iter()
@@ -1226,7 +1264,7 @@ impl ResourceList {
             });
             (
                 (rows, old_revisions, filter_matches),
-                widths,
+                (widths, name_markers),
                 scoped,
                 selected_uid,
                 position,
@@ -1249,6 +1287,7 @@ impl ResourceList {
                 namespace_summary,
             ) = job.await;
             let (rows, old_revisions, filter_matches) = rows;
+            let (widths, name_markers) = widths;
             let select_first = this.update(cx, |list, cx| {
                 list.computing = false;
                 #[cfg(test)]
@@ -1288,6 +1327,17 @@ impl ResourceList {
                 list.rows_namespaces = job_namespaces;
                 list.measured = Some(measured_now);
                 list.widths.update(&columns, &widths, restart);
+                list.name_markers = if restart {
+                    name_markers
+                } else {
+                    list.name_markers.max(name_markers)
+                };
+                for (i, column) in columns.iter().enumerate() {
+                    if list_usage::is_usage(column.role) {
+                        let chars = list.widths.chars(i, column);
+                        list.usage.note_drawn(column.role, chars);
+                    }
+                }
                 list.scoped = scoped;
                 list.filter_matches = filter_matches;
                 list.old_revisions = old_revisions;
@@ -1560,6 +1610,28 @@ impl ResourceList {
             .position(|&i| &*self.shown.rows[i as usize].uid == uid)
     }
 
+    /// Whether the row of object `uid` is the selected one, among those listed.
+    pub(in crate::ui) fn lists_selected(&self, uid: &str) -> bool {
+        self.selected_ix
+            .and_then(|ix| self.rows.get(ix))
+            .map(|&ix| &self.shown.rows[ix as usize])
+            .is_some_and(|row| {
+                *row.uid == *uid
+                    && !self.problems.hides(&self.kind, &self.cluster, row)
+                    && !self.revision_excluded(row)
+            })
+    }
+
+    /// Whether the selected object's details are drawn, as the workspace last said.
+    pub(in crate::ui) fn details_shown(&self) -> bool {
+        self.details_shown
+    }
+
+    pub(in crate::ui) fn set_details_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
+        self.details_shown = shown;
+        cx.notify();
+    }
+
     pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
         self.clear_selection_as(ListEvent::Selected(None), cx);
     }
@@ -1738,7 +1810,7 @@ impl ResourceList {
     /// Keep the requested columns reachable by horizontal scrolling, with room for usage bars.
     /// Name fits its content up to [`NAME_CAP_CHARS`] and narrow numeric columns are right-sized;
     /// spare width goes to the metric columns. With a row selected its detail is open beside the
-    /// list: the columns fit the pane ([`fit_beside_detail`]) and stretch to fill its width.
+    /// list: the columns fit the pane ([`layout::Fit`]) and stretch to fill its width.
     fn layout(&self, available: Option<f32>) -> Vec<(usize, f32)> {
         self.layout_columns(&self.shown_columns, available)
     }
@@ -1767,48 +1839,42 @@ impl ResourceList {
         columns: &[flint_core::Column],
         available: Option<f32>,
     ) -> Vec<(usize, f32)> {
-        let width = |chars: usize| chars as f32 * CHAR_WIDTH + CELL_PADDING;
         let mut drawn: Vec<_> = list_model::drawn_columns(columns, self.show_wide, self.node_pools)
             .into_iter()
             .map(|i| {
                 let column = &columns[i];
                 let chars = if i >= self.shown_columns.len() {
-                    list_usage::USAGE_CHARS + list_usage::BAR_ROOM_CHARS
+                    self.usage.expected_chars(column)
                 } else {
                     self.widths.chars(i, column)
                 };
-                (i, column_width(column, chars))
+                let width = if column.role == ColumnRole::Name {
+                    layout::name_width(column, chars, self.name_markers)
+                } else {
+                    column_width(column, chars)
+                };
+                (i, width)
             })
             .collect();
         if let Some(room) = available {
-            let name_min = width(list_model::NAME_MIN_CHARS);
-            let namespace_min = width(SQUEEZED_NAMESPACE_CHARS);
             let sort = self.query.sort.as_ref();
-            let rules = list_model::ShedRules {
-                ready_repeats_status: list_model::ready_repeats_status(self.kind.as_str()),
-                one_namespace: self.rows_in_one_namespace,
-            };
-            list_model::shed_columns(
-                &mut drawn,
+            layout::Fit {
                 columns,
+                cluster: None,
                 room,
-                name_min,
-                namespace_min,
-                rules,
-                |i| sort.is_some_and(|s| columns[i].key() == s.column),
-            );
-            let spare_room = if self.selected.is_some() {
-                let room = room - SCROLLBAR_TRACK;
-                let mins = [name_min, namespace_min, width(SQUEEZED_STATUS_CHARS)];
-                fit_beside_detail(&mut drawn, columns, room, mins, |i| {
-                    sort.is_some_and(|s| columns[i].key() == s.column)
-                });
-                room
-            } else {
-                list_model::squeeze_identity(&mut drawn, columns, room, name_min, namespace_min);
-                room - SCROLLBAR_TRACK
-            };
-            widen_usage(&mut drawn, columns, spare_room);
+                beside_detail: self.selected.is_some(),
+                rules: list_model::ShedRules {
+                    ready_repeats_status: list_model::ready_repeats_status(self.kind.as_str()),
+                    one_namespace: self.rows_in_one_namespace,
+                },
+                usage: self.usage.widths(),
+                name_markers: self.name_markers,
+            }
+            .apply(&mut drawn, |i| {
+                sort.is_some_and(|s| columns[i].key() == s.column)
+            });
+            let spare_room = room - SCROLLBAR_TRACK;
+            widen_usage(&mut drawn, columns, spare_room, self.usage.widths());
             if self.selected.is_some() {
                 stretch_to_room(&mut drawn, spare_room);
             }
@@ -1839,6 +1905,8 @@ impl ResourceList {
             .drawn
             .iter()
             .any(|&(col, _)| self.shown_columns[col].role == ColumnRole::Namespace);
+        let pins = layout::pins(&self.drawn, &self.shown_columns, None, self.laid_out_width);
+        let problems = self.problems.row_filter(&self.kind, &self.cluster);
         let mut elements = Vec::with_capacity(range.len());
         for ix in range {
             let Some(&row_ix) = self.rows.get(ix) else {
@@ -1849,11 +1917,12 @@ impl ResourceList {
             let ready_health = ready.map(ReplicaFacts::health);
             let muted = stale || self.old_revisions.dims(row) || ready_health == Some(Health::Grey);
             let is_selected = selected_uid == Some(&*row.uid);
+            let unjudged = problems.as_ref().is_some_and(|p| p.awaits_check(row));
             let select = SelectRow {
                 namespace: row.namespace.as_deref().map(str::to_owned),
                 name: row.name.to_string(),
             };
-            let mut el = h_flex()
+            let el = h_flex()
                 .id(SharedString::from(format!("row-{}", row.uid)))
                 .h(at_base(ROW_HEIGHT))
                 .w_full()
@@ -1862,10 +1931,14 @@ impl ResourceList {
                     let style = super::theme::selected_row_style(theme, focused);
                     el.bg(style.fill)
                         .hover(move |el| el.bg(style.hover_fill))
-                        .child(super::theme::selection_edge_with_width(
-                            style.edge_color,
-                            px(0.),
-                            style.edge_width,
+                        .child(pinned::keep(
+                            super::theme::selection_edge_with_width(
+                                style.edge_color,
+                                px(0.),
+                                style.edge_width,
+                            ),
+                            &self.hscroll,
+                            false,
                         ))
                         .when_some(style.focus_ring, |el, ring| {
                             el.child(super::theme::selected_row_focus_ring(ring))
@@ -1887,21 +1960,16 @@ impl ResourceList {
                 finished,
                 masked: false,
             };
+            let mut cells = Vec::with_capacity(self.drawn.len());
             for &(col, width) in &self.drawn {
                 let column = &self.shown_columns[col];
                 let ready = ready.filter(|_| ready_col == Some(col));
                 let dot = ready.and(ready_health);
                 let usage_column = list_usage::is_usage(column.role);
-                let bar_width = if usage_column {
-                    usage_bar_width(column.role, width, self.usage.slot_chars(column.role))
-                } else {
-                    USAGE_BAR_WIDTH
-                };
-                let bar_room = if usage_column {
-                    bar_width + USAGE_BAR_GAP + list_usage::MARKER_CHARS as f32 * CHAR_WIDTH
-                } else {
-                    0.
-                };
+                let usage_widths = self.usage.widths();
+                let slot_chars = usage_widths.slot_chars(column.role);
+                let bar_width = usage_bar_width(column.role, width, slot_chars);
+                let bar_room = bar_room(column.role, bar_width, usage_widths);
                 let bar = usage_column
                     .then(|| self.usage.bar(column.role, row_ix as usize))
                     .flatten();
@@ -1922,7 +1990,10 @@ impl ResourceList {
                         column,
                         row,
                         secrets,
-                        width - bar_room - ready_room(dot),
+                        width
+                            - bar_room
+                            - ready_room(dot)
+                            - problems::unjudged_room(unjudged, column.role),
                     ),
                     list_model::RowFlags {
                         masked: is_masked_column(secrets, &self.shown_columns, col),
@@ -1985,7 +2056,7 @@ impl ResourceList {
                         el.gap(px(READY_DOT_GAP)).child(ready_dot(health, theme))
                     })
                     .when_some(bar, |el, bar| {
-                        el.child(usage_bar_sized(
+                        el.child(usage_bar(
                             bar,
                             bar_width,
                             theme,
@@ -1994,20 +2065,28 @@ impl ResourceList {
                     })
                     .child(value_slot(
                         shown,
-                        usage_column.then(|| self.usage.slot_chars(column.role)),
+                        usage_column.then_some(slot_chars),
                         bar,
                         theme,
                     ))
                     .when(column.role == ColumnRole::Name, |el| {
-                        el.children(
-                            managed::marker(row, secrets, theme)
-                                .or_else(|| super::held::marker(row, theme)),
-                        )
+                        el.children(managed::marker(&row.uid, row, secrets, theme))
+                            .children(
+                                (!secrets)
+                                    .then(|| super::held::marker(&row.uid, row, theme))
+                                    .flatten(),
+                            )
+                            .when(unjudged, |el| {
+                                el.child(problems::unjudged_marker(&row.uid, theme))
+                            })
                     })
                     .when_some(tooltip, |el, text| el.tooltip(list_tooltip(text)));
-                el = el.child(cell);
+                cells.push(cell.into_any_element());
             }
-            let el = el.child(div().flex_1()).test_support();
+            let el = el
+                .children(pinned::cells(cells, pins, &self.hscroll))
+                .child(div().flex_1())
+                .test_support();
             elements.push(match self.row_menus.has_builder() {
                 // A right-click selects the row (a mouse down, before the menu opens on it), so
                 // the menu acts on it.
@@ -2038,7 +2117,7 @@ impl ResourceList {
     }
 
     fn render_header(&self, theme: &Theme, _cx: &Context<Self>) -> impl IntoElement {
-        let mut header = h_flex()
+        let header = h_flex()
             .h(at_base(COLUMN_HEADER_HEIGHT))
             .w_full()
             .flex_none()
@@ -2046,6 +2125,7 @@ impl ResourceList {
             .text_color(theme.table_head_foreground)
             .text_xs();
         let sorted_col = self.drawn_sort_column();
+        let mut cells = Vec::with_capacity(self.drawn.len());
         for &(col, width) in &self.drawn {
             let column = &self.shown_columns[col];
             let name = column.name.to_string();
@@ -2060,7 +2140,7 @@ impl ResourceList {
                 column: name.clone(),
                 key: Some(column.key()),
             };
-            header = header.child(
+            cells.push(
                 HeaderCell {
                     id: header_id(&self.shown_columns, col),
                     name,
@@ -2071,10 +2151,14 @@ impl ResourceList {
                     numeric,
                     centered: list_usage::is_usage(column.role),
                 }
-                .render(theme, None, click),
+                .render(theme, None, click)
+                .into_any_element(),
             );
         }
-        header.child(div().flex_1())
+        let pins = layout::pins(&self.drawn, &self.shown_columns, None, self.laid_out_width);
+        header
+            .children(pinned::cells(cells, pins, &self.hscroll))
+            .child(div().flex_1())
     }
 
     fn render_toolbar(&self, theme: &Theme, _cx: &Context<Self>) -> impl IntoElement {
@@ -2395,12 +2479,17 @@ impl ResourceList {
         }
     }
 
-    /// What the list says when a filter hides the selected object's row and its details still
-    /// show: its namespace is outside the namespace filter (opened from the resource switcher),
+    /// What the list says when a filter hides the selected object's row, and whether its details
+    /// still show: its namespace is outside the namespace filter (opened from the resource switcher),
     /// or the rows computed for the current text exclude it.
     pub(in crate::ui) fn filtered_out_text(&self) -> Option<String> {
         let selected = self.selected.as_ref()?;
         let filter = self.scope();
+        let details = if self.details_shown {
+            "; its details are shown"
+        } else {
+            ""
+        };
         if let Some(namespace) = selected.namespace.as_deref()
             && self.namespaced
             && !filter.is_empty()
@@ -2408,7 +2497,7 @@ impl ResourceList {
         {
             return Some(format!(
                 "{} is in namespace {namespace}, outside the namespace filter, so its row is \
-                 hidden; its details are shown.",
+                 hidden{details}.",
                 selected.name
             ));
         }
@@ -2418,7 +2507,7 @@ impl ResourceList {
             && self.hidden_selected.as_deref() == Some(&*selected.uid);
         hidden_by_text.then(|| {
             format!(
-                "{} does not match the text filter, so its row is hidden; its details are shown.",
+                "{} does not match the text filter, so its row is hidden{details}.",
                 selected.name
             )
         })
@@ -2445,8 +2534,9 @@ impl ResourceList {
             );
         }
         if let Some(hint) = self.usage.hint().filter(|_| !self.usage.no_feed()) {
+            let hint = SharedString::from(hint.into_owned());
             banners.push(
-                notice("list-usage-hint", hint, theme.muted_foreground)
+                notice("list-usage-hint", hint.clone(), theme.muted_foreground)
                     .aria_label(hint)
                     .test_support()
                     .into_any_element(),
@@ -2845,7 +2935,8 @@ pub fn find_row(snapshot: &KindSnapshot, namespace: Option<&str>, name: &str) ->
 
 /// Extra space before the right-aligned memory group, outside the bar and value.
 const USAGE_GROUP_GAP: f32 = 12.;
-/// The minimum and maximum width of a usage bar, and the gap between it and its value.
+/// The usual and maximum width of a usage bar, and the gap between it and its value. A tight list
+/// narrows it to [`layout::USAGE_BAR_MIN_WIDTH`].
 const USAGE_BAR_WIDTH: f32 = 48.;
 const USAGE_BAR_MAX_WIDTH: f32 = 148.;
 const USAGE_BAR_GAP: f32 = 8.;
@@ -2877,24 +2968,31 @@ fn column_width(column: &flint_core::Column, chars: usize) -> f32 {
 }
 
 /// Gives spare list width to the drawn usage columns (CPU, Memory), split evenly up to the bar
-/// width cap so metric bars expand into the room freed by right-sized columns.
-fn widen_usage(drawn: &mut [(usize, f32)], columns: &[flint_core::Column], room: f32) {
+/// width cap so metric bars expand into the room freed by right-sized columns. A column without
+/// bars takes none: its values would only move away from the column before it.
+fn widen_usage(
+    drawn: &mut [(usize, f32)],
+    columns: &[flint_core::Column],
+    room: f32,
+    usage: list_usage::UsageWidths,
+) {
+    let has_bars = |i: usize| {
+        let role = columns[i].role;
+        list_usage::is_usage(role) && usage.has_bars(role)
+    };
     let total: f32 = drawn.iter().map(|(_, w)| *w).sum();
     let spare = room - total;
     if spare <= 0. {
         return;
     }
-    let count = drawn
-        .iter()
-        .filter(|&&(i, _)| list_usage::is_usage(columns[i].role))
-        .count();
+    let count = drawn.iter().filter(|&&(i, _)| has_bars(i)).count();
     if count == 0 {
         return;
     }
     let max_extra = USAGE_BAR_MAX_WIDTH - USAGE_BAR_WIDTH;
     let extra = (spare / count as f32).min(max_extra);
     for (i, width) in drawn.iter_mut() {
-        if list_usage::is_usage(columns[*i].role) {
+        if has_bars(*i) {
             *width += extra;
         }
     }
@@ -2927,7 +3025,7 @@ fn usage_bar_width(role: ColumnRole, width: f32, slot_chars: usize) -> f32 {
     };
     let slot = slot_chars as f32 * CHAR_WIDTH;
     (width - CELL_PADDING - group_gap - USAGE_BAR_GAP - slot)
-        .clamp(USAGE_BAR_WIDTH, USAGE_BAR_MAX_WIDTH)
+        .clamp(layout::USAGE_BAR_MIN_WIDTH, USAGE_BAR_MAX_WIDTH)
 }
 
 /// Keep the bar aligned before the widest value, including room for the over-limit marker.
@@ -2962,18 +3060,18 @@ fn value_slot(
         .into_any_element()
 }
 
-/// A usage bar: the fill is the use, the tick the request, and the end the limit.
-fn usage_bar(bar: list_usage_bar::Bar, theme: &Theme, id: String) -> impl IntoElement {
-    usage_bar_sized(bar, USAGE_BAR_WIDTH, theme, id)
+/// What a cell of `role` keeps before its value for a bar `bar_width` wide and its marker.
+fn bar_room(role: ColumnRole, bar_width: f32, usage: list_usage::UsageWidths) -> f32 {
+    if list_usage::is_usage(role) && usage.has_bars(role) {
+        bar_width + USAGE_BAR_GAP + list_usage::MARKER_CHARS as f32 * CHAR_WIDTH
+    } else {
+        0.
+    }
 }
 
-/// A usage bar drawn at `width` points.
-fn usage_bar_sized(
-    bar: list_usage_bar::Bar,
-    width: f32,
-    theme: &Theme,
-    id: String,
-) -> impl IntoElement {
+/// A usage bar `width` points wide: the fill is the use, the tick the request, and the end the
+/// limit.
+fn usage_bar(bar: list_usage_bar::Bar, width: f32, theme: &Theme, id: String) -> impl IntoElement {
     let colour = bar.level.color(theme);
     div()
         .id(SharedString::from(id))
@@ -3152,13 +3250,15 @@ fn keep_rank(column: &flint_core::Column) -> Option<u8> {
 /// `mins` are the least widths of Name, Namespace and Status. Columns are left out by
 /// [`keep_rank`], the rightmost of equals first, except the one `sorted` names: hiding it would
 /// reorder the rows. They leave while Status still has its whole text. Then Namespace, Status and
-/// Name narrow to their minimums, and a pane still too small shrinks every column in proportion.
+/// Name narrow to their minimums, and a pane still too small shrinks every column but `cluster`,
+/// a set's Cluster column, in proportion.
 /// Cut names stay whole in their tooltips.
 fn fit_beside_detail(
     drawn: &mut Vec<(usize, f32)>,
     columns: &[flint_core::Column],
     room: f32,
     mins: [f32; 3],
+    cluster: Option<usize>,
     sorted: impl Fn(usize) -> bool,
 ) {
     let [name_min, namespace_min, status_min] = mins;
@@ -3208,8 +3308,25 @@ fn fit_beside_detail(
     }
     let total: f32 = drawn.iter().map(|(_, w)| w).sum();
     if total > room {
-        let scale = room.max(0.) / total;
-        drawn.iter_mut().for_each(|(_, width)| *width *= scale);
+        // The Cluster column is at its least already: narrower, two clusters could read the
+        // same. It gives way only past half the pane.
+        let kept = drawn
+            .iter()
+            .find(|&&(i, _)| cluster == Some(i))
+            .map_or(0., |&(_, width)| width.min(room.max(0.) / 2.));
+        let others: f32 = drawn
+            .iter()
+            .filter(|&&(i, _)| cluster != Some(i))
+            .map(|(_, w)| w)
+            .sum();
+        let scale = (room.max(0.) - kept) / others.max(1.);
+        for (i, width) in drawn.iter_mut() {
+            *width = if cluster == Some(*i) {
+                kept
+            } else {
+                *width * scale
+            };
+        }
     }
 }
 
@@ -3228,22 +3345,25 @@ impl ResourceList {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let keystroke = &event.keystroke;
-        if !self.focus.is_focused(window) || keystroke.modifiers.modified() {
-            return;
+        if self.focus.is_focused(window) && scroll_by_key(&self.hscroll, &event.keystroke) {
+            cx.stop_propagation();
+            cx.notify();
         }
-        let step = match keystroke.key.as_str() {
-            "left" => KEY_SCROLL_STEP,
-            "right" => -KEY_SCROLL_STEP,
-            _ => return,
-        };
-        let mut offset = self.hscroll.offset();
-        let least = -self.hscroll.max_offset().x;
-        offset.x = (offset.x + px(step)).clamp(least, px(0.));
-        self.hscroll.set_offset(offset);
-        cx.stop_propagation();
-        cx.notify();
     }
+}
+
+/// Scrolls `table` sideways for a plain Left or Right. Whether `keystroke` was one.
+fn scroll_by_key(table: &ScrollHandle, keystroke: &Keystroke) -> bool {
+    let step = match keystroke.key.as_str() {
+        _ if keystroke.modifiers.modified() => return false,
+        "left" => KEY_SCROLL_STEP,
+        "right" => -KEY_SCROLL_STEP,
+        _ => return false,
+    };
+    let mut offset = table.offset();
+    offset.x = (offset.x + px(step)).clamp(-table.max_offset().x, px(0.));
+    table.set_offset(offset);
+    true
 }
 
 /// Keep both tracks on the pane edge even when the row canvas extends past it.
@@ -3386,6 +3506,13 @@ mod actions;
 
 #[path = "list_managed.rs"]
 mod managed;
+
+#[path = "list_layout.rs"]
+mod layout;
+pub(in crate::ui) use layout::text_cells;
+
+#[path = "list_pinned.rs"]
+mod pinned;
 
 #[cfg_attr(
     not(test),

@@ -6,7 +6,7 @@ use gpui_kit::component::Theme;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::*;
 
-use super::list_model::{CHAR_WIDTH, MARKER_CHARS, shows_marker};
+use super::list_model::{CHAR_WIDTH, MARKER_CHARS};
 
 /// The space between a name and its marker.
 const MARKER_GAP: f32 = 4.;
@@ -23,15 +23,13 @@ fn short_name(manager: &str) -> &'static str {
 }
 
 /// The row's marker, with the full manager in its tooltip. A Secret list shows none: what it would
-/// read comes from annotations that are masked there.
-pub(super) fn marker(row: &Row, secret_list: bool, theme: &Theme) -> Option<AnyElement> {
-    let manager = row
-        .managed_by()
-        .filter(|_| shows_marker(row, secret_list))?;
+/// read comes from annotations that are masked there. `id` tells the row from any other of the list.
+pub(super) fn marker(id: &str, row: &Row, secret_list: bool, theme: &Theme) -> Option<AnyElement> {
+    let manager = row.managed_by().filter(|_| !secret_list)?;
     let tip = SharedString::from(format!("Managed by {manager}"));
     Some(
         div()
-            .id(SharedString::from(format!("managed-{}", row.uid)))
+            .id(SharedString::from(format!("managed-{id}")))
             .ml(px(MARKER_GAP))
             .w(crate::ui::text_size::at_base(
                 MARKER_CHARS as f32 * CHAR_WIDTH - MARKER_GAP,
@@ -231,6 +229,25 @@ mod tests {
         assert_eq!((whole.shown.as_ref(), whole.tooltip), (name, None));
         let widened = style(&managed, width + MARKER_CHARS as f32 * CHAR_WIDTH);
         assert_eq!((widened.shown.as_ref(), widened.tooltip), (name, None));
+    }
+
+    // #1428: a managed and held row draws both markers, and its name leaves room for both.
+    #[test]
+    fn a_managed_and_held_name_leaves_room_for_both_markers() {
+        let mut both = (*row("web", Some("Argo CD: shop"))).clone();
+        let held = (
+            Arc::from(flint_core::autoscaler_hold::ROW_HELD_KEY),
+            Arc::from("paused"),
+        );
+        both.labels = both.labels.iter().cloned().chain([held]).collect();
+        let kind = KindId::new("keda.sh", "scaledobjects");
+        let both = Arc::new(both);
+        let measured = measure_columns(&snapshot(kind, vec![both.clone()]), &[0], 0)[0];
+        assert_eq!(measured, "web".len() + 2 * MARKER_CHARS);
+        let column = &snapshot(KindId::pods(), Vec::new()).columns[0];
+        let room = text_width(column, &both, false, 200.);
+        assert_eq!(room, 200. - 2. * MARKER_CHARS as f32 * CHAR_WIDTH);
+        assert_eq!(text_width(column, &both, true, 200.), 200.);
     }
 
     #[test]

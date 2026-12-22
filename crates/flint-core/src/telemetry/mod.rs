@@ -77,6 +77,7 @@ pub use self::checked::CheckedObjects;
 use crate::alerts::{AlertKey, ClusterSnapshot};
 use crate::cluster::{SafeErrorText, Target};
 use crate::dashboard::{ProblemCategory, ProblemCounts, ProblemSnapshot, ProblemSummariser};
+use crate::held::HeldObjects;
 use crate::metrics::MetricsError;
 use crate::metrics_trend::TrendStore;
 use crate::problem_objects::{KindTally, ObjectKind, ProblemObjects, SeverityCounts};
@@ -86,7 +87,7 @@ use crate::rollout::Rollout;
 pub(crate) use board::CarryAs;
 pub(crate) use board::TelemetryBoard;
 pub use board::{ClusterTelemetry, FeedDiscovery, TelemetryUpdates};
-pub use capacity::{Allocatable, ClusterCapacity, Inventory, NodeCapacity, Reserved};
+pub use capacity::{Allocatable, ClusterCapacity, Inventory, NodeCapacity, Reserved, UnreadyNode};
 pub(crate) use demand::{SideDemand, SideDemands};
 pub use demand::{SideInterest, SideInterests, SideNeed};
 use feed::KindFeed;
@@ -309,6 +310,12 @@ pub struct TelemetrySnapshot {
     pub problems: Arc<[Problem]>,
     /// Fully suppressed groups to retire silently from alert tracking.
     pub suppressed: Vec<AlertKey>,
+    /// Every current problem a suppression hides: in none of [`Self::problems`], the counts and
+    /// the alerts. A view that shows few or no problems says how many of these there are.
+    pub hidden: Arc<[Problem]>,
+    /// How many of [`Self::hidden`] would be counted if nothing hid them: one still in its
+    /// hold-down would not be.
+    pub suppressed_count: usize,
     /// Problem kinds this pass could not fully determine.
     pub unchecked: Vec<ProblemKind>,
     /// Of [`Self::unchecked`], the kinds whose problems found are certain though others may be
@@ -328,8 +335,12 @@ pub struct TelemetrySnapshot {
     pub grouped_external_secrets: Arc<[crate::external_secrets::Subject]>,
     pub counts: ProblemCounts,
     pub metrics: MetricsCheck,
+    /// What is paused, held or protected. No problem: nothing here counts, ranks or alerts.
+    pub held: Arc<HeldObjects>,
     /// `None` while nodes cannot be relied on.
     pub capacity: Option<ClusterCapacity>,
+    /// Of the nodes in [`Self::capacity`], those no new pod can use, sorted by name.
+    pub unready_nodes: Arc<[UnreadyNode]>,
     /// Each pod's requests, limits, node and owner. `None` while pods cannot be relied on.
     pub pods: Option<PodIndex>,
     pub inventory: Inventory,
@@ -373,6 +384,8 @@ impl TelemetrySnapshot {
             kinds: WatchedKind::ALL.map(|kind| (kind, KindCheck::Starting)),
             problems: Arc::from([]),
             suppressed: Vec::new(),
+            hidden: Arc::default(),
+            suppressed_count: 0,
             unchecked: problems::ALL_PROBLEM_KINDS.to_vec(),
             unverified: Vec::new(),
             partial: Vec::new(),
@@ -382,7 +395,9 @@ impl TelemetrySnapshot {
             grouped_external_secrets: Arc::default(),
             counts: summariser.summarise(&ProblemSnapshot::unavailable(), at),
             metrics: MetricsCheck::Waiting,
+            held: Arc::default(),
             capacity: None,
+            unready_nodes: Arc::default(),
             pods: None,
             inventory: Inventory::default(),
             rollouts: Arc::from([]),
@@ -470,6 +485,7 @@ impl TelemetrySnapshot {
                 unchecked: &self.unchecked,
                 unverified: &self.unverified,
                 partial: &self.partial,
+                hidden: &self.hidden,
             },
             Availability::Starting | Availability::CannotBeChecked(_) => {
                 ClusterSnapshot::Unavailable
@@ -483,6 +499,8 @@ impl TelemetrySnapshot {
             && self.kinds == other.kinds
             && self.problems == other.problems
             && self.suppressed == other.suppressed
+            && self.hidden == other.hidden
+            && self.suppressed_count == other.suppressed_count
             && self.unchecked == other.unchecked
             && self.unverified == other.unverified
             && self.partial == other.partial
@@ -492,7 +510,9 @@ impl TelemetrySnapshot {
             && self.grouped_external_secrets == other.grouped_external_secrets
             && self.counts == other.counts
             && self.metrics == other.metrics
+            && self.held == other.held
             && self.capacity == other.capacity
+            && self.unready_nodes == other.unready_nodes
             && self.pods == other.pods
             && self.inventory == other.inventory
             && self.rollouts == other.rollouts

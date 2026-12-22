@@ -222,16 +222,15 @@ impl ResourceList {
     /// Says when the toggle is on and this kind could not be checked.
     pub(super) fn problems_note(&self) -> Option<String> {
         let cluster = self.cluster.as_str();
-        self.problems
-            .hidden_pick_note()
-            .or_else(|| {
-                self.problems.unchecked_note(
-                    &self.kind,
-                    &self.label,
-                    std::iter::once((cluster, cluster)),
-                )
-            })
-            .or_else(|| self.problems.awaiting_note())
+        super::problems::joined([
+            self.problems.hidden_pick_note(),
+            self.problems.unchecked_note(
+                &self.kind,
+                &self.label,
+                std::iter::once((cluster, cluster)),
+            ),
+            self.problems.awaiting_note(),
+        ])
     }
 
     fn focus_filter(&mut self, _: &FocusFilter, window: &mut Window, cx: &mut Context<Self>) {
@@ -274,7 +273,7 @@ impl ResourceList {
     /// right-click opens it, wherever focus is. The keys only reach here from the rows (their
     /// binding needs the list alone in focus), so a control that has focus keeps them; a dialog
     /// keeps everything.
-    fn show_selected_row_menu(
+    pub(in crate::ui) fn show_selected_row_menu(
         &mut self,
         _: &ShowRowMenu,
         window: &mut Window,

@@ -1763,6 +1763,7 @@ async fn home_since_last_looked_shows_earlier_run_incidents_and_clears_on_acknow
         delivery: IncidentDelivery::Off,
         acknowledged: false,
         ack_changed: None,
+        suppressed: false,
         snoozed_until: None,
         event: AlertEvent::Raised(Alert {
             cluster: Arc::from("kind-alpha"),
@@ -1837,6 +1838,7 @@ async fn home_since_last_looked_shows_earlier_run_incidents_and_clears_on_acknow
                 server: Some(server.clone()),
                 object: None,
                 abandoned: false,
+                uncaptured: Default::default(),
             }],
             cx,
         );

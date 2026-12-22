@@ -101,7 +101,7 @@ fn the_keyboard_reaches_every_control_of_the_sections() {
     let ids = |section, shown: &flint_core::Settings| {
         stops(
             section,
-            false,
+            Default::default(),
             Default::default(),
             shown.kubeconfig_paths.len(),
             0,

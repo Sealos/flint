@@ -466,6 +466,7 @@ fn run_scenarios(cases: Vec<(&str, AlertConfig, Vec<Step>)>) {
                     unchecked,
                     unverified: &[],
                     partial: &[],
+                    hidden: &[],
                 },
                 Down => ClusterSnapshot::Unavailable,
             };
@@ -836,6 +837,7 @@ fn a_pass_that_verified_nothing_is_not_a_recovery() {
                 unchecked: &ALL_KINDS,
                 unverified: &[],
                 partial: &[],
+                hidden: &[],
             },
         )
         .unwrap();
@@ -875,6 +877,7 @@ fn a_watched_feed_reports_once_after_ten_minutes_and_recovers_on_a_full_check() 
         unchecked: &[ProblemKind::NodeNotReady],
         unverified: &[],
         partial: &[],
+        hidden: &[],
     };
     let down = engine
         .observe_coverage_loss(&name, at(11), partial, CoverageLoss::Forbidden)
@@ -906,6 +909,7 @@ fn denied_nodes() -> ClusterSnapshot<'static> {
         unchecked: &[ProblemKind::NodeNotReady],
         unverified: &[],
         partial: &[],
+        hidden: &[],
     }
 }
 
@@ -1592,6 +1596,7 @@ fn an_unknown_owner_in_another_cluster_changes_nothing() {
         unchecked: &[],
         unverified: &[],
         partial: &[],
+        hidden: &[],
     };
     let coverage = Coverage::of(&cluster(), &pass, &HashSet::new());
     assert!(coverage.unchecked.is_empty());
@@ -1726,6 +1731,7 @@ fn observe_partial(
                 unchecked: partial,
                 unverified: &[],
                 partial,
+                hidden: &[],
             },
         )
         .unwrap();
@@ -1781,6 +1787,7 @@ fn partial_means_nothing_for_a_kind_that_was_checked() {
                     unchecked: &[],
                     unverified: &[],
                     partial: &KEDA,
+                    hidden: &[],
                 },
             )
             .unwrap();
@@ -1996,6 +2003,7 @@ fn an_outage_of_one_kind_does_not_resend_its_overflow() {
         unchecked: &[ProblemKind::JobFailed],
         unverified: &[],
         partial: &[],
+        hidden: &[],
     };
     assert!(
         engine
@@ -2041,6 +2049,7 @@ fn up_141_store_alerts_keep_their_key_when_the_affected_count_changes() {
                     unchecked: &[],
                     unverified: &[],
                     partial: &[],
+                    hidden: &[],
                 },
             )
             .unwrap()
@@ -2127,6 +2136,7 @@ fn up_141_an_unverified_target_holds_only_its_own_alert() {
                         unchecked: &[],
                         unverified,
                         partial: &[],
+                        hidden: &[],
                     },
                 )
                 .unwrap()
@@ -2187,6 +2197,7 @@ fn observe_unverified(
                 unchecked: &[],
                 unverified,
                 partial: &[],
+                hidden: &[],
             },
         )
         .unwrap()
@@ -2550,11 +2561,42 @@ fn a_recovery_with_no_event_of_its_own_is_still_named() {
     assert_eq!(pass(8, &[]), (0, vec![]), "clear for too short a time");
     let (told, named) = pass(18, &[]);
     assert_eq!((told, named.len()), (3, 2), "{named:?}");
-    let old = Recovery {
-        key: key_of(&node("old")),
-        in_summary: false,
-    };
-    assert!(named.contains(&old), "{named:?}");
+    let old = named.iter().find(|r| r.alert.key == key_of(&node("old")));
+    assert!(old.is_some_and(|r| !r.in_summary), "{named:?}");
     assert_eq!(named.iter().filter(|r| r.in_summary).count(), 1);
     assert_eq!(pass(19, &[]), (0, vec![]), "each once");
+}
+
+#[test]
+fn an_alert_of_an_earlier_run_recovers_whether_or_not_its_problem_is_still_there() {
+    for still_there in [false, true] {
+        let mut engine = AlertEngine::new(config());
+        let (web, db) = (key_of(&node("web")), key_of(&node("db")));
+        let first: Vec<Problem> = still_there.then(|| node("web")).into_iter().collect();
+        let mut pass = |minute: i64, snapshot: ClusterSnapshot<'_>| {
+            engine.recall_open(&cluster(), at(minute), [(&web, true)]);
+            let events = engine.observe(&cluster(), at(minute), snapshot).unwrap();
+            events.iter().map(render).collect::<Vec<_>>()
+        };
+        let nothing: [&str; 0] = [];
+        // Not read, or not that kind: nothing is known of it.
+        assert_eq!(pass(0, ClusterSnapshot::Unavailable), nothing);
+        let unchecked = ClusterSnapshot::Available {
+            problems: &[],
+            unchecked: &[ProblemKind::NodeNotReady],
+            unverified: &[],
+            partial: &[],
+            hidden: &[],
+        };
+        assert_eq!(pass(20, unchecked), nothing);
+        assert_eq!(pass(40, ClusterSnapshot::complete(&first)), nothing);
+        assert_eq!(pass(41, ClusterSnapshot::complete(&[])), nothing);
+        assert_eq!(pass(51, ClusterSnapshot::complete(&[])), ["resolve web"]);
+        // Once its kind is checked the engine knows best: an alert it does not follow is told
+        // again if its problem comes.
+        engine.recall_open(&cluster(), at(52), [(&db, true)]);
+        let problems = [node("db")];
+        let events = engine.observe(&cluster(), at(53), ClusterSnapshot::complete(&problems));
+        assert_eq!(events.unwrap().len(), 1);
+    }
 }

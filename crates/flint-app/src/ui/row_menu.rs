@@ -608,7 +608,7 @@ fn row_actions_for(ws: &Workspace, opened: &OpenedOn, cx: &App) -> Option<RowAct
     let writes: Vec<WriteEntry> = resource_actions::offered(ws, detail, cx)
         .into_iter()
         .map(|action| {
-            let checked = resource_actions::check(ws, action, cx);
+            let checked = resource_actions::check_on(ws, detail, action, cx);
             WriteEntry {
                 action,
                 protected: checked.as_ref().is_err_and(|refusal| refusal.protected),
@@ -639,7 +639,7 @@ fn row_actions_for(ws: &Workspace, opened: &OpenedOn, cx: &App) -> Option<RowAct
             .any(|(member, _)| member.context() == object.cluster)
     });
     let fleet = fleet_entries(in_set, &object.kind, deletable, |choice| {
-        fleet_view::available(ws, choice, cx)
+        fleet_view::available_on(ws, detail, choice, cx)
     });
     let blocked = ws.sessions_blocked(&object.cluster, cx);
     // An action's own reason can quote a server's error (a pod list refused): one short line.
@@ -1307,19 +1307,19 @@ fn pod_picker(a: &RowActions) -> Option<&[ShellPod]> {
 }
 
 /// One row of the Shell pod picker: a container of a pod, which opens a shell in it.
-struct PodChoice {
-    label: String,
-    action: OpenContainerShell,
+pub(in crate::ui) struct PodChoice {
+    pub label: String,
+    pub action: OpenContainerShell,
     /// The pod's uid, if known.
     uid: Option<String>,
     /// The row the Shell key opens: the first pod's default container.
-    key: bool,
+    pub key: bool,
 }
 
 /// The rows of the Shell pod picker: a pod with one container is one row, a pod with several is
 /// a row per container, so the picker has no nested menu (whose keys depend on the side it
 /// opens at, and which costs a menu and a window observer per pod).
-fn pod_choices(pods: &[ShellPod]) -> Vec<PodChoice> {
+pub(in crate::ui) fn pod_choices(pods: &[ShellPod]) -> Vec<PodChoice> {
     let mut choices = Vec::new();
     for (ix, pod) in pods.iter().enumerate() {
         let several = pod.containers.len() > 1;

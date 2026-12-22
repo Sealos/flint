@@ -16,7 +16,7 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, Theme, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, Theme, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -33,15 +33,20 @@ use super::focus::{AfterMove, RevealBlocks, Reveals, cycle_focus_within, link_fo
 use super::home_sets::{self, HomeSet};
 use super::home_sign_in::{self, HomeSignIns, SignInClicks};
 use super::home_summary;
-use super::home_table::{self, CoverageFilter, HomeFilter, SeverityFilter, TableRow, TableSort};
+use super::home_table::{
+    self, CoverageFilter, HeldClusters, HomeFilter, SeverityFilter, TableRow, TableSort,
+};
 use super::keep_watching;
 use super::registry::{
     self, CancelSignIn, ClearHomeFilters, CycleHomeCoverageFilter, CycleHomeSetFilter,
     CycleHomeSeverityFilter, FocusHomeProblems, FocusNextHomeCard, FocusPreviousHomeCard,
-    SelectCluster, ToggleHomeLayout, ToggleHomeOrder, ToggleKeepWatching,
+    SelectCluster, StopWatchingMissingCluster, ToggleHomeHeldFilter, ToggleHomeLayout,
+    ToggleHomeOrder, ToggleKeepWatching,
 };
+use super::settings_view::{Section, ShowSettingsSection};
 use super::since_last_looked::SinceLastLooked;
 use super::version_skew::{Skew, VersionFilter};
+use super::watch_gaps::SettingsProblem;
 
 /// Horizontal padding on each side of the Home scroll area (`px_6` = 24 px).
 pub(super) const HOME_PAD_X: f32 = 24.;
@@ -252,15 +257,18 @@ pub(super) struct KeepButton {
 
 /// The Keep Watching button of a cluster not kept watching. Enabled only where the row menu's
 /// toggle would turn watching on: a sign-in command still needs its own consent after that.
-pub(super) fn keep_button(view: Option<&KeepWatchView>, settings_ok: bool) -> KeepButton {
+pub(super) fn keep_button(
+    view: Option<&KeepWatchView>,
+    settings: Option<SettingsProblem>,
+) -> KeepButton {
     let label = keep_watching::button_label(view);
     let disabled = |tip: &str| KeepButton {
         enabled: false,
         label,
         tip: tip.to_owned(),
     };
-    if !settings_ok {
-        return disabled("settings.toml is invalid.");
+    if let Some(problem) = settings {
+        return disabled(&format!("{}.", problem.refusal()));
     }
     let Some(view) = view else {
         return disabled("Flint is still reading this cluster's sign-in.");
@@ -731,6 +739,9 @@ pub(super) struct WatchedCard<'a> {
     pub unreachable: Option<String>,
     /// Its alerts are off while others' are on ([`super::alert_reach::Reach::is_muted`]).
     pub alerts_off: bool,
+    /// Its state word when kubeconfig does not list it ([`Self::unreachable`] says why): it can
+    /// only be stopped being watched here.
+    pub missing: Option<&'static str>,
 }
 
 impl WatchedCard<'_> {
@@ -747,6 +758,7 @@ impl WatchedCard<'_> {
         };
         let shows_values = self.card.is_some_and(|card| card.card.state.counts());
         match &self.coverage {
+            _ if self.missing.is_some() => reason(),
             Coverage::NeedsSignIn { .. } => Some(reason().unwrap_or_else(|| {
                 format!(
                     "Sign-in needed. {}",
@@ -788,12 +800,16 @@ pub(super) struct HomeView<'a> {
     pub healthy_expanded: bool,
     /// Active Home filter (name follows the sidebar filter; set/severity/coverage are local).
     pub filter: HomeFilter,
+    /// The clusters with something held or not checked for it, before the filters.
+    pub held_clusters: HeldClusters,
     /// New and resolved incidents per cluster since the user last looked (#1307).
     pub since_last_looked: Option<SinceLastLooked>,
     /// Which of the watched clusters post alerts, whatever the filter shows.
     pub reach: super::alert_reach::Reach,
     /// Why the last Sign in was refused.
     pub error: Option<String>,
+    /// Why saved watches and alerts are stopped, if `settings.toml` is not in force.
+    pub paused: Option<String>,
     /// The sign-ins of several clusters at once (#1306).
     pub sign_ins: HomeSignIns,
 }
@@ -913,6 +929,36 @@ pub(super) fn cancel_sign_in_button(cluster: &str, shown: &str) -> Button {
         }))
 }
 
+/// Opens the kubeconfig files Flint reads, for a watched cluster none of them defines.
+fn kubeconfig_paths_button(cluster: &str, shown: &str) -> Button {
+    Button::new(SharedString::from(format!("home-paths-{cluster}")))
+        .xsmall()
+        .outline()
+        .label("Open Settings")
+        .accessibility_label(format!("Open the kubeconfig files settings for {shown}"))
+        .tooltip("Add or change the kubeconfig files Flint reads")
+        .on_click(registry::on_click(ShowSettingsSection {
+            section: Section::Paths,
+        }))
+}
+
+/// Forgets the watch of a cluster that is not in kubeconfig, `session`: one for this session only.
+fn stop_missing_button(cluster: &str, shown: &str, session: bool) -> Button {
+    Button::new(SharedString::from(format!("home-stop-missing-{cluster}")))
+        .xsmall()
+        .ghost()
+        .label("Stop Watching")
+        .accessibility_label(format!("Stop watching {shown}"))
+        .tooltip(if session {
+            "Remove this row. The watch was for this session only and does not start again."
+        } else {
+            "Forget this saved watch. It does not start again if the context returns."
+        })
+        .on_click(registry::on_click(StopWatchingMissingCluster {
+            cluster: cluster.to_owned(),
+        }))
+}
+
 pub(super) fn card_grid() -> Div {
     h_flex().w_full().flex_wrap().items_stretch().gap_3()
 }
@@ -928,9 +974,10 @@ pub(super) fn card_column() -> Div {
 
 /// A watched cluster's state word, or what its sign-in waits for, with its tooltip.
 fn status_of(watched: &WatchedCard<'_>) -> (SharedString, String) {
-    let text = SharedString::from(match &watched.waiting_for {
-        Some(wait) => keep_watching::for_session(wait, watched.session),
-        None => watched.read_phase().word().map_or_else(
+    let text = SharedString::from(match (watched.missing, &watched.waiting_for) {
+        (Some(word), _) => keep_watching::for_session(word, watched.session),
+        (None, Some(wait)) => keep_watching::for_session(wait, watched.session),
+        (None, None) => watched.read_phase().word().map_or_else(
             || state_word(&watched.coverage, watched.session),
             |word| keep_watching::for_session(word, watched.session),
         ),
@@ -1080,8 +1127,18 @@ fn render_attention(
                 .flex_none()
                 .gap_1()
                 // Open first: moving across Home's clusters lands on it, never on Sign in once.
-                .child(open_button(format!("home-open-{cluster}"), cluster, shown))
-                .child(watched_actions(watched, on_sign_in)),
+                .map(|el| {
+                    if watched.missing.is_some() {
+                        // Nothing to open. Its files first, so moving across Home's clusters
+                        // never lands on the button that forgets one.
+                        el.child(kubeconfig_paths_button(cluster, shown)).child(
+                            stop_missing_button(cluster, shown, watched.session.is_some()),
+                        )
+                    } else {
+                        el.child(open_button(format!("home-open-{cluster}"), cluster, shown))
+                            .child(watched_actions(watched, on_sign_in))
+                    }
+                }),
         )
 }
 
@@ -1533,6 +1590,22 @@ fn focus_problems(
     }
 }
 
+/// The hint while no cluster is kept watching. Not while `settings.toml` is not in force: some
+/// may be, and the notice on top says why none shows.
+fn no_watched(view: &HomeView<'_>, theme: &Theme) -> Option<impl IntoElement + use<>> {
+    view.paused.is_none().then(|| {
+        div()
+            .id("home-no-watched")
+            .text_sm()
+            .text_color(theme.muted_foreground)
+            .child(
+                "No cluster is kept watching. Keep one watching to see its health here \
+                 without selecting it.",
+            )
+            .test_support()
+    })
+}
+
 /// Draws the home screen. A click on a card performs what `actions` names, from `focus`.
 pub(super) fn render(
     view: &HomeView<'_>,
@@ -1581,6 +1654,21 @@ pub(super) fn render(
                 cx,
             ),
         )
+        .when_some(view.paused.clone(), |el, why| {
+            el.child(
+                reveals.block(
+                    "settings-paused",
+                    div()
+                        .id("home-settings-paused")
+                        .aria_label(why.clone())
+                        .text_sm()
+                        .text_color(theme.danger)
+                        .child(why)
+                        .test_support(),
+                    cx,
+                ),
+            )
+        })
         .when(view.coverage.watched > 0, |el| {
             el.child(
                 v_flex()
@@ -1665,17 +1753,7 @@ pub(super) fn render(
     }
     let mut card_handles = Vec::with_capacity(view.watched.len());
     if view.total_watched == 0 && !view.filter.is_active() {
-        content = content.child(
-            div()
-                .id("home-no-watched")
-                .text_sm()
-                .text_color(theme.muted_foreground)
-                .child(
-                    "No cluster is kept watching. Keep one watching to see its health here \
-                     without selecting it.",
-                )
-                .test_support(),
-        );
+        content = content.children(no_watched(view, theme));
     } else {
         let severity_btn = {
             let active = view.filter.severity != SeverityFilter::All;
@@ -1729,6 +1807,32 @@ pub(super) fn render(
             )
             .child(severity_btn)
             .child(coverage_btn)
+            .when(
+                view.held_clusters.offers_filter() || view.filter.held,
+                |el| {
+                    let label = view.held_clusters.label();
+                    let active = view.filter.held;
+                    let btn = Button::new("home-filter-held")
+                        .xsmall()
+                        .label(label.clone())
+                        .accessibility_label(format!(
+                            "Filter by holds: {label}. Activate to {}.",
+                            if active {
+                                "show all"
+                            } else {
+                                "show only these"
+                            }
+                        ))
+                        .tooltip(
+                            "Show only watched clusters with a paused or held autoscaler or a \
+                             protected node, and those not checked for one.",
+                        )
+                        .selected(active)
+                        .toggled(active)
+                        .on_click(registry::on_click(ToggleHomeHeldFilter));
+                    el.child(if active { btn.outline() } else { btn.ghost() })
+                },
+            )
             .when(!view.set_names.is_empty(), |el| {
                 let active = view.filter.set.is_some();
                 let label = match &view.filter.set {
@@ -1772,7 +1876,7 @@ pub(super) fn render(
                         .ghost()
                         .label("Clear Filters")
                         .accessibility_label("Clear Home filters")
-                        .tooltip("Reset Home severity, coverage, version and set filters.")
+                        .tooltip("Reset Home severity, coverage, held, version and set filters.")
                         .on_click(registry::on_click(ClearHomeFilters)),
                 )
             })
@@ -1796,17 +1900,7 @@ pub(super) fn render(
             .child(reveals.block(TOOLBAR_BLOCK, toolbar, cx));
 
         if view.total_watched == 0 {
-            watched_section = watched_section.child(
-                div()
-                    .id("home-no-watched")
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child(
-                        "No cluster is kept watching. Keep one watching to see its health here \
-                         without selecting it.",
-                    )
-                    .test_support(),
-            );
+            watched_section = watched_section.children(no_watched(view, theme));
         } else if view.watched.is_empty() {
             watched_section = watched_section.child(
                 div()
@@ -1905,7 +1999,12 @@ pub(super) fn render(
             if !order.healthy.is_empty() && (fold_healthy || view.offers_fold()) {
                 watched_section = watched_section.child(reveals.block(
                     "healthy-fold",
-                    home_table::render_healthy_fold(order.healthy.len(), !fold_healthy, theme),
+                    home_table::render_healthy_fold(
+                        order.healthy.len(),
+                        home_table::fold_holds(order.healthy.iter().map(|&i| &view.watched[i])),
+                        !fold_healthy,
+                        theme,
+                    ),
                     cx,
                 ));
             }
@@ -2254,18 +2353,24 @@ mod tests {
 
     #[test]
     fn keep_watching_is_offered_only_where_the_toggle_would_turn_it_on() {
-        let on = keep_button(Some(&view(KeepWatching::Off, Some(7))), true);
+        let on = keep_button(Some(&view(KeepWatching::Off, Some(7))), None);
         assert!(on.enabled);
         // Not reported yet, no definition, already on, refused, or settings invalid.
-        assert!(!keep_button(None, true).enabled);
-        assert!(!keep_button(Some(&view(KeepWatching::Off, None)), true).enabled);
-        assert!(!keep_button(Some(&view(KeepWatching::Watching, Some(7))), true).enabled);
+        assert!(!keep_button(None, None).enabled);
+        assert!(!keep_button(Some(&view(KeepWatching::Off, None)), None).enabled);
+        assert!(!keep_button(Some(&view(KeepWatching::Watching, Some(7))), None).enabled);
         let mut refused = view(KeepWatching::Off, Some(7));
         refused.refusal = Some("Five clusters are kept watching already.".to_owned());
-        let button = keep_button(Some(&refused), true);
+        let button = keep_button(Some(&refused), None);
         assert!(!button.enabled);
         assert_eq!(button.tip, "Five clusters are kept watching already.");
-        assert!(!keep_button(Some(&view(KeepWatching::Off, Some(7))), false).enabled);
+        assert!(
+            !keep_button(
+                Some(&view(KeepWatching::Off, Some(7))),
+                Some(crate::ui::watch_gaps::SettingsProblem::Invalid)
+            )
+            .enabled
+        );
     }
 
     // covers UP-139: a row off for the session over a saved on offers what its click does, saving
@@ -2275,16 +2380,16 @@ mod tests {
         let mut paused = view(KeepWatching::Off, Some(7));
         paused.session = Some(false);
         paused.saved = true;
-        let button = keep_button(Some(&paused), true);
+        let button = keep_button(Some(&paused), None);
         assert!(button.enabled);
         assert_eq!(button.label, "Stop Watching");
         assert!(button.tip.contains("After a restart"), "{}", button.tip);
         paused.saved = false;
-        let button = keep_button(Some(&paused), true);
+        let button = keep_button(Some(&paused), None);
         assert!(button.enabled);
         assert_eq!(button.label, "Keep Watching");
         assert_eq!(
-            keep_button(Some(&view(KeepWatching::Off, Some(7))), true).label,
+            keep_button(Some(&view(KeepWatching::Off, Some(7))), None).label,
             "Keep Watching"
         );
     }
@@ -2560,6 +2665,7 @@ mod tests {
                 cancel: false,
                 unreachable: None,
                 alerts_off: false,
+                missing: None,
             })
             .collect()
     }
@@ -2649,8 +2755,10 @@ mod tests {
                         sort: Default::default(),
                         healthy_expanded: true,
                         filter: Default::default(),
+                        held_clusters: Default::default(),
                         since_last_looked: None,
                         reach: Default::default(),
+                        paused: None,
                         error: None,
                         sign_ins: Default::default(),
                     },
@@ -2845,8 +2953,10 @@ mod tests {
                         sort: Default::default(),
                         healthy_expanded: true,
                         filter: Default::default(),
+                        held_clusters: Default::default(),
                         since_last_looked: None,
                         reach: Default::default(),
+                        paused: None,
                         error: None,
                         sign_ins: Default::default(),
                     },
@@ -3014,8 +3124,10 @@ mod tests {
                         sort: Default::default(),
                         healthy_expanded: true,
                         filter: Default::default(),
+                        held_clusters: Default::default(),
                         since_last_looked: None,
                         reach: Default::default(),
+                        paused: None,
                         error: None,
                         sign_ins: Default::default(),
                     },
@@ -3193,8 +3305,10 @@ mod tests {
                         sort: Default::default(),
                         healthy_expanded: true,
                         filter: Default::default(),
+                        held_clusters: Default::default(),
                         since_last_looked: None,
                         reach: Default::default(),
+                        paused: None,
                         error: None,
                         sign_ins: Default::default(),
                     },
@@ -3651,6 +3765,7 @@ mod tests {
             cancel: false,
             unreachable: unreachable.map(str::to_owned),
             alerts_off: false,
+            missing: None,
         };
         // A healthy card first in the sidebar, a sign-in row after it: "2 watched" lands on the
         // row, which is drawn first.
@@ -3739,6 +3854,7 @@ mod tests {
             cancel: false,
             unreachable: unreachable.map(str::to_owned),
             alerts_off: false,
+            missing: None,
         };
         let coverage = FleetCoverage::of(&[
             card(

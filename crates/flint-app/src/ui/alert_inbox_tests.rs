@@ -32,8 +32,10 @@ fn row(tag: &str, level: Level) -> Row {
         text: format!("alert {tag}"),
         level,
         acknowledged: false,
+        suppressed: false,
         snoozed: false,
         recovered: None,
+        over: false,
         when: "Raised 10:00".to_owned(),
         unsent: None,
         replay: None,
@@ -246,6 +248,7 @@ fn filters_intersect_on_the_same_alert() {
 fn a_recovered_alert_is_not_new_and_active_only_hides_it() {
     let mut recovered = row("r", Level::Critical);
     recovered.recovered = Some("Recovered at 10:05".into());
+    recovered.over = true;
     let mut acknowledged = row("k", Level::Critical);
     acknowledged.acknowledged = true;
     assert_eq!(recovered.label(), "Recovered at 10:05: alert r");

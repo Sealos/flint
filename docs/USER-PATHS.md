@@ -100,20 +100,38 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - **Given** an EKS, GKE or kubelogin context whose plugin is only on the `PATH` set in my shell rc files.
 - **When** I launch Flint from Finder or the Dock and select the cluster.
 - **Then** the plugin is found and the cluster connects.
-- Tests: unit (PATH parsing, fallback), manual (real cloud cluster).
+- **And** the window lists my clusters, and those without a plugin connect, while my shell still starts. A cluster with
+  a plugin waits for the shell, at most 3 seconds, and then searches the fallback `PATH`.
+- Tests: unit (PATH parsing, fallback, programs waiting for the PATH), ui (`flint-e2e/tests/app/exec_plugins.rs`),
+  manual (real cloud cluster).
 
 ### UP-06 Kubeconfig changes on disk
 - **When** a context is added, removed or re-pointed (for example by `aws eks update-kubeconfig`) while Flint runs.
-- **Then** the sidebar updates without a restart. If the active cluster is removed, it is deselected with a notice. A
-  file caught half-written does not make clusters flicker away.
-- Tests: unit (watcher), cluster.
+- **Then** the sidebar updates without a restart. If the active cluster is removed, it is deselected with a notice above
+  the main area, which stays until I dismiss it or the context returns. A file caught half-written does not make
+  clusters flicker away.
+- A kubeconfig file that is missing or can't be read is named in a notice above the main area, with Open Settings and
+  Dismiss; it says that its clusters are not listed and whether Keep Watching is held back. A dismissed notice returns
+  when that file fails in another way, or breaks again after it was read. A default `~/.kube/config` that never was
+  there is not announced. The collapsed sidebar marks both.
+- A cluster kept watching whose context leaves kubeconfig keeps a row on Home, "Not in kubeconfig since 14:02" with its
+  last known counts, and counts as unavailable. Nothing reads or connects it. After the usual grace period it raises a
+  coverage alert (UP-124). Stop Watching on the row forgets it. A sign-in command still has to be allowed again after
+  the context returns. A cluster watched for this session only keeps a row too, marked so, until it is back or I stop
+  it; it is not watched again by itself.
+- While a kubeconfig file can't be read, a cluster already gone when Flint started reads "not listed" with that file's
+  name, and raises no alert.
+- Tests: unit (watcher, `flint-core/src/manager/missing_watch_tests.rs`), ui (`ui/watch_gaps_tests.rs`), cluster.
 
 ### UP-12 Settings change outside the app
 - **When** `settings.toml` is edited by hand or by another Flint process, or is malformed.
 - **Then** the app picks up the change without a restart. A key it does not know, such as the retired AI exposure
   list, is ignored. A malformed file shows a banner in the app, and Flint trusts no cluster until it parses
-  again.
-- Tests: unit, ui (`app/m0.rs::up_12_settings_change_outside_the_app`).
+  again. Saved watches and alerts are paused until then too: Home, the sidebar, Settings and the menu bar say so, and
+  the header reads "Alerts: paused". Clusters watched for this session go on and are named. Settings shows the line, the column and the path, with Reveal File and Copy Path.
+- A file that was malformed when Flint started and is fixed later applies after a restart. The app then says to restart,
+  and no longer calls the file invalid.
+- Tests: unit, ui (`ui/watch_gaps_tests.rs`, `app/m0.rs::up_12_settings_change_outside_the_app`).
 
 ### UP-13 Appearance follows macOS
 - **When** macOS switches between light and dark.
@@ -128,6 +146,10 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - **When** I open Pods (all namespaces) on the active cluster.
 - **Then** the list shows the same columns `kubectl get` shows, and changes appear within about a second: scaling,
   deleting, a pod going from Pending to Running. Age keeps counting.
+- In a 1280 px window with both sidebars open, every default column of Pods and Deployments is in view, CPU and Memory
+  included: the namespace, the usage bars and then the name narrow first, and a cut name is whole in its tooltip.
+  Columns that still do not fit are reached by scrolling sideways, and the name stays in view while the pane has room
+  for it beside the widest other column.
 - Tests: cluster, ui.
 
 ### UP-21 Find what I'm looking for
@@ -290,7 +312,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   says whether it is connecting, streaming, reconnecting (and which attempt), waiting for a pod that isn't scheduled
   yet or a container that hasn't started (and why, such as `ImagePullBackOff`), waiting for a crash-looping container
   to restart (back-off) or ended, and why in plain words (no permission, can't reach the API server). Show details
-  reveals the full error with credentials hidden, and Copy Error copies it. A permission refusal offers Copy Error
+  reveals the full error with credentials hidden, and Copy Error copies it under a line naming what was read, the
+  cluster and the time. A permission refusal offers Copy Error
   instead of Reconnect. The tab distinguishes an unreachable node from an unreachable API server. Once a stream has
   ended there is nothing to pause. A previous instance whose log cannot be read says so (the container may have
   been removed), with Reconnect, instead of showing the kubelet's answer as a line. The toolbar
@@ -301,7 +324,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 
 ### UP-41 Shell into a container
 - **When** I open a shell on a pod (Shell in its detail pane or its row's context menu, or Shift-Cmd-E), or on a
-  workload (in its first ready pod; UP-47). When the pod has several containers, the button and the menu let me pick
+  workload (in its first ready pod; UP-47). When a workload has several ready pods, the button and the menu list them
+  all, the default marked. When the pod has several containers, the button and the menu let me pick
   one, the default marked with Shift-Cmd-E beside it; a container that is not running is listed but disabled (and
   Shift-Cmd-E says so when it is the default), and a native sidecar is offered like any app container. Shift-Cmd-E
   opens the default container at once. Shell with Command… (beside Shell in the pane, after it in the menu, Open
@@ -315,14 +339,31 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   Cmd-V (Ctrl-Shift-C and Ctrl-Shift-V on Linux) copy the mouse selection and paste. The wheel scrolls back through
   the output. Images without `bash` fall back to `sh`. The tab says whether the shell is connecting, running, exited
   (with its exit code) or failed (and why, once, in plain words such as "You don't have permission to open a shell
-  in this pod." or "Flint couldn't sign in to the cluster."). Show details reveals the full error with credentials
-  hidden, and Copy Error copies it. The output stays readable and copyable until I close the tab. Restart Shell
+  in this pod." or "Flint couldn't sign in to the cluster."). When the connection to a running shell breaks, it says
+  that anything I started may still be running in the pod. Show details reveals the full error with credentials
+  hidden, and Copy Error copies it under a line naming the pod, container, namespace, cluster and time. The output
+  stays readable and copyable until I close the tab: Page Up and Page Down scroll it, and Tab moves on to the tab's
+  buttons and then to the next pane. Restart Shell
   (Cmd-R on macOS, Ctrl+Shift+R on Linux) starts a new shell in a tab beside it, on the API server the tab was
-  opened on: if the context points at another server since, Restart Shell is refused, naming both. The tab, the tab
+  opened on: if the context points at another server since, Restart Shell is refused, naming both. It is not offered,
+  by button, key or palette, after a failure that would only repeat: no permission, no shell (or not the command I
+  chose) in the image, or a pod or connection that is no longer there. With no shell in the image the tab offers the
+  container's logs instead, on the connection the shell was opened on and of the same pod: if the context's server,
+  user or certificate authority changed since, that is refused, and a pod that took the name is not read. Reconnect in
+  that log tab reads the pod that has the name then, as in every log tab. When a shell ends without a status, the tab
+  says "Ended, no exit status" and that what I started may still be running. The tab, the tab
   list and the toolbar name the cluster and the namespace the shell runs in, and two clusters never read the same.
   Pasting anything with a line break (one line ending in Return too) into a shell that would run it as it arrives
-  asks first, naming the pod, namespace and cluster and showing what runs; Enter cancels. A huge clipboard is
-  refused. If the context is re-pointed at another API server, the shell ends and says why. A command I choose runs as
+  asks first. The question shows the whole text, which scrolls and wraps under the context, namespace, pod and
+  container. It says what the shell does with it: each line runs as it arrives, and whether the last one waits for
+  Return; or, in a shell that takes pastes as one text, that no line runs as it arrives. If the shell changes how it
+  takes pastes before I answer, nothing is sent and the tab says so. Of a text over
+  20,000 characters or 1,000 lines it says how much it does not show. Text with a control character (such as Ctrl-C;
+  tabs aside) asks in every shell, with the character drawn as a symbol or code, and a printed symbol of that kind as
+  its code. The text is shown as it arrives: escape characters that are left out are not drawn, and the question says
+  so. Enter cancels, and only the paste
+  button sends it. A huge clipboard is refused. If the context is re-pointed at another API server, Flint ends its connection to the shell and says why;
+  what runs in it may go on in the pod. A command I choose runs as
   typed, with no shell around it: spaces separate its arguments, quotes keep words together, and `$`, `*`, `|` and the
   like mean nothing. An empty command or an unclosed quote is refused in the dialog. The tab names the command, Restart
   shell runs it again, and one that is not in the container fails naming it, with nothing else tried. The dialog
@@ -342,7 +383,10 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - **Then** log and shell tabs keep running when I change views or clusters, and end only when I close them (the tab's
   close button, or Cmd-W wherever focus is while the dock shows a tab; with no tab shown, Cmd-W closes the window,
   and Shift-Cmd-W always does). Closing a tab whose shell still runs asks first, naming its pod, namespace and
-  cluster; Enter and Escape keep it, and only End Shell closes it. A closed tab frees everything it held. Closing the window (Shift-Cmd-W, its close
+  cluster; Enter and Escape keep it, and only Close Shell closes it. Closing ends Flint's
+  connection to the shell and sends the pod nothing, so a command still running in it may go on in the pod: the
+  question says so, and so do the ones before quitting, closing the window, disconnecting a cluster and applying a proxy
+  while a shell runs. A closed tab frees everything it held. Closing the window (Shift-Cmd-W, its close
   button, or Cmd-W with no tab shown) or quitting (Cmd-Q) while a shell runs, a log tab follows or a port forward
   runs asks first, naming how many sessions end and how many forwards stop. An unapplied YAML edit joins the same
   question, so it is one prompt, never two. Enter and Escape cancel, and Cancel keeps everything running; confirming
@@ -357,11 +401,21 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   With something else to end, or started between the two presses, the question opens instead and names them. Quit from
   the app menu, the palette or the tray asks even when only watching stops, and
   closing the last window leaves Flint running with no window (UP-159). Cmd-J shows and hides the
-  dock, and its height is remembered. Every tab names its cluster beside its title, and two clusters never read the
-  same. Log and shell tabs lead with a kind icon and use the same title pattern, such as `web-1 · app`; a
+  dock, and its height is remembered. Every tab names its cluster beside its title, except Port Forwards, which holds
+  every cluster's and names each over its forwards (UP-70), and two clusters never read the
+  same. The cluster's name leads with its colour tag, if it has one, also in the tab list, a shell's toolbar and the
+  port-forward form; an open shell has the tag's strip along its top. The questions before a paste, closing a running
+  shell, stopping forwards, disconnecting and a move that ends forwards show the marks of the clusters whose sessions
+  or forwards end, each on the server it runs on; Disconnect leads with the cluster it disconnects. Setting or clearing the tag shows at once. The tag is
+  that of the server the session runs on, so a context pointed elsewhere lends no colour to an older tab. When another
+  cluster is selected than the one a shell runs on, its toolbar says "Not the selected cluster"; with a set open it
+  says when the shell is not on the selected row's cluster, or not on a member. Log and shell tabs lead with a kind icon and use the same title pattern, such as `web-1 · app`; a
   shell's title leads with its namespace, such as `demo/web-1 · app`. Previous logs add `(previous)`, and copies are numbered, such as `web-1 · app #2`. With many tabs, the tab I open
   or show stays in view, also when the window is resized, and the tab list (Shift-Cmd-J, or the button at the
-  strip's end) shows every tab with its kind, cluster and status. Accessible tab labels also name the kind.
+  strip's end) shows every tab with its kind, cluster and status. For a shell the status says how it ended: its exit
+  code, "disconnected" after I disconnect its cluster, or in short why it failed ("no permission", "connection
+  broke"). A tab whose session is still starting has a hollow dot. Accessible tab labels also name the kind and the
+  status.
   Opening the same logs or shell again shows its tab while it runs. Once it ended or failed, a fresh tab opens
   beside it, and Reconnect (logs) or Restart Shell starts it again in a new tab beside it, keeping the ended one's
   output. A failed tab shows its plain headline, with the server's own text behind Show details (also in the command
@@ -374,8 +428,18 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 ### UP-43 Spot errors in a log stream
 - **When** I follow a pod's logs and turn timestamps on and off.
 - **Then** error lines are marked in the error color and warning lines in the warning color, in both themes.
-  Matching ignores case and works on whole words: `ERROR`, `FATAL`, `panic`, and words ending in `Exception` or
-  `Error` are errors, `WARN` and `WARNING` are warnings. Timestamps appear and disappear without reloading the
+  A level the line states decides: a JSON or logfmt `level` or `severity` field (by name, such as `err`, `crit` or
+  `warn`, colour codes aside, or by the syslog or pino number; of several, the most severe) and klog's leading `E`,
+  `F`, `W` or `I`. A number from 0 to 3 is read as syslog's unless the line has a verbosity field `v`; zap's numeric
+  levels, which Flint cannot tell apart from these, are read as syslog too. A JSON line that states no level is
+  judged by its message and error fields only, a non-empty error field being an error. Any other line that states
+  none is judged by its words, ignoring case and on whole words: `ERROR`, `FATAL`, `panic`, words ending in
+  `Exception` or `Error`, and a non-empty `err=` field are errors, `WARN` and `WARNING` are warnings. `CRITICAL`,
+  `crit`, `alert`, `emerg`, `EMERGENCY`, `DPANIC`, `SEVERE` and logrus' `ERRO` count where they stand as a level
+  (`[crit]`, `CRITICAL:root:`), not in running text, and so do `INFO`, `DEBUG`, `TRACE` and `NOTICE`, which anywhere
+  else say nothing about the line. An error field whose whole value is null, empty, false or 0, and "no error
+  found", are not errors. A level field Flint does not understand never makes a line harmless. When in doubt a line
+  is an error, or has no level and is counted (UP-48). Timestamps appear and disappear without reloading the
   stream; they show muted, in local time to the millisecond (the toggle's tooltip names the zone), all one width,
   with the full timestamp on hover and in copies and saves, and a dated separator where a day begins. Wrapped lines hang past the timestamp. Searching keeps the highlighting, and the current match
   stands out from the others.
@@ -430,11 +494,14 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - Tests: unit, cluster, ui.
 
 ### UP-48 Filter a log to what matters
-- **When** I search a log tab and turn on "Matching" (M), turn on "Errors" (E), or both, and choose how many lines
-  of context to keep around each line (0 to 10 from the toolbar, up to 100 from the palette).
-- **Then** the tab shows only the lines that match (and are warnings or errors, with "Errors"), with the context
+- **When** I search a log tab and turn on "Matching" (M), choose the levels to show (All Levels, Warn+ for warnings
+  and errors, or Errors Only; E steps through them), or both, and choose how many lines of context to keep around
+  each line (0 to 10 from the toolbar, up to 100 from the palette).
+- **Then** the tab shows only the lines that match (and are of a level shown), with the context
   around them, and keeps doing so as lines arrive; the toolbar counts them against the buffer ("12 of 1,234
-  lines"). A filtered tab with nothing to show says why and that new lines show as they come. Next and Previous
+  lines"), and says how many lines it left out that state no level at all ("40 with no level"), since they may be of
+  any. Flint's own notice that lines may repeat stays under every level. A filtered tab with nothing to show says
+  why and that new lines show as they come. Next and Previous
   Match, selecting, copying and saving work on the rows shown: Save writes them, Save Matching Lines the matches
   among them. Turning the toggles off shows every line again; so does "Matching" while the search is empty. A full
   buffer (100,000 lines) is filtered without the tab stalling: what was shown stays until the filter is ready, and
@@ -451,14 +518,21 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - **When** I edit an object's YAML.
 - **Then** a syntax error is underlined as I type, at its line and column, and so are schema errors from the
   cluster's OpenAPI v3 schema for the object's kind: unknown fields, wrong types, missing required fields and values
-  outside a field's list. Hovering shows the message; the bar under the toolbar names the first problem and how many
-  more there are. Messages name fields and types, never a value. The check is advisory: the schema is read once per
-  edit by `GET`, Review still runs the server's dry run, which decides, and nothing is written while I type. Without
-  the schema (the cluster does not serve it, or it is over 16 MiB) only the syntax is checked. The text is checked
-  once typing pauses, and underlines below an edit move with their lines until then. YAML that parses but that the
-  checker reads more strictly than the server (a duplicate key, a second document) is a warning, not an error, and
-  numbers as keys are taken as the server takes them. Incremental tree-sitter parsing and a schema
-  cached per cluster stay in #31.
+  outside a field's list. Hovering shows the message. The bar under the toolbar says Error or Warning and names a
+  problem; clicking it, or Enter on it, puts the cursor on that line, opening a fold over it. With several, Next and
+  Previous (also Next YAML Problem and Previous YAML Problem in the palette) step through them. Messages name fields
+  and types, never a value. The check is advisory: Review still runs the server's dry run, which decides, and nothing
+  is written while I type.
+- **And** whenever fields are not checked, the edit bar says that only the syntax is, with why on hover: the schema is
+  still being read or could not be read (a document over 16 MiB is not), it has none for the kind or names no fields
+  for it, a field is named only by one of its alternatives, the text does not parse, the checker refuses it (a
+  duplicate key, a second document), or the text names another `apiVersion` or `kind` than the object opened.
+- **And** each edit reads the cluster's schema index by `GET`. The document it names is kept for that cluster's
+  connection and read again only when the index names other content, or on a new connection. An edit kept open while
+  its cluster reconnects to the same server reads the schema again, saying so until it has, and keeps its text.
+- The text is checked once typing pauses, and underlines below an edit move with their lines until then. YAML that
+  parses but that the checker reads more strictly than the server (a duplicate key, a second document) is a warning,
+  not an error, and numbers as keys are taken as the server takes them. Incremental tree-sitter parsing stays in #31.
 - Tests: unit (validator), cluster (the dev cluster's schema), ui.
 
 ### UP-51 Review and apply
@@ -595,8 +669,9 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
 - **Given** an identity whose RBAC allows it to work in namespace `demo` only, on a cluster that is not protected.
 - **When** I select an object and open its row menu or the detail pane.
 - **Then** each action the cluster clearly forbids (Edit, Delete, Scale, Rollout Restart, Cordon, Uncordon, Drain, Logs,
-  Shell) is disabled and names the missing permission, for example "your access does not allow delete on deployments
-  in demo". A check that fails or times out does not disable an action by itself, and the API server decides
+  Shell) is disabled and names the missing permission, with the resource's API group and the object's name when the
+  check had one, for example "your access does not allow delete on deployments.apps named web in demo". A workload's Logs refused for
+  several pods name none of them. A check that fails or times out does not disable an action by itself, and the API server decides
   any action left enabled. An answer never outlives the connection it came from: after a re-pointed context or a
   changed definition the actions are enabled until the cluster answers again. Port-forward joins this list when it is
   built (UP-70).
@@ -613,7 +688,9 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
 
 ### UP-61 See resource usage
 - **Then** pod and node lists show CPU and memory from metrics-server, refreshed about every 15 s. If metrics-server is
-  missing, the columns are hidden and a hint is shown.
+  missing, the columns are hidden and a hint is shown. When the metrics cannot be read, the columns stay with every
+  value unknown, and the list and each cell say why: no permission, a failed read with its error, too many metrics, or
+  a feed that stopped. A cluster set's list names the clusters behind each reason.
 - Tests: e2e (fake API server: `flint-e2e/tests/dashboard_usage.rs`, `telemetry.rs`, with and without metrics-server), e2e (`tests/app/m4.rs`, the hint), ui (`ui/list_usage.rs`).
 
 ### UP-62 See how a namespace's workloads fit together
@@ -642,13 +719,18 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
 - **Then** the dashboard shows counts of failing pods, not-ready nodes, recent Warning events, pending PVCs, failed Jobs
   and workloads short of replicas, plus separate counts for HPA, KEDA, Karpenter and External Secrets problems when
   present (UP-133, UP-136, UP-137, UP-141). Clicking a count opens a list filtered to the relevant objects. Counts update live.
+- Under the counts, the problems are listed most severe first, those of one controller as one row with their number.
+  The top 20 rows show, and View all shows the rest. Suppressed problems are in neither, so the list says how many
+  there are and **Show Suppressed** opens them (UP-124).
 - Tests: unit (problem rules), ui, e2e (fake API server).
 
 ### UP-66 See how full the cluster is
 - **When** metrics-server is installed and I look at the dashboard's usage tiles.
 - **Then** I see CPU and memory used against allocatable, and requests and limits against capacity, per node and in
   total. I can choose a time window for the CPU and memory sparklines and see how much history this cluster keeps; the chosen range is marked on its button, a dashed line shows the threshold, and the keyboard reads each chart (`Left`, `Right`, `Home`, `End`, `Esc`). Without metrics-server the
-  tiles say how to install it.
+  tiles say how to install it. What is left of each resource leaves out cordoned and NotReady
+  nodes; node taints are not looked at. A note says how many are left out and how many of them the node table does not
+  show, and the table marks the others.
 - Tests: unit (ring buffer, aggregation), e2e (fake API server: `flint-e2e/tests/dashboard_usage.rs`; the growing sparkline:
   `flint-e2e/tests/app/dashboard_usage.rs`), ui.
 
@@ -681,9 +763,12 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
 - **Then** besides Name, Status and Age, each row shows Problems (failing or crash-looping pods, and workloads short of
   replicas that are not rolling out, counted by the dashboard's rules), Pods, and CPU and Memory as "used / requested".
   With nothing requested the cell shows usage alone and says "no requests" on hover. Without metrics-server the used
-  part is blank and says so on hover; when I may not read metrics, the hover says that instead. A namespace Flint
-  cannot watch shows "unavailable", not 0. The list is sorted by name; clicking a column sorts by it, and the choice is
-  remembered per cluster (#205). Counts update live.
+  part is blank and says so on hover; when I may not read metrics, the hover says that instead. Usage is the sum over
+  the running pods. While some have no sample it is marked "≥" and the hover says how many are covered, and when none
+  has been measured the used part is blank and the hover says so. While the pods' requests are loading or cannot be read,
+  the sum of every sample shows marked "≈" and the hover says so. A namespace Flint cannot watch shows "unavailable", not 0. A Problems
+  count above zero is coloured. The list is sorted by name; clicking a column sorts by it, with namespaces without usage
+  after the measured ones, and the choice is remembered per cluster (#205). Counts update live.
 - Tests: unit (aggregation, problem rules, effective requests), ui, e2e (fake API server with full pod objects and
   metrics). See [coverage and gaps](./E2E-COVERAGE.md#m3-and-later).
 
@@ -706,7 +791,23 @@ M4 used every number in the 6x block, so its later paths continue at UP-120.
 - **When** I forward a port and open it.
 - **Then** the local address works in the browser. The forwards panel lists it, and Stop ends it. A local port that is
   already in use, or a pod that dies, gives a clear error.
-- Tests: cluster, ui.
+- One **Port Forwards** tab lists every forward of the window, grouped by cluster: over each group stand the cluster's
+  name, its colour tag and how its forwards are doing. **Show Port Forwards** opens it from anywhere, also on Home with
+  no cluster selected. Showing the list connects to nothing, starts nothing and runs no sign-in command. Stop, Restart
+  and Forward are checked against the forward's own cluster, whichever one is selected. Forward and Restart are refused
+  for a cluster that is neither selected, nor in the open set, nor kept watching, as the forward would end at the next
+  change of cluster: the refusal says to select it or keep watching it.
+- The tab's dot shows its worst forward: red once one failed, amber while one drops connections, green only when all
+  is well. The tab list counts them ("2 listening, 1 failed").
+- A forward that fails by itself is announced over the dock, also with the dock hidden and another cluster selected.
+  The notice names the cluster with its colour tag, the target, the local port and the reason. It takes no focus, and
+  stays until I press **Show**, which opens the forward's row, or **Dismiss**, or until I select the row or it goes. Tab
+  reaches both buttons, and the palette has Show Failed Port Forward and Dismiss Port Forward Failures. The sidebar
+  counts it on its cluster ("1 live, 1 failed"), for the server the context is on now. **Lock Again** ends the
+  cluster's forwards and is announced this way, and so is a forward that ends because Flint stopped watching its
+  cluster by itself (a sign-in is needed, or keep watching must be confirmed again). What I asked for raises no
+  notice (Stop, Stop All, switching, leaving a set, turning keep watching off, disconnecting), nor does a passing warning, nor a start refused while I look at the panel.
+- Tests: unit (states and counts), cluster, ui (two clusters, Home, a failure behind a hidden dock).
 
 ### UP-71 Inspect Helm releases
 - **Then** I can see all releases with their status, history, values and manifest.
@@ -717,7 +818,13 @@ M4 used every number in the 6x block, so its later paths continue at UP-120.
 - **Then** the list is read-only: releases with details, history, masked values and manifest. Flint has no roll back,
   upgrade or uninstall. No `helm` needs to be installed: Flint reads Helm's own records. Works with releases
   made by Helm v3 and v4.
-- Tests: cluster.
+- Failed and stuck releases come first and the header counts them ("214 releases, 2 failed, 1 stuck"). A filter
+  narrows the list by name or namespace (Esc clears it), and **Problems Only** keeps failed and stuck releases.
+  Details start with the status and why, wrapped, and say how long a problem has lasted and whether it is
+  suppressed. Long lines scroll sideways, also with Shift-Left and Shift-Right.
+- A release that is selected or asked for is never swapped for another: once it is gone from the list, nothing is
+  selected and the tab says so.
+- Tests: cluster, app (order, filter, missing release).
 
 ### UP-162 See failed and stuck Helm releases
 - **When** a watched cluster has a Helm release whose latest revision failed, or has been `pending-install`,
@@ -726,7 +833,7 @@ M4 used every number in the 6x block, so its later paths continue at UP-120.
   dashboard, hidden at zero, and it raises an alert like other problems. Only the latest revision counts: a failed
   upgrade fixed by a later one is not a problem, and nor is a release being uninstalled. Clicking its row opens the
   cluster's Helm releases on the server it was read from with that release selected, or nothing if the cluster now
-  points elsewhere.
+  points elsewhere. Clicking the count opens them with **Problems Only** on and a problem release selected.
 - Watching reads only the labels and times of Helm's Secrets and ConfigMaps, never a release's contents. A server
   that answers with whole objects is refused, and the count shows as cannot be checked. A cluster where either kind
   cannot be listed shows the count as cannot be checked, never as zero; while only the ConfigMaps cannot be read,
@@ -826,12 +933,19 @@ M5.5 was added after M5 and M6 were numbered, so it shares the 7x block with M5 
   crashing ones first. The group-by-cluster toggle shows one section per cluster instead. Opening a row shows its
   detail from its own cluster. Right-clicking a row (or Shift-F10 on the selected one) opens its menu on its own
   cluster, as on a single cluster's list; an action that needs that cluster open (Show Pods) is disabled with the
-  reason, and once the row's cluster changes or leaves the set, the menu closes and its actions are refused.
+  reason, and once the row's cluster changes or leaves the set, the menu closes and its actions are refused. The
+  columns fit by the rules of a single cluster's list (UP-20), and the cluster and the name both stay in view when the
+  table is scrolled sideways, or the name alone in a narrow pane. Cut cluster names always stay different.
 - From the keyboard, once I am choosing (after a Cmd-click, or Choose Several Clusters), Space on the sidebar adds the
   cluster under the cursor to the choice or takes it out, as a click does, and Enter does not connect. Open Together
   takes at most five. A 33rd cluster is refused with a notice, whether the sidebar is open or collapsed. Space on a
   focused sidebar button (Open Together) presses that button.
-- Tests: unit (merging, union columns), ui, e2e (two kind clusters).
+- Each cluster's chip shows how many of its rows match while a filter is on (`2 of 17`), and how many problems it has
+  of the kind shown, coloured by the worst one, or `?` when they could not be checked. The group headers show the same
+  problem count. Worst First puts the groups with the worst problems first, then the clusters that could not be
+  checked, then the rest; turned off, the groups are in name order, and a sort by the Cluster column always wins.
+- A row carries the Argo, Flux, Helm and Hold markers of a single cluster's list, from its own cluster.
+- Tests: unit (merging, union columns, group order), ui, e2e (two kind clusters).
 
 ### UP-83 Save and reopen a cluster set
 - **When** I save a selection as a named set, quit, and open the set again.
@@ -855,7 +969,15 @@ M5.5 was added after M5 and M6 were numbered, so it shares the 7x block with M5 
 - **When** a set's clusters run different Kubernetes versions, or a CRD exists on only some of them.
 - **Then** the resource tree lists the CRD with a `2/3` badge, its combined list names the cluster that lacks it, and
   columns that only some clusters return are shown with blank cells for the others. One unreachable member shows a
-  note and doesn't block the others' rows.
+  note and doesn't block the others' rows. Its chip has a Retry that connects it again at once, in the open set and
+  without selecting it; a refused permission has none. A Retry never runs a sign-in command I have not let run in the
+  background: such a member has its Sign In instead. One whose connection was ended until I select it has Select.
+- A short or empty list never looks complete when it is not. A chip whose rows are from an older read says "older
+  rows", and a group header says why its cluster was not read in full. When no row matches, the message says on how
+  many of the clusters that holds and names each other one with its reason: still loading, no access, not confirmed to
+  serve the kind, could not be listed, sign-in needed, reconnecting, or only some namespaces listed. A cluster that
+  does not serve the kind holds no match, so it is not one of them. With Problems on, a cluster whose problems were
+  counted before their rows arrived is named too.
 - While the set is open, Cmd-P lists the kinds any member serves and the objects in every member's memory, each
   object naming its cluster, and Enter on one shows it selected in the set's list of its kind (with Show All to see
   the rest). Open Kind… offers the same kinds, with the `2/3` count where not all serve one. A member that was
@@ -872,7 +994,9 @@ M5.5 was added after M5 and M6 were numbered, so it shares the 7x block with M5 
   sets, ranked the same way by what its cards of the members kept watching show; a member without such a card counts
   as not fully checked, never as healthy, and a set's name opens it. Every card, a member's in the set dashboard, a
   cluster's on Home and a saved set's on Home, has a red border for a critical problem and an amber one for a warning
-  (or a CPU or memory threshold reached). Clicking a count opens the combined list filtered to it. The set bar shows each member's
+  (or a CPU or memory threshold reached). Clicking a count opens the combined list filtered to it. The card of a
+  member whose connection failed says why and has the Retry, Sign In or Select of its chip in the list (UP-84), also
+  while its background watch still fills the card; that of a signed-out one has the same one-time Sign In. The set bar shows each member's
   watch state, and for a watched member its background sign-in and alert state ("watching · alerts on"); a member
   that changed since the set opened shows that instead. Watch Set saves Keep Watching (UP-123) on for every member
   it can, each with its own entry and at the exact definition and route the set opened it on: a member whose
@@ -882,6 +1006,12 @@ M5.5 was added after M5 and M6 were numbered, so it shares the 7x block with M5 
   The members are saved in one settings write, or none: past the 32-cluster cap (every saved entry counts) or with
   `settings.toml` unwritable, nothing is saved and the bar says why. The bar says it is asking until Flint answers,
   then what was saved, refused and skipped; the note goes once a member is turned off, paused or changed.
+- Under the cards, the members' Helm releases are a table with a column per member, read only. It says how many
+  releases are known to differ and how many of all were compared, and names the members not read or listed only in
+  part, which never count as the same or as not installed. Compare Versions reads the records of the page shown.
+  Differences Only keeps the releases known to differ. A cell that holds a release opens that member's Helm releases
+  on it, on the server it was read from, and the dashboard stays. Shift-Left and Shift-Right scroll the member columns
+  sideways while the release column stays in place.
 - Tests: unit (ordering, totals, watch plan, set watch binding and cap), ui, e2e.
 
 ### UP-86 One row per namespace across a cluster set
@@ -906,6 +1036,9 @@ Deferred until cluster sets are scheduled (#199).
   NodePools or NodeClaims, ExternalSecrets, ClusterExternalSecrets, SecretStores or ClusterSecretStores, or in a combined list.
 - **Then** the list shows only rows with problems, by the same rules as the overview and the alerts, and keeps
   following the cluster. Turning it off shows every row again. A selected row the filter hides is closed.
+- A row too new to have been checked stays and carries a **New** marker ("Not checked for problems yet"). A combined
+  list says both how many such rows it has and which clusters could not be checked. "No problems found" is said only of
+  the clusters whose rows and problems were read; the others are named.
 - Tests: ui (`ui/list_problems_tests.rs`).
 
 ### UP-123 Keep a cluster watched in the background
@@ -918,7 +1051,8 @@ Deferred until cluster sets are scheduled (#199).
   still queued: a selected cluster or a Sign in click whose sign-in waits says "waiting for the sign-in of" that
   cluster (or "waiting for background sign-ins to finish"), on its home card, set chip and in the sidebar. While a
   click waits, its card or chip offers Cancel instead of Sign in: Cancel withdraws it and runs nothing. A click
-  that waited past its 60 s asks for a sign-in again without running anything, and a definition changed during
+  that waited past its 60 s, time the computer slept included, asks for a sign-in again without running anything,
+  and a definition changed during
   the wait runs nothing.
 - When two or more watched clusters need a sign-in for the same reason through the same credential source, Home
   shows them as one group with "Sign in to these N". The row names the command and every cluster it runs for. The click
@@ -932,9 +1066,10 @@ Deferred until cluster sets are scheduled (#199).
   that nothing is saved and nothing runs the command again, or, for a cluster with background sign-in allowed, that
   signing in resumes it. Once over, Home says
   which clusters signed in, which failed, and which are reachable but can't have every kind checked (#1306).
-- Disconnect ends what I opened on the cluster (its views, shells, log follows, port-forwards and edits) and keeps
+- Disconnect closes what I opened on the cluster (its views, shells, log follows, port-forwards and edits; a command
+  running in a shell may go on in its pod) and keeps
   its saved Keep Watching and background sign-in: a cluster saved on goes back to being watched in the background,
-  its home card and alerts go on, and the note (or the confirmation, when a shell would end) says so and names Stop
+  its home card and alerts go on, and the note (or the confirmation, when a shell is open) says so and names Stop
   Watching as the way to stop. A cluster kept watching for this session alone (UP-139) is no longer watched after a
   disconnect and its sign-in ends; one off for this session stays off. A cluster watched in the background with
   nothing open offers no Disconnect.
@@ -983,9 +1118,9 @@ Deferred until cluster sets are scheduled (#199).
   Snoozing removes only that entry from the badge until the snooze ends. New problems still notify.
 - When a problem recovers, its alert says "Recovered at" with the time and no longer counts in the sidebar or its
   cluster's heading, nor as new on Home. The entry and its acknowledgement stay, and the same problem raised again is a
-  new alert. Losing sight of a cluster never marks a problem recovered. A recovery told only in a summary, and that of a
-  problem already there when Flint started, mark the alert too. Not yet: a problem that cleared while Flint was closed
-  leaves its earlier alert open until I acknowledge it.
+  new alert. Losing sight of a cluster never marks a problem recovered. A recovery told only in a summary marks the
+  alert too. An alert of an earlier run goes on after a restart: its recovery is told, also when the problem cleared
+  while Flint was closed, once the check has been clear for as long as any recovery takes.
 - **Acknowledge All N** acknowledges every alert listed, and with a filter active **Acknowledge N Shown** acts only on the
   alerts shown: hidden ones stay new. On Home, "Since you last looked" has the same button for the incidents it covers,
   and says how many of them, and how many critical ones, have no row there; "+N more" opens Alerts on the rest, those of
@@ -993,11 +1128,27 @@ Deferred until cluster sets are scheduled (#199).
   **Undo** is offered for 10 seconds and gives back exactly those alerts, with their snoozes. If some left the list
   meanwhile, as when their context was removed, it says how many. Of two running Flints, the later acknowledgement or
   undo of an alert counts.
+- Below the alerts, **Suppressed** lists every suppression in force with its cluster, target, reason, author, local
+  expiry time and the time left, and follows the filters, except Time. **End Suppression** ends one at once: its
+  problems are counted again. When I end a suppression and Flint sees that nothing else hid the problem, an alert
+  told before is open again as I left it, snoozed or acknowledged, with no new notification. If the cluster or that
+  kind of problem cannot be read at that moment, it is told again, once, at the next check that can. When one expires and the problem is still there, it is told again as a new
+  alert. A problem that started while suppressed, or that recovered and came back, is told in both cases. All of this
+  holds after a restart too. While suppressed, an alert is marked so and not counted as new.
 - Alert history includes clusters with alerts off and lasts up to 30 days, subject to limits of 4096 events
-  and 4 MiB on disk. A problem that returns on the same object after resolution counts as a recurrence.
+  and 4 MiB on disk; an outage that still lasts stays longer. A problem that returns on the same object after resolution counts as a recurrence.
   Each entry says when it was raised. One from an earlier run says so too, keeps its acknowledgement and
   snooze, and shows once its context points at the API server it was raised on; opening it goes to that context only while it still does. A
   history file that cannot be read starts the view empty and never stops Flint from starting.
+- One outage of a watched cluster is one alert, from the first check it misses to its next full check, also through a
+  restart of Flint. When what keeps it from being checked changes (not in kubeconfig, sign-in, unreachable, another
+  server that I have not confirmed), the alert's text and the time of the change follow, with no second notification.
+  It closes with a recovery at a full check, or as ended when I stop watching the cluster or its context points at
+  another server. Stopping the watch of a cluster that is not in kubeconfig removes its alerts.
+- What depends on a file rests while that file can't be read: a kubeconfig file for the clusters it may define, and
+  `settings.toml` for the saved watches. For those no such alert is told, changed or closed, and the time does not
+  count for the grace. A cluster watched for this session is still checked while `settings.toml` can't be read; its
+  outage is told once the file reads again, if it still lasts.
 - **Send Test Notification** in Settings > Alerts (or the command palette, which opens that page) works even with desktop alerts off, and never asks the system for permission: only turning notifications on does. Settings shows the system's answer beside the test button and reports delivery for real alerts separately. The last permission answer and the last real delivery stay shown after alerts are turned off; a refusal is shown once. Clicking a test notification does not bring Flint forward.
 - Tests: e2e (`flint-e2e/tests/app/notifications.rs`), ui (`ui/alert_inbox_tests.rs`, `ui/alert_menu_tests.rs`,
   `ui/alert_reach_tests.rs`, `ui/alert_undo_tests.rs`).
@@ -1024,7 +1175,8 @@ Deferred until cluster sets are scheduled (#199).
   (`ui/alert_webhook_tests.rs`, `ui/settings_webhook_tests.rs`).
 
 ### UP-159 Keep watching with no window open
-- **Given** at least one cluster kept watching (UP-123), background sign-in included.
+- **Given** at least one cluster kept watching (UP-123), background sign-in included. One that waits for a sign-in, left
+  kubeconfig, or was saved when `settings.toml` stopped being readable counts too.
 - **When** I close the last window.
 - **Then** Flint keeps running with no window: the kept watches and the alerts go on, and notifications keep coming.
   What only the window held stops: an open cluster set, and the selected cluster when it has no keep-watching
@@ -1035,7 +1187,13 @@ Deferred until cluster sets are scheduled (#199).
   watches. Quit still quits. While a window is open, Quit in the menu asks first, and the question names how many
   clusters stop being watched; Cmd-Q says it in its "press again" message and quits on the second press (UP-42). With
   no window open, Quit quits at once. With
-  nothing kept watching, closing the last window quits, as before.
+  nothing meant to be kept watching, closing the last window quits, as before.
+- With none of them watched, the notification says monitoring is blocked instead. The menu bar item stays, with its own
+  icon and "Monitoring blocked" with the reason, until no cluster is meant to be kept watching. Choosing a
+  "Sign in needed" row opens Flint at that cluster's row on Home; nothing signs in until I click there. While a dialog
+  is open, the row leaves it as it is and says to close it first. A watch stopped
+  for this session does not count. With `settings.toml` unreadable since launch Flint does not know what was watched:
+  the item then only says that the file can't be read, and closing the last window quits.
 - Tests: unit and view (`ui/background_tests.rs`, `ui/single_instance.rs`,
   `ui/closing_tests.rs::the_quit_dialog_says_watching_stops`), app e2e
   (`flint-e2e/tests/app/background.rs::up_159_watching_goes_on_with_no_window`).
@@ -1112,6 +1270,8 @@ Deferred until cluster sets are scheduled (#199).
 - On Home, View all shows the rows past the top 20, and Show only the top 20 goes back. An empty list says "No
   problems found." only when every watched cluster was fully checked; otherwise it says "No problems in the parts
   that could be checked." and names the clusters without data or read in part.
+- Suppressed problems are in no row or count. Home's health line and the list's status say how many there are, and
+  open the Suppressed list in Alerts (UP-124). A cluster with any is never folded among the healthy ones.
 - I can press Up and Down to reach problem rows and Enter to open the object in its cluster. A group opens its
   owner. A problem disappears when it clears.
 - Each row has a menu, from its button beside the row's text or Shift-F10 (the Menu key) on the focused row: Open,
@@ -1138,12 +1298,25 @@ Deferred until cluster sets are scheduled (#199).
 - In a cluster set, a member without the operator, still connecting, signed out, forbidden, changed or whose
   discovery cannot say is listed with its reason and adds nothing to the counts, which say how many clusters they
   cover. No member is shown as healthy for want of data.
-- In a cluster set, a member without the operator, still connecting, signed out, forbidden, changed or whose
-  discovery cannot say is listed with its reason and adds nothing to the counts, which say how many clusters they
-  cover. No member is shown as healthy for want of data.
+- In a cluster set, the clusters are listed worst first, each with its colour tag, its stores that are not ready and its
+  failing secrets. Rows carry the tag too.
+- A count that is not current, leaves out a cluster or kind that was not read, or whose target Secrets were not all
+  checked says so below its number and does not look healthy. A cluster without the operator changes nothing. After
+  a disconnect every count, and in a set every total with that cluster in it, is out of date until it is read again. A
+  cluster that had nothing when it was last read says when that was, not that it has nothing.
+- The screen shows every namespace: the header names it, and the namespace filter is off, reads All namespaces and
+  keeps its value for the lists.
+- Tab reaches the screen, Up and Down walk its rows and their Refresh buttons, scrolling to each, and Enter opens a row.
 - A resource is failing when a sync failed, a store is not ready, a `ClusterExternalSecret` has failing namespaces,
   or its target Secret is missing. A periodically refreshed `ExternalSecret` is also failing when it is stale: two
   refresh intervals missed and at least 5 minutes late. Create-once and on-change resources are never stale.
+- Needs attention lists stores first, then `ClusterExternalSecret`s, then `ExternalSecret`s, with what fails behind
+  a root cause under it (closed when more than five; one that was open stays open). The stores table lists not ready stores first. Past 100 rows
+  the screen says how many more there are, on which clusters in a set, and draws them on request. A set never leaves
+  a cluster's failures out entirely for another's.
+- "Nothing needs attention" is said only when every served kind was listed, every target checked and the rows are
+  current. Otherwise the section says no failures were found in what could be checked and names the gap. A set
+  member that could not list a kind shows as partly read, naming the kind and why.
 - No Secret value is read or shown.
 - Tests: unit (rules), ui, e2e.
 
@@ -1152,7 +1325,11 @@ Deferred until cluster sets are scheduled (#199).
 - **When** a store breaks, or an `ExternalSecret` fails or goes stale, it appears in dashboard problems, list badges
   and notifications.
 - Everything behind one broken store is one problem and one alert for the store, with the affected count. The
-  screen still lists each affected resource. Alerts never contain Secret values.
+  screen still lists each affected resource, under the store. Alerts never contain Secret values.
+- A problem starts when its `Ready` condition turned false, and the screen says how long each has been failing. Home,
+  the set dashboard and the cluster's Overview order problems of one severity as they do for every kind: those that
+  started within a day, the newest first, then those of unknown age, then older ones. Where the operator gives no
+  time, as for a missing target Secret, the age stays unknown.
 - Tests: unit, ui, e2e.
 
 ### UP-131 Refresh an External Secret
@@ -1168,6 +1345,11 @@ Deferred until cluster sets are scheduled (#199).
   context, server and store. It runs one target at a time and says what became of each. A target that fails does not
   stop the others; a refusal of the write gate (the cluster locked, the connection changed) stops the rest. Nothing is
   retried.
+- One refresh covers at most 100. With more behind a store, the next refresh from the open screen takes those left out,
+  as its button says ("Refresh Next 50 of 150…"), and its confirmation says how many an earlier one covered or could
+  not refresh. Once all had their turn it starts over. While one runs, no
+  other starts behind the same store, and none of its `ExternalSecret`s is refreshed alone.
+- On a protected cluster, or one whose writes are paused, every Refresh is off and the screen says why.
 - Tests: unit, ui, e2e (fake API).
 
 ### UP-132 See what syncs a Secret
@@ -1288,10 +1470,20 @@ Deferred until cluster sets are scheduled (#199).
   until I unlock or trust the cluster. Logs are read-only and open on a protected cluster.
 - A text field and a shell tab keep their letters: `j`, `l` and `Ctrl-D` there are typed or sent to the shell, never
   run as commands.
+- No action takes its target from the selection unless the object is on screen, as its details or as its row in a
+  list: not behind Home, Alerts, Settings, Recordings, the Action Log, an overview, External Secrets or a maximized
+  dock, not while a failed or paused connection is shown instead, and not for a row a filter hides in a narrow window
+  that shows only the list. The menus disable it, the command palette leaves it out and its keys do nothing, with
+  either keymap; the arrows and Escape leave a hidden selection alone too. It works again once the object is back on
+  screen. A Shell or Logs still waiting for its object is dropped when it leaves the screen, and so is a review or
+  a cluster-set preview that comes back then or once another row is selected; one asked for on Home is dropped once
+  Home is not in front. A line says so. An edit kept on screen over a failed or paused connection keeps its place: its
+  list is not shown, so nothing moves its selection. A dialog already open stays on the object it names. In the Helm releases
+  and Port Forwards tabs the keys move over the tab's own rows and never act on the object behind them.
 - The setting is one typed key, `keymap = "terminal"`, in `settings.toml`.
 - Tests: unit (`crates/flint-core/src/settings.rs`, `crates/flint-app/src/ui/keymap.rs`), ui
-  (`crates/flint-app/src/ui/keymap_tests.rs`, `crates/flint-app/src/ui/resource_actions_tests.rs`), e2e
-  (`crates/flint-e2e/tests/app/keymap.rs`).
+  (`crates/flint-app/src/ui/keymap_tests.rs`, `crates/flint-app/src/ui/hidden_object_tests.rs`,
+  `crates/flint-app/src/ui/resource_actions_tests.rs`), e2e (`crates/flint-e2e/tests/app/keymap.rs`).
 
 ### UP-137 See Karpenter NodePools and NodeClaims that cannot bring up nodes
 - **When** a Karpenter NodePool (`karpenter.sh/v1`) on a watched cluster has `Ready` false (its NodeClass is not ready
@@ -1435,8 +1627,16 @@ Deferred until cluster sets are scheduled (#199).
   only for the value `"true"`: a node with another value offers Protect, which replaces it.
 - **Shown.** A protected node's detail header says "Protected from Karpenter disruption" without opening the menu,
   and its row in the Nodes list carries a **Hold** marker, read from the list's own metadata. A paused or held
-  ScaledObject or HPA says so in its header the same way. The Nodes list has a **NodePool** column, from Karpenter's
-  `karpenter.sh/nodepool` label, drawn only while some node has one; it is text and does not open the NodePool.
+  ScaledObject or HPA says so in its header and its row the same way. A cluster set's list draws the marker too, and a
+  row that a GitOps tool manages shows both markers.
+- **Counted.** A cluster's card, on Home and in a set, and its overview count paused or held ScaledObjects, held HPAs
+  and protected nodes, each hidden at zero, in the text's own colour. Clicking a count opens its kind's list filtered
+  to those objects, and a **Held** filter on Home shows only the clusters with one and those not checked for one.
+  Home's compact table and its line of folded healthy clusters name the holds too. A hold is never a problem: it
+  changes no problem count, order or alert. A kind Flint cannot read is named as not checked. An autoscaler is held by
+  its annotations, in the count as on its row.
+- **NodePool.** The Nodes list has a **NodePool** column, from Karpenter's `karpenter.sh/nodepool` label,
+  drawn only while some node has one; it is text and does not open the NodePool.
 - The actions are for one node on one cluster: none runs across a cluster set.
 - Tests: unit (`crates/flint-core/src/karpenter_protect.rs`, `crates/flint-core/src/write_actions.rs`,
   `crates/flint-app/src/ui/write_confirm.rs`), ui (`crates/flint-app/src/ui/resource_actions.rs`,
@@ -1712,13 +1912,22 @@ Deferred until cluster sets are scheduled (#199).
 - **Then** a recording of its workload starts by itself (at most 10 pods), I get a notification, and it stops 30 minutes
   after the workload is healthy. On clusters where it is off, nothing records. It is turned on per cluster in Settings'
   Cluster overrides (Record trouble), records only while the cluster is kept watching, on the connection it is watched
-  on, and ends when that connection's definition changes or it is turned off. At most 4 such recordings run at once.
+  on, and ends when that connection's definition changes or it is turned off; with Keep watching off its cell says
+  "On, waiting". At most 4 such recordings run at once over all clusters, 2 of them of failed Jobs, each for at most 4
+  hours. A workload that fails now and is not recorded, because of a limit or a start that failed, is named above the
+  list on the Recordings screen with its cluster, why, and Record. That Record starts a recording by hand: with the
+  logs that led up to the failure, with no pod limit, until I stop it. As an automatic start it is bound to the object
+  found under the name when it starts, and it is refused when that object can't be read, once the workload is no longer
+  left out, or when its cluster's definition changed. It reads the logs of up to 100 failed instances and an automatic
+  recording up to 10, and only of pods told to be that object's own; the timeline says how many more there were. A recording that left pods out at its limit says how many.
   The notification follows the cluster's alert choice; with alerts off, the recording is still made and listed. It
   shows at once on the Recordings screen, the detail pane and the row menu.
 - Tests: unit (`recordings/trigger.rs`, `logs/workload.rs` pod cap, `recordings/capture_tests.rs`, `settings.rs`
   round trip, `notifications.rs`, `manager/recordings_tests.rs` published starts and ends), e2e
-  (`tests/recordings.rs`: an automatic start is published), app e2e
-  (`tests/app/recordings.rs`: an automatic recording shows on the open Recordings screen).
+  (`tests/recordings.rs`: an automatic start is published; one workload past the limit is told and recorded by hand),
+  view (`ui/recordings_tests.rs` a workload left out, `settings_thresholds_tests.rs` a waiting row), app e2e
+  (`tests/app/recordings.rs`: an automatic recording shows on the open Recordings screen; a workload past the limit is
+  named and recorded).
 
 ### UP-112 Replay what happened
 - **When** I open Recordings (the sidebar's entry under Home, or Show Recordings in the palette), pick a recording from
@@ -1737,16 +1946,24 @@ Deferred until cluster sets are scheduled (#199).
   ends or changes it. Its timeline ends at the last it stored or paused, not now; once another Flint writes to the
   store it is ended there, and still lists as Interrupted. So does one whose end this Flint could not store (a
   full disk); Stop ends it there. With no recording yet, the screen says how to record one and offers Home's problems and the
-  automatic recording settings.
-- Tests: unit (`recordings_model` an interrupted axis, `recordings/read.rs`, `recordings/store_tests.rs` gone writers,
+  automatic recording settings. "No events" shows only when Flint read the events over the whole stretch shown (but for
+  the last check still due) and none matched. After a pause, a missed or skipped check, pods that could not be listed
+  or were left out, or events removed for room, it says "No events recorded", as for a recording an older Flint made.
+  A recording that could never read its events or usage says so in their place, naming what failed: the events, its
+  pods, the workload or a missing metrics-server. When only some checks failed, a note under the tracks says how many.
+- Tests: unit (`recordings_model` an interrupted axis, `recordings_uncaptured.rs`, `recordings/uncaptured.rs`, `recordings/read.rs`, `recordings/store_tests.rs` gone writers,
   `manager/recordings_tests.rs`), ui (`ui/recordings_tests.rs`, leaks too), e2e (`tests/recordings.rs`: a recording a
-  gone Flint left), app e2e (`tests/app/recordings.rs`: open a seeded recording and click an OOMKilled event
-  to bring the log lines before and after it into view).
+  gone Flint left, one made where events are forbidden), app e2e (`tests/app/recordings.rs`: open a seeded recording and
+  click an OOMKilled event to bring the log lines before and after it into view; events forbidden).
 
 ### UP-113 Recordings stay within their limits
 - **When** recordings reach their age or size limits.
-- **Then** the oldest data is removed first, starred recordings are kept, and the file is owner-only.
-- Tests: unit.
+- **Then** the oldest data is removed first, starred recordings are kept, and the file is owner-only. A starred
+  recording that reaches its own size limit while it runs stores nothing more: it shows "Full: no longer recording",
+  never Live, and since when, on the open list as soon as it fills. The log ends with a line saying that nothing more
+  is kept from any container. Unstarring it lets the same log streams record again in place of its oldest data, each
+  after a marker with what it missed. Whenever rows were lost, the list and the timeline say "Capture incomplete" with how many.
+- Tests: unit (`recordings/store_tests.rs`, `recordings/uncaptured.rs`), view (`ui/recordings_tests.rs`).
 
 ### UP-114 Credentials expire while recording
 - **When** a recorded cluster's token expires and its exec plugin would need to run.
@@ -1756,8 +1973,10 @@ Deferred until cluster sets are scheduled (#199).
 
 ### UP-116 Export a recording
 - **When** I export the last 30 minutes of a recording.
-- **Then** I get the logs as text and the events and metrics as CSV, after a warning that they are not redacted.
-- Tests: unit, ui.
+- **Then** I get a folder with the logs as text, the events and metrics as CSV, and a README with the time range and
+  everything Flint knows to be missing from it, after a warning that redaction is best effort: credentials Flint
+  recognizes are replaced, and others can remain. A cluster name that can be the server's address is hidden.
+- Tests: unit (`recordings/export_tests.rs`), ui.
 
 ## Always true
 

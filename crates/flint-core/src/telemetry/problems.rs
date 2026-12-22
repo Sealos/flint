@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 use jiff::Timestamp;
 use tokio::sync::watch;
 
-use super::capacity::{Inventory, capacity_of};
+use super::capacity::{Inventory, capacity_of, unready_of};
 use super::checked::CheckedObjects;
 use super::objects::{Stores, Tracked};
 use super::pods::PodIndex;
@@ -20,6 +20,7 @@ use super::{
 use crate::alerts::AlertKey;
 use crate::dashboard::{ProblemCategory, ProblemSnapshot, ProblemSummariser};
 use crate::external_secrets::{EsKind, health::needs_target_check};
+use crate::held::{self, HeldKind, HeldObjects};
 use crate::problems::{
     Classifier, HelmIssue, Problem, ProblemKind, ProblemWaits, ReplicaSetIndex, ReplicaSetRead,
     Scaler, ScalerHistory, ScalingIssue,
@@ -203,14 +204,16 @@ fn evaluate(
         problems.extend(classifier.helm_releases(&records));
     }
 
-    let mut suppressed = std::collections::BTreeSet::new();
-    let mut hidden_parents = std::collections::HashSet::new();
-    memory.suppressions.filter(&mut problems, now, |p| {
-        suppressed.insert(crate::alerts::key_of(p));
-        if let crate::problems::ProblemSubject::ExternalSecrets(parent) = &p.id.subject {
-            hidden_parents.insert(parent.clone());
-        }
-    });
+    let hidden = memory.suppressions.filter(&mut problems, now);
+    let mut suppressed: std::collections::BTreeSet<AlertKey> =
+        hidden.iter().map(crate::alerts::key_of).collect();
+    let hidden_parents: std::collections::HashSet<_> = hidden
+        .iter()
+        .filter_map(|hidden| match &hidden.id.subject {
+            crate::problems::ProblemSubject::ExternalSecrets(parent) => Some(parent.clone()),
+            _ => None,
+        })
+        .collect();
     let grouped_external_secrets: Vec<_> = grouped_external_secrets
         .into_iter()
         .filter_map(|(child, parent)| (!hidden_parents.contains(&parent)).then_some(child))
@@ -249,13 +252,14 @@ fn evaluate(
             _ => unchecked_categories.contains(&ProblemCategory::of_kind(*kind)),
         })
         .collect();
-    let mut objects = memory.summariser.tally(
+    let (mut objects, suppressed_count) = memory.summariser.tally_beside(
         &ProblemSnapshot {
             problems: &problems,
             unchecked: &unchecked_categories,
             warning_events: 0,
             pending_claims: 0,
         },
+        &hidden,
         now,
     );
     objects.add_grouped(&grouped_external_secrets);
@@ -312,6 +316,26 @@ fn evaluate(
         WatchedKind::ClusterSecretStores,
         stores.cluster_secret_stores.current(),
     );
+    let held = HeldObjects::from_fn(|kind| {
+        let check = &kinds[kind.watched() as usize].1;
+        match kind {
+            HeldKind::ScaledObjects => {
+                let items = stores.scaled_objects.current();
+                let held = items.map(|items| items.into_iter().filter_map(held::scaled_object));
+                held::read_of(kind, check, readable, held)
+            }
+            HeldKind::Hpas => {
+                let items = stores.hpas.current();
+                let held = items.map(|items| items.into_iter().filter_map(held::hpa));
+                held::read_of(kind, check, readable, held)
+            }
+            HeldKind::Nodes => {
+                let items = stores.nodes.current();
+                let held = items.map(|items| items.into_iter().filter_map(held::node));
+                held::read_of(kind, check, readable, held)
+            }
+        }
+    });
     TelemetrySnapshot {
         cluster: Arc::clone(cluster),
         at: now,
@@ -319,6 +343,8 @@ fn evaluate(
         kinds,
         problems: problems.into(),
         suppressed: suppressed.into_iter().collect(),
+        hidden: hidden.into(),
+        suppressed_count,
         partial: partial
             .into_iter()
             .filter(|kind| unchecked.contains(kind))
@@ -334,7 +360,9 @@ fn evaluate(
         checked: Arc::new(checked),
         grouped_external_secrets: grouped_external_secrets.into(),
         metrics,
+        held: Arc::new(held),
         capacity: capacity_of(stores),
+        unready_nodes: unready_of(stores),
         pods: PodIndex::of(&stores.pods, &stores.replica_sets, &stores.jobs),
         inventory: Inventory::of(stores),
         rollouts: stores
@@ -540,6 +568,28 @@ mod tests {
         )
     }
 
+    // Cordoning changes no capacity figure, so only the unready nodes tell the passes apart.
+    #[test]
+    fn a_cordon_alone_changes_what_a_pass_says() {
+        // One set of stores throughout: the pod index is compared by identity.
+        let mut stores = all_current();
+        let mut pass_with = |cordoned: bool| {
+            let node: Node = serde_json::from_value(serde_json::json!({
+                "metadata": {"name": "a"},
+                "spec": {"unschedulable": cordoned},
+                "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+            }))
+            .unwrap();
+            stores.nodes.replace(vec![(node, ())]);
+            stores.nodes.check = KindCheck::Current;
+            pass(&stores)
+        };
+        let (open, again, cordoned) = (pass_with(false), pass_with(false), pass_with(true));
+        assert!(open.same_as(&again), "nothing changed");
+        assert_eq!(open.capacity, cordoned.capacity);
+        assert!(!open.same_as(&cordoned));
+    }
+
     /// `pod` as a store takes it, untrimmed.
     fn untrimmed(
         pod: k8s_openapi::api::core::v1::Pod,
@@ -720,13 +770,17 @@ mod tests {
                 at,
                 ProblemWaits::default(),
             );
-            engine.suppress(&cluster, &snapshot.suppressed);
             let events = engine
                 .observe(&cluster, at, snapshot.alert_snapshot())
                 .unwrap();
             assert_eq!(
                 snapshot.problem_badge().unwrap().total(),
                 snapshot.counts.known_total()
+            );
+            assert_eq!(
+                snapshot.counts.known_total() as usize + snapshot.suppressed_count,
+                1,
+                "a hidden problem is counted as hidden"
             );
             (snapshot.counts.known_total(), events)
         };
@@ -759,6 +813,97 @@ mod tests {
             )
             .unwrap();
         assert_eq!(observe(expiry), (0, vec![]), "no false recovery");
+    }
+
+    #[test]
+    fn a_hidden_problem_within_its_hold_down_is_not_counted_as_suppressed_yet() {
+        use crate::suppressions::{Scope, Store, Suppression};
+
+        let mut stores = all_current();
+        let short = serde_json::from_value(serde_json::json!({
+            "metadata": {"namespace": "ns", "name": "db", "uid": "db", "generation": 1},
+            "spec": {"replicas": 2},
+            "status": {"observedGeneration": 1, "replicas": 2, "readyReplicas": 1}
+        }))
+        .unwrap();
+        stores.stateful_sets.replace(vec![(short, ())]);
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::load(dir.path());
+        let rule = Suppression {
+            cluster: "one".into(),
+            server: "server".into(),
+            kind: ProblemKind::WorkloadShort,
+            scope: Scope::Namespace("ns".into()),
+            who: "operator".into(),
+            reason: "maintenance".into(),
+            expires_at: now() + jiff::SignedDuration::from_hours(24),
+        };
+        store.add(dir.path(), rule, now()).unwrap();
+        let mut memory = PassMemory {
+            suppressions: store.feed(Some("server")),
+            ..Default::default()
+        };
+        let mut counted = |minutes| {
+            let snapshot = evaluate(
+                &Arc::from("one"),
+                &stores,
+                &mut memory,
+                MetricsCheck::Waiting,
+                VersionCheck::Waiting,
+                now() + jiff::SignedDuration::from_mins(minutes),
+                ProblemWaits::default(),
+            );
+            (snapshot.hidden.len(), snapshot.suppressed_count)
+        };
+        assert_eq!(counted(0), (1, 0));
+        assert_eq!(counted(60), (1, 1));
+    }
+
+    #[test]
+    fn a_problem_past_its_hold_down_is_in_one_of_the_two_counts_all_the_time() {
+        use crate::suppressions::{Scope, Store, Suppression};
+
+        let mut stores = all_current();
+        let short = serde_json::from_value(serde_json::json!({
+            "metadata": {"namespace": "ns", "name": "db", "uid": "db", "generation": 1},
+            "spec": {"replicas": 2},
+            "status": {"observedGeneration": 1, "replicas": 2, "readyReplicas": 1}
+        }))
+        .unwrap();
+        stores.stateful_sets.replace(vec![(short, ())]);
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::load(dir.path());
+        let rule = Suppression {
+            cluster: "one".into(),
+            server: "server".into(),
+            kind: ProblemKind::WorkloadShort,
+            scope: Scope::Namespace("ns".into()),
+            who: "operator".into(),
+            reason: "maintenance".into(),
+            expires_at: now() + jiff::SignedDuration::from_hours(24),
+        };
+        let mut memory = PassMemory {
+            suppressions: store.feed(Some("server")),
+            ..Default::default()
+        };
+        let mut counted = |minutes| {
+            let snapshot = evaluate(
+                &Arc::from("one"),
+                &stores,
+                &mut memory,
+                MetricsCheck::Waiting,
+                VersionCheck::Waiting,
+                now() + jiff::SignedDuration::from_mins(minutes),
+                ProblemWaits::default(),
+            );
+            (snapshot.counts.known_total(), snapshot.suppressed_count)
+        };
+        assert_eq!(counted(0), (0, 0));
+        assert_eq!(counted(60), (1, 0));
+        store.add(dir.path(), rule.clone(), now()).unwrap();
+        assert_eq!(counted(61), (0, 1), "suppressed");
+        store.remove(dir.path(), &rule.id()).unwrap();
+        assert_eq!(counted(62), (1, 0), "ended");
     }
 
     #[test]
@@ -849,7 +994,10 @@ mod tests {
         assert_eq!(after.suppressed, vec![open[0].key.clone()]);
         // covers #1309: suppressed is not healthy, so Compare does not offer this cluster.
         assert!(!healthy(&after));
-        engine.suppress(&cluster, &after.suppressed);
+        assert_eq!(after.suppressed_count, 3, "each hidden pod counts");
+        engine
+            .observe(&cluster, now(), after.alert_snapshot())
+            .unwrap();
         assert!(engine.open(&cluster).is_empty());
         stores.pods.replace(Vec::new());
         assert!(healthy(&pass(&stores)), "healthy once its pods recovered");
@@ -1228,6 +1376,73 @@ mod tests {
         stores.node_pools.replace(vec![(full, ())]);
         assert_eq!(pass_at(&stores, 110), Some(0), "the wait starts over");
         assert_eq!(pass_at(&stores, 180), Some(1));
+    }
+
+    // #1428: holds are listed from the objects as a watch keeps them, and change no problem.
+    #[test]
+    fn holds_are_listed_apart_from_problems() {
+        use crate::held::{HeldKind, HeldRead};
+        fn kept<K: Tracked<Extra = ()> + serde::de::DeserializeOwned>(
+            object: serde_json::Value,
+        ) -> (K, ()) {
+            let mut object: K = serde_json::from_value(object).unwrap();
+            object.trim();
+            (object, ())
+        }
+        let mut stores = all_current();
+        let before = pass(&stores);
+        stores.scaled_objects.replace(vec![
+            kept(
+                serde_json::json!({"metadata": {"name": "paused", "namespace": "ns",
+                "uid": "so", "annotations": {"autoscaling.keda.sh/paused": "true"}}}),
+            ),
+            kept(serde_json::json!({"metadata": {"name": "scaling", "namespace": "ns"}})),
+        ]);
+        let saved = r#"{"minReplicas":2,"maxReplicas":10,"heldReplicas":3}"#;
+        stores.hpas.replace(vec![kept(serde_json::json!({
+            "metadata": {"name": "held", "namespace": "ns", "uid": "hpa",
+                         "annotations": {"flint.dev/held-replicas": saved}},
+            "spec": {"minReplicas": 3, "maxReplicas": 3,
+                     "scaleTargetRef": {"kind": "Deployment", "name": "web"}},
+        }))]);
+        stores.nodes.replace(vec![kept(serde_json::json!({
+            "metadata": {"name": "n", "uid": "node",
+                         "labels": {"karpenter.sh/nodepool": "general"},
+                         "annotations": {"karpenter.sh/do-not-disrupt": "true"}},
+            "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+        }))]);
+        let snapshot = pass(&stores);
+        for kind in HeldKind::ALL {
+            let HeldRead::Known(held) = snapshot.held.get(kind) else {
+                panic!("{kind:?} was read");
+            };
+            assert_eq!(held.len(), 1, "{kind:?}");
+        }
+        assert!(snapshot.problems.is_empty(), "{:?}", snapshot.problems);
+        assert_eq!(snapshot.counts, before.counts);
+        assert!(!snapshot.same_as(&before), "a new hold is published");
+
+        stores.hpas.invalidate(failure(FailureCause::Forbidden));
+        let snapshot = pass(&stores);
+        assert_eq!(*snapshot.held.get(HeldKind::Hpas), HeldRead::Unchecked);
+    }
+
+    // Without KEDA nothing is paused, as long as the cluster can be read at all: while it can't,
+    // KEDA may have been installed since.
+    #[test]
+    fn an_absent_kind_holds_nothing_only_while_the_cluster_is_read() {
+        use crate::held::{HeldKind, HeldRead};
+        let absent = || failure(FailureCause::NotServed);
+        let mut stores = all_current();
+        stores.scaled_objects.invalidate(absent());
+        let held = |stores: &Stores| pass(stores).held.get(HeldKind::ScaledObjects).clone();
+        assert_eq!(held(&stores), HeldRead::Known(Vec::new()));
+
+        let mut stores = Stores::default();
+        stores.scaled_objects.invalidate(absent());
+        stores.pods.invalidate(failure(FailureCause::LoginFailed));
+        stores.hpas.invalidate(failure(FailureCause::LoginFailed));
+        assert_eq!(held(&stores), HeldRead::Unchecked);
     }
 
     #[test]

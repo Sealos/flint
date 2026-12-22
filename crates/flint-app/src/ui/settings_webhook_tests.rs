@@ -30,10 +30,17 @@ fn the_consent_names_the_host_and_what_is_sent_never_the_path() {
 
 #[test]
 fn the_keyboard_reaches_every_control() {
-    let ids: Vec<String> = stops(Section::Webhook, false, Default::default(), 0, 2, 0)
-        .into_iter()
-        .map(|stop| stop.id().to_string())
-        .collect();
+    let ids: Vec<String> = stops(
+        Section::Webhook,
+        Default::default(),
+        Default::default(),
+        0,
+        2,
+        0,
+    )
+    .into_iter()
+    .map(|stop| stop.id().to_string())
+    .collect();
     for id in [
         "settings-webhook-preset-generic",
         "settings-webhook-preset-slack",
@@ -63,16 +70,6 @@ async fn shown_dialog(cx: &mut TestAppContext, t: &TestWorkspace) -> DialogState
     })
     .await;
     state(cx, t).dialog.expect("a dialog is open")
-}
-
-async fn no_dialog(cx: &mut TestAppContext, t: &TestWorkspace) {
-    cx.wait_for(t.window, WAIT, |window, cx| {
-        !super::confirm::any_open(window, cx)
-    })
-    .await;
-    cx.executor()
-        .advance_clock(std::time::Duration::from_secs(1));
-    cx.run_until_parked();
 }
 
 /// Opens Settings on its Alert webhook section, with webhooks saved in `dir`.
@@ -131,14 +128,14 @@ async fn off_by_default_and_add_asks_for_consent_first(cx: &mut TestAppContext) 
     assert!(!everything.contains("s3cr3t"), "{everything}");
     // Enter cancels: consent is given only by its button.
     t.press(cx, "enter");
-    no_dialog(cx, &t).await;
+    t.wait_for_closed_dialog(cx, 1).await;
     assert!(state(cx, &t).settings.webhook.saved.is_empty());
     assert!(store::load(dir.path()).unwrap().is_empty());
 
     t.click(cx, "settings-webhook-add");
     shown_dialog(cx, &t).await;
     t.click(cx, "cancel");
-    no_dialog(cx, &t).await;
+    t.wait_for_closed_dialog(cx, 1).await;
     assert!(
         store::load(dir.path()).unwrap().is_empty(),
         "Cancel adds nothing"
@@ -147,7 +144,7 @@ async fn off_by_default_and_add_asks_for_consent_first(cx: &mut TestAppContext) 
     t.click(cx, "settings-webhook-add");
     shown_dialog(cx, &t).await;
     t.click(cx, "ok");
-    no_dialog(cx, &t).await;
+    t.wait_for_closed_dialog(cx, 1).await;
     let saved = store::load(dir.path()).unwrap();
     assert_eq!(saved.len(), 1);
     assert_eq!(saved[0].url, url);
@@ -172,7 +169,7 @@ async fn off_by_default_and_add_asks_for_consent_first(cx: &mut TestAppContext) 
     )
     .unwrap();
     t.click(cx, "settings-close");
-    cx.run_until_parked();
+    t.wait_for_closed_dialog(cx, 0).await;
     assert!(!state(cx, &t).settings.open);
     t.focus_workspace(cx);
     t.press_key_of(cx, "flint::OpenSettings");
@@ -207,7 +204,7 @@ async fn consent_holds_only_for_the_url_it_was_asked_over(cx: &mut TestAppContex
     t.click(cx, "settings-webhook-add");
     shown_dialog(cx, &t).await;
     t.click(cx, "cancel");
-    no_dialog(cx, &t).await;
+    t.wait_for_closed_dialog(cx, 1).await;
     // The field changed under the question: its answer, for the first URL, adds nothing.
     t.dispatch(
         cx,

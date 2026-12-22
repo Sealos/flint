@@ -282,7 +282,7 @@ pub fn close_tab(app: &App, id: u64) -> Result<()> {
         |state| {
             state
                 .as_ref()
-                .is_some_and(|s| tab(s).is_none() || s["dialog"]["title"] == "End the shell?")
+                .is_some_and(|s| tab(s).is_none() || s["dialog"]["title"] == "Close the shell?")
         },
     )?
     .context("the app's state")?;

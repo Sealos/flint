@@ -83,6 +83,12 @@ use std::sync::Arc;
 use k8s_openapi::jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
+mod hidden;
+mod outage;
+
+pub use hidden::HiddenChange;
+pub use outage::OutageChange;
+
 use crate::external_secrets::EsKind;
 use crate::problems::{
     ExternalSecretsIssue, HelmIssue, Problem, ProblemId, ProblemKind, ProblemOwner,
@@ -500,7 +506,7 @@ pub(crate) fn key_of(problem: &Problem) -> AlertKey {
 /// A NodePool's are too, for the same reason, and so are a Helm release's: one stuck pending
 /// that then fails is the same trouble. Both kinds are always checked together, so the one
 /// standing for them is unchecked with them.
-fn alert_kind(kind: ProblemKind) -> ProblemKind {
+pub fn alert_kind(kind: ProblemKind) -> ProblemKind {
     match kind {
         ProblemKind::Scaling(scaler @ (Scaler::Keda | Scaler::NodePool), _) => {
             ProblemKind::Scaling(scaler, ScalingIssue::CannotScale)
@@ -571,6 +577,8 @@ pub enum ClusterSnapshot<'a> {
         /// be missing: see [partly checked kinds](self#partly-checked-kinds). The two issues of a
         /// ScaledObject or of a NodePool are one alert, so they are listed together.
         partial: &'a [ProblemKind],
+        /// Current problems a suppression hides: followed like the others, and never told.
+        hidden: &'a [Problem],
     },
     /// The cluster could not be read.
     Unavailable,
@@ -584,6 +592,7 @@ impl<'a> ClusterSnapshot<'a> {
             unchecked: &[],
             unverified: &[],
             partial: &[],
+            hidden: &[],
         }
     }
 }
@@ -640,6 +649,10 @@ pub enum CoverageLoss {
     Unreachable,
     Forbidden,
     Incomplete,
+    /// Its context left the kubeconfig files.
+    NotInKubeconfig,
+    /// Its context points at another server or proxy than the one it is kept watching on.
+    Moved,
 }
 
 impl CoverageLoss {
@@ -650,6 +663,14 @@ impl CoverageLoss {
             Self::Forbidden => "Permission denied. Restore list and watch access.",
             Self::Incomplete => {
                 "Checks incomplete. Open the cluster overview to review failed checks."
+            }
+            Self::NotInKubeconfig => {
+                "No longer in kubeconfig, so it is not watched. Restore its context or stop \
+                 watching it on Home."
+            }
+            Self::Moved => {
+                "Its server or proxy changed, so it is not watched. Turn Keep Watching off and on \
+                 again to watch it there."
             }
         }
     }
@@ -803,6 +824,8 @@ struct Tracked {
     status: Status,
     /// Whether this group raised its own alert, and so reports its own resolution.
     raised: bool,
+    /// A suppression hides all of it: see [`hidden`].
+    hidden: bool,
     affected: u32,
     summary: &'static str,
 }
@@ -880,6 +903,11 @@ struct ClusterState {
     tracked: HashMap<Arc<AlertKey>, Tracked>,
     /// The groups that recovered with no event of their own and were not taken yet.
     recovered: Vec<Recovery>,
+    /// Of each open group of which a part was hidden: what shows, each problem as a hash of its id, as
+    /// last seen. So a problem that recovers beside a hidden one is told from one now hidden too.
+    beside: HashMap<AlertKey, HashSet<u64>>,
+    /// What happened to hidden groups and was not taken yet.
+    changes: Vec<HiddenChange>,
     /// The kinds of problem that have had their first check.
     baselined: HashSet<ProblemKind>,
     /// Targets that could not be verified when their kind had its first check: a problem found
@@ -895,6 +923,13 @@ struct ClusterState {
     unavailable_reported: bool,
     /// When it was last reported unavailable, so a flapping cluster reports once per window.
     unavailable_announced: Option<Timestamp>,
+    /// Since when nothing is known of the cluster, if so: time that does not count for the grace of
+    /// its outage.
+    unknown_since: Option<Timestamp>,
+    /// Why the outage reported goes on, while it is one of a watched cluster: see [`outage`].
+    outage_reason: Option<CoverageLoss>,
+    /// What happened to it and was not taken yet.
+    outage_changes: Vec<OutageChange>,
     /// How many groups of each kind did not fit when it was last checked, so only growth is
     /// reported. A kind that cannot be checked keeps its count.
     last_untracked: HashMap<ProblemKind, u32>,
@@ -915,6 +950,12 @@ enum Policy {
     /// A kept feed: only a full check (`None`) ends an outage, and a loss reports after
     /// [`AlertConfig::coverage_loss_after`].
     Kept(Option<CoverageLoss>),
+    /// As [`Self::Kept`] with a loss, which is not told yet: whether to tell it is not known.
+    KeptUntold(CoverageLoss),
+    /// Whether it is still kept watching is not known. An outage of a kept feed is neither
+    /// reported nor over, except by a full check. Any other cluster is judged as
+    /// [`Self::Ordinary`].
+    Unsure,
 }
 
 /// Availability changes sent across all clusters in the current window. A change held back here
@@ -1079,12 +1120,13 @@ impl ClusterState {
         {
             self.unavailable_reported = true;
             self.unavailable_announced = Some(now);
+            self.outage_reason = reason;
             return Some(AlertEvent::ClusterUnavailable {
                 cluster: Arc::clone(cluster),
                 open: saturating_u32(
                     self.tracked
                         .values()
-                        .filter(|entry| entry.status == Status::Unknown)
+                        .filter(|entry| entry.status == Status::Unknown && !entry.hidden)
                         .count(),
                 ),
                 reason,
@@ -1097,6 +1139,8 @@ impl ClusterState {
         Self {
             tracked: HashMap::new(),
             recovered: Vec::new(),
+            beside: HashMap::new(),
+            changes: Vec::new(),
             baselined: HashSet::new(),
             baseline_pending: HashSet::new(),
             baseline_partial: HashSet::new(),
@@ -1105,6 +1149,9 @@ impl ClusterState {
             unavailable_since: None,
             unavailable_reported: false,
             unavailable_announced: None,
+            unknown_since: None,
+            outage_reason: None,
+            outage_changes: Vec::new(),
             last_untracked: HashMap::new(),
             read: false,
             kept: false,
@@ -1115,8 +1162,8 @@ impl ClusterState {
     /// Moves to `policy`. A switch restarts any pending outage, so neither policy's grace counts
     /// time spent under the other. Returns whether the cluster just left Keep Watching.
     fn enter(&mut self, policy: Policy) -> bool {
-        let kept = matches!(policy, Policy::Kept(_));
-        if self.kept == kept {
+        let kept = matches!(policy, Policy::Kept(_) | Policy::KeptUntold(_));
+        if self.kept == kept || policy == Policy::Unsure {
             return false;
         }
         self.kept = kept;
@@ -1129,6 +1176,7 @@ impl ClusterState {
         self.window.start = self.window.start.min(now);
         self.unavailable_since = self.unavailable_since.map(|since| since.min(now));
         self.unavailable_announced = self.unavailable_announced.map(|at| at.min(now));
+        self.unknown_since = self.unknown_since.map(|since| since.min(now));
         for first in self.first_seen.values_mut() {
             *first = (*first).min(now);
         }
@@ -1143,8 +1191,8 @@ impl ClusterState {
 /// A recovery with no [`AlertEvent::Resolved`] of its own.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Recovery {
-    pub key: AlertKey,
-    /// The cluster's next summary counts it, unless what waits for one is dropped before.
+    pub alert: Alert,
+    /// A summary counts it. Otherwise it had no alert of its own in this engine.
     pub in_summary: bool,
 }
 
@@ -1157,6 +1205,8 @@ pub struct ClusterHistory(ClusterState);
 struct Seen {
     /// It updated a tracked group, so it is not new.
     known: Cell<bool>,
+    /// Some of it shows.
+    visible: bool,
     affected: u32,
     summary: &'static str,
 }
@@ -1189,16 +1239,6 @@ impl AlertEngine {
         self.config.coverage_loss_after = delay;
     }
 
-    /// Suppression is not a recovery. Forget these groups without sending a resolution,
-    /// so the next observation after expiry can raise a fresh alert.
-    pub fn suppress(&mut self, cluster: &str, keys: &[AlertKey]) {
-        if let Some(state) = self.clusters.get_mut(cluster) {
-            for key in keys {
-                state.tracked.remove(key);
-            }
-        }
-    }
-
     /// Whether `cluster` has history here.
     pub fn tracks(&self, cluster: &str) -> bool {
         self.clusters.contains_key(cluster)
@@ -1209,9 +1249,7 @@ impl AlertEngine {
     pub fn mark_unknown(&mut self, cluster: &str) {
         if let Some(state) = self.clusters.get_mut(cluster) {
             state.unavailable_since = None;
-            for entry in state.tracked.values_mut() {
-                entry.status = Status::Unknown;
-            }
+            state.mark_groups_unknown();
         }
     }
 
@@ -1252,6 +1290,17 @@ impl AlertEngine {
         self.observe_pass(cluster, now, snapshot, Policy::Kept(Some(reason)))
     }
 
+    /// A pass over a cluster of which it is not known now whether it is still kept watching, as a
+    /// file that says so can't be read. Only a full check changes anything of its outage: it ends it.
+    pub fn observe_unsure(
+        &mut self,
+        cluster: &Arc<str>,
+        now: Timestamp,
+        snapshot: ClusterSnapshot<'_>,
+    ) -> Result<Vec<AlertEvent>, ClusterLimitReached> {
+        self.observe_pass(cluster, now, snapshot, Policy::Unsure)
+    }
+
     fn observe_pass(
         &mut self,
         cluster: &Arc<str>,
@@ -1259,14 +1308,33 @@ impl AlertEngine {
         snapshot: ClusterSnapshot<'_>,
         policy: Policy,
     ) -> Result<Vec<AlertEvent>, ClusterLimitReached> {
+        let kept = self.clusters.get(cluster).is_some_and(|state| state.kept);
+        let policy = if policy == Policy::Unsure && !kept {
+            Policy::Ordinary
+        } else {
+            policy
+        };
+        if let Some(state) = self.clusters.get_mut(cluster) {
+            match policy {
+                Policy::Unsure => state.pause(now),
+                _ => state.go_on(now),
+            }
+        }
         match snapshot {
             ClusterSnapshot::Unavailable => {
-                if let Policy::Kept(loss) = policy {
+                let kept = match policy {
+                    Policy::Kept(loss) => {
+                        let loss = loss.unwrap_or(CoverageLoss::Unreachable);
+                        Some(Policy::Kept(Some(loss)))
+                    }
+                    Policy::KeptUntold(_) => Some(policy),
+                    Policy::Ordinary | Policy::Unsure => None,
+                };
+                if let Some(policy) = kept {
                     self.admit(cluster, now)?;
-                    let loss = loss.unwrap_or(CoverageLoss::Unreachable);
-                    return Ok(self.observe_unavailable(cluster, now, Policy::Kept(Some(loss))));
+                    return Ok(self.observe_unavailable(cluster, now, policy));
                 }
-                if self.expected_only(cluster) {
+                if policy != Policy::Unsure && self.expected_only(cluster) {
                     self.forget(cluster);
                 }
                 Ok(self.observe_unavailable(cluster, now, policy))
@@ -1276,6 +1344,7 @@ impl AlertEngine {
                 unchecked,
                 unverified,
                 partial,
+                hidden,
             } => {
                 self.admit(cluster, now)?;
                 if let Some(state) = self.clusters.get_mut(cluster) {
@@ -1286,6 +1355,7 @@ impl AlertEngine {
                     unchecked,
                     unverified,
                     partial,
+                    hidden,
                 };
                 Ok(self.observe_available(cluster, now, &pass, policy))
             }
@@ -1378,6 +1448,7 @@ impl AlertEngine {
         let mut open: Vec<OpenAlert> = state
             .tracked
             .iter()
+            .filter(|(_, entry)| !entry.hidden)
             .map(|(key, entry)| OpenAlert {
                 key: AlertKey::clone(key),
                 state: if entry.status == Status::Unknown {
@@ -1405,7 +1476,8 @@ impl AlertEngine {
         state.verified_any = false;
         let reason = match policy {
             Policy::Kept(loss) => loss,
-            Policy::Ordinary => None,
+            Policy::KeptUntold(loss) => Some(loss),
+            Policy::Ordinary | Policy::Unsure => None,
         };
         state.clamp_times(now);
         state.window.roll(now, self.config.burst_window);
@@ -1414,13 +1486,18 @@ impl AlertEngine {
             entry.status = Status::Unknown;
         }
         let mut events = Vec::new();
-        events.extend(state.report_loss(
-            cluster,
-            now,
-            reason,
-            &self.config,
-            &mut self.availability,
-        ));
+        if policy != Policy::Unsure {
+            state.miss(now, reason);
+        }
+        if !matches!(policy, Policy::Unsure | Policy::KeptUntold(_)) {
+            events.extend(state.report_loss(
+                cluster,
+                now,
+                reason,
+                &self.config,
+                &mut self.availability,
+            ));
+        }
         events.extend(self.fleet.route(state.window.take_summary(cluster)));
         events
     }
@@ -1439,14 +1516,14 @@ impl AlertEngine {
         let left_kept = state.enter(policy);
         let loss = match policy {
             Policy::Kept(loss) => loss,
-            Policy::Ordinary => None,
+            Policy::KeptUntold(loss) => Some(loss),
+            Policy::Ordinary | Policy::Unsure => None,
         };
         state.clamp_times(now);
         state.window.roll(now, config.burst_window);
         self.fleet.roll(now, &config);
 
         let mut events = Vec::new();
-        let problems = pass.problems;
         // Built once, so each lookup below is constant time: a cluster can hold thousands of
         // targets that cannot be verified.
         let unverified: HashSet<&AlertKey> = pass.unverified.iter().collect();
@@ -1454,32 +1531,49 @@ impl AlertEngine {
         let unchecked = coverage.unchecked.as_slice();
         // A kept feed must pass a full check. Other feeds recover on any verified kind.
         let verified_any = ALL_KINDS.iter().any(|kind| !unchecked.contains(kind));
-        let readable = loss.is_none() && verified_any;
+        let full = unchecked.is_empty() && pass.unverified.is_empty();
+        let readable = loss.is_none() && verified_any && (policy != Policy::Unsure || full);
         if readable {
             state.unavailable_since = None;
         }
         // Turning Keep Watching off on a cluster that was already partly read, and still is,
         // changes the policy, not the cluster: the coverage loss reported under it closes without
         // a recovery. A full check is a real recovery.
-        let full = unchecked.is_empty() && pass.unverified.is_empty();
         if left_kept && readable && state.verified_any && !full {
+            state.end_outage();
             state.unavailable_reported = false;
         }
         state.verified_any = verified_any;
         if state.unavailable_reported && readable && self.availability.take(now, &config) {
             state.unavailable_reported = false;
+            state.outage_reason = None;
             events.push(AlertEvent::ClusterAvailable {
                 cluster: Arc::clone(cluster),
             });
         }
 
-        let waiting = update_hold_downs(state, cluster, problems, &coverage, now, &config);
-        let (seen, mut untracked) = group(cluster, problems, unchecked, &waiting);
-        let resolved = update_tracked(state, &seen, &coverage, &unverified, now, config.cooldown);
+        hidden::keep_cooldowns(state, cluster, pass, &coverage);
+        let waiting = update_hold_downs(state, cluster, pass, &coverage, now, &config);
+        let (seen, mut untracked) = group(cluster, pass, unchecked, &waiting);
+        let Updated { resolved, shown } = update_tracked(
+            state,
+            cluster,
+            &seen,
+            &coverage,
+            &unverified,
+            now,
+            config.cooldown,
+        );
         for (key, entry) in resolved {
+            if entry.hidden {
+                state.changes.push(HiddenChange::Recovered(key));
+                continue;
+            }
             if !entry.raised {
-                let in_summary = false;
-                state.recovered.push(Recovery { key, in_summary });
+                state.recovered.push(Recovery {
+                    alert: alert(cluster, key, &entry),
+                    in_summary: false,
+                });
                 continue;
             }
             if state.window.resolved < config.burst_limit && self.fleet.take_resolved(&config) {
@@ -1487,8 +1581,10 @@ impl AlertEngine {
                 events.push(AlertEvent::Resolved(alert(cluster, key, &entry)));
             } else {
                 state.window.pending_resolved += 1;
-                let in_summary = true;
-                state.recovered.push(Recovery { key, in_summary });
+                state.recovered.push(Recovery {
+                    alert: alert(cluster, key, &entry),
+                    in_summary: true,
+                });
             }
         }
 
@@ -1503,14 +1599,28 @@ impl AlertEngine {
             .into_iter()
             .filter(|kind| !unchecked.contains(kind) && !state.baselined.contains(kind))
             .collect();
+        let mut room_taken = state.tracked.len() - state.hidden_count();
         for (key, group) in new {
-            if state.tracked.len() >= tracking_limit(key.kind.severity()) {
-                *untracked.entry(key.kind).or_default() += 1;
-                over_capacity.insert(key.kind);
+            if !group.visible {
+                state.hide_new(cluster, key.to_key(), &group);
                 continue;
             }
+            // Hidden until this pass, and to be told.
+            let due = !shown.is_empty() && shown.contains(&key.to_key());
+            if room_taken >= tracking_limit(key.kind.severity()) {
+                *untracked.entry(key.kind).or_default() += 1;
+                over_capacity.insert(key.kind);
+                if due {
+                    let key = key.to_key();
+                    let change = HiddenChange::Summarised(key);
+                    state.changes.push(change);
+                }
+                continue;
+            }
+            room_taken += 1;
             let key = key.to_key();
-            let baseline = !config.alert_on_existing
+            let baseline = !due
+                && !config.alert_on_existing
                 && (!state.baselined.contains(&key.kind)
                     || state.baseline_pending.contains(&key)
                     || (state.baseline_partial.contains(&key.kind)
@@ -1531,11 +1641,15 @@ impl AlertEngine {
             let entry = Tracked {
                 status: Status::Open,
                 raised,
+                hidden: false,
                 affected: group.affected,
                 summary: group.summary,
             };
             if raised {
                 events.push(AlertEvent::Raised(alert(cluster, key.clone(), &entry)));
+            } else if due {
+                let change = HiddenChange::Summarised(key.clone());
+                state.changes.push(change);
             }
             state.tracked.insert(Arc::new(key), entry);
         }
@@ -1579,7 +1693,11 @@ impl AlertEngine {
             }
         }
         if loss.is_some() {
-            events.extend(state.report_loss(cluster, now, loss, &config, &mut self.availability));
+            state.miss(now, loss);
+            if !matches!(policy, Policy::KeptUntold(_)) {
+                let budget = &mut self.availability;
+                events.extend(state.report_loss(cluster, now, loss, &config, budget));
+            }
         }
         events.extend(self.fleet.route(state.window.take_summary(cluster)));
         events
@@ -1605,6 +1723,15 @@ struct ReadPass<'a> {
     unchecked: &'a [ProblemKind],
     unverified: &'a [AlertKey],
     partial: &'a [ProblemKind],
+    hidden: &'a [Problem],
+}
+
+impl<'a> ReadPass<'a> {
+    /// Every current problem, those that show first, and whether each does.
+    fn all(&self) -> impl Iterator<Item = (&'a Problem, bool)> + use<'a> {
+        let shown = self.problems.iter().map(|problem| (problem, true));
+        shown.chain(self.hidden.iter().map(|problem| (problem, false)))
+    }
 }
 
 /// What a pass can judge.
@@ -1638,7 +1765,7 @@ impl<'a> Coverage<'a> {
             .map(|kind| alert_kind(*kind))
             .collect();
         let mut unknown_owners = HashSet::new();
-        for problem in pass.problems {
+        for (problem, _) in pass.all() {
             let kind = problem.kind();
             if problem.owner_known || *problem.id.cluster != **cluster || unchecked.contains(&kind)
             {
@@ -1694,7 +1821,7 @@ pub(crate) fn problem_namespace(problem: &Problem) -> Option<&str> {
 fn update_hold_downs<'a>(
     state: &mut ClusterState,
     cluster: &Arc<str>,
-    problems: &'a [Problem],
+    pass: &ReadPass<'a>,
     coverage: &Coverage<'_>,
     now: Timestamp,
     config: &AlertConfig,
@@ -1708,7 +1835,7 @@ fn update_hold_downs<'a>(
         .filter(|(_, entry)| !entry.cooldown_over(now, config.cooldown))
         .map(|(key, _)| key.borrowed())
         .collect();
-    for problem in problems {
+    for (problem, _) in pass.all() {
         if *problem.id.cluster != **cluster || unchecked.contains(&problem.kind()) {
             continue;
         }
@@ -1743,13 +1870,13 @@ fn update_hold_downs<'a>(
 /// name, so a problem already known costs no allocation.
 fn group<'a>(
     cluster: &Arc<str>,
-    problems: &'a [Problem],
+    pass: &ReadPass<'a>,
     unchecked: &[ProblemKind],
     waiting: &HashSet<&ProblemId>,
 ) -> (HashMap<KeyRef<'a>, Seen>, HashMap<ProblemKind, u32>) {
     let mut seen: HashMap<KeyRef<'a>, Seen> = HashMap::new();
     let mut oversized: HashMap<ProblemKind, u32> = HashMap::new();
-    for problem in problems {
+    for (problem, visible) in pass.all() {
         if *problem.id.cluster != **cluster
             || !problem.owner_known
             || unchecked.contains(&problem.kind())
@@ -1759,7 +1886,9 @@ fn group<'a>(
         }
         let key = KeyRef::of_problem(problem);
         if !key.subject.is_bounded() {
-            *oversized.entry(key.kind).or_default() += 1;
+            if visible {
+                *oversized.entry(key.kind).or_default() += 1;
+            }
             continue;
         }
         let summary = problem.summary();
@@ -1770,11 +1899,16 @@ fn group<'a>(
         };
         seen.entry(key)
             .and_modify(|group| {
+                // Those that show come first: the group is what shows of it.
+                if group.visible && !visible {
+                    return;
+                }
                 group.affected = group.affected.saturating_add(affected);
                 group.summary = group.summary.min(summary);
             })
             .or_insert(Seen {
                 known: Cell::new(false),
+                visible,
                 affected,
                 summary,
             });
@@ -1782,21 +1916,43 @@ fn group<'a>(
     (seen, oversized)
 }
 
-/// Updates known groups from a pass, marking them known in `seen`, and returns those that
-/// resolved.
+/// What a pass did to the known groups.
+struct Updated {
+    resolved: Vec<(AlertKey, Tracked)>,
+    /// Those a suppression hid until now that are to be raised.
+    shown: HashSet<AlertKey>,
+}
+
+/// Updates known groups from a pass, marking them known in `seen`.
 fn update_tracked(
     state: &mut ClusterState,
+    cluster: &Arc<str>,
     seen: &HashMap<KeyRef<'_>, Seen>,
     coverage: &Coverage<'_>,
     unverified: &HashSet<&AlertKey>,
     now: Timestamp,
     cooldown: SignedDuration,
-) -> Vec<(AlertKey, Tracked)> {
+) -> Updated {
     let mut resolved = Vec::new();
-    let take = |key: &AlertKey| {
+    let mut shown = HashSet::new();
+    let (changes, beside) = (&mut state.changes, &state.beside);
+    // `Some(false)` lets go of a group that is to be raised as a new one.
+    let mut follow = |key: &AlertKey, entry: &mut Tracked| {
         let group = seen.get(&key.borrowed())?;
+        // What showed of it is gone, and what is left was hidden before: its cooldown runs.
+        if !group.visible && !entry.hidden && beside.contains_key(key) {
+            group.known.set(true);
+            return None;
+        }
+        if let hidden::Met::Raise = hidden::meet(cluster, key, entry, group, changes) {
+            shown.insert(key.clone());
+            return Some(false);
+        }
         group.known.set(true);
-        Some((group.affected, group.summary))
+        entry.status = Status::Open;
+        entry.affected = group.affected;
+        entry.summary = group.summary;
+        Some(true)
     };
     state.tracked.retain(|key, entry| {
         let key: &AlertKey = key;
@@ -1807,15 +1963,10 @@ fn update_tracked(
         if unverified.contains(key) || coverage.may_hide(key) {
             // A problem found is established even if the rest could not be verified, such as
             // one the operator itself reports: it updates the alert instead of raising it again.
-            match take(key) {
-                Some((affected, summary)) => {
-                    entry.status = Status::Open;
-                    entry.affected = affected;
-                    entry.summary = summary;
-                }
-                None => entry.status = Status::Unknown,
-            }
-            return true;
+            return follow(key, entry).unwrap_or_else(|| {
+                entry.status = Status::Unknown;
+                true
+            });
         }
         let clearing_since = match entry.status {
             Status::Clearing { since } => Some(since),
@@ -1823,11 +1974,8 @@ fn update_tracked(
         };
         // A group back after its deadline stays in `seen`, to raise as a new occurrence.
         let expired = entry.cooldown_over(now, cooldown);
-        if let Some((affected, summary)) = (!expired).then(|| take(key)).flatten() {
-            entry.status = Status::Open;
-            entry.affected = affected;
-            entry.summary = summary;
-            return true;
+        if let Some(kept) = (!expired).then(|| follow(key, entry)).flatten() {
+            return kept;
         }
         let since = clearing_since.unwrap_or(now);
         if now.duration_since(since) >= cooldown {
@@ -1838,7 +1986,7 @@ fn update_tracked(
         true
     });
     resolved.sort_by(|(a, _), (b, _)| alert_order(a.borrowed()).cmp(&alert_order(b.borrowed())));
-    resolved
+    Updated { resolved, shown }
 }
 
 fn alert(cluster: &Arc<str>, key: AlertKey, entry: &Tracked) -> Alert {

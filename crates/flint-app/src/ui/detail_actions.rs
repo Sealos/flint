@@ -19,10 +19,11 @@ use serde_json::Value;
 
 use super::super::log_view::LogRequest;
 use super::super::registry::{
-    ActionError, ApplyYamlEdit, BackToYamlEdit, Bind, CancelYamlEdit, Close, EditYaml, OnView,
-    OpenContainerLogs, OpenContainerShell, OpenLogs, OpenPreviousLogs, OpenShell, Refresh,
-    ReloadYamlEdit, ReviewYamlEdit, RunShellCommand, ShowOverview, ShowYaml, ToggleAnnotations,
-    ToggleLabels, ToggleManagedFields, ToggleSecretValue,
+    ActionError, ApplyYamlEdit, BackToYamlEdit, Bind, CancelYamlEdit, Close, EditYaml,
+    GoToYamlProblem, NextYamlProblem, OnView, OpenContainerLogs, OpenContainerShell, OpenLogs,
+    OpenPreviousLogs, OpenShell, PreviousYamlProblem, Refresh, ReloadYamlEdit, ReviewYamlEdit,
+    RunShellCommand, ShowOverview, ShowYaml, ToggleAnnotations, ToggleLabels, ToggleManagedFields,
+    ToggleSecretValue,
 };
 use super::super::shell_command::ShellCommand;
 use super::super::terminal_model::{self, BoundPod, ShellRequest};
@@ -42,12 +43,27 @@ pub(in crate::ui) enum Plan<T> {
 }
 
 /// A tab to open.
-enum Opened {
+#[derive(Debug, Clone)]
+pub enum Opened {
     Logs(LogRequest),
     Shell(ShellRequest),
 }
 
 impl Opened {
+    /// Whether a dialog named the pod it opens in and the connection: it is about that pod,
+    /// whatever the pane shows since.
+    pub(in crate::ui) fn is_bound(&self) -> bool {
+        matches!(self, Opened::Shell(request) if request.on.is_some())
+    }
+
+    pub(in crate::ui) fn opening(&self) -> Opening {
+        match self {
+            Opened::Logs(request) if request.previous => Opening::PreviousLogs,
+            Opened::Logs(_) => Opening::Logs,
+            Opened::Shell(_) => Opening::Shell,
+        }
+    }
+
     fn event(self, focus: TakeFocus) -> DetailEvent {
         match self {
             Opened::Logs(request) => DetailEvent::OpenLogs(request, focus),
@@ -180,6 +196,32 @@ impl From<&Pending> for Opening {
 impl DetailView {
     /// Every detail action and its handler, for [`Bind`].
     pub fn bind_actions<B: Bind<Self>>(bind: B) -> B {
+        Self::bind_bound_actions(Self::bind_shown_actions(bind))
+    }
+
+    /// The actions that also run while another view covers the pane: a command whose dialog
+    /// already named its pod and connection, and Cancel, which brings the edit in front.
+    pub fn bind_bound_actions<B: Bind<Self>>(bind: B) -> B {
+        bind.bind::<CancelYamlEdit>(|view, _, window, cx| view.cancel_edit(window, cx))
+            .bind::<RunShellCommand>(|view, action, window, cx| {
+                let pod = action.pod.clone().zip(action.on);
+                let unbound = pod.is_none();
+                let shell = Pending::Shell {
+                    container: action.container.clone(),
+                    pod: pod.map(|(pod, on)| PickedPod::Bound(pod, on)),
+                    command: action.command.clone(),
+                };
+                // Its guard refuses this too: without a pod it would open in whichever is first.
+                if unbound {
+                    let e = ActionError::unavailable::<RunShellCommand>();
+                    return view.refuse(&shell, &e, cx);
+                }
+                view.request(shell, window, cx)
+            })
+    }
+
+    /// The actions on the object the pane shows, which run only while it is on screen.
+    pub fn bind_shown_actions<B: Bind<Self>>(bind: B) -> B {
         bind.bind::<Refresh>(|view, _, window, cx| view.refresh(window, cx))
             .bind::<Close>(|_, _, _, cx| cx.emit(DetailEvent::Close))
             .bind::<ShowOverview>(|view, _, window, cx| {
@@ -200,7 +242,11 @@ impl DetailView {
             .bind::<ApplyYamlEdit>(|view, _, window, cx| view.apply_edit(window, cx))
             .bind::<ReloadYamlEdit>(|view, _, window, cx| view.reload_edit(window, cx))
             .bind::<BackToYamlEdit>(|view, _, window, cx| view.back_to_edit(window, cx))
-            .bind::<CancelYamlEdit>(|view, _, window, cx| view.cancel_edit(window, cx))
+            .bind::<GoToYamlProblem>(|view, _, window, cx| view.go_to_edit_problem(window, cx))
+            .bind::<NextYamlProblem>(|view, _, window, cx| view.step_edit_problem(true, window, cx))
+            .bind::<PreviousYamlProblem>(|view, _, window, cx| {
+                view.step_edit_problem(false, window, cx)
+            })
             .bind::<ToggleLabels>(|view, _, _, cx| {
                 view.show_labels = !view.show_labels;
                 cx.notify();
@@ -248,21 +294,6 @@ impl DetailView {
                     pod,
                     command,
                 };
-                view.request(shell, window, cx)
-            })
-            .bind::<RunShellCommand>(|view, action, window, cx| {
-                let pod = action.pod.clone().zip(action.on);
-                let unbound = pod.is_none();
-                let shell = Pending::Shell {
-                    container: action.container.clone(),
-                    pod: pod.map(|(pod, on)| PickedPod::Bound(pod, on)),
-                    command: action.command.clone(),
-                };
-                // Its guard refuses this too: without a pod it would open in whichever is first.
-                if unbound {
-                    let e = ActionError::unavailable::<RunShellCommand>();
-                    return view.refuse(&shell, &e, cx);
-                }
                 view.request(shell, window, cx)
             })
     }
@@ -320,6 +351,35 @@ impl DetailView {
     }
 
     fn give_up(&mut self, cx: &mut Context<Self>) {
+        let seconds = PENDING_TIMEOUT.as_secs();
+        self.end_wait(cx, |what| {
+            format!("gave up waiting for {what} ({seconds} s)")
+        });
+    }
+
+    /// Whether a Logs or Shell waits that was asked for on what the pane shows. A command whose
+    /// dialog named its pod is bound to that pod, not to the pane.
+    pub(in crate::ui) fn waits_for_the_pane(&self) -> bool {
+        self.pending.as_ref().is_some_and(|waiting| {
+            !matches!(
+                &waiting.action,
+                Pending::Shell {
+                    pod: Some(PickedPod::Bound(..)),
+                    ..
+                }
+            )
+        })
+    }
+
+    /// Drops what waits: its object left the screen, so what opened would be out of the blue.
+    pub(in crate::ui) fn drop_wait(&mut self, cx: &mut Context<Self>) {
+        self.end_wait(cx, |what| {
+            format!("it left the screen while waiting for {what}")
+        });
+    }
+
+    /// Ends the wait, saying `why` of what it waited for.
+    fn end_wait(&mut self, cx: &mut Context<Self>, why: impl FnOnce(&str) -> String) {
         let Some(waiting) = self.pending.take() else {
             return;
         };
@@ -329,10 +389,9 @@ impl DetailView {
             self.current_wanted = false;
         }
         let what = self.waiting_for(&waiting.action);
-        let seconds = PENDING_TIMEOUT.as_secs();
         cx.emit(DetailEvent::Refused(refused(
             Opening::from(&waiting.action),
-            &format!("gave up waiting for {what} ({seconds} s)"),
+            &why(&what),
         )));
         cx.notify();
     }
@@ -386,7 +445,7 @@ impl DetailView {
             Ok(Plan::Wait) => {}
             Ok(Plan::Open(opened)) => {
                 let waiting = self.pending.take().expect("checked above");
-                cx.emit(opened.event(waiting.focus));
+                cx.emit(DetailEvent::WaitEnded(opened, waiting.focus));
             }
             Err(e) => {
                 let waiting = self.pending.take().expect("checked above");
@@ -1085,7 +1144,7 @@ impl DetailView {
         Self::bind_actions(OnView::new(element, cx)).into_element()
     }
 
-    fn show_tab(&mut self, tab: DetailTab, cx: &mut Context<Self>) {
+    pub(super) fn show_tab(&mut self, tab: DetailTab, cx: &mut Context<Self>) {
         if self.tab != tab {
             self.tab = tab;
             cx.notify();

@@ -9,14 +9,17 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use k8s_openapi::api::core::v1::{Event, Pod};
 use kube::api::{Api, ListParams, ObjectList};
 
+use super::markers::{self, EARLIER_LOGS_MISSING};
 use super::store::now_ms;
+use super::uncaptured::{CheckReads, SPAN_STEP_MS, Since};
 use super::{
-    Batch, ConnectionIdentity, EventKind, EventRow, GapReason, LogRow, LogSource, Recorder,
-    RecordingId, SampleRow, Submitted,
+    Appended, Batch, ConnectionIdentity, EventKind, EventRow, GapReason, LogRow, LogSource, Missed,
+    Recorder, RecorderError, RecordingError, RecordingId, SampleRow, Store, Submitted,
 };
 use crate::logs::{
     Feed, LineId, LineSource, LogLines, LogState, PodPin, PodSetStatus, RESUME_GAP_NOTICE,
@@ -48,8 +51,16 @@ const LIST_PAGES: usize = 20;
 /// Most events remembered as recorded. A list cut short adds to what is remembered, up to this;
 /// past it only the last list is.
 const MAX_SEEN_EVENTS: usize = 2 * LIST_PAGES * LIST_LIMIT as usize;
-/// How long one check's reads may take. Past it the check is skipped: its rows come next time.
+/// How long one check's reads may take.
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// What of [`READ_TIMEOUT`] is left for the events and the usage, read side by side, however slow
+/// the pods are; and for finding the workload unchanged after them. So one slow read never costs
+/// the check what the others found.
+const LIST_SHARE: Duration = Duration::from_secs(4);
+const VERIFY_SHARE: Duration = Duration::from_secs(2);
+/// How long a check waits for the store to write what it found. Past it the write stays queued,
+/// and the next check first asks what became of it.
+pub(super) const WRITE_WAIT: Duration = Duration::from_secs(2);
 /// How long a pod's uid still claims its events after the pod was last listed, so the events of
 /// a pod deleted between two checks are kept.
 const RECENT_POD: Duration = Duration::from_secs(10 * 60);
@@ -118,6 +129,39 @@ pub(crate) struct Capture {
     /// For a single pod, the uid its log feeds and its events and usage are all bound to:
     /// whichever finds the pod first sets it.
     pub pod_pin: PodPin,
+    /// How many failed instances' logs are not read: past the most one recording reads, or of
+    /// pods not told to be the recorded object's. The timeline says so.
+    pub earlier_left_out: usize,
+}
+
+/// What a recording lost that the writer had no room to be told: it goes with the next call.
+#[derive(Debug, Default, Clone)]
+struct Owed {
+    /// Lines lost before they reached the writer.
+    lost: u64,
+    /// Checks nothing of which could be kept.
+    missed: Vec<CheckReads>,
+}
+
+impl Owed {
+    fn is_empty(&self) -> bool {
+        self.lost == 0 && self.missed.is_empty()
+    }
+
+    fn pay(&self, store: &mut Store, id: RecordingId) {
+        store.count_dropped(id, self.lost);
+        if !self.missed.is_empty() {
+            store.note_checks(id, &self.missed);
+        }
+    }
+}
+
+/// What one check found.
+enum Sampled {
+    /// Its rows, and how its reads went.
+    Read(Batch, CheckReads),
+    /// Nothing of it can be kept, for this reason.
+    Skipped(Missed),
 }
 
 /// One log feed of a recording, and what was taken from it.
@@ -164,7 +208,7 @@ impl Logs {
             LogState::Ended {
                 error: Some(error), ..
             } => error.clone(),
-            LogState::PodReplaced { .. } => "the pod was replaced".to_owned(),
+            LogState::PodReplaced { .. } => markers::REPLACED.to_owned(),
             _ => return None,
         };
         Some(EventRow {
@@ -173,16 +217,11 @@ impl Logs {
             reason: EARLIER_LOGS_MISSING.to_owned(),
             object_kind: "Pod".to_owned(),
             object_name: pod.clone(),
-            message: format!(
-                "The logs of container {container}'s instance that failed could not be read: {why}"
-            ),
+            message: markers::unread_message(container, &why),
             count: 1,
         })
     }
 }
-
-/// The reason of the marker a recording gets when a failed instance's log could not be read.
-pub(crate) const EARLIER_LOGS_MISSING: &str = "FailedLogsMissing";
 
 /// Lines taken and not yet submitted, with what they weigh.
 #[derive(Default)]
@@ -201,12 +240,15 @@ impl Held {
         self.bytes = self.rows.iter().map(row_bytes).sum();
     }
 
-    /// Drops every held row: each is counted lost, and its stream stores nothing more.
-    fn lose(&mut self) {
-        for row in self.take() {
+    /// Drops every held row: each is counted lost on its stream's marker, and its stream stores
+    /// nothing more. How many there were.
+    fn lose(&mut self) -> u64 {
+        let rows = self.take();
+        for row in &rows {
             row.source.lose_next();
             row.source.count_lost(1);
         }
+        rows.len() as u64
     }
 }
 
@@ -223,7 +265,10 @@ pub(crate) async fn run(
     mut logs: Vec<Logs>,
     stop: impl Future<Output = Ending>,
 ) -> bool {
-    let mut seen = Seen::default();
+    let mut seen = Seen::starting(now_ms());
+    let mut owed = Owed::default();
+    // A check was skipped while the last one's write was on its way.
+    let mut skipped = false;
     let mut gap: Option<GapReason> = None;
     let mut held = Held::default();
     let mut check = tokio::time::interval(capture.every);
@@ -244,7 +289,9 @@ pub(crate) async fn run(
         }
     }
     // Markers of failed instances' logs that could not be read, until the store takes rows.
-    let mut markers: Vec<EventRow> = Vec::new();
+    let mut markers: Vec<EventRow> = capture.left_out_marker().into_iter().collect();
+    // A check's write the store did not answer in time.
+    let mut late: Option<Writing> = None;
     tokio::pin!(stop);
     loop {
         // Stop and the timers come before the logs, so a busy feed never holds a check back.
@@ -256,6 +303,17 @@ pub(crate) async fn run(
                 break;
             }
             _ = check.tick() => {
+                // Whether the last write was stored decides what is new: until the store says,
+                // nothing is read.
+                capture.pay(&mut owed);
+                if !settle(&mut late, &mut seen) {
+                    tracing::debug!("a recording's check waits for the last one's write");
+                    skipped = true;
+                    continue;
+                }
+                if std::mem::take(&mut skipped) {
+                    seen.unread();
+                }
                 let known = Known::of(&logs);
                 // What this check finds is remembered as recorded only once the store has it.
                 let mut next = seen.clone();
@@ -266,23 +324,30 @@ pub(crate) async fn run(
                         gone = !stopped;
                         break;
                     }
-                    sampled = tokio::time::timeout(
-                        READ_TIMEOUT,
-                        capture.sample(known, &mut next),
-                    ) => sampled,
+                    sampled = capture.sample(known, &mut next) => sampled,
                 };
                 match sampled {
-                    Err(_) => tracing::debug!("a recording's check timed out"),
-                    Ok(Err(Unavailable::Ended)) => break,
-                    Ok(Err(Unavailable::Gone)) => {
+                    Err(Unavailable::Ended) => break,
+                    Err(Unavailable::Gone) => {
                         gone = true;
                         break;
                     }
-                    Ok(Err(reason)) => capture.pause(&mut gap, gap_reason(reason)).await,
+                    Err(reason) => {
+                        seen.unread();
+                        capture.pause(&mut gap, gap_reason(reason)).await;
+                    }
                     // The workload could not be checked: nothing of this check is the
                     // recording's, and it is read again next time.
-                    Ok(Ok(None)) => tracing::debug!("a recording's check was skipped"),
-                    Ok(Ok(Some(batch))) => {
+                    Ok(Sampled::Skipped(why)) => {
+                        tracing::debug!("a recording's check was skipped");
+                        seen.unread();
+                        // While paused, the gap says it already.
+                        if gap.is_none() {
+                            owed.missed.push(CheckReads::missed(now_ms(), why));
+                            capture.pay(&mut owed);
+                        }
+                    }
+                    Ok(Sampled::Read(batch, reads)) => {
                         // The workload was found unchanged: every pod seen before is its.
                         admit(&mut logs, &mut held);
                         retry = Retry::default();
@@ -295,7 +360,18 @@ pub(crate) async fn run(
                                 events: std::mem::take(&mut markers),
                                 ..Batch::default()
                             });
-                            capture.record(batch, &mut seen, next).await;
+                            // Rows queued when a stop comes are stored before the end is.
+                            tokio::select! {
+                                biased;
+                                ending = &mut stop => {
+                                    stopped = ending == Ending::Stop;
+                                    gone = !stopped;
+                                    break;
+                                }
+                                _ = capture.record(batch, reads, &mut seen, next, &mut late) => {}
+                            }
+                        } else {
+                            seen.unread();
                         }
                     }
                 }
@@ -324,12 +400,13 @@ pub(crate) async fn run(
                         {
                             // Paused too long: these rows are lost, and with them the rest of
                             // their streams.
-                            held.lose();
+                            owed.lost += held.lose();
                         }
                         if taken == 0 {
                             break;
                         }
                     }
+                    owed.lost += log.streams.take_lost();
                     if let Some(pods) = log.tap.pods() {
                         log.streams.retain(pods);
                         // A workload's pods are known once its selector is: read their events
@@ -349,6 +426,7 @@ pub(crate) async fn run(
                         capture.submit(Batch { events, ..Batch::default() });
                     }
                 }
+                capture.pay(&mut owed);
                 // A new pod's lines are kept only once the workload is found unchanged after
                 // they were seen: a replacement under the name could match its selector. Until
                 // then they are held.
@@ -376,8 +454,8 @@ pub(crate) async fn run(
     }
     if gone {
         // Nothing is checked or kept any more: what waits is lost, as in a crash.
-        held.lose();
-        capture.interrupt().await;
+        owed.lost += held.lose();
+        capture.interrupt(owed).await;
         return false;
     }
     // What the feeds already read goes too, not only what was taken from them: on a Stop, what
@@ -396,9 +474,57 @@ pub(crate) async fn run(
             ..Batch::default()
         });
     } else {
-        held.lose();
+        owed.lost += held.lose();
     }
-    capture.end().await
+    for log in &mut logs {
+        owed.lost += log.streams.take_lost();
+    }
+    // Up to its end only if the last check stands and none was missed since.
+    let whole = late.is_none() && !skipped;
+    let to_end = |to: Option<Since>| {
+        whole && matches!(to, Some(Since::At(at)) if (0..=SPAN_STEP_MS).contains(&(now_ms() - at)))
+    };
+    let read = (to_end(seen.events_to), to_end(seen.usage_to));
+    capture.end(owed, read).await
+}
+
+/// A check's write on its way to the store.
+pub(super) struct Writing {
+    answer: BoxFuture<'static, Result<Result<Appended, RecordingError>, RecorderError>>,
+    /// What counts as recorded once it is stored.
+    next: Seen,
+}
+
+/// Takes the answer of the `late` write into `seen`, if it is there. `false` while the store has
+/// not said yet.
+pub(super) fn settle(late: &mut Option<Writing>, seen: &mut Seen) -> bool {
+    let Some(writing) = late else {
+        return true;
+    };
+    let Some(answer) = (&mut writing.answer).now_or_never() else {
+        return false;
+    };
+    match late.take() {
+        Some(writing) if was_stored(&answer) => *seen = writing.next,
+        _ => seen.unread(),
+    }
+    true
+}
+
+/// Whether a check's write stored its rows: all of them are, or none.
+fn was_stored(answer: &Result<Result<Appended, RecordingError>, RecorderError>) -> bool {
+    match answer {
+        // Rows the database could not take are not stored, though the append answered.
+        Ok(Ok(appended)) if appended.unsaved == 0 => return true,
+        Ok(Ok(_)) => tracing::debug!("a recording's events and usage were not all stored"),
+        Ok(Err(error)) => {
+            tracing::debug!(%error, "a recording's events and usage were not stored");
+        }
+        Err(error) => {
+            tracing::debug!(%error, "a recording's events and usage were not stored yet");
+        }
+    }
+    false
 }
 
 /// Whether a stream of `logs` waits for a check to admit it.
@@ -542,6 +668,27 @@ pub(crate) struct Pods {
     pub uids: HashSet<String>,
 }
 
+/// Whether a check knows which pods are the recording's.
+enum PodsTold {
+    Yes,
+    /// The workload's selector is not read yet.
+    NotYet,
+    /// They could not be read.
+    No(Missed),
+}
+
+impl PodsTold {
+    /// How a track that was read went. What is read is matched with the pods, so without their
+    /// list a new pod's rows were left out: the track was not read whole.
+    fn read(&self) -> Option<Result<(), Missed>> {
+        match self {
+            PodsTold::Yes => Some(Ok(())),
+            PodsTold::NotYet => None,
+            PodsTold::No(missed) => Some(Err(*missed)),
+        }
+    }
+}
+
 impl Capture {
     /// Queues `batch`, in parts the writer's queue can take.
     fn submit(&self, batch: Batch) {
@@ -559,49 +706,102 @@ impl Capture {
         }
     }
 
-    /// Writes a check's events and samples, waiting for the store. Only once the store has them
-    /// is `next` what was recorded: rows the store did not take are read again next check.
-    async fn record(&self, batch: Batch, seen: &mut Seen, next: Seen) -> bool {
-        if batch.rows() == 0 {
-            *seen = next;
-            return true;
-        }
+    /// Writes a check's events and samples, and how its reads went, waiting at most
+    /// [`WRITE_WAIT`] for the store. Only once the store has them is `next` what was recorded:
+    /// rows the store did not take are read again next check. A write not answered by then is
+    /// left in `late`, for [`settle`]: it is neither lost nor made twice. Says whether the rows
+    /// are stored.
+    pub(super) async fn record(
+        &self,
+        batch: Batch,
+        reads: CheckReads,
+        seen: &mut Seen,
+        next: Seen,
+        late: &mut Option<Writing>,
+    ) -> bool {
         let (id, identity) = (self.id, self.identity.clone());
-        match self
+        let answer = self
             .recorder
-            .call(move |s| s.append_whole(id, &identity, batch))
-            .await
-        {
-            // Rows the database could not take are not stored, though the append answered.
-            Ok(Ok(appended)) if appended.unsaved == 0 => {
-                *seen = next;
-                true
+            .call(move |s| s.append_check(id, &identity, batch, reads));
+        let mut writing = Writing {
+            answer: answer.boxed(),
+            next,
+        };
+        match tokio::time::timeout(WRITE_WAIT, &mut writing.answer).await {
+            Ok(answer) => {
+                let stored = was_stored(&answer);
+                if stored {
+                    *seen = writing.next;
+                } else {
+                    seen.unread();
+                }
+                stored
             }
-            Ok(Ok(_)) => {
-                tracing::debug!("a recording's events and usage were not all stored");
-                false
-            }
-            Ok(Err(error)) => {
-                tracing::debug!(%error, "a recording's events and usage were not stored");
-                false
-            }
-            Err(error) => {
-                tracing::debug!(%error, "a recording's events and usage were not stored yet");
+            Err(_) => {
+                tracing::debug!("the recordings writer is busy; a check's write waits");
+                *late = Some(writing);
                 false
             }
         }
     }
 
+    /// Tells the store what is `owed`. Never waits: with no room in the writer's queue it stays
+    /// owed, for the next call.
+    fn pay(&self, owed: &mut Owed) {
+        if owed.is_empty() {
+            return;
+        }
+        let (id, debt) = (self.id, std::mem::take(owed));
+        let sent = debt.clone();
+        let call = self.recorder.call(move |s| sent.pay(s, id));
+        if let Some(Err(RecorderError::Busy)) = call.now_or_never() {
+            *owed = debt;
+        }
+    }
+
+    /// The marker saying how many failed instances' logs are not read, if any.
+    fn left_out_marker(&self) -> Option<EventRow> {
+        if self.earlier_left_out == 0 {
+            return None;
+        }
+        let (object_kind, object_name) = match &self.watched {
+            Watched::Workload { kind, name, .. } => (kind.clone(), name.clone()),
+            Watched::Pod(name) => ("Pod".to_owned(), name.clone()),
+            Watched::Selector(selector) => ("Pods".to_owned(), selector.clone()),
+        };
+        Some(EventRow {
+            at_ms: now_ms(),
+            kind: EventKind::Warning,
+            reason: EARLIER_LOGS_MISSING.to_owned(),
+            object_kind,
+            object_name,
+            message: markers::left_out_message(self.earlier_left_out),
+            count: 1,
+        })
+    }
+
     /// Ends the recording in the store, trying again while the writer is busy. Says whether it
     /// was recorded.
-    async fn end(&self) -> bool {
+    async fn end(&self, mut owed: Owed, (events, usage): (bool, bool)) -> bool {
         let id = self.id;
         for _ in 0..STOP_TRIES {
-            match self.recorder.call(move |s| s.stop(id, now_ms())).await {
+            let debt = std::mem::take(&mut owed);
+            let sent = debt.clone();
+            let ended = self.recorder.call(move |s| {
+                sent.pay(s, id);
+                s.stop(id, now_ms())?;
+                s.read_to_end(id, events, usage);
+                Ok::<_, RecordingError>(())
+            });
+            match ended.await {
                 Ok(Ok(())) => return true,
                 Ok(Err(error)) => tracing::warn!(%error, "a recording could not be ended"),
-                Err(super::RecorderError::Closed) => return false,
-                Err(error) => tracing::debug!(%error, "a recording could not be ended yet"),
+                Err(RecorderError::Closed) => return false,
+                Err(error) => {
+                    // The writer never took the call.
+                    owed = debt;
+                    tracing::debug!(%error, "a recording could not be ended yet");
+                }
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -610,9 +810,13 @@ impl Capture {
 
     /// Ends the recording as interrupted, once: the core that ran it is gone, so there is no
     /// waiting for a busy writer.
-    async fn interrupt(&self) {
+    async fn interrupt(&self, owed: Owed) {
         let id = self.id;
-        match self.recorder.call(move |s| s.interrupt(id)).await {
+        let ended = self.recorder.call(move |s| {
+            owed.pay(s, id);
+            s.interrupt(id)
+        });
+        match ended.await {
             Ok(Ok(())) | Err(super::RecorderError::Closed) => {}
             Ok(Err(error)) => tracing::warn!(%error, "a recording could not be ended"),
             Err(error) => tracing::debug!(%error, "a recording could not be ended"),
@@ -649,45 +853,95 @@ impl Capture {
         }
     }
 
-    /// One check: the recording's events and its pods' usage not recorded yet. A refused
-    /// credential is [`Unavailable::SignInNeeded`]; any other failure leaves that part out until
-    /// the next check. `None` when the workload the recording is bound to could not be checked,
-    /// before or after the read: its selector may match a replacement's pods by then.
-    async fn sample(&self, known: Known, seen: &mut Seen) -> Result<Option<Batch>, Unavailable> {
-        let client = (self.clients)().await?;
-        if !self.check_workload(&client).await? {
-            return Ok(None);
+    /// One check: the recording's events and its pods' usage not recorded yet, and how each read
+    /// went. A refused credential is [`Unavailable::SignInNeeded`]; any other failure leaves only
+    /// that part out until the next check. [`Sampled::Skipped`] when the workload the recording
+    /// is bound to could not be checked, before or after the read: its selector may match a
+    /// replacement's pods by then.
+    async fn sample(&self, known: Known, seen: &mut Seen) -> Result<Sampled, Unavailable> {
+        let end = tokio::time::Instant::now() + READ_TIMEOUT;
+        let lists_end = end - VERIFY_SHARE;
+        let pods_end = lists_end - LIST_SHARE;
+        let Ok(client) = tokio::time::timeout_at(pods_end, (self.clients)()).await else {
+            return Ok(Sampled::Skipped(Missed::Failed));
+        };
+        let client = client?;
+        if let Some(why) = self.check_workload(&client, pods_end).await? {
+            return Ok(Sampled::Skipped(why));
         }
-        let mut batch = Batch::default();
-        let pods = self.pods(&client, known).await?;
+        let (pods, told, left_out) = self.pods(&client, known, pods_end).await?;
         let now = now_ms();
         let api = Api::<Event>::namespaced(client.clone(), &self.namespace);
-        match pages(
+        let events = pages(
             |p| {
                 let api = api.clone();
                 async move { api.list(&p).await }
             },
             ListParams::default(),
-        )
-        .await
-        {
-            Ok((events, complete)) => {
+        );
+        let usage = fetch_pod_metrics(&client, Some(&self.namespace));
+        // Side by side: one that hangs never costs the check the other.
+        let (events, usage) = tokio::join!(
+            tokio::time::timeout_at(lists_end, events),
+            tokio::time::timeout_at(lists_end, usage),
+        );
+        let mut batch = Batch::default();
+        let mut reads = CheckReads {
+            at_ms: now,
+            pods_left_out: left_out,
+            ..CheckReads::default()
+        };
+        match events {
+            Ok(Ok((events, complete))) => {
                 batch.events = seen.events(&events, &self.watched, &pods, complete, now);
+                reads.events = if !complete {
+                    Some(Err(Missed::TooMany))
+                } else if matches!(self.watched, Watched::Pod(_)) {
+                    // One pod's events are told by the uid it is bound to, or its name.
+                    Some(Ok(()))
+                } else {
+                    told.read()
+                };
             }
-            Err(error) => {
+            Ok(Err(error)) => {
                 signed_out(&error)?;
+                reads.events = Some(Err(Missed::of_kube(&error)));
                 tracing::debug!(error = %crate::cluster::error_chain(&error), "events not read");
             }
+            Err(_) => {
+                reads.events = Some(Err(Missed::Failed));
+                tracing::debug!("events were not read in time");
+            }
         }
-        match fetch_pod_metrics(&client, Some(&self.namespace)).await {
-            Ok(list) => batch.samples = seen.samples(&list.items, &pods.names, now),
-            Err(MetricsError::NotInstalled) => {}
-            Err(error) => tracing::debug!(%error, "pod usage not read"),
+        match usage {
+            Ok(Ok(list)) => {
+                if matches!(told, PodsTold::Yes) {
+                    seen.keep_samples_of(&pods.names);
+                }
+                batch.samples = seen.samples(&list.items, &pods.names, now);
+                reads.usage = told.read();
+            }
+            Ok(Err(error)) => {
+                reads.usage = Some(Err(Missed::of_metrics(&error)));
+                if !matches!(error, MetricsError::NotInstalled) {
+                    tracing::debug!(%error, "pod usage not read");
+                }
+            }
+            Err(_) => {
+                reads.usage = Some(Err(Missed::Failed));
+                tracing::debug!("pod usage was not read in time");
+            }
         }
-        if self.bound_workload() && !self.check_workload(&client).await? {
-            return Ok(None);
+        // Pods left out had events and usage of their own.
+        let all_pods = left_out.is_none_or(|n| n == 0);
+        reads.events_since = covered(&mut seen.events_to, reads.events, all_pods, now);
+        reads.usage_since = covered(&mut seen.usage_to, reads.usage, all_pods, now);
+        if self.bound_workload()
+            && let Some(why) = self.check_workload(&client, end).await?
+        {
+            return Ok(Sampled::Skipped(why));
         }
-        Ok(Some(batch))
+        Ok(Sampled::Read(batch, reads))
     }
 
     /// The recording follows a workload by the uid it was started with.
@@ -730,31 +984,54 @@ impl Capture {
     }
 
     /// Ends the recording once the workload it was started on, by uid, is gone or another object
-    /// took its name: its selector could match the replacement's pods. `false` when it could not
-    /// be read, which says nothing either way: nothing read now is kept.
-    async fn check_workload(&self, client: &kube::Client) -> Result<bool, Unavailable> {
-        match self.check_workload_read(client).await {
-            Ok(true) => Ok(true),
-            Ok(false) => Err(Unavailable::Ended),
-            Err(error) => {
+    /// took its name: its selector could match the replacement's pods. Why, when it could not be
+    /// read by `until`, which says nothing either way: nothing read now is kept.
+    async fn check_workload(
+        &self,
+        client: &kube::Client,
+        until: tokio::time::Instant,
+    ) -> Result<Option<Missed>, Unavailable> {
+        match tokio::time::timeout_at(until, self.check_workload_read(client)).await {
+            Ok(Ok(true)) => Ok(None),
+            Ok(Ok(false)) => Err(Unavailable::Ended),
+            Ok(Err(error)) => {
                 signed_out(&error)?;
                 tracing::debug!(error = %crate::cluster::error_chain(&error), "workload not read");
-                Ok(false)
+                Ok(Some(Missed::of_workload(&error)))
+            }
+            Err(_) => {
+                tracing::debug!("the workload was not read in time");
+                Ok(Some(Missed::WorkloadFailed))
             }
         }
     }
 
     /// The recording's pods now. A single pod is bound to the uid of [`Capture::pod_pin`], and
-    /// [`Unavailable::Ended`] once that pod is gone or replaced.
-    async fn pods(&self, client: &kube::Client, known: Known) -> Result<Pods, Unavailable> {
+    /// [`Unavailable::Ended`] once that pod is gone or replaced. Also whether they could be told,
+    /// and how many were left out at the pod limit, when they were listed. Not read by `until`
+    /// is not read.
+    async fn pods(
+        &self,
+        client: &kube::Client,
+        known: Known,
+        until: tokio::time::Instant,
+    ) -> Result<(Pods, PodsTold, Option<usize>), Unavailable> {
         let selector = match &self.watched {
             Watched::Pod(name) => {
                 let api = Api::<Pod>::namespaced(client.clone(), &self.namespace);
-                let found = match api.get_metadata_opt(name).await {
-                    Ok(pod) => Some(pod.and_then(|p| p.metadata.uid)),
-                    Err(error) => {
+                let mut told = PodsTold::Yes;
+                let read = tokio::time::timeout_at(until, api.get_metadata_opt(name)).await;
+                let found = match read {
+                    Ok(Ok(pod)) => Some(pod.and_then(|p| p.metadata.uid)),
+                    Err(_) => {
+                        tracing::debug!("the pod was not read in time");
+                        told = PodsTold::No(Missed::PodsFailed);
+                        None
+                    }
+                    Ok(Err(error)) => {
                         signed_out(&error)?;
                         tracing::debug!(error = %crate::cluster::error_chain(&error), "pod not read");
+                        told = PodsTold::No(Missed::of_pods(&error));
                         None
                     }
                 };
@@ -767,41 +1044,74 @@ impl Capture {
                 {
                     return Err(Unavailable::Ended);
                 }
-                return Ok(pods);
+                return Ok((pods, told, None));
             }
             Watched::Selector(selector) => Some(selector.clone()),
             Watched::Workload { .. } => known.selector,
         };
         let Some(selector) = selector.filter(|s| !s.trim().is_empty()) else {
-            return Ok(Pods::default());
+            return Ok((Pods::default(), PodsTold::NotYet, None));
         };
         let api = Api::<Pod>::namespaced(client.clone(), &self.namespace);
         let params = ListParams::default().labels(&selector);
-        match pages(
+        let listed = pages(
             |p| {
                 let api = api.clone();
                 async move { api.list_metadata(&p).await }
             },
             params,
-        )
-        .await
-        {
-            Ok((list, _)) => Ok(capped(
-                list.into_iter().map(|p| p.metadata),
-                &known.streamed,
-                self.max_pods,
-            )),
-            Err(error) => {
+        );
+        let missed = match tokio::time::timeout_at(until, listed).await {
+            Ok(Ok((list, complete))) => {
+                let left_out = list.len().saturating_sub(self.max_pods);
+                let listed = list.into_iter().map(|p| p.metadata);
+                let pods = capped(listed, &known.streamed, self.max_pods);
+                let told = if complete {
+                    PodsTold::Yes
+                } else {
+                    PodsTold::No(Missed::TooMany)
+                };
+                return Ok((pods, told, Some(left_out)));
+            }
+            Ok(Err(error)) => {
                 signed_out(&error)?;
                 tracing::debug!(error = %crate::cluster::error_chain(&error), "pods not read");
-                // The pods streamed are still the recording's.
-                Ok(Pods {
-                    names: known.streamed,
-                    uids: HashSet::new(),
-                })
+                Missed::of_pods(&error)
             }
-        }
+            Err(_) => {
+                tracing::debug!("the pods were not read in time");
+                Missed::PodsFailed
+            }
+        };
+        // The pods streamed are still the recording's.
+        let pods = Pods {
+            names: known.streamed,
+            uids: HashSet::new(),
+        };
+        Ok((pods, PodsTold::No(missed), None))
     }
+}
+
+/// From when on a check that read a track says all that happened, `to` being up to when the last
+/// one did; and moves `to` on. A check that did not read it whole says nothing, and the next one
+/// starts anew.
+fn covered(
+    to: &mut Option<Since>,
+    read: Option<Result<(), Missed>>,
+    all_pods: bool,
+    at_ms: i64,
+) -> Option<Since> {
+    if !(read? == Ok(()) && all_pods) {
+        *to = None;
+        return None;
+    }
+    let near = |last: i64| (0..=SPAN_STEP_MS).contains(&(at_ms - last));
+    let since = match *to {
+        Some(Since::Start(last) | Since::At(last)) if near(last) => to.take(),
+        _ => None,
+    };
+    *to = Some(Since::At(at_ms));
+    Some(since.unwrap_or(Since::At(at_ms)))
 }
 
 /// The uid of workload `name` of `kind` in `namespace` now; `None` when there is none.
@@ -889,7 +1199,10 @@ fn capped(
 }
 
 /// Every page of a list, up to [`LIST_PAGES`] of [`LIST_LIMIT`] items, and whether that was all.
-async fn pages<T, F, Fut>(list: F, params: ListParams) -> Result<(Vec<T>, bool), kube::Error>
+pub(crate) async fn pages<T, F, Fut>(
+    list: F,
+    params: ListParams,
+) -> Result<(Vec<T>, bool), kube::Error>
 where
     T: Clone,
     F: Fn(ListParams) -> Fut,
@@ -950,6 +1263,8 @@ pub(super) struct Streams {
     /// Lines and bytes parked in all, at most [`PARKED_LINES`] and [`PARKED_BYTES`].
     parked_lines: usize,
     parked_bytes: usize,
+    /// Lines lost before they became rows, not counted on the recording yet.
+    lost: u64,
 }
 
 /// Most lines, and bytes of them, held for streams not admitted yet. Past either, a stream's
@@ -996,6 +1311,7 @@ impl Streams {
             parked: HashMap::new(),
             parked_lines: 0,
             parked_bytes: 0,
+            lost: 0,
         }
     }
 
@@ -1052,6 +1368,7 @@ impl Streams {
         let parked = self.parked.entry(key).or_insert_with(|| Parked::new(tag));
         if full || parked.lost {
             parked.lost = true;
+            self.lost += 1;
             return;
         }
         let mut line = line;
@@ -1059,6 +1376,11 @@ impl Streams {
         parked.lines.push(line);
         self.parked_lines += 1;
         self.parked_bytes += size;
+    }
+
+    /// The lines lost before they became rows since the last call.
+    fn take_lost(&mut self) -> u64 {
+        std::mem::take(&mut self.lost)
     }
 
     fn run(&mut self, tag: &Arc<LineSource>) -> &LogSource {
@@ -1091,6 +1413,7 @@ impl Streams {
             for parked in self.parked.values_mut() {
                 parked.loss_pending = true;
             }
+            self.lost += lines.first_id() - self.next;
             self.next = lines.first_id();
         }
         let (mut taken, mut rows, mut bytes) = (0, 0, 0);
@@ -1196,9 +1519,27 @@ pub(super) struct Seen {
     /// Each pod's last sample time: metrics-server answers with the same sample until its next
     /// scrape.
     samples: HashMap<String, i64>,
+    /// Up to when every event, and every sample, was read, by a run of checks with no break.
+    events_to: Option<Since>,
+    usage_to: Option<Since>,
 }
 
 impl Seen {
+    /// Of a recording that starts at `now_ms`: its first check reads what happened since.
+    fn starting(now_ms: i64) -> Self {
+        Seen {
+            events_to: Some(Since::Start(now_ms)),
+            usage_to: Some(Since::Start(now_ms)),
+            ..Seen::default()
+        }
+    }
+
+    /// A check was skipped, or nothing of it was stored: what the next one reads does not go on
+    /// from the last.
+    fn unread(&mut self) {
+        (self.events_to, self.usage_to) = (None, None);
+    }
+
     /// Rows for the events of `watched` or of its pods not recorded before. A pod's event
     /// counts by the pod's uid while it was listed lately, so a pod deleted since keeps its
     /// events and a new pod of the same name does not take its predecessor's; by name where the
@@ -1272,6 +1613,12 @@ impl Seen {
         self.events.len()
     }
 
+    /// Forgets the last sample times of all but `pods`, the recording's as listed now. Not for a
+    /// check that could not tell the pods: the same scrape would then be stored again.
+    pub(super) fn keep_samples_of(&mut self, pods: &HashSet<String>) {
+        self.samples.retain(|pod, _| pods.contains(pod));
+    }
+
     /// Rows for the samples of `pods` newer than the last recorded for each.
     pub(super) fn samples(
         &mut self,
@@ -1279,7 +1626,6 @@ impl Seen {
         pods: &HashSet<String>,
         now_ms: i64,
     ) -> Vec<SampleRow> {
-        self.samples.retain(|pod, _| pods.contains(pod));
         let mut rows = Vec::new();
         for metrics in list.iter().filter(|m| pods.contains(&m.name)) {
             let at_ms = metrics.timestamp.map_or(now_ms, |t| t.as_millisecond());

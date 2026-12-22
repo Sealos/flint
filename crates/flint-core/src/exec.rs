@@ -430,9 +430,13 @@ pub enum BracketedPaste {
     Discarded,
 }
 
-/// The shell attempt for which an unbracketed paste can be confirmed.
+/// The shell attempt a paste was asked about for, and how it took pastes then: only that shell,
+/// still taking them so, gets the paste confirmed.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct ShellAttempt(u64);
+pub struct ShellAttempt {
+    id: u64,
+    bracketed: bool,
+}
 
 impl std::fmt::Debug for ShellAttempt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -441,6 +445,12 @@ impl std::fmt::Debug for ShellAttempt {
 }
 
 impl ShellAttempt {
+    /// Whether the program took pastes bracketed: as one text, with its escape characters left
+    /// out ([`TerminalModel::paste_bytes`]).
+    pub fn bracketed(self) -> bool {
+        self.bracketed
+    }
+
     fn next() -> u64 {
         // Distinct across sessions as well as across fallback attempts within one session.
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -453,7 +463,7 @@ impl ShellAttempt {
 pub enum ConfirmedPaste {
     /// Accepted for sending in the confirmed shell attempt.
     Pasted,
-    /// The attempt changed or ended before the paste could be sent.
+    /// The attempt changed, ended or took pastes another way before the paste could be sent.
     Discarded,
 }
 
@@ -462,7 +472,8 @@ pub enum ConfirmedPaste {
 /// them from the size slot and the close signal.
 pub(crate) enum Input {
     Write(Vec<u8>, Sent),
-    Paste(String, Sent, Option<oneshot::Sender<()>>),
+    Paste(String, Sent, Option<Confirmation>),
+    AskPaste(oneshot::Sender<ShellAttempt>),
     PasteIfBracketed(String, Sent, oneshot::Sender<BracketedPaste>),
     Resize(TerminalSize),
     Scroll(i32),
@@ -481,6 +492,13 @@ pub(crate) enum Input {
     ClearSelection,
     SelectionText(oneshot::Sender<Option<String>>),
     Close,
+}
+
+/// What a confirmed paste carries: how the program took pastes when it was asked about, and whom
+/// to tell once it is sent. Dropping it says it was not.
+pub(crate) struct Confirmation {
+    bracketed: bool,
+    sent: oneshot::Sender<()>,
 }
 
 /// What a keystroke or a paste carries besides itself: the share of the input budget reserved
@@ -619,19 +637,32 @@ impl ExecSession {
         Ok(async move { rx.await.unwrap_or(BracketedPaste::Discarded) })
     }
 
-    /// Pastes `text` only in the shell attempt for which the front end asked. Refused at once
-    /// if it exceeds the input budget. The result also covers an attempt changing after the
-    /// input was queued.
+    /// The shell there is now and how it takes pastes, from its live mode, for a paste the front
+    /// end asks about in any mode: [`ExecSession::paste_confirmed`] sends it to that shell in that
+    /// mode only. `None` once the command has finished.
+    pub fn ask_paste(&self) -> impl Future<Output = Option<ShellAttempt>> + Send + 'static {
+        let (reply, rx) = oneshot::channel();
+        self.send(Input::AskPaste(reply));
+        async move { rx.await.ok() }
+    }
+
+    /// Pastes `text` only in the shell attempt for which the front end asked, and only while the
+    /// program takes pastes as it did then. Refused at once if it exceeds the input budget. The
+    /// result also covers either changing after the input was queued.
     pub fn paste_confirmed(
         &self,
         text: impl Into<String>,
         attempt: ShellAttempt,
     ) -> Result<impl Future<Output = ConfirmedPaste> + Send + 'static, InputRefused> {
         let (reply, rx) = oneshot::channel();
-        if attempt.0 == self.attempt.load(Ordering::Acquire) {
+        if attempt.id == self.attempt.load(Ordering::Acquire) {
             let text = text.into();
-            let sent = self.reserve_for(text.len() + PASTE_MARKERS, attempt.0)?;
-            self.send(Input::Paste(text, sent, Some(reply)));
+            let sent = self.reserve_for(text.len() + PASTE_MARKERS, attempt.id)?;
+            let confirmation = Confirmation {
+                bracketed: attempt.bracketed,
+                sent: reply,
+            };
+            self.send(Input::Paste(text, sent, Some(confirmation)));
         }
         Ok(async move {
             match rx.await {
@@ -692,8 +723,8 @@ impl ExecSession {
         async move { rx.await.ok().flatten() }
     }
 
-    /// Ends the command and the session, before any input still waiting. Dropping the
-    /// session does the same.
+    /// Ends the session and its connection, before any input still waiting. The pod is sent
+    /// nothing, so the command may go on there. Dropping the session does the same.
     pub fn close(&self) {
         self.close.send_replace(true);
     }
@@ -777,7 +808,8 @@ impl LaunchError {
     fn new(message: String) -> Self {
         Self {
             message,
-            kind: ExecFailureKind::Connection,
+            // Not `Connection`, which is a command that started and was cut off.
+            kind: ExecFailureKind::Other,
             missing_command: false,
         }
     }
@@ -1452,10 +1484,22 @@ impl Session {
         dropped
     }
 
-    /// Whether the queued input can still be sent to this shell attempt.
+    /// This attempt and how it takes pastes, for a question about one.
+    fn asked(&self) -> ShellAttempt {
+        ShellAttempt {
+            id: self.current_attempt,
+            bracketed: self.model.bracketed_paste(),
+        }
+    }
+
+    /// Whether the queued input can still be sent to this shell attempt. A confirmed paste also
+    /// needs the mode its question described.
     fn is_stale(&self, input: &Result<Input, async_channel::RecvError>) -> bool {
         match input {
-            Ok(Input::Paste(_, sent, Some(_))) => sent.attempt != self.current_attempt,
+            Ok(Input::Paste(_, sent, Some(asked))) => {
+                sent.attempt != self.current_attempt
+                    || asked.bracketed != self.model.bracketed_paste()
+            }
             Ok(
                 Input::Write(_, sent)
                 | Input::Paste(_, sent, _)
@@ -1521,12 +1565,12 @@ impl Session {
                 if let Some(pending) = pending.filter(|pending| !pending.dropped) {
                     let bytes = self.model.paste_bytes(&text);
                     charge.set(bytes.len());
-                    if let Some(reply) = reply {
+                    if let Some(Confirmation { sent, .. }) = reply {
                         if bytes.is_empty() {
-                            let _ = reply.send(());
+                            let _ = sent.send(());
                             return Flow::Continue;
                         }
-                        pending.confirmations.push(reply);
+                        pending.confirmations.push(sent);
                     }
                     pending.take_in(bytes, charge);
                 }
@@ -1534,11 +1578,17 @@ impl Session {
             Input::PasteIfBracketed(_, _, reply) => {
                 let result = if pending.is_some() {
                     // The command is starting and can still take confirmed input.
-                    BracketedPaste::Unbracketed(ShellAttempt(self.current_attempt))
+                    BracketedPaste::Unbracketed(self.asked())
                 } else {
                     BracketedPaste::Discarded
                 };
                 let _ = reply.send(result);
+            }
+            // Only while the command starts: a finished one takes no paste, which dropping says.
+            Input::AskPaste(reply) => {
+                if pending.is_some() {
+                    let _ = reply.send(self.asked());
+                }
             }
             Input::Resize(size) => {
                 self.model.resize(size);
@@ -1595,13 +1645,15 @@ impl Session {
             }
             Ok(Input::PasteIfBracketed(text, sent, reply)) => {
                 if !self.model.bracketed_paste() {
-                    let _ = reply.send(BracketedPaste::Unbracketed(ShellAttempt(
-                        self.current_attempt,
-                    )));
+                    let _ = reply.send(BracketedPaste::Unbracketed(self.asked()));
                     return Flow::Continue;
                 }
                 let _ = reply.send(BracketedPaste::Pasted);
                 (self.model.paste_bytes(&text), sent.charge, None)
+            }
+            Ok(Input::AskPaste(reply)) => {
+                let _ = reply.send(self.asked());
+                return Flow::Continue;
             }
             other => return self.handle_live_control(other, to_pod),
         };
@@ -1618,8 +1670,8 @@ impl Session {
             }
             to_pod.write(bytes, charge);
         }
-        if let Some(reply) = confirmation {
-            let _ = reply.send(());
+        if let Some(confirmation) = confirmation {
+            let _ = confirmation.sent.send(());
         }
         Flow::Continue
     }
@@ -1675,7 +1727,7 @@ impl Session {
     /// keeps them (with what is typed next) until the output shows the command started (it
     /// cannot be a runtime's launch error any more), as long as the input budget has room for
     /// the copy; otherwise it is emptied at once. When `watch` finds the context changed, the
-    /// command ends at once: returning drops the connection, as closing the session does.
+    /// session ends at once: returning drops the connection, as closing the session does.
     async fn drive(
         &mut self,
         process: Process,
@@ -3486,6 +3538,23 @@ mod tests {
         ))
     }
 
+    // covers UP-41: a shell that never started is not one whose connection broke, which the tab
+    // warns may still be running.
+    #[tokio::test]
+    async fn a_launch_that_failed_is_no_broken_connection() {
+        let launcher = ScriptedLauncher::default();
+        let bash = launcher.next();
+        let (mut session, _gate) = open_gated(&launcher);
+        bash.send(Err(LaunchError::new("no terminal".to_owned())))
+            .ok()
+            .unwrap();
+        let snap = wait_for(&mut session, "the failure", |s| s.state.is_finished()).await;
+        let ExecState::Failed(failure) = &snap.state else {
+            panic!("{:?}", snap.state);
+        };
+        assert_eq!(failure.kind, ExecFailureKind::Other);
+    }
+
     // covers UP-54: the next shell asks the gate before it is launched.
     #[tokio::test]
     async fn each_shell_launch_checks_the_gate() {
@@ -3806,6 +3875,42 @@ mod tests {
         assert_eq!(confirmed.await, ConfirmedPaste::Discarded);
         assert!(stdin.try_recv().is_err());
         assert_eq!(session.queued_input(), 0);
+    }
+
+    // covers UP-41: a paste confirmed for one way of taking pastes is not sent the other way, even
+    // when the program changes it with the paste already queued.
+    #[tokio::test]
+    async fn a_confirmed_paste_needs_the_mode_it_was_asked_in() {
+        let (session, mut core, to_pod, mut stdin) = session_parts();
+        let (on, off) = (b"\x1b[?2004h".as_slice(), b"\x1b[?2004l".as_slice());
+        for (asked_in, then, sent) in [
+            (off, on, None),
+            (on, off, None),
+            (off, off, Some(b"a\rb".as_slice())),
+            (on, on, Some(b"\x1b[200~a\nb\x1b[201~".as_slice())),
+        ] {
+            let _ = core.model.advance(asked_in);
+            let asking = session.ask_paste();
+            let input = core.recv().await;
+            core.handle_live(input, &to_pod, None);
+            let asked = asking.await.expect("a running shell answers");
+            assert_eq!(asked.bracketed(), asked_in == on);
+            let confirmed = session.paste_confirmed("a\nb", asked).unwrap();
+            let _ = core.model.advance(then);
+            let input = core.recv().await;
+            core.handle_live(input, &to_pod, None);
+            let want = match sent {
+                Some(_) => ConfirmedPaste::Pasted,
+                None => ConfirmedPaste::Discarded,
+            };
+            assert_eq!(confirmed.await, want);
+            let got = stdin.try_recv().ok();
+            assert_eq!(got.as_ref().map(|chunk| chunk.bytes.as_slice()), sent);
+        }
+        let asking = session.ask_paste();
+        let input = core.recv().await;
+        core.handle_offline(input, None);
+        assert_eq!(asking.await, None, "a finished one takes none");
     }
 
     #[tokio::test]

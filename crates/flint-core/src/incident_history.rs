@@ -56,6 +56,10 @@ pub enum IncidentDelivery {
     Failed,
     /// Never sent: too many waited for the permission to notify.
     Dropped,
+    /// Never sent: a suppression hid its problem.
+    Suppressed,
+    /// Not sent on its own: a summary counted it.
+    Summarised,
 }
 
 /// Snapshot for an object and problem on one pinned cluster. A recurrence is a
@@ -102,6 +106,8 @@ pub struct Incident {
     /// When it was last acknowledged, or that undone. Of two copies, the later says which.
     /// `None` if it never was, or by a Flint that did not note it.
     pub ack_changed: Option<Timestamp>,
+    /// A suppression hides its problem. It is open again once nothing does.
+    pub suppressed: bool,
     pub snoozed_until: Option<Timestamp>,
     /// Its `cluster` (a fleet summary's `first`) is [`Self::cluster`].
     pub event: AlertEvent,
@@ -136,6 +142,8 @@ struct Record {
     acknowledged: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ack_changed: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    suppressed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     snoozed_until: Option<String>,
     event: EventRecord,
@@ -221,6 +229,7 @@ impl Record {
             delivery: incident.delivery,
             acknowledged: incident.acknowledged,
             ack_changed: incident.ack_changed.map(|at| at.to_string()),
+            suppressed: incident.suppressed,
             snoozed_until: incident.snoozed_until.map(|until| until.to_string()),
             event,
         }
@@ -335,22 +344,32 @@ impl Record {
             delivery: self.delivery,
             acknowledged: self.acknowledged,
             ack_changed,
+            suppressed: self.suppressed,
             snoozed_until,
             event,
         })
     }
 }
 
-/// Keep the newest events in the inclusive age window. Stable ordering preserves
-/// the order of simultaneous alerts. Replay after merging so saves are idempotent.
+/// Keep the newest events in the inclusive age window, and those still needed whatever their age and
+/// number. Stable ordering preserves the order of simultaneous alerts. Replay after merging so saves are idempotent.
 pub fn bounded_at(
     mut incidents: Vec<Incident>,
     now: Timestamp,
     max_age: SignedDuration,
 ) -> Vec<Incident> {
-    incidents.retain(|i| now.duration_since(i.at) <= max_age);
+    // One still marked is needed once its suppression ends, and an outage until it does.
+    let needed = |i: &Incident| i.suppressed || i.is_open_outage();
+    incidents.retain(|i| needed(i) || now.duration_since(i.at) <= max_age);
     incidents.sort_by_key(in_order);
-    incidents.drain(..incidents.len().saturating_sub(MAX_INCIDENTS));
+    let mut over = incidents.len().saturating_sub(MAX_INCIDENTS);
+    incidents.retain(|i| {
+        let goes = over > 0 && !needed(i);
+        over -= usize::from(goes);
+        !goes
+    });
+    // The bound holds even if every one is needed.
+    incidents.drain(..over);
     track(&mut incidents);
     incidents
 }
@@ -449,6 +468,18 @@ pub struct IncidentFilter<'a> {
 }
 
 impl Incident {
+    /// It is the outage of a watched cluster, and not over: see [`crate::alerts::OutageChange`].
+    pub fn is_open_outage(&self) -> bool {
+        let outage = matches!(
+            self.event,
+            AlertEvent::ClusterUnavailable {
+                reason: Some(_),
+                ..
+            }
+        );
+        outage && self.history.resolved_at.is_none()
+    }
+
     fn subject(&self) -> Option<(Option<&str>, &str)> {
         Some(match &alert_of(&self.event)?.key.subject {
             AlertSubject::Workload { namespace, owner } => {
@@ -517,27 +548,35 @@ pub fn timeline<'a>(incidents: &'a [Incident], cluster: &ClusterPin) -> Vec<&'a 
     rows
 }
 
+/// `value` as text that leaves Flint may name it: hidden when it is a URL or holds anything but
+/// letters, digits and `punctuation`.
+fn name<'n>(value: &'n str, punctuation: &[u8]) -> &'n str {
+    if !value.is_empty()
+        && !value.contains("://")
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || punctuation.contains(&b))
+    {
+        value
+    } else {
+        "[redacted]"
+    }
+}
+
+/// A context's name as text that leaves Flint may hold it.
+pub(crate) fn shared_context(context: &str) -> &str {
+    name(context, b"-_.:/@")
+}
+
 /// Plain text only. Never copy notification text, URLs, ids or recording contents.
 pub fn handover<'a>(incidents: impl IntoIterator<Item = &'a Incident>) -> String {
     use std::fmt::Write as _;
-    fn name<'n>(value: &'n str, punctuation: &[u8]) -> &'n str {
-        if !value.is_empty()
-            && !value.contains("://")
-            && value
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || punctuation.contains(&b))
-        {
-            value
-        } else {
-            "[redacted]"
-        }
-    }
     let mut text = String::new();
     for i in incidents {
         let cluster = if matches!(i.event, AlertEvent::FleetSummary(_)) {
             "Fleet"
         } else {
-            name(&i.cluster, b"-_.:/@")
+            shared_context(&i.cluster)
         };
         let _ = write!(text, "{} {cluster} ", i.at);
         if let (Some(alert), Some((ns, object))) = (alert_of(&i.event), i.subject()) {

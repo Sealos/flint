@@ -29,6 +29,7 @@ use ring::{digest, hmac};
 use serde::{Deserialize, Serialize};
 
 use crate::credential::CredentialSource;
+use crate::env_path::app_path;
 
 /// The most clusters that can be watched, one feed each: what a trend store holds.
 pub const MAX_WATCHED_CLUSTERS: usize = crate::metrics_trend::MAX_CLUSTERS;
@@ -87,6 +88,11 @@ impl WatchedCluster {
             server: server.into(),
             sign_in: None,
         }
+    }
+
+    /// Its API server, without the proxy it is reached through.
+    pub fn api_server(&self) -> &str {
+        crate::connection::proxy::server_of_grant(&self.server)
     }
 
     /// Whether both name the same context on the same route, whatever their saved sign-ins.
@@ -206,7 +212,7 @@ impl PluginConsent {
     /// contents are read off the caller's thread: they are bound to the file as it is now, and a
     /// file that changes before they are read ends this.
     pub(crate) fn seal(definition: &PluginDefinition) -> Option<Self> {
-        Self::seal_under(definition, std::env::var_os("PATH").as_deref())
+        Self::seal_under(definition, app_path().as_deref())
     }
 
     /// [`Self::seal`] with `path_var` as the app's own `PATH`.
@@ -231,7 +237,7 @@ impl PluginConsent {
     /// the program in full, so it runs off the manager's loop. `None` for anything it can't
     /// confirm.
     pub(crate) fn restore(definition: &PluginDefinition, saved: &SavedSignIn) -> Option<Self> {
-        Self::restore_under(definition, saved, std::env::var_os("PATH").as_deref())
+        Self::restore_under(definition, saved, app_path().as_deref())
     }
 
     /// [`Self::restore`] with `path_var` as the app's own `PATH`.
@@ -296,7 +302,7 @@ impl PluginConsent {
     /// file, so it runs off the manager's loop: asked before each unattended start. Another
     /// program, a changed or missing one ends this for good: undoing that brings nothing back.
     pub(crate) fn verify(&self, definition: &PluginDefinition) -> bool {
-        self.verify_under(definition, std::env::var_os("PATH").as_deref())
+        self.verify_under(definition, app_path().as_deref())
     }
 
     /// [`Self::verify`] with `path_var` as the app's own `PATH`.
@@ -319,11 +325,7 @@ impl PluginConsent {
     /// behind a change; a file that may have changed is read in the background, and ends this if
     /// it did. Grants nothing by itself: each start asks [`Self::verify`] first.
     pub(crate) fn holds(&self, definition: &PluginDefinition) -> bool {
-        self.holds_at(
-            definition,
-            std::env::var_os("PATH").as_deref(),
-            Instant::now(),
-        )
+        self.holds_at(definition, app_path().as_deref(), Instant::now())
     }
 
     /// [`Self::holds`] with `path_var` as the app's own `PATH`, at `now`.
@@ -762,7 +764,7 @@ impl PluginDefinition {
     /// told (its `PATH` dropped, or none). It only tells why: it is `Some` exactly when its
     /// search is known and nothing resolves ([`PluginProgram::resolve`]).
     pub(crate) fn program_problem(&self) -> Option<ProgramProblem> {
-        self.program_problem_under(std::env::var_os("PATH").as_deref())
+        self.program_problem_under(app_path().as_deref())
     }
 
     /// [`Self::program_problem`] with `path_var` as the app's own `PATH`.
@@ -925,7 +927,7 @@ fn plugin_program(auth: &AuthInfo) -> Option<PluginProgram> {
 /// The absolute path of the file `exec`'s command runs, found as the consent finds it
 /// ([`PluginProgram::resolve`]), if it can be.
 pub(crate) fn resolved_program(exec: &ExecConfig) -> Option<PathBuf> {
-    exec_program(exec)?.resolve(std::env::var_os("PATH").as_deref())
+    exec_program(exec)?.resolve(app_path().as_deref())
 }
 
 /// [`plugin_program`] of `exec`.

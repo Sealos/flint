@@ -9,7 +9,6 @@
 
 // module-tests: list_combined_tests.rs
 
-use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -38,6 +37,7 @@ use gpui_kit::*;
 use super::super::cluster_tag::tag_dot;
 use super::super::detail::DetailView;
 use super::super::list_combined_usage::CombinedUsage;
+use super::super::list_coverage::{Gap, keeps_older_rows};
 use super::super::list_model::combined::{
     self as model, CombinedSource, EmptyState, MeasuredWidths, RowSeen, TrackedRow,
 };
@@ -53,10 +53,15 @@ use super::super::text_size::{self, at_base};
 use super::super::ui_state::set_key;
 use super::problems::{self, ClusterProblems, MemberFilter, ProblemFilter, ProblemListKind};
 use super::{
-    CONTEXT, NamespacePick, ROW_HEIGHT, limited_text, list_tooltip, long_press_area, notice,
-    ready_dot, ready_room, ready_tooltip, row_menu_anchor, sign_in_chip, state_chip,
-    tabular_figures, unlisted_text,
+    CONTEXT, NamespacePick, ROW_HEIGHT, layout, limited_text, list_tooltip, long_press_area,
+    managed, notice, pinned, ready_dot, ready_room, ready_tooltip, row_menu_anchor, sign_in_chip,
+    state_chip, tabular_figures, unlisted_text,
 };
+
+#[path = "list_combined_members.rs"]
+mod members;
+
+use members::{Applied, Tally};
 
 const FILTER_TOOLTIP: &str = "Filter by name, cluster, label, managed";
 
@@ -98,6 +103,12 @@ pub struct ToggleClusterGroup {
 #[derive(Debug, Clone, Default, PartialEq, Action)]
 #[action(namespace = combined_list, no_json)]
 pub struct ToggleGroupByCluster;
+
+/// Puts the clusters with the worst problems first while grouping by cluster, or orders them by
+/// name again.
+#[derive(Debug, Clone, Default, PartialEq, Action)]
+#[action(namespace = combined_list, no_json)]
+pub struct ToggleGroupsWorstFirst;
 
 /// Shows or hides the `-o wide` columns.
 #[derive(Debug, Clone, Default, PartialEq, Action)]
@@ -173,18 +184,17 @@ pub struct CombinedResourceList {
     pub(in super::super) label: String,
     /// Which members lack this kind, or can't be confirmed to serve it.
     kind_note: Option<String>,
-    /// Members that need a sign-in: their chip says so, and a click signs in through this.
-    signed_out: HashSet<ClusterId>,
-    member_sign_in: Option<set_members::MemberSignIn>,
-    /// Members whose Sign in click waits for the sign-in slot, with what it waits for: their
-    /// chip says so, with a Cancel that withdraws the click.
-    sign_in_waits: std::collections::HashMap<ClusterId, String>,
+    /// The members that need the person: their chips say so, with a Sign In, a Cancel of one
+    /// that waits for the sign-in slot, or a Retry.
+    help: set_members::MemberHelp,
     latest: CombinedSource,
     /// The source being drawn and its view. Always replaced together: a [`RowRef`] means
     /// nothing in any other list.
     pub(in super::super) shown: CombinedSource,
     /// Some member row of `shown` has a NodePool, so its column is drawn.
     pub(in super::super) node_pools: bool,
+    /// The rows of `view` are all of one namespace, by the list's own namespace filter.
+    rows_in_one_namespace: bool,
     pub(in super::super) view: Arc<CombinedView>,
     /// The filters, and the sort asked for.
     pub(in super::super) query: CombinedQuery,
@@ -202,6 +212,13 @@ pub struct CombinedResourceList {
     pub(in super::super) show_wide: bool,
     /// Whether old ReplicaSet revisions show, as on a single cluster's list. Hidden by default.
     pub(in super::super) show_old_revisions: bool,
+    /// While grouping by cluster, the groups with the worst problems come first.
+    worst_first: bool,
+    /// What `view` was computed with, and what it kept of each member of `shown`.
+    applied: Applied,
+    /// The selected row is being scrolled into view: until the next frame, where it was drawn
+    /// says nothing.
+    revealing: bool,
     /// How many old revisions the drawn view hides.
     old_revisions_hidden: usize,
     /// Keep a revision opened by name or being edited until the selection moves.
@@ -211,6 +228,8 @@ pub struct CombinedResourceList {
     selected_gone: bool,
     pub(in super::super) problems: ProblemFilter,
     widths: ColumnWidths,
+    /// The most markers a row drew beside its name while these columns are shown.
+    name_markers: usize,
     /// The widths last saved or reported to be: the newest measurement, not the grown ones.
     saved_widths: SavedColumnWidths,
     pub(in super::super) selected: Option<CombinedRowId>,
@@ -259,6 +278,8 @@ pub struct CombinedResourceList {
     computes: usize,
     remeasure: bool,
     pub(in super::super) drawn: Vec<(usize, f32)>,
+    /// Which of them stay in view when the table is scrolled sideways, worked out once a frame.
+    pins: layout::Pins,
     width_probe: super::WidthProbe,
     /// The pane width this frame was laid out for, at the default text size.
     laid_out_width: Option<f32>,
@@ -315,12 +336,11 @@ impl CombinedResourceList {
         let mut list = Self {
             label,
             kind_note: None,
-            signed_out: HashSet::new(),
-            member_sign_in: None,
-            sign_in_waits: std::collections::HashMap::new(),
+            help: Default::default(),
             node_pools: source.fills_node_pools(),
             shown: source.clone(),
             latest: source,
+            rows_in_one_namespace: false,
             view: Arc::new(CombinedView::default()),
             query: CombinedQuery {
                 namespaces,
@@ -333,11 +353,15 @@ impl CombinedResourceList {
             applied_sort: None,
             show_wide: false,
             show_old_revisions: false,
+            worst_first: false,
+            applied: Applied::default(),
+            revealing: false,
             old_revisions_hidden: 0,
             revealed_revision: false,
             revision_detail: None,
             selected_gone: false,
             problems: ProblemFilter::default(),
+            name_markers: 0,
             widths: ColumnWidths::seeded(saved_widths.clone(), &columns),
             saved_widths,
             selected: None,
@@ -360,6 +384,7 @@ impl CombinedResourceList {
             computes: 0,
             remeasure: false,
             drawn: Vec::new(),
+            pins: layout::Pins::default(),
             width_probe: super::WidthProbe::default(),
             laid_out_width: None,
             zoom: 1.,
@@ -393,6 +418,7 @@ impl CombinedResourceList {
             .bind::<ToggleClusterFilter>(Self::on_filter_cluster)
             .bind::<ToggleClusterGroup>(Self::on_toggle_group)
             .bind::<ToggleGroupByCluster>(Self::on_group_by)
+            .bind::<ToggleGroupsWorstFirst>(Self::on_worst_first)
             .bind::<ToggleCombinedWide>(Self::on_wide)
             .bind::<ToggleCombinedOldRevisions>(Self::on_old_revisions)
             .bind::<ToggleCombinedProblems>(Self::on_problems)
@@ -426,6 +452,15 @@ impl CombinedResourceList {
                 .is_some_and(|id| self.is_listed_row(id))
     }
 
+    /// Whether the row of object `uid` on `cluster` is the selected one, among those listed.
+    pub(in crate::ui) fn lists_selected(&self, cluster: &str, uid: &str) -> bool {
+        !self.out_of_date()
+            && self.selected_line.is_some()
+            && self.selected.as_ref().is_some_and(|id| {
+                *id.cluster == *cluster && *id.uid == *uid && !self.problems_hide(id)
+            })
+    }
+
     /// Whether a row's context menu is open on this list.
     pub(in crate::ui) fn has_open_row_menu(&self) -> bool {
         self.row_menus.is_open()
@@ -439,7 +474,7 @@ impl CombinedResourceList {
 
     /// Shift-F10 or the Menu key, or Show Row Menu from the palette: the selected row's menu, as
     /// a right-click opens it. A dialog keeps the keys.
-    fn show_selected_row_menu(
+    pub(in crate::ui) fn show_selected_row_menu(
         &mut self,
         _: &ShowRowMenu,
         window: &mut Window,
@@ -1058,6 +1093,7 @@ impl CombinedResourceList {
                     ),
                 })
             }),
+            group_order: self.group_order(&source),
             ..self.query.clone()
         };
         // A count covers every namespace, whatever the picker holds.
@@ -1184,13 +1220,21 @@ impl CombinedResourceList {
             return None;
         }
         let first_install = !std::mem::replace(&mut self.view_ready, true);
+        let groups_before = self.group_clusters();
+        let was_in_view = self.selected_in_view();
         self.widths
             .update(&source.columns, &computed.measured.widths, restart);
+        self.name_markers = if restart {
+            computed.measured.markers
+        } else {
+            self.name_markers.max(computed.measured.markers)
+        };
         self.remember_widths(&source, &computed.measured, cx);
         self.measured = Some(computed.measured);
         self.node_pools = source.fills_node_pools();
         self.shown = source;
         self.view = Arc::new(computed.view);
+        self.rows_in_one_namespace = computed.one_namespace;
         // Current if it started after the list was shown again, over a source that was not owed
         // a newer merge. What changed since is an ordinary update.
         if self.computing_epoch == self.shown_epoch && self.computing_counts {
@@ -1201,6 +1245,7 @@ impl CombinedResourceList {
         self.drawn = self.layout(self.laid_out_width);
         self.problems.set_awaiting(computed.awaiting);
         self.old_revisions_hidden = computed.old_revisions_hidden;
+        self.applied = computed.applied;
         if self.selected == computed.selected {
             let tracked = computed.tracked.unwrap_or(TrackedRow {
                 line: None,
@@ -1245,6 +1290,14 @@ impl CombinedResourceList {
             && let Some(line) = self.selected_line
         {
             self.scroll.scroll_to_item(line, ScrollStrategy::Center);
+        } else if let Some(line) = self.selected_line
+            && was_in_view
+            && (self.revealing || groups_before != self.group_clusters())
+        {
+            // Groups that change places must not take the selected row out of sight: the keys
+            // act from it.
+            self.scroll.scroll_to_item(line, ScrollStrategy::Nearest);
+            self.revealing = true;
         }
         cx.notify();
         if self.dirty {
@@ -1260,23 +1313,93 @@ impl CombinedResourceList {
         }
     }
 
-    /// The columns to draw and their widths. The table scrolls sideways when they do not fit;
-    /// spare width goes to the Name column.
+    /// The clusters of the groups drawn, in order.
+    fn group_clusters(&self) -> Vec<String> {
+        let members = self.shown.list.members();
+        let groups = self.view.groups().iter();
+        groups
+            .map(|group| members[group.member].cluster().to_owned())
+            .collect()
+    }
+
+    /// Whether the selected row is among those on screen, or about to be.
+    fn selected_in_view(&self) -> bool {
+        let Some(line) = self.selected_line else {
+            return false;
+        };
+        let rows = self.scroll.0.borrow().base_handle.clone();
+        let height = px(ROW_HEIGHT * self.zoom);
+        let top = height * line as f32 + rows.offset().y;
+        self.revealing || (top + height > px(0.) && top < rows.bounds().size.height)
+    }
+
+    fn column_width(&self, column: &flint_core::Column, chars: usize) -> f32 {
+        if column.role == flint_core::ColumnRole::Name {
+            layout::name_width(column, chars, self.name_markers)
+        } else {
+            super::column_width(column, chars)
+        }
+    }
+
+    /// The members' names, in the order rows number them.
+    fn member_names(&self) -> Vec<&str> {
+        let members = self.shown.list.members();
+        members.iter().map(|m| m.display_name()).collect()
+    }
+
+    /// The columns to draw and their widths, by the rules of a single cluster's list
+    /// ([`layout::Fit`]). Spare width goes to the Name column.
     fn layout(&self, available: Option<f32>) -> Vec<(usize, f32)> {
         let columns = &self.shown.columns;
-        let width = |chars: usize| chars as f32 * CHAR_WIDTH + CELL_PADDING;
         let mut drawn: Vec<(usize, f32)> =
             list_model::drawn_columns(columns, self.show_wide, self.node_pools)
                 .into_iter()
-                .map(|i| (i, width(self.widths.chars(i, &columns[i]))))
+                .map(|i| {
+                    (
+                        i,
+                        self.column_width(&columns[i], self.widths.chars(i, &columns[i])),
+                    )
+                })
                 .collect();
-        if let Some(room) = available
-            && let Some(name) = columns
-                .iter()
-                .position(|c| c.role == flint_core::ColumnRole::Name)
+        let Some(room) = available else {
+            return drawn;
+        };
+        let beside_detail = self.selected.is_some();
+        let sorted = self
+            .applied_sort
+            .as_ref()
+            .and_then(|sort| self.shown.list.column_index(&sort.column));
+        layout::Fit {
+            columns,
+            cluster: Some(layout::ClusterColumn {
+                at: CLUSTER_COLUMN,
+                min: layout::cluster_min(&self.member_names(), self.shown.any_tag()),
+            }),
+            room,
+            beside_detail,
+            rules: list_model::ShedRules {
+                ready_repeats_status: self
+                    .shown
+                    .kind
+                    .as_ref()
+                    .is_some_and(|kind| list_model::ready_repeats_status(kind.as_str())),
+                one_namespace: self.rows_in_one_namespace,
+            },
+            usage: self.shown.usage.widths,
+            name_markers: self.name_markers,
+        }
+        .apply(&mut drawn, |i| sorted == Some(i));
+        let room = room - super::SCROLLBAR_TRACK;
+        if let Some(name) = columns
+            .iter()
+            .position(|c| c.role == flint_core::ColumnRole::Name)
         {
-            let wanted = width(self.widths.wanted(name, &columns[name]));
+            let wanted = self.widths.wanted(name, &columns[name]);
+            let wanted = wanted as f32 * CHAR_WIDTH + CELL_PADDING;
             list_model::widen_name(&mut drawn, columns, room, wanted);
+        }
+        if beside_detail {
+            super::stretch_to_room(&mut drawn, room);
         }
         drawn
     }
@@ -1428,6 +1551,19 @@ impl CombinedResourceList {
         cx.notify();
     }
 
+    /// Left and Right scroll the table sideways, as in a single cluster's list.
+    fn scroll_sideways(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.focus.is_focused(window) && super::scroll_by_key(&self.hscroll, &event.keystroke) {
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
     fn on_close(&mut self, _: &CloseDetail, _: &mut Window, cx: &mut Context<Self>) {
         self.clear_selection(cx);
     }
@@ -1460,6 +1596,22 @@ impl CombinedResourceList {
 
     fn on_group_by(&mut self, _: &ToggleGroupByCluster, _: &mut Window, cx: &mut Context<Self>) {
         self.set_group_by_cluster(!self.query.group_by_cluster, cx);
+    }
+
+    /// Asking for the order while the list is not grouped groups it too.
+    fn on_worst_first(
+        &mut self,
+        _: &ToggleGroupsWorstFirst,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.has_problem_filter() {
+            return;
+        }
+        self.worst_first = !(self.worst_first && self.query.group_by_cluster);
+        self.query.group_by_cluster = true;
+        self.recompute(cx);
+        cx.notify();
     }
 
     fn on_wide(&mut self, _: &ToggleCombinedWide, _: &mut Window, cx: &mut Context<Self>) {
@@ -1545,23 +1697,27 @@ impl CombinedResourceList {
         if self.problems.update(values) {
             if self.problems.is_on() {
                 self.reconcile_problem_selection(cx);
+            }
+            if self.problems.is_on() || self.orders_by_problems(&self.latest) {
                 self.recompute(cx);
             }
             cx.notify();
         }
     }
 
-    /// Names the members whose problems could not be checked, with the toggle on.
+    /// Names the members whose problems could not be checked, and counts the rows not checked
+    /// yet, with the toggle on.
     pub(in super::super) fn problems_note(&self) -> Option<String> {
         let kind = self.shown.kind.as_ref()?;
         let members = self.shown.list.members();
-        self.problems
-            .unchecked_note(
+        problems::joined([
+            self.problems.unchecked_note(
                 kind,
                 &self.label,
                 members.iter().map(|m| (m.cluster(), m.display_name())),
-            )
-            .or_else(|| self.problems.awaiting_note())
+            ),
+            self.problems.awaiting_note(),
+        ])
     }
 
     fn render_lines(
@@ -1576,14 +1732,39 @@ impl CombinedResourceList {
         let theme = cx.theme();
         let now = unix_now();
         let ready_col = list_model::ready_column(&self.shown.columns);
+        let cluster_width = self
+            .drawn
+            .iter()
+            .find(|&&(col, _)| col == CLUSTER_COLUMN)
+            .map_or(0., |&(_, width)| width);
+        let tagged = self.shown.any_tag();
+        let labels = layout::cluster_labels(&self.member_names(), tagged, cluster_width);
+        let gaps = self.gaps();
+        let keep = self.applied.keep.as_ref();
+        let unjudged = |at: RowRef| {
+            let snapshot = self.shown.list.members()[at.member()].snapshot();
+            keep.zip(snapshot.rows.get(at.row()))
+                .is_some_and(|(keep, row)| keep.awaits_check(at.member(), row))
+        };
         let mut elements = Vec::with_capacity(range.len());
         for ix in range {
             match self.view.line(ix) {
                 Some(CombinedLine::Header(group)) => {
-                    elements.push(self.render_group(group, theme));
+                    elements.push(self.render_group(group, gaps[group.member], theme));
                 }
                 Some(CombinedLine::Row(at)) => {
-                    elements.push(self.render_row(&this, ix, at, ready_col, now, focused, theme));
+                    let label = labels.get(at.member()).map_or("", String::as_str);
+                    elements.push(self.render_row(
+                        &this,
+                        ix,
+                        at,
+                        label,
+                        unjudged(at),
+                        ready_col,
+                        now,
+                        focused,
+                        theme,
+                    ));
                 }
                 None => break,
             }
@@ -1591,7 +1772,7 @@ impl CombinedResourceList {
         elements
     }
 
-    fn render_group(&self, group: CombinedGroup, theme: &Theme) -> AnyElement {
+    fn render_group(&self, group: CombinedGroup, gap: Option<Gap>, theme: &Theme) -> AnyElement {
         let member = &self.shown.list.members()[group.member];
         let cluster = member.cluster().to_owned();
         h_flex()
@@ -1614,24 +1795,45 @@ impl CombinedResourceList {
                     cluster: cluster.clone(),
                 },
             ))
-            .child(
-                Icon::new(if group.collapsed {
-                    IconName::ChevronRight
-                } else {
-                    IconName::ChevronDown
-                })
-                .xsmall(),
-            )
-            .when_some(member.tag(), |el, tag| {
-                el.child(tag_dot(&cluster, tag, theme))
-            })
-            .child(member.display_name().to_owned())
-            .child(
-                div()
-                    .text_color(theme.muted_foreground)
-                    .font_features(tabular_figures())
-                    .child(group.count.to_string()),
-            )
+            .child(pinned::keep(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Icon::new(if group.collapsed {
+                            IconName::ChevronRight
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .xsmall(),
+                    )
+                    .when_some(member.tag(), |el, tag| {
+                        el.child(tag_dot(&cluster, tag, theme))
+                    })
+                    .child(member.display_name().to_owned())
+                    .child(
+                        div()
+                            .text_color(theme.muted_foreground)
+                            .font_features(tabular_figures())
+                            .child(group.count.to_string()),
+                    )
+                    .children(
+                        self.member_problems(&cluster)
+                            .map(|badge| members::problem_mark("group", &cluster, badge, theme)),
+                    )
+                    .when_some(gap, |el, gap| {
+                        el.child(
+                            div()
+                                .id(SharedString::from(format!("group-gap-{cluster}")))
+                                .font_normal()
+                                .text_color(theme.warning)
+                                .aria_label(gap.text())
+                                .child(gap.text())
+                                .test_support(),
+                        )
+                    }),
+                &self.hscroll,
+                false,
+            ))
             .test_support()
             .into_any_element()
     }
@@ -1642,6 +1844,8 @@ impl CombinedResourceList {
         list_entity: &WeakEntity<Self>,
         ix: usize,
         at: RowRef,
+        cluster_label: &str,
+        unjudged: bool,
         ready_col: Option<usize>,
         now: i64,
         focused: bool,
@@ -1653,6 +1857,7 @@ impl CombinedResourceList {
         let Some(info) = list.row_info(at) else {
             return div().h(at_base(ROW_HEIGHT)).into_any_element();
         };
+        let row = &member.snapshot().rows[at.row()];
         let ready = ready_col.and_then(|col| list.ready_facts(at, col));
         let ready_health = ready.map(ReplicaFacts::health);
         let muted = !member.state().is_current() || ready_health == Some(Health::Grey);
@@ -1670,7 +1875,12 @@ impl CombinedResourceList {
             _ => String::new(),
         };
         let finished = health && list_model::row_finished(columns, text_of);
+        let namespace_hidden = !self
+            .drawn
+            .iter()
+            .any(|&(col, _)| columns[col].role == flint_core::ColumnRole::Namespace);
         let ncols = columns.len().max(1);
+        let secrets = self.shown.is_secret_list();
         let mut el = h_flex()
             .id(SharedString::from(row_id(member.cluster(), info.uid)))
             .h(at_base(ROW_HEIGHT))
@@ -1680,10 +1890,14 @@ impl CombinedResourceList {
                 let style = super::super::theme::selected_row_style(theme, focused);
                 el.bg(style.fill)
                     .hover(move |el| el.bg(style.hover_fill))
-                    .child(super::super::theme::selection_edge_with_width(
-                        style.edge_color,
-                        px(0.),
-                        style.edge_width,
+                    .child(pinned::keep(
+                        super::super::theme::selection_edge_with_width(
+                            style.edge_color,
+                            px(0.),
+                            style.edge_width,
+                        ),
+                        &self.hscroll,
+                        false,
                     ))
                     .when_some(style.focus_ring, |el, ring| {
                         el.child(super::super::theme::selected_row_focus_ring(ring))
@@ -1732,6 +1946,7 @@ impl CombinedResourceList {
                 cx.stop_propagation();
             });
         }
+        let mut cells = Vec::with_capacity(self.drawn.len());
         for &(col, width) in &self.drawn {
             let cell = self.shown.cell(at, col, now);
             let ready = ready.filter(|_| ready_col == Some(col));
@@ -1747,17 +1962,17 @@ impl CombinedResourceList {
             let hover = usage_column
                 .then(|| self.shown.usage_hover(at, role))
                 .flatten();
-            let bar_room = if usage_column {
-                list_usage::BAR_ROOM_CHARS as f32 * CHAR_WIDTH
-            } else {
-                0.
-            };
+            let usage_widths = self.shown.usage.widths;
+            let slot_chars = usage_widths.slot_chars(role);
+            let bar_width = super::usage_bar_width(role, width, slot_chars);
+            let bar_room = super::bar_room(role, bar_width, usage_widths);
             let masked = matches!(cell, CombinedCell::Masked);
             let raw = move || match cell {
                 CombinedCell::Cluster { name, .. } => SharedString::from(name.to_owned()),
                 CombinedCell::Value(text) => SharedString::from(text.into_owned()),
                 CombinedCell::Blank | CombinedCell::Masked => SharedString::default(),
             };
+            let is_name = role == flint_core::ColumnRole::Name;
             let list_model::CellStyle {
                 shown,
                 tooltip,
@@ -1767,7 +1982,15 @@ impl CombinedResourceList {
             } = list_model::CellStyle::of(
                 &columns[col],
                 raw,
-                width - ready_room(health_dot) - bar_room,
+                list_model::text_width(
+                    &columns[col],
+                    row,
+                    secrets,
+                    width
+                        - ready_room(health_dot)
+                        - bar_room
+                        - problems::unjudged_room(unjudged, role),
+                ),
                 list_model::RowFlags {
                     stale: muted,
                     health: health && col != CLUSTER_COLUMN,
@@ -1778,7 +2001,21 @@ impl CombinedResourceList {
             let tooltip = hover
                 .map(SharedString::from)
                 .or_else(|| ready_tooltip(ready, &shown, tooltip));
-            el = el.child(
+            // Cut so that no two clusters of the list read the same.
+            let (shown, tooltip) = if col == CLUSTER_COLUMN {
+                let full = member.display_name();
+                let tip = (cluster_label != full).then(|| SharedString::from(full.to_owned()));
+                (SharedString::from(cluster_label.to_owned()), tip)
+            } else {
+                (shown, tooltip)
+            };
+            let tooltip = match info.namespace {
+                Some(namespace) if namespace_hidden && is_name => {
+                    Some(SharedString::from(format!("{namespace}/{}", info.name)))
+                }
+                _ => tooltip,
+            };
+            cells.push(
                 div()
                     .id(("cell", ix * ncols + col))
                     .h_full()
@@ -1815,28 +2052,42 @@ impl CombinedResourceList {
                     .when_some(bar, |el, bar| {
                         el.gap(px(super::USAGE_BAR_GAP)).child(super::usage_bar(
                             bar,
+                            bar_width,
                             theme,
                             format!("usage-bar-{}-{}-{role:?}", member.cluster(), info.uid),
                         ))
                     })
                     .child(super::value_slot(
                         shown,
-                        usage_column
-                            .then(|| self.shown.usage.chars(role) + list_usage::MARKER_CHARS),
+                        usage_column.then_some(slot_chars),
                         bar,
                         theme,
                     ))
-                    .when_some(tooltip, |el, text| el.tooltip(list_tooltip(text))),
+                    .when(is_name, |el| {
+                        let id = format!("{}/{}", member.cluster(), info.uid);
+                        el.children(managed::marker(&id, row, secrets, theme))
+                            .children(
+                                (!secrets)
+                                    .then(|| super::super::held::marker(&id, row, theme))
+                                    .flatten(),
+                            )
+                            .when(unjudged, |el| {
+                                el.child(problems::unjudged_marker(&id, theme))
+                            })
+                    })
+                    .when_some(tooltip, |el, text| el.tooltip(list_tooltip(text)))
+                    .into_any_element(),
             );
         }
-        el.child(div().flex_1())
+        el.children(pinned::cells(cells, self.pins, &self.hscroll))
+            .child(div().flex_1())
             .children(long_press.map(long_press_area))
             .test_support()
             .into_any_element()
     }
 
     fn render_header(&self, theme: &Theme) -> impl IntoElement {
-        let mut header = h_flex()
+        let header = h_flex()
             .h(at_base(super::COLUMN_HEADER_HEIGHT))
             .w_full()
             .flex_none()
@@ -1844,6 +2095,7 @@ impl CombinedResourceList {
             .text_color(theme.table_head_foreground)
             .text_xs();
         let combined = self.shown.list.columns();
+        let mut cells = Vec::with_capacity(self.drawn.len());
         for &(col, width) in &self.drawn {
             let column = &combined[col];
             let sorted = self
@@ -1864,7 +2116,7 @@ impl CombinedResourceList {
                 occurrence: column.key.occurrence,
             };
             let focus = self.focus.clone();
-            header = header.child(
+            cells.push(
                 super::HeaderCell {
                     id: header_id(&column.key),
                     name,
@@ -1875,10 +2127,13 @@ impl CombinedResourceList {
                     numeric,
                     centered: false,
                 }
-                .render(theme, Some(focus), click),
+                .render(theme, Some(focus), click)
+                .into_any_element(),
             );
         }
-        header.child(div().flex_1())
+        header
+            .children(pinned::cells(cells, self.pins, &self.hscroll))
+            .child(div().flex_1())
     }
 
     fn namespaced(&self) -> bool {
@@ -1919,6 +2174,25 @@ impl CombinedResourceList {
                         self.focus.clone(),
                         ToggleGroupByCluster,
                     )),
+            )
+            .when(
+                self.query.group_by_cluster && self.has_problem_filter(),
+                |el| {
+                    el.child(
+                        Button::new("toggle-groups-worst-first")
+                            .xsmall()
+                            .ghost()
+                            .label(if compact { "Worst" } else { "Worst First" })
+                            .accessibility_label("Worst First")
+                            .tooltip("Put the clusters with the worst problems first")
+                            .selected(self.worst_first)
+                            .toggled(self.worst_first)
+                            .on_click(registry::on_click_in(
+                                self.focus.clone(),
+                                ToggleGroupsWorstFirst,
+                            )),
+                    )
+                },
             )
             .when(self.has_problem_filter(), |el| {
                 el.child(
@@ -2008,8 +2282,8 @@ impl CombinedResourceList {
             )
     }
 
-    /// One note per member: its tag, name, row count and sync state. Clicking it filters the
-    /// list to that cluster.
+    /// One note per member: its tag, name, row count, problems and sync state. Clicking it
+    /// filters the list to that cluster.
     fn render_members(&self, theme: &Theme) -> impl IntoElement {
         let list = &self.shown.list;
         let chosen = &self.query.clusters;
@@ -2026,7 +2300,8 @@ impl CombinedResourceList {
             .children(list.members().iter().enumerate().map(|(i, member)| {
                 let cluster = member.cluster().to_owned();
                 let active = chosen.contains(&cluster);
-                let signed_out = self.signed_out.contains(&cluster);
+                let signed_out = self.help.signed_out.contains(&cluster);
+                let count = self.member_count(i);
                 h_flex()
                     .id(SharedString::from(format!("member-{cluster}")))
                     .aria_label(member.display_name().to_owned())
@@ -2050,13 +2325,23 @@ impl CombinedResourceList {
                         div()
                             .text_color(theme.muted_foreground)
                             .font_features(tabular_figures())
-                            .child(member.row_count().to_string()),
+                            .child(count.clone())
+                            .test_text(count),
                     )
-                    .child(match self.sign_in_waits.get(&cluster) {
+                    .children(
+                        self.member_problems(&cluster)
+                            .map(|badge| members::problem_mark("member", &cluster, badge, theme)),
+                    )
+                    .child(match self.help.waits.get(&cluster) {
                         Some(wait) => render_member_wait(&cluster, wait, theme),
                         None if signed_out => self.render_member_sign_in(&cluster, theme),
                         None => state_chip(member.state(), self.shown.feeds[i], theme),
                     })
+                    .when(
+                        member.row_count() > 0 && keeps_older_rows(member.state()),
+                        |el| el.child(members::older_rows(&cluster, theme)),
+                    )
+                    .children(self.help.chip_action(&cluster, member.display_name()))
                     .when_some(self.shown.coverage[i].limit.as_ref(), |el, limit| {
                         let note = SharedString::from(model::limited_note(limit));
                         let detail = limit_detail(&self.label, limit);
@@ -2083,7 +2368,7 @@ impl CombinedResourceList {
     /// (A member whose click waits for the sign-in slot shows [`render_member_wait`] instead.)
     fn render_member_sign_in(&self, cluster: &str, theme: &Theme) -> AnyElement {
         let chip = sign_in_chip(theme);
-        match &self.member_sign_in {
+        match &self.help.sign_in {
             Some(sign_in) => div()
                 .id(SharedString::from(format!("member-sign-in-{cluster}")))
                 .cursor_pointer()
@@ -2097,19 +2382,15 @@ impl CombinedResourceList {
         }
     }
 
-    /// Marks the members that need a sign-in on their chips, whose Sign in runs `sign_in`, and
-    /// those whose Sign in waits for the sign-in slot (`waits`, with what each waits for).
-    pub(in super::super) fn set_signed_out(
+    /// Marks the members that need the person on their chips, with what `help` offers each.
+    pub(in super::super) fn set_member_help(
         &mut self,
-        members: HashSet<ClusterId>,
-        sign_in: set_members::MemberSignIn,
-        waits: std::collections::HashMap<ClusterId, String>,
+        help: set_members::MemberHelp,
         cx: &mut Context<Self>,
     ) {
-        self.member_sign_in = Some(sign_in);
-        if self.signed_out != members || self.sign_in_waits != waits {
-            self.signed_out = members;
-            self.sign_in_waits = waits;
+        let same = self.help.shows_same(&help);
+        self.help = help;
+        if !same {
             cx.notify();
         }
     }
@@ -2166,44 +2447,51 @@ impl CombinedResourceList {
         if !self.view_ready || self.out_of_date() {
             return Some(EmptyState::Loading);
         }
-        model::empty_state(&self.shown, &self.view, &self.query.clusters)
+        model::empty_state(
+            &self.shown,
+            &self.view,
+            &self.applied.query.clusters,
+            &self.message_gaps(),
+        )
     }
 
     fn placeholder(&self, theme: &Theme) -> Option<AnyElement> {
-        let label = &self.label;
         let empty = self.empty_state()?;
-        let base = h_flex()
-            .id("list-placeholder")
-            .size_full()
-            .justify_center()
-            .items_center()
+        let text = self.empty_text(empty);
+        let title = h_flex()
+            .id("list-placeholder-title")
             .gap_2()
             .text_sm()
-            .text_color(theme.muted_foreground);
+            .aria_label(text.title.clone())
+            .when(empty == EmptyState::Loading, |el| {
+                el.child(Spinner::new().small())
+            })
+            .child(text.title)
+            .test_support();
         Some(
-            match empty {
-                EmptyState::Loading => base
-                    .child(Spinner::new().small())
-                    .child(format!("Loading {label}…")),
-                EmptyState::NoRows => base.child(format!("No {label}")),
-                EmptyState::NoRowsListed => base.child(format!(
-                    "No {label} in the namespaces listed. Each cluster's note says which."
-                )),
-                // Every row that passed is an old revision the toggle hides.
-                EmptyState::NoMatch if self.old_revisions_hidden > 0 => {
-                    let hidden = list_model::old_revisions_text(self.old_revisions_hidden)
-                        .unwrap_or_default();
-                    base.child(format!(
-                        "Only old revisions: {hidden}. Show in the toolbar lists them."
-                    ))
-                }
-                EmptyState::NoMatch => base.child(format!("No {label} match the filters")),
-                EmptyState::Unresolved => base.child(format!(
-                    "Could not list {label} on every cluster. Each cluster's note says why."
-                )),
-            }
-            .test_support()
-            .into_any_element(),
+            v_flex()
+                .id("list-placeholder")
+                .size_full()
+                .justify_center()
+                .items_center()
+                .gap_1()
+                .p_6()
+                .overflow_hidden()
+                .text_color(theme.muted_foreground)
+                .child(title)
+                .when_some(text.detail, |el, detail| {
+                    el.child(
+                        div()
+                            .id("list-placeholder-detail")
+                            .max_w(px(560.))
+                            .text_xs()
+                            .aria_label(detail.clone())
+                            .child(detail)
+                            .test_support(),
+                    )
+                })
+                .test_support()
+                .into_any_element(),
         )
     }
 }
@@ -2211,6 +2499,8 @@ impl CombinedResourceList {
 /// One background computation's result, for [`CombinedResourceList::install`].
 struct Computed {
     view: CombinedView,
+    /// The namespace filter left the rows of one namespace.
+    one_namespace: bool,
     measured: MeasuredWidths,
     selected: Option<CombinedRowId>,
     tracked: Option<TrackedRow>,
@@ -2218,6 +2508,7 @@ struct Computed {
     awaiting: usize,
     /// Old ReplicaSet revisions left out of the view.
     old_revisions_hidden: usize,
+    applied: Applied,
 }
 
 /// `hide_old`: leave out old ReplicaSet revisions, as a single cluster's list does, all but the
@@ -2236,6 +2527,8 @@ fn compute_view(
     let awaiting = AtomicUsize::new(0);
     let old_hidden = AtomicUsize::new(0);
     let members = source.list.members();
+    let found: Vec<AtomicUsize> = members.iter().map(|_| AtomicUsize::new(0)).collect();
+    let matched: Vec<AtomicUsize> = members.iter().map(|_| AtomicUsize::new(0)).collect();
     let pending = hide_old.flatten();
     let old_columns: Vec<Option<OldRevisionColumns>> = if hide_old.is_some() {
         members
@@ -2267,6 +2560,7 @@ fn compute_view(
         query,
         now,
         |member, row| {
+            found[member].fetch_add(1, Ordering::Relaxed);
             let kept = keep.is_none_or(|keep| {
                 if keep.awaits_check(member, row) {
                     awaiting.fetch_add(1, Ordering::Relaxed);
@@ -2284,6 +2578,9 @@ fn compute_view(
                 old_hidden.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
+            if kept {
+                matched[member].fetch_add(1, Ordering::Relaxed);
+            }
             kept
         },
         |at, role| {
@@ -2297,8 +2594,26 @@ fn compute_view(
     let tracked = selected
         .as_ref()
         .map(|id| model::track_selection(source, &view, id, seen.as_ref(), now));
+    let tallies = members
+        .iter()
+        .zip(found.into_iter().zip(matched))
+        .map(|(member, (found, matched))| {
+            let chosen =
+                query.clusters.is_empty() || query.clusters.iter().any(|c| c == member.cluster());
+            chosen.then(|| Tally {
+                found: found.into_inner(),
+                matched: matched.into_inner(),
+            })
+        })
+        .collect();
     Computed {
+        applied: Applied {
+            query: query.clone(),
+            keep: keep.cloned(),
+            tallies,
+        },
         view,
+        one_namespace: query.namespaces.len() == 1,
         measured,
         selected,
         tracked,
@@ -2322,7 +2637,7 @@ fn problems_hide(source: &CombinedSource, keep: &MemberFilter, id: &CombinedRowI
 /// A member whose Sign in click waits for the sign-in slot: what it waits for (`wait`, "waiting
 /// for the sign-in of …"), and a Cancel that withdraws the click. The Cancel stops its click
 /// there, so it never also toggles the chip's filter.
-fn render_member_wait(cluster: &str, wait: &str, theme: &Theme) -> AnyElement {
+pub(in super::super) fn render_member_wait(cluster: &str, wait: &str, theme: &Theme) -> AnyElement {
     let action = CancelSignIn {
         cluster: cluster.to_owned(),
     };
@@ -2415,9 +2730,16 @@ impl Render for CombinedResourceList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Column widths are laid out at the default text size and drawn scaled with the text.
         self.zoom = text_size::zoom(window);
+        self.revealing = false;
         let available = self.width_probe.available(self.zoom);
         self.laid_out_width = available;
         self.drawn = self.layout(available);
+        self.pins = layout::pins(
+            &self.drawn,
+            &self.shown.columns,
+            Some(CLUSTER_COLUMN),
+            self.laid_out_width,
+        );
         let open_menu = row_menu::drawn_row_menu(self, window, cx);
         let total_width: f32 = self.drawn.iter().map(|(_, w)| w).sum();
         let lines = self.view.line_count();
@@ -2441,7 +2763,7 @@ impl Render for CombinedResourceList {
                             v_flex()
                                 .h_full()
                                 .w_full()
-                                .min_w(at_base(total_width))
+                                .min_w(at_base(total_width + super::SCROLLBAR_TRACK))
                                 .child(self.render_header(theme))
                                 .child(
                                     uniform_list("rows", lines, processor)
@@ -2476,11 +2798,13 @@ impl Render for CombinedResourceList {
             .on_action(cx.listener(Self::on_filter_cluster))
             .on_action(cx.listener(Self::on_toggle_group))
             .on_action(cx.listener(Self::on_group_by))
+            .on_action(cx.listener(Self::on_worst_first))
             .on_action(cx.listener(Self::on_wide))
             .on_action(cx.listener(Self::on_old_revisions))
             .on_action(cx.listener(Self::on_problems))
             .on_action(cx.listener(Self::on_show_all))
             .on_action(cx.listener(Self::show_selected_row_menu))
+            .on_key_down(cx.listener(Self::scroll_sideways))
             .size_full()
             .min_w_0()
             .relative()

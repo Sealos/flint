@@ -61,7 +61,8 @@ impl AlertTracker {
             snapshot: Some(
                 self.recent
                     .iter()
-                    .filter(|r| !r.acknowledged && shown.contains(r.notification.tag.as_str()))
+                    .filter(|r| !r.acknowledged && !r.suppressed)
+                    .filter(|r| shown.contains(r.notification.tag.as_str()))
                     .map(|r| (r.id.clone(), r.revision))
                     .collect(),
             ),
@@ -83,7 +84,7 @@ impl AlertTracker {
     fn acknowledge_where(&mut self, chosen: impl Fn(&RecentAlert) -> bool) -> Acknowledged {
         let mut done = Vec::new();
         for alert in &mut self.recent {
-            if alert.acknowledged || !chosen(alert) {
+            if alert.acknowledged || alert.suppressed || !chosen(alert) {
                 continue;
             }
             let snoozed_until = alert.set_acknowledged(true);

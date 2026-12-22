@@ -7,11 +7,11 @@ use std::sync::Arc;
 
 use flint_core::combined::{CombinedCell, CombinedMember, RowRef};
 use flint_core::thresholds::Thresholds;
-use flint_core::{ClusterId, ColumnRole, KindSnapshot};
+use flint_core::{ClusterId, ColumnRole, KindId, KindSnapshot};
 
 use super::dashboard::NO_METRICS_SERVER;
 use super::list_model::combined::CombinedSource;
-use super::list_usage::{self, UsageSource, UsageValues};
+use super::list_usage::{self, MetricsGap, UsageSource, UsageValues, UsageWidths};
 
 pub(super) type MemberSources = BTreeMap<ClusterId, (UsageSource, Thresholds)>;
 
@@ -28,7 +28,11 @@ pub(super) struct CombinedUsage {
     values: HashMap<ClusterId, MemberUsage>,
     not_installed: HashSet<ClusterId>,
     pub hint: Option<String>,
-    widest: [usize; 2],
+    /// What the usage columns have to hold over every member.
+    pub widths: UsageWidths,
+    /// Each member's own, kept while its reads fail.
+    member_widths: HashMap<ClusterId, UsageWidths>,
+    kind: Option<KindId>,
 }
 
 impl CombinedUsage {
@@ -39,19 +43,42 @@ impl CombinedUsage {
         sources: &MemberSources,
         previous: Option<&Self>,
     ) -> Self {
-        let mut usage = Self::default();
+        let kind = members.first().map(|m| m.snapshot.kind.clone());
+        let widths_before = previous
+            .filter(|p| p.kind == kind)
+            .map(|p| &p.member_widths);
+        let mut usage = Self {
+            kind,
+            ..Self::default()
+        };
         let mut missing = Vec::new();
         let mut no_feed = Vec::new();
+        // The members of each reason, which one sentence names.
+        let mut unread: Vec<(&MetricsGap, Vec<&str>)> = Vec::new();
         for member in members {
             let Some((source, thresholds)) = sources.get(&member.snapshot.cluster) else {
                 continue;
             };
+            let before = widths_before.and_then(|all| all.get(&member.snapshot.cluster));
+            if let Some(before) = before
+                && *source != UsageSource::NotInstalled
+            {
+                let cluster = member.snapshot.cluster.clone();
+                usage.member_widths.insert(cluster, *before);
+            }
             match source {
                 UsageSource::NotInstalled => {
                     usage.not_installed.insert(member.snapshot.cluster.clone());
                     missing.push(member.display_name.as_str());
                 }
                 UsageSource::NoFeed => no_feed.push(member.display_name.as_str()),
+                UsageSource::Unread(gap) => {
+                    let name = member.display_name.as_str();
+                    match unread.iter_mut().find(|(known, _)| *known == gap) {
+                        Some((_, names)) => names.push(name),
+                        None => unread.push((gap, vec![name])),
+                    }
+                }
                 _ => {}
             }
             if source.shows_columns() && !member.snapshot.columns.is_empty() {
@@ -64,12 +91,10 @@ impl CombinedUsage {
                         || Arc::new(source.values(&member.snapshot.rows)),
                         |kept| kept.shown.0.clone(),
                     );
-                for (i, role) in [ColumnRole::CpuUsage, ColumnRole::MemoryUsage]
-                    .into_iter()
-                    .enumerate()
-                {
-                    usage.widest[i] = usage.widest[i].max(values.chars(role));
-                }
+                let widths = values.widths().after(before.copied().unwrap_or_default());
+                usage.widths.merge(widths);
+                let cluster = member.snapshot.cluster.clone();
+                usage.member_widths.insert(cluster, widths);
                 usage.values.insert(
                     member.snapshot.cluster.clone(),
                     MemberUsage {
@@ -92,16 +117,22 @@ impl CombinedUsage {
                 no_feed.join(", ")
             ));
         }
+        let mut unread: Vec<String> = unread
+            .into_iter()
+            .map(|(gap, mut names)| {
+                names.sort();
+                gap.members_text(&names.join(", "))
+            })
+            .collect();
+        // Not in the members' order, which changes.
+        unread.sort();
+        hints.extend(unread);
         usage.hint = (!hints.is_empty()).then(|| hints.join(" "));
         usage
     }
 
     pub fn visible(&self) -> bool {
         !self.values.is_empty()
-    }
-
-    pub fn chars(&self, role: ColumnRole) -> usize {
-        self.widest[usize::from(role == ColumnRole::MemoryUsage)]
     }
 
     pub fn forget(&mut self, cluster: &str) {
@@ -123,8 +154,11 @@ impl CombinedSource {
         if self.usage.not_installed.contains(member.cluster()) {
             return Some(NO_METRICS_SERVER.into());
         }
-        let (values, _) = self.usage_values(at)?;
-        values.hover(role, at.row(), member.snapshot())
+        let usage = self.usage.values.get(member.cluster())?;
+        if let Some(gap) = usage.source.gap() {
+            return Some(gap.text().into_owned());
+        }
+        usage.shown.0.hover(role, at.row(), member.snapshot())
     }
 
     pub(super) fn cell(&self, at: RowRef, col: usize, now: i64) -> CombinedCell<'_> {

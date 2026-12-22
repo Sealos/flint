@@ -6,7 +6,7 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use flint_core::handle::{MemberReport, MemberStatus, OpenedSet};
+use flint_core::handle::{FailedNext, MemberReport, MemberStatus, OpenedSet};
 use flint_core::protection::WriteRefusal;
 use flint_core::settings::ClusterPin;
 use flint_core::write::{WriteError, WriteProposal, WriteReview};
@@ -2763,6 +2763,144 @@ async fn a_stopped_fleet_run_continues_with_the_rest_after_a_new_review(cx: &mut
     assert!(!continues(cx), "nothing is left");
 }
 
+// covers UP-102, UP-155: a set's preview that comes back once a filter hid its row, in a window
+// showing only the list, opens no question and says so.
+#[gpui_kit::test]
+async fn a_set_preview_is_dropped_once_its_row_left_the_screen(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let row = open_beta_row(cx, dir.path()).await;
+    let t = &row.t;
+    row.hold_alpha.store(true, Ordering::SeqCst);
+    t.dispatch(cx, "cluster_sets::RestartAcrossSet", Value::Null)
+        .unwrap();
+    let alpha = row.alpha_writes.clone();
+    cx.wait_for(t.window, WAIT, move |_, _| {
+        alpha.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    gpui_kit::VisualTestContext::from_window(t.window, cx)
+        .simulate_resize(gpui_kit::size(gpui_kit::px(500.), gpui_kit::px(700.)));
+    t.workspace.update(cx, |ws, cx| {
+        ws.list_in_front = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    t.click(cx, "list-filter");
+    t.type_text(cx, "nothing-is-called-this");
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |window, cx| {
+        window.render_frame(cx);
+        let ws = workspace.read(cx);
+        ws.drawn_panes(cx).list && ws.shown_detail(cx).is_err()
+    })
+    .await;
+    row.hold_alpha.store(false, Ordering::SeqCst);
+    dropped(cx, t).await;
+    assert_eq!(row.alpha_writes.load(Ordering::SeqCst), 1, "its dry run");
+}
+
+/// Waits until the window says a review was dropped, and checks that no question opened.
+async fn dropped(cx: &mut TestAppContext, t: &TestWorkspace) {
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        let why = workspace.read(cx).action_error();
+        why.is_some_and(|why| why.contains("no longer on screen"))
+    })
+    .await;
+    assert!(!t.has_confirmation(cx));
+}
+
+// covers UP-102: a set's preview that comes back once another row is selected opens no question
+// about the one it was asked for on.
+#[gpui_kit::test]
+async fn a_set_preview_is_dropped_once_another_row_is_selected(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let row = open_beta_row(cx, dir.path()).await;
+    let t = &row.t;
+    row.hold_alpha.store(true, Ordering::SeqCst);
+    t.dispatch(cx, "cluster_sets::RestartAcrossSet", Value::Null)
+        .unwrap();
+    let alpha = row.alpha_writes.clone();
+    cx.wait_for(t.window, WAIT, move |_, _| {
+        alpha.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    select_row(cx, t, "kind-alpha");
+    assert_eq!(detail_cluster(cx, t).as_deref(), Some("kind-alpha"));
+    row.hold_alpha.store(false, Ordering::SeqCst);
+    dropped(cx, t).await;
+}
+
+// covers UP-103: a preview asked for on Home opens its question only while Home is in front: not
+// over Settings, nor once Home was left.
+#[gpui_kit::test]
+async fn a_home_preview_is_dropped_once_home_is_not_in_front(cx: &mut TestAppContext) {
+    for settings in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let home = home_with_problem(cx, dir.path(), &["kind-alpha", "kind-beta"]).await;
+        let t = &home.t;
+        home.hold_alpha.store(true, Ordering::SeqCst);
+        perform_home_restart(cx, t);
+        let alpha = home.alpha_writes.clone();
+        cx.wait_for(t.window, WAIT, move |_, _| {
+            alpha.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        if settings {
+            t.dispatch(cx, "flint::OpenSettings", Value::Null).unwrap();
+        } else {
+            leave_home(cx, t);
+        }
+        home.hold_alpha.store(false, Ordering::SeqCst);
+        dropped(cx, t).await;
+    }
+}
+
+/// Opens the Alerts inbox in Home's place.
+fn leave_home(cx: &mut TestAppContext, t: &TestWorkspace) {
+    cx.update(|cx| crate::ui::alert_center::install(&t.model, cx));
+    t.workspace.update(cx, |ws, cx| {
+        assert!(ws.home_in_front(cx), "Home is in front at first");
+        ws.home.alerts = Some(Default::default());
+        assert!(!ws.home_in_front(cx));
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
+// covers UP-103: the plan after the target list opens only while Home is still in front.
+#[gpui_kit::test]
+async fn a_home_plan_is_dropped_once_home_was_left_behind_its_targets(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_with_problem(cx, dir.path(), &["kind-alpha", "kind-beta"]).await;
+    let t = &home.t;
+    perform_home_restart(cx, t);
+    wait_for_dialog(cx, t, "Restart web: choose the clusters").await;
+    leave_home(cx, t);
+    press_only_ok(cx, t).await;
+    dropped(cx, t).await;
+}
+
+// covers UP-102: Continue is offered by the run's strip over any view, so its review opens there
+// too, over Home for one.
+#[gpui_kit::test]
+async fn continue_opens_its_review_over_home(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let row = open_beta_row(cx, dir.path()).await;
+    let t = &row.t;
+    start_held_fleet_restart(cx, &row).await;
+    close_fleet_results(cx, t).await;
+    t.dispatch(cx, "cluster_sets::StopFleetRun", Value::Null)
+        .unwrap();
+    row.hold_alpha.store(false, Ordering::SeqCst);
+    wait_for_strip(cx, t, "Restarting web on 2 clusters: Stopped:").await;
+    t.dispatch(cx, "workspace::OpenHome", Value::Null).unwrap();
+    t.dispatch(cx, "cluster_sets::ContinueFleetRun", Value::Null)
+        .unwrap();
+    let plan = keep_restart_targets(cx, t).await;
+    assert_eq!(plan.title, "Restart web on 1 of 1 cluster?");
+}
+
 /// Confirms a fleet restart of the open row and waits until alpha's write is held on its way.
 async fn start_held_fleet_restart(cx: &mut TestAppContext, row: &OpenRow) {
     let t = &row.t;
@@ -3482,7 +3620,8 @@ async fn a_chosen_member_reconnecting_closes_the_target_list(cx: &mut TestAppCon
         // As the core reports a definition that can't be confirmed for a while: the member can
         // be asked again afterwards, on the connection this fake core still has.
         set_unconfirmed(cx, t, moves, true);
-        t.wait_for_no_confirmation(cx).await;
+        // The next list opens only once this one has left, or both would be drawn.
+        t.wait_for_closed_dialog(cx, 0).await;
         set_unconfirmed(cx, t, moves, false);
         for writes in [&row.alpha_writes, &row.beta_writes] {
             assert_eq!(writes.load(Ordering::SeqCst), reviews, "dry runs only");
@@ -4098,8 +4237,13 @@ fn signed_out(cluster: &str) -> MemberReport {
 }
 
 fn failed(cluster: &str) -> MemberReport {
+    failed_until(cluster, FailedNext::Retry)
+}
+
+/// `cluster`'s connection failed, and `next` brings it back.
+fn failed_until(cluster: &str, next: FailedNext) -> MemberReport {
     let error = SafeErrorText::reduced("refused");
-    report(cluster, MemberStatus::Failed { error }, false)
+    report(cluster, MemberStatus::Failed { error, next }, false)
 }
 
 /// The empty-state block's rows as `(cluster, cause line, action label)`.
@@ -4233,6 +4377,123 @@ async fn a_chips_sign_in_is_its_own_control(cx: &mut TestAppContext) {
         error.is_some_and(|e| e.contains("kind-beta")),
         "the core answered"
     );
+}
+
+// #1423: beside a working member a failed one has a Retry of its own. It asks the core for that
+// member, keeps the set and its filter, and goes once the member connects.
+#[gpui_kit::test]
+async fn a_failed_member_beside_a_working_one_is_retried_in_the_set(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_with_reports(cx, dir.path(), vec![failed("kind-beta")]).await;
+    t.wait_for_element(cx, "member-retry-kind-beta").await;
+    assert_eq!(
+        t.label(cx, "member-retry-kind-beta").as_deref(),
+        Some("Retry kind-beta")
+    );
+    assert!(t.find(cx, "member-retry-kind-alpha").is_none());
+    let active = |cx: &mut TestAppContext| {
+        t.workspace.read_with(cx, |ws, cx| {
+            let active = ws.model.read(cx).active_cluster();
+            active.map(|c| c.info.name.clone())
+        })
+    };
+    let before = active(cx);
+
+    t.click(cx, "member-retry-kind-beta");
+    cx.run_until_parked();
+    assert_eq!(active(cx), before, "nothing is selected");
+    t.workspace.read_with(cx, |ws, cx| {
+        let shown = ws.model.read(cx).keep_watching("kind-beta");
+        let definition = shown.and_then(|view| view.definition);
+        assert!(definition.is_some());
+        assert_eq!(
+            ws.sets.retried,
+            [("kind-beta".to_owned(), definition)],
+            "the core was asked once, for the definition shown"
+        );
+        let run = ws.sets.running.as_ref().expect("the set stays open");
+        assert_eq!(run.members.len(), 2);
+        assert!(run.list.read(cx).query.clusters.is_empty(), "no filter");
+    });
+
+    let live = report("kind-beta", MemberStatus::Live, false);
+    t.workspace
+        .update(cx, |ws, cx| ws.set_member_reports(vec![live], cx));
+    cx.run_until_parked();
+    assert!(t.find(cx, "member-retry-kind-beta").is_none());
+}
+
+// #1423: the cards of the set's dashboard say what keeps a member from being read, and offer
+// what the list offers for it.
+#[gpui_kit::test]
+async fn dashboard_cards_offer_retry_and_sign_in(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_with_reports(
+        cx,
+        dir.path(),
+        vec![
+            report("kind-alpha", MemberStatus::Live, false),
+            failed("kind-beta"),
+        ],
+    )
+    .await;
+    t.dispatch(cx, "cluster_sets::OpenClusterSetDashboard", Value::Null)
+        .unwrap();
+    t.wait_for_element(cx, "set-card-retry-kind-beta").await;
+    t.wait_for_element(cx, "set-card-note-kind-beta").await;
+    assert_eq!(
+        t.label(cx, "set-card-note-kind-beta").as_deref(),
+        Some("Connection failed: refused.")
+    );
+    assert!(t.find(cx, "set-card-retry-kind-alpha").is_none());
+    assert!(t.find(cx, "set-card-sign-in-kind-beta").is_none());
+
+    // Signed out: the one-time Sign In, bound as the chip's is, says what it runs.
+    t.workspace.update(cx, |ws, cx| {
+        ws.set_member_reports(vec![signed_out("kind-beta")], cx)
+    });
+    t.wait_for_element(cx, "set-card-sign-in-kind-beta").await;
+    assert!(t.find(cx, "set-card-retry-kind-beta").is_none());
+    t.click(cx, "set-card-sign-in-kind-beta");
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        workspace.read(cx).sets.error.is_some()
+    })
+    .await;
+    let error = t.workspace.read_with(cx, |ws, _| ws.sets.error.clone());
+    assert!(error.unwrap().contains("kind-beta"), "the core answered");
+
+    // A failed one whose sign-in nothing lets run needs its Sign In, not a Retry, and one ended
+    // until it is selected needs that.
+    for (next, offered) in [
+        (FailedNext::SignIn, "set-card-sign-in-kind-beta"),
+        (FailedNext::Select, "set-card-select-kind-beta"),
+    ] {
+        t.workspace.update(cx, |ws, cx| {
+            ws.set_member_reports(vec![failed_until("kind-beta", next)], cx)
+        });
+        t.wait_for_element(cx, offered).await;
+        assert!(t.find(cx, "set-card-retry-kind-beta").is_none(), "{next:?}");
+        let retry = t.dispatch(
+            cx,
+            "cluster_sets::RetrySetMember",
+            json!({ "cluster": "kind-beta" }),
+        );
+        assert!(retry.is_err(), "{next:?}");
+    }
+
+    // A paused member offers nothing.
+    t.workspace.update(cx, |ws, cx| {
+        ws.set_member_reports(vec![report("kind-beta", MemberStatus::Live, true)], cx)
+    });
+    cx.run_until_parked();
+    for action in ["retry", "sign-in", "select"] {
+        let id = format!("set-card-{action}-kind-beta");
+        assert!(
+            !cx.update_window(t.window, |_, window, _| window.try_find(id).is_some())
+                .unwrap()
+        );
+    }
 }
 
 // ADR-0022: a member whose Sign in waits for another cluster's sign-in names it on its chip,
@@ -4620,6 +4881,11 @@ async fn wait_for_plan(cx: &mut TestAppContext, t: &TestWorkspace) -> confirm::D
 /// target list offers, and waits for the plan.
 /// The entry sits under the problem list, below the test window's fold.
 async fn offer_home_restart(cx: &mut TestAppContext, t: &TestWorkspace) -> confirm::DialogText {
+    perform_home_restart(cx, t);
+    keep_restart_targets(cx, t).await
+}
+
+fn perform_home_restart(cx: &mut TestAppContext, t: &TestWorkspace) {
     cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
         .unwrap();
     assert!(t.find(cx, HOME_RESTART).is_some(), "Home draws it");
@@ -4632,7 +4898,6 @@ async fn offer_home_restart(cx: &mut TestAppContext, t: &TestWorkspace) -> confi
     })
     .unwrap()
     .unwrap();
-    keep_restart_targets(cx, t).await
 }
 
 // covers UP-103: a workload whose problem Home shows on two connected clusters is restarted on
@@ -4848,7 +5113,7 @@ async fn home_only_watched(
                     .await;
             }
             let url = home_url(cx, t, cluster);
-            let now = std::time::Instant::now();
+            let now = flint_core::sign_in_click::SignInClick::now();
             core.sign_in_watched(cluster, &url, view.definition, view.shown_sign_in, now)
                 .await
                 .unwrap();
@@ -6060,6 +6325,9 @@ async fn compare_in_a_set_offers_only_its_current_members(cx: &mut TestAppContex
         vec![path]
     })
     .await;
+    // Every state here is fed: the core's own events, which arrive when its threads get to
+    // them, would replace a fed `Connected`.
+    t.stop_core_events(cx);
     connect(cx, &t, "kind-alpha");
     connect(cx, &t, "kind-beta");
     connect(cx, &t, "kind-gamma");
@@ -6077,8 +6345,6 @@ async fn compare_in_a_set_offers_only_its_current_members(cx: &mut TestAppContex
         ["kind-beta", "kind-alpha", "kind-gamma"]
     );
     open_both(cx, &t).await;
-    // Opening the set starts a real attempt on a member, which the silent server never answers.
-    t.stop_core_events(cx);
     connect(cx, &t, "kind-alpha");
     connect(cx, &t, "kind-beta");
     select_row(cx, &t, "kind-beta");
@@ -6290,4 +6556,89 @@ async fn a_sets_alerts_menu_offers_its_members_by_name(cx: &mut TestAppContext) 
     for item in ["This cluster", "Alerts on", "Alerts off"] {
         assert!(!in_menu(cx, &t, item), "{item}");
     }
+}
+
+// covers UP-42: with a set open the shell's toolbar compares with the selected row's cluster, and
+// with none selected, with the set's members.
+#[gpui_kit::test]
+async fn a_shell_beside_a_set_says_where_it_stands(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_quiet_workspace(cx, dir.path()).await;
+    for cluster in ["kind-alpha", "kind-beta"] {
+        connect(cx, &t, cluster);
+    }
+    open_both(cx, &t).await;
+    let (_, _fake) = crate::ui::support_tests::open_fake_shell(cx, &t);
+    let says = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        t.label(cx, "terminal-elsewhere")
+    };
+    assert_eq!(says(cx), None, "its cluster is a member");
+    select_row(cx, &t, "kind-beta");
+    assert_eq!(
+        says(cx).as_deref(),
+        Some("Not the selected object's cluster")
+    );
+    select_row(cx, &t, "kind-alpha");
+    assert_eq!(says(cx), None);
+    t.dispatch(cx, "resource_list::CloseDetail", Value::Null)
+        .unwrap();
+    t.workspace.update(cx, |ws, cx| {
+        let run = ws.sets.running.as_mut().unwrap();
+        run.members
+            .retain(|member| member.context() != "kind-alpha");
+        cx.notify();
+    });
+    assert_eq!(says(cx).as_deref(), Some("Not in the open set"));
+}
+
+// covers UP-70: a set that does not open after its question about forwards ended none, so a
+// forward that fails right after is announced.
+#[gpui_kit::test]
+async fn a_set_that_does_not_open_hides_no_forwards_failure(cx: &mut TestAppContext) {
+    use flint_core::port_forward::{
+        FakeForward, ForwardFailure, ForwardFailureKind, ForwardRequest, ForwardState,
+        ForwardTarget,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_quiet_workspace(cx, dir.path()).await;
+    let (forward, fake) = FakeForward::new(ForwardRequest {
+        cluster: "kind-alpha".into(),
+        namespace: "demo".into(),
+        target: ForwardTarget::Pod("web".into()),
+        remote_port: 8080,
+        local_port: None,
+        server: None,
+        uid: None,
+        on: None,
+    });
+    fake.listen(18090);
+    t.dispatch(cx, "port_forward::ShowPortForwards", Value::Null)
+        .unwrap();
+    let workspace = t.workspace.clone();
+    cx.update_window(t.window, |_, window, cx| {
+        workspace.update(cx, |ws, cx| {
+            let view = ws.dock.read(cx).forwards().unwrap().clone();
+            view.update(cx, |view, cx| view.adopt_for_tests(forward, window, cx));
+            let mut mv = ws.open_set_move(Vec::new());
+            mv.ends = Some("kind-alpha".to_owned());
+            ws.expect_forward_ends(&mv, cx);
+            ws.sets.opening = Some(PendingOpen {
+                token: 7,
+                pins: Vec::new(),
+                set_id: None,
+            });
+            ws.finish_open(7, None, Err("a member is gone".into()), window, cx);
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+    fake.end(ForwardState::Failed(ForwardFailure {
+        kind: ForwardFailureKind::TargetGone,
+        message: "pod/web is gone".into(),
+    }));
+    cx.run_until_parked();
+    assert!(t.find(cx, "forward-failures").is_some());
 }

@@ -440,11 +440,21 @@ impl SetLogView {
 
     /// Whether this tab has a session at work on `cluster`: what a disconnect of it would end.
     pub fn live_on(&self, cluster: &str) -> bool {
-        self.members.iter().any(|m| {
-            m.cluster == cluster
-                && m.session.is_some()
-                && m.snapshot.as_ref().is_none_or(|s| !s.state.has_ended())
-        })
+        self.live_session(cluster).is_some()
+    }
+
+    /// The server that session was opened on, if it was opened on one of its own.
+    pub fn live_server(&self, cluster: &str) -> Option<Option<String>> {
+        let server = self.live_session(cluster)?.pinned_server()?;
+        Some(server.map(str::to_owned))
+    }
+
+    fn live_session(&self, cluster: &str) -> Option<&LogSession> {
+        self.members
+            .iter()
+            .filter(|m| m.cluster == cluster)
+            .filter(|m| m.snapshot.as_ref().is_none_or(|s| !s.state.has_ended()))
+            .find_map(|m| m.session.as_ref())
     }
 
     fn has_failed_streams(&self) -> bool {
@@ -476,6 +486,7 @@ impl SetLogView {
         let state = match combined_status(&self.members) {
             TabStatus::Starting => S::Connecting,
             TabStatus::Live => S::Streaming,
+            TabStatus::Read => S::Read,
             TabStatus::Retrying => S::Reconnecting {
                 attempt: 0,
                 back_off: false,

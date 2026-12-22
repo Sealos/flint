@@ -32,8 +32,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use flint_core::{
-    ClusterId, CoreHandle, LineFormat, LineId, LineSelection, LogFilter, LogOptions, LogOrder,
-    LogRange, LogSearch, LogSession, LogSnapshot, LogState, LogSubject, SearchQuery, Severity,
+    ClusterId, CoreHandle, LevelChoice, LineFormat, LineId, LineSelection, LogFilter, LogOptions,
+    LogOrder, LogRange, LogSearch, LogSession, LogSnapshot, LogState, LogSubject, SearchQuery,
+    Severity,
 };
 use gpui_kit::base::{TestSupportExt as _, TestTextExt as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -50,16 +51,18 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
 use super::confirm::{self, DialogText};
 use super::dock::{DockItem, TabKey, TabStatus};
+use super::error_copy::copied_error;
 use super::log_model::{self, ListChange, SourceLabels, Tone};
 use super::menu_record;
 use super::notice::{details_button, error_detail, notice, notice_with_disclosure};
 use super::registry::{
-    self, DragSelection, JumpToEnd, NextMatch, OpenPodLogs, PrevMatch, ReconnectLogs,
-    RetryPodStream, SaveLines, SaveScope, SelectLine, SetLogContext, ToggleErrorsOnly,
+    self, ChooseLogLevels, CycleLogLevels, DragSelection, JumpToEnd, NextMatch, OpenPodLogs,
+    PrevMatch, ReconnectLogs, RetryPodStream, SaveLines, SaveScope, SelectLine, SetLogContext,
     ToggleGrouped, ToggleLogRegex, ToggleMatchingOnly, TogglePause, ToggleSources,
     ToggleTimestamps, ToggleWrap,
 };
@@ -140,6 +143,8 @@ pub struct LogView {
     session: LogSession,
     /// The snapshot drawn. The list has exactly one item per line in it.
     snapshot: Arc<LogSnapshot>,
+    /// When the state shown began: when a failed tab failed, for its copied error.
+    state_since: Timestamp,
     show_error_details: bool,
     /// Why Reconnect cannot run now (`Workspace::sessions_blocked`): disabled, saying so.
     reconnect_blocked: Option<String>,
@@ -191,8 +196,8 @@ pub struct LogView {
     current_match: Option<LineId>,
     /// Show only the lines matching the search, with `context` lines around each (UP-48).
     matching_only: bool,
-    /// Show only warnings and errors.
-    errors_only: bool,
+    /// Which severities are shown.
+    levels: LevelChoice,
     /// Lines shown before and after each line a filter shows.
     context: usize,
     /// The filtered view's rows, while a filter is on ([`LogView::is_filtered`]); the list has
@@ -357,6 +362,20 @@ impl LogView {
         Self::with_session(core, session, request, window, cx)
     }
 
+    /// As [`Self::read_on`], for a tab on one pod: it reads only the pod with `uid`.
+    pub fn read_on_pod(
+        core: CoreHandle,
+        request: LogRequest,
+        target: flint_core::LogTarget,
+        (read_on, uid): (flint_core::handle::ReadOn, String),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let session =
+            core.open_pod_logs_read(&request.cluster, read_on, target, uid, request.options());
+        Self::with_session(core, session, request, window, cx)
+    }
+
     fn with_session(
         core: CoreHandle,
         session: LogSession,
@@ -406,6 +425,7 @@ impl LogView {
             retaining_range: false,
             core,
             session,
+            state_since: Timestamp::now(),
             show_error_details: false,
             snapshot: Arc::new(LogSnapshot {
                 lines: Default::default(),
@@ -436,7 +456,7 @@ impl LogView {
             pattern_error: None,
             current_match: None,
             matching_only: false,
-            errors_only: false,
+            levels: LevelChoice::All,
             context: 0,
             filter: None,
             filtering: false,
@@ -572,6 +592,9 @@ impl LogView {
     }
 
     fn take_snapshot(&mut self, snapshot: Arc<LogSnapshot>, cx: &mut Context<Self>) {
+        if snapshot.state != self.snapshot.state {
+            self.state_since = Timestamp::now();
+        }
         // A snapshot queued before a trim must not bring its lines back. Its blocks are let go
         // off the UI thread.
         let cutoff = self.trim_cutoff();
@@ -946,7 +969,7 @@ impl LogView {
             can_save: self.has_lines() && !self.filter_pending(),
             has_matches: self.has_matches(),
             has_selection: self.has_selection(),
-            errors_only: self.errors_only,
+            levels: self.levels,
             regex: self.regex,
             matching_only: self.matching_only,
             context: self.filter_spec().is_active().then_some(self.context),
@@ -1292,11 +1315,14 @@ impl LogView {
         }
     }
 
-    /// Copy Tab Error: puts [`Self::error_text`] on the clipboard.
+    /// Copy Tab Error: puts [`Self::error_text`] on the clipboard, led by where and when it was.
     pub(super) fn copy_error(&mut self, cx: &mut Context<Self>) {
         let Some(text) = self.error_text() else {
             return;
         };
+        let r = &self.request;
+        let what = log_model::copied_subject(&r.cluster, &r.subject, r.previous);
+        let text = copied_error(&what, self.state_since, &text);
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.set_note(Tone::Muted, "Copied the error.".to_owned(), cx);
         cx.notify();
@@ -1585,7 +1611,12 @@ impl LogView {
         let count = if filtering {
             "Filtering…".to_owned()
         } else {
-            log_model::shown_count(self.is_filtered().then(|| self.row_count()), lines.len())
+            let shown =
+                log_model::shown_count(self.is_filtered().then(|| self.row_count()), lines.len());
+            match log_model::unleveled_text(self.hidden_without_level()) {
+                Some(unleveled) => format!("{shown} · {unleveled}"),
+                None => shown,
+            }
         };
         let streams = self
             .snapshot
@@ -1903,10 +1934,13 @@ impl LogView {
                             Button::new("log-errors-only")
                                 .xsmall()
                                 .ghost()
-                                .label("Errors")
-                                .selected(self.errors_only)
-                                .tooltip("Show only warnings and errors (E)")
-                                .on_click(registry::on_click(ToggleErrorsOnly)),
+                                .label(self.levels.label())
+                                .selected(self.levels != LevelChoice::All)
+                                .tooltip(
+                                    "Show all levels, Warn+ (warnings and errors) or errors \
+                                     only (E)",
+                                )
+                                .on_click(registry::on_click(CycleLogLevels)),
                         )
                     })
                     .when(self.can_pause(), |el| {
@@ -2438,7 +2472,7 @@ impl LogView {
             let spec = self.filter_spec();
             let text = match &self.pattern_error {
                 Some(error) if spec.query.is_some() => error.clone(),
-                _ => log_model::filter_empty_text(&spec),
+                _ => log_model::filter_empty_text(&spec, self.hidden_without_level()),
             };
             (false, text)
         };
@@ -2493,7 +2527,9 @@ fn fill_menu(
                 Toggle::Sources => item.on_click(registry::on_click(ToggleSources)),
                 Toggle::Grouped => item.on_click(registry::on_click(ToggleGrouped)),
                 Toggle::Wrap => item.on_click(registry::on_click(ToggleWrap)),
-                Toggle::ErrorsOnly => item.on_click(registry::on_click(ToggleErrorsOnly)),
+                Toggle::Levels(levels) => item.on_click(registry::on_click(ChooseLogLevels {
+                    levels: levels.label().to_owned(),
+                })),
                 Toggle::Regex => item.on_click(registry::on_click(ToggleLogRegex)),
                 Toggle::MatchingOnly => item.on_click(registry::on_click(ToggleMatchingOnly)),
                 Toggle::Context(lines) => item.on_click(registry::on_click(SetLogContext {

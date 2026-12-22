@@ -24,6 +24,7 @@ use flint_core::display::{
 use flint_core::handle::MemberStatus;
 use flint_core::handle::{AdmittedMember, LeftOutMember, MemberReport, OpenedSet};
 use flint_core::settings::{ClusterPin, Settings, SettingsError};
+use flint_core::sign_in_click::SignInClick;
 use flint_core::{ClusterId, ClusterSummary, KindId, KindSnapshot, NavEntry, SyncState};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -46,14 +47,15 @@ use super::super::list_model::combined::CombinedSource;
 use super::super::port_forward_view;
 use super::super::registry::{
     self, ActionError, ActivateSelectedCluster, Bind, CloseClusterSet, CloseDetail,
-    DeleteClusterSet, EditClusterSet, FocusFilter, Forward, Guards, OpenClusterSet,
-    OpenClusterSetDashboard, OpenPickedClusters, OpenSelectedRow, RenameClusterSet, SaveClusterSet,
-    SelectFirst, SelectLast, SelectNext, SelectPrev, ShowClusterSetList, ShowRowMenu,
-    ToggleClusterPicking, TogglePickedCluster, ToggleSelectedClusterInChoice, WatchClusterSet,
+    DeleteClusterSet, EditClusterSet, FocusFilter, ForwardCurrent, Guards, OpenClusterSet,
+    OpenClusterSetDashboard, OpenPickedClusters, OpenSelectedRow, RenameClusterSet, RetrySetMember,
+    SaveClusterSet, SelectCluster, SelectFirst, SelectLast, SelectNext, SelectPrev,
+    ShowClusterSetList, ShowRowMenu, ToggleClusterPicking, TogglePickedCluster,
+    ToggleSelectedClusterInChoice, WatchClusterSet,
 };
 use super::super::set_members::{
-    self, MemberAction, MemberCause, MemberLine, MemberSignIn, SignInTarget, failed_cause,
-    paused_text, refusal_cause,
+    self, MemberAction, MemberCause, MemberHelp, MemberLine, MemberSignIn, SignInTarget,
+    failed_cause, paused_text, refusal_cause,
 };
 use super::super::set_watch;
 use super::super::validated_field::ValidatedField;
@@ -65,6 +67,7 @@ use super::super::view_state::{
 use super::WRITES_PAUSED;
 use super::forwards::{ANOTHER_QUESTION_OPEN, Confirmed, LEAVE_SET_QUESTION};
 use super::keys::Pane;
+use super::on_screen::Without;
 use super::{Workspace, takes_focus, writes_paused_reason};
 
 /// How often the running set's members are asked for what the connection state leaves out.
@@ -89,6 +92,9 @@ pub(super) struct ClusterSets {
     /// Set while a confirmed discard of an unsaved set runs its action.
     leave_confirmed: bool,
     error: Option<String>,
+    /// The Retry clicks the core was asked for, with the definition each was bound to.
+    #[cfg(test)]
+    retried: Vec<(ClusterId, Option<u64>)>,
     pub(super) running: Option<RunningSet>,
     /// The newest admission still waiting for the core's answer.
     opening: Option<PendingOpen>,
@@ -246,6 +252,8 @@ impl ClusterSets {
             _enter,
             leave_confirmed: false,
             error: None,
+            #[cfg(test)]
+            retried: Vec::new(),
             running: None,
             opening: None,
             next_opening: 0,
@@ -463,9 +471,9 @@ fn member_note(
 impl Workspace {
     /// The set actions' checks, and the list actions' while a combined list is open.
     pub(super) fn set_guards(guards: Guards<Self>) -> Guards<Self> {
-        // The combined list kept behind the dashboard takes no keys.
-        fn list_open(ws: &Workspace, _: &App) -> bool {
-            ws.list.is_some() || ws.sets.running.as_ref().is_some_and(|r| !r.covers_list())
+        // A list that is not on screen, nor its detail, takes no keys.
+        fn list_open(ws: &Workspace, cx: &App) -> bool {
+            ws.rows_reachable(cx)
         }
         fn dashboard_open(ws: &Workspace, _: &App) -> bool {
             ws.home.dashboard.is_none() && ws.set_dashboard().is_some()
@@ -486,19 +494,13 @@ impl Workspace {
                 .and_then(|view| view.read(cx).row_navigation_available_in(focus, window, cx))
                 .unwrap_or_else(|| list_open(ws, cx))
         }
-        // A single cluster's list, or the set's while it is drawn: not behind its dashboard,
-        // nor behind a row's detail in a narrow window, where its menu would not show.
+        // A list while it is drawn: anywhere else its menu would not show.
         fn list_row_menu(ws: &Workspace, cx: &App) -> bool {
-            ws.list
-                .as_ref()
+            ws.drawn_list(cx)
                 .is_some_and(|list| list.read(cx).can_show_row_menu())
                 || ws
-                    .sets
-                    .running
-                    .as_ref()
-                    .filter(|run| run.dashboard.is_none())
-                    .filter(|_| !ws.set_detail_alone())
-                    .is_some_and(|run| run.list.read(cx).can_show_row_menu())
+                    .drawn_set_list(cx)
+                    .is_some_and(|list| list.read(cx).can_show_row_menu())
         }
         fn list_covered(ws: &Workspace, _: &App) -> bool {
             ws.sets
@@ -517,6 +519,31 @@ impl Workspace {
                 },
             )
             .when::<OpenSetProblem>(dashboard_open)
+            .add::<RetrySetMember>(
+                |ws, _| ws.sets.is_open(),
+                |ws, action, cx| {
+                    let cause = ws
+                        .sets
+                        .running
+                        .as_ref()
+                        .and_then(|run| ws.set_member_cause(run, &action.cluster, cx));
+                    let retries = cause.and_then(MemberCause::action) == Some(MemberAction::Retry);
+                    retries.then_some(()).ok_or_else(|| {
+                        ActionError::rejected::<RetrySetMember>("a retry does not bring it back")
+                    })
+                },
+            )
+            .add::<registry::OpenSetHelmRelease>(
+                |ws, _| ws.set_dashboard().is_some(),
+                |ws, action, cx| ws.check_set_helm_release(action, cx),
+            )
+            .when::<registry::ToggleSetHelmDifferences>(|ws, cx| {
+                ws.set_dashboard()
+                    .is_some_and(|view| view.read(cx).helm.can_filter())
+            })
+            // Over Home too: a large set's dashboard draws the same matrix.
+            .when::<registry::ScrollSetHelmLeft>(|ws, _| ws.set_dashboard().is_some())
+            .when::<registry::ScrollSetHelmRight>(|ws, _| ws.set_dashboard().is_some())
             .when::<registry::RefreshSetHelm>(|ws, cx| {
                 ws.set_dashboard()
                     .is_some_and(|view| view.read(cx).helm.can_refresh())
@@ -556,7 +583,8 @@ impl Workspace {
                         .read(cx)
                         .active_forwards()
                         .and_then(|view| view.read(cx).row_menu_available_in(focus, window, cx))
-                        .unwrap_or_else(|| list_row_menu(ws, cx))
+                        // A problem's row opens its own menu, whatever is selected behind it.
+                        .unwrap_or_else(|| ws.is_problem_row(focus, cx) || list_row_menu(ws, cx))
                 },
             )
             .when::<CloseClusterSet>(|ws, _| ws.sets.is_open())
@@ -620,7 +648,8 @@ impl Workspace {
                     .bind::<OpenClusterSet>(Self::open_saved)
                     .bind::<RenameClusterSet>(Self::ask_rename_set)
                     .bind::<DeleteClusterSet>(Self::ask_delete_set)
-                    .bind::<CloseClusterSet>(Self::close_set),
+                    .bind::<CloseClusterSet>(Self::close_set)
+                    .bind::<RetrySetMember>(Self::retry_set_member),
             ),
         ))
     }
@@ -632,10 +661,15 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> E {
         let element = Self::bind_set_actions(registry::OnView::new(element, cx)).into_element();
-        let list = self.sets.running.as_ref().map(|run| &run.list);
-        let element =
-            CombinedResourceList::bind_actions(Forward::new(element, list)).into_element();
-        CombinedResourceList::bind_list_actions(Forward::new(element, list)).into_element()
+        let open = self.sets.is_open();
+        let rows = ForwardCurrent::new(element, open, cx, Self::reachable_set_list);
+        let rows = CombinedResourceList::bind_actions(rows);
+        let element = CombinedResourceList::bind_list_actions(Without::<_, ShowRowMenu>::new(rows))
+            .into_inner()
+            .into_element();
+        ForwardCurrent::new(element, open, cx, Self::drawn_set_list)
+            .bind::<ShowRowMenu>(CombinedResourceList::show_selected_row_menu)
+            .into_element()
     }
 
     /// Reads the saved sets once, when the window opens.
@@ -986,7 +1020,9 @@ impl Workspace {
         };
         let view = cx.weak_entity();
         let name = name.to_owned();
-        confirm::open(window, cx, dialog, move |window, cx| {
+        let ends = forwards.as_ref().map(|_| named.forwards().clone());
+        let marks = self.forward_marks(&ends.unwrap_or_default(), cx);
+        confirm::open_marked(window, cx, dialog, marks, move |window, cx| {
             let (name, named) = (name.clone(), named.clone());
             let _ = view.update(cx, |_, cx| {
                 cx.defer_in(window, move |ws, window, cx| {
@@ -1247,7 +1283,7 @@ impl Workspace {
         }
         // Answered for this opening: carried past the core's preview below.
         let confirmed = confirmed.leaving_set(self.sets.leave_confirmed());
-        if self.dock.read(cx).forward_groups(None, cx).is_empty() {
+        if self.dock.read(cx).forward_groups(cx).is_empty() {
             self.start_open_set(pins, saved, window, cx);
             return;
         }
@@ -1388,6 +1424,9 @@ impl Workspace {
             // where the open was asked for (Home, the set bar).
             self.refuse(why.clone(), cx);
             self.sets.error = Some(why);
+            // It ends no forward after all.
+            let doing = self.open_set_move(Vec::new()).doing;
+            self.withdraw_forward_ends(&doing, cx);
             self.restore_core_set(cx);
             cx.notify();
             return;
@@ -1664,18 +1703,10 @@ impl Workspace {
         self.refuse(why, cx);
     }
 
-    /// Whether another view covers the running set's combined list: its dashboard, External
-    /// Secrets, Home, the Alerts inbox, a local screen, a maximized dock, or Settings. A detail
-    /// alone in a narrow window does not count: it depends on the list for whether its object
-    /// is gone, for stepping and for reopening a row, so the list keeps working behind it.
-    fn set_list_covered(&self, cx: &App) -> bool {
-        self.usage_panes_covered(cx) || self.settings_page.open
-    }
-
     /// Tells the running set's list whether it is covered, as the workspace draws. A list shown
     /// again merges and computes once, over the newest rows.
     pub(super) fn follow_set_list(&mut self, cx: &mut Context<Self>) {
-        let shown = !self.set_list_covered(cx);
+        let shown = !self.selection_covered(cx);
         let Some(run) = &mut self.sets.running else {
             return;
         };
@@ -1791,6 +1822,7 @@ impl Workspace {
             self.check_set_row(cx);
             self.tell_detail_sessions_blocked(cx);
             self.refresh_set_kinds(cx);
+            self.refresh_set_dashboard(cx);
             cx.notify();
         }
     }
@@ -1836,6 +1868,85 @@ impl Workspace {
         MemberSignIn::new(cx.entity().downgrade(), targets)
     }
 
+    /// The members of `run` that need the person, with what the set view offers each.
+    pub(super) fn member_help(&self, run: &RunningSet, cx: &Context<Self>) -> MemberHelp {
+        let model = self.model.read(cx);
+        let causes: Vec<(ClusterId, MemberCause)> = run
+            .members
+            .iter()
+            .filter_map(|m| {
+                let cause = self.set_member_cause(run, m.context(), cx)?;
+                Some((m.context().to_owned(), cause))
+            })
+            .collect();
+        MemberHelp {
+            signed_out: self.members_with(run, MemberCause::SignIn, cx),
+            failed: causes
+                .iter()
+                .filter(|(_, cause)| matches!(cause, MemberCause::Failed(_)))
+                .filter_map(|(cluster, _)| {
+                    let report = run.reports.iter().find(|r| r.cluster == *cluster)?;
+                    Some((cluster.clone(), set_members::failure_text(report)?))
+                })
+                .collect(),
+            actions: causes
+                .iter()
+                .filter_map(|(cluster, cause)| Some((cluster.clone(), cause.action()?)))
+                .collect(),
+            causes: causes.into_iter().collect(),
+            // Known with the members' kinds, by the caller.
+            unconfirmed: HashSet::new(),
+            waits: run
+                .members
+                .iter()
+                .filter_map(|m| {
+                    let wait = model.sign_in_waits_for(m.context())?;
+                    Some((m.context().to_owned(), wait))
+                })
+                .collect(),
+            sign_in: Some(self.member_sign_in(run, cx)),
+        }
+    }
+
+    /// Connects a failed member of the open set again now, as the set admitted it. The core
+    /// refuses one that changed since; why shows in the set's error.
+    fn retry_set_member(
+        &mut self,
+        action: &RetrySetMember,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(member) = self.sets.member(&action.cluster) else {
+            return;
+        };
+        let model = self.model.read(cx);
+        let shown = || model.keep_watching(&action.cluster)?.definition;
+        let definition = action.definition.or_else(shown);
+        let asked = model.core().retry_member(member, definition);
+        #[cfg(test)]
+        self.sets.retried.push((action.cluster.clone(), definition));
+        self.sets.error = None;
+        self.show_member_error(asked, cx);
+        cx.notify();
+    }
+
+    /// Shows why the core refused what a click `asked` of a member, if it does.
+    fn show_member_error(
+        &self,
+        asked: impl Future<Output = Result<(), String>> + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |ws, cx| {
+            if let Err(why) = asked.await {
+                let _ = ws.update(cx, |ws, cx| {
+                    ws.sets.error = Some(why);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     /// For a click on a signed-out member's Sign in alone ([`MemberSignIn`]): runs its sign-in
     /// once, now, for the member as the set admitted it and the definitions its control was
     /// drawn with. The core refuses it if any of them changed since; why shows in the set's
@@ -1857,18 +1968,10 @@ impl Workspace {
             &target.member,
             target.definition,
             target.shown,
-            std::time::Instant::now(),
+            SignInClick::now(),
         );
         self.sets.error = None;
-        cx.spawn(async move |ws, cx| {
-            if let Err(why) = asked.await {
-                let _ = ws.update(cx, |ws, cx| {
-                    ws.sets.error = Some(why);
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
+        self.show_member_error(asked, cx);
         cx.notify();
     }
 
@@ -2231,6 +2334,9 @@ impl Workspace {
                         let focus = takes_focus(focus, window, cx);
                         this.open_shell(request.clone(), focus, window, cx)
                     }
+                    DetailEvent::WaitEnded(opened, focus) => {
+                        this.open_after_wait(opened, focus, window, cx)
+                    }
                     DetailEvent::Refused(why) => this.refuse(why.clone(), cx),
                     DetailEvent::ConfirmWrite(review, reviewed_on) => {
                         this.confirm_detail_write(review, reviewed_on.clone(), window, cx)
@@ -2443,7 +2549,7 @@ impl Workspace {
                     if run.dashboard.is_some() {
                         "Overview"
                     } else if run.external_secrets.is_some() {
-                        "External Secrets"
+                        super::EXTERNAL_SECRETS
                     } else {
                         &run.kind_label
                     },
@@ -2502,11 +2608,17 @@ impl Workspace {
     }
 
     /// The members whose sign-in is what keeps them from showing rows.
+    #[cfg(test)]
     pub(super) fn signed_out_members(&self, run: &RunningSet, cx: &App) -> HashSet<ClusterId> {
+        self.members_with(run, MemberCause::SignIn, cx)
+    }
+
+    /// The members `cause` keeps from showing rows.
+    fn members_with(&self, run: &RunningSet, cause: MemberCause, cx: &App) -> HashSet<ClusterId> {
         run.members
             .iter()
             .map(|m| m.context())
-            .filter(|c| self.set_member_cause(run, c, cx) == Some(MemberCause::SignIn))
+            .filter(|c| self.set_member_cause(run, c, cx) == Some(cause))
             .map(str::to_owned)
             .collect()
     }
@@ -2582,10 +2694,16 @@ impl Workspace {
                                     .label(sign_in.label(&cluster))
                                     // not-an-action: the click is the consent for one sign-in run.
                                     .on_click(sign_in.on_click(&cluster)),
-                                MemberAction::Retry => super::theme::retry_button(
-                                    id,
-                                    set_members::retry_member(&cluster),
-                                ),
+                                MemberAction::Retry => {
+                                    super::theme::retry_button(id, sign_in.retry(&cluster))
+                                }
+                                MemberAction::Select => Button::new(id)
+                                    .xsmall()
+                                    .outline()
+                                    .label(action.label())
+                                    .on_click(registry::on_click(SelectCluster {
+                                        cluster: cluster.clone(),
+                                    })),
                             }
                         }))
                         .test_support()

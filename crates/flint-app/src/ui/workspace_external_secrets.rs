@@ -11,8 +11,8 @@ use gpui_kit::*;
 
 use super::super::external_secrets::ExternalSecretsView;
 use super::super::focus::release_unfocused_input;
-use super::Workspace;
 use super::keys::Place;
+use super::{Workspace, connection_stopped};
 
 impl Workspace {
     /// The kinds the active cluster serves, when discovery says it serves any.
@@ -107,6 +107,24 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Shows or hides what is behind the root cause `row` on the open screen.
+    pub(in crate::ui) fn toggle_external_secrets(&mut self, row: &str, cx: &mut Context<Self>) {
+        if let Some(view) = self.set_external_secrets() {
+            view.update(cx, |view, cx| view.toggle_group(row, cx));
+        } else if let Some(view) = &self.external_secrets {
+            view.update(cx, |view, cx| view.toggle_group(row, cx));
+        }
+    }
+
+    /// Draws more of `list` on the open screen.
+    pub(in crate::ui) fn show_more_external_secrets(&mut self, list: &str, cx: &mut Context<Self>) {
+        if let Some(view) = self.set_external_secrets() {
+            view.update(cx, |view, cx| view.show_more(list, cx));
+        } else if let Some(view) = &self.external_secrets {
+            view.update(cx, |view, cx| view.show_more(list, cx));
+        }
+    }
+
     /// Closes the screen, when it is open.
     pub(in crate::ui) fn close_external_secrets(&mut self, cx: &mut Context<Self>) {
         if self.external_secrets.take().is_some() {
@@ -143,8 +161,27 @@ impl Workspace {
         });
     }
 
-    /// Tells the open screen whether the main area shows it, so it reads only while it does.
-    /// Called as the workspace draws.
+    /// The screen's focus, while the main area of the active cluster draws it.
+    pub(in crate::ui) fn external_secrets_focus(&self, cx: &App) -> Option<FocusHandle> {
+        let view = self.external_secrets.as_ref()?;
+        let model = self.model.read(cx);
+        let cluster = model.active_cluster()?;
+        let drawn = !self.sets.is_open() && !connection_stopped(&model.coverage(cluster));
+        drawn.then(|| view.read(cx).focus_handle(cx))
+    }
+
+    /// Whether an External Secrets screen, the active cluster's or the open set's, is what the
+    /// header is about: it lists every namespace, whatever the namespace filter says.
+    pub(in crate::ui) fn external_secrets_open(&self) -> bool {
+        if self.sets.is_open() {
+            self.set_external_secrets().is_some()
+        } else {
+            self.external_secrets.is_some()
+        }
+    }
+
+    /// Tells the open screen whether the main area shows it, so it reads only while it does, and
+    /// why its refreshes are off. Called as the workspace draws.
     pub(in crate::ui) fn external_secrets_follow_main(&mut self, cx: &mut Context<Self>) {
         let main_shown = !self.home_shown(cx) && !self.settings_page.open && !self.dock_maximized;
         self.set_external_secrets_follow_main(main_shown, cx);
@@ -155,7 +192,12 @@ impl Workspace {
             && !self.sets.is_open()
             && !self.settings_page.open
             && !self.dock_maximized;
-        view.update(cx, |view, cx| view.set_shown(shown, cx));
+        let cluster = self.cluster.clone();
+        let read_only = cluster.and_then(|cluster| self.refresh_blocked(&cluster, cx));
+        view.update(cx, |view, cx| {
+            view.set_read_only(read_only);
+            view.set_shown(shown, cx);
+        });
     }
 }
 

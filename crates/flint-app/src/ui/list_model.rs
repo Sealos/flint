@@ -271,7 +271,7 @@ pub const NAME_MIN_CHARS: usize = 16;
 /// into spare width as far as any name needs.
 const NAME_MAX_CHARS: usize = 253;
 const AGE_CHARS: usize = 6;
-/// What a managed row's marker takes from its name cell, in characters.
+/// What each of a row's markers takes from its name cell, in characters.
 pub const MARKER_CHARS: usize = 5;
 /// Rows sampled per column when measuring. Enough to see the widths that matter without
 /// walking 10,000 rows on every update.
@@ -308,9 +308,8 @@ pub fn measure_columns(snapshot: &KindSnapshot, rows: &[u32], now: i64) -> Vec<u
                     .step_by(step)
                     .map(|&row| {
                         let row = &snapshot.rows[row as usize];
-                        let extra = if column.role == ColumnRole::Name && shows_marker(row, secret)
-                        {
-                            MARKER_CHARS
+                        let extra = if column.role == ColumnRole::Name {
+                            markers(row, secret) * MARKER_CHARS
                         } else if column.role == ColumnRole::Ready {
                             // Leave room for the health dot and the gap beside it on the cell,
                             // without widening a short column past its header.
@@ -370,16 +369,19 @@ pub fn measured_widths(
     (widths, kept)
 }
 
-/// Whether `row` draws a marker in its name cell: a GitOps manager's, or else a hold's
-/// ([`super::held::marker`]). A Secret list draws none.
-pub fn shows_marker(row: &flint_core::Row, secret_list: bool) -> bool {
-    !secret_list && (row.managed_by().is_some() || row.protected_from_disruption())
+/// How many markers `row` draws in its name cell: a GitOps manager's (`list_managed.rs`)
+/// and a hold's ([`super::held::marker`]). A Secret list draws none.
+pub fn markers(row: &flint_core::Row, secret_list: bool) -> usize {
+    if secret_list {
+        return 0;
+    }
+    usize::from(row.managed_by().is_some()) + usize::from(super::held::row_tip(row).is_some())
 }
 
 /// The width left for the text of `row`'s cell in `column`, `width` wide, beside any marker.
 pub fn text_width(column: &Column, row: &flint_core::Row, secret_list: bool, width: f32) -> f32 {
-    if column.role == ColumnRole::Name && shows_marker(row, secret_list) {
-        width - MARKER_CHARS as f32 * CHAR_WIDTH
+    if column.role == ColumnRole::Name {
+        width - (markers(row, secret_list) * MARKER_CHARS) as f32 * CHAR_WIDTH
     } else {
         width
     }
@@ -681,21 +683,32 @@ pub fn shed_columns(
     }
 }
 
-/// Narrows the Namespace column, then the Name column, down to their minimums when the columns
-/// that must fit at first (up to and including Status, or up to the last identity column when
-/// there is no Status) are wider than `room`, so the status columns to their right stay in view
-/// instead of scrolling off. Columns after those scroll sideways and never cost a name its
-/// width. Namespaces go first: they repeat down the list and the namespace filter names
-/// them, while the name is what tells rows apart. Long names truncate in the middle and show in
-/// full in a tooltip.
-pub fn squeeze_identity(
-    drawn: &mut [(usize, f32)],
-    columns: &[Column],
-    room: f32,
-    name_min: f32,
-    namespace_min: f32,
-) {
-    let fixed = drawn
+/// Columns that give way together when the list is tight.
+#[derive(Debug, Clone)]
+pub struct Give {
+    /// Their indexes in the list's columns.
+    pub columns: Vec<usize>,
+    /// How much narrower each may get.
+    pub by: f32,
+}
+
+impl Give {
+    /// Nothing gives way.
+    pub fn none() -> Self {
+        Self {
+            columns: Vec::new(),
+            by: 0.,
+        }
+    }
+}
+
+/// Narrows the columns of `gives`, the first of them first, so that as many default columns as
+/// can fit `room` are in view, and at least those up to and including Status (up to the last
+/// identity column when there is no Status). A column that does not fit even with every give
+/// scrolls sideways, and so do the wide columns and what follows them: they never cost a name
+/// its width. Long names truncate in the middle and show in full in a tooltip.
+pub fn squeeze_identity(drawn: &mut [(usize, f32)], columns: &[Column], room: f32, gives: &[Give]) {
+    let must = drawn
         .iter()
         .position(|&(i, _)| {
             columns[i].role == ColumnRole::Value && columns[i].name.eq_ignore_ascii_case("Status")
@@ -706,18 +719,34 @@ pub fn squeeze_identity(
             })
         })
         .map_or(0, |last| last + 1);
-    for (role, min) in [
-        (ColumnRole::Namespace, namespace_min),
-        (ColumnRole::Name, name_min),
-    ] {
-        let total: f32 = drawn[..fixed].iter().map(|(_, w)| w).sum();
-        if total <= room {
+    let default = drawn
+        .iter()
+        .take_while(|&&(i, _)| columns[i].priority == 0)
+        .count();
+    let gives_way = |i: usize| -> f32 {
+        gives
+            .iter()
+            .filter(|give| give.columns.contains(&i))
+            .map(|give| give.by)
+            .sum()
+    };
+    let fitting = (must..=default)
+        .rev()
+        .find(|&count| {
+            let least: f32 = drawn[..count].iter().map(|&(i, w)| w - gives_way(i)).sum();
+            least <= room
+        })
+        .unwrap_or(must);
+    let in_view = &mut drawn[..fitting];
+    for give in gives {
+        let over = in_view.iter().map(|(_, w)| w).sum::<f32>() - room;
+        if over <= 0. {
             return;
         }
-        if let Some((_, width)) = drawn.iter_mut().find(|(i, _)| columns[*i].role == role)
-            && *width > min
-        {
-            *width = (*width - (total - room)).max(min);
+        let giving = |i: &usize| give.columns.contains(i);
+        let count = in_view.iter().filter(|(i, _)| giving(i)).count();
+        for (_, width) in in_view.iter_mut().filter(|(i, _)| giving(i)) {
+            *width -= (over / count as f32).min(give.by);
         }
     }
 }
@@ -804,6 +833,10 @@ impl<T: CellText> CellStyle<T> {
             && chars == super::list_usage::MISSING_TEXT
         {
             Tone::Muted
+        } else if !flags.stale
+            && let Some(tone) = super::list_namespaces::tone(column.role, chars)
+        {
+            tone
         } else if flags.stale || !flags.health || column.role == ColumnRole::Ready {
             Tone::Normal
         } else {
@@ -970,12 +1003,14 @@ pub mod combined {
         CombinedMember, CombinedQuery, CombinedRowId, CombinedSort, CombinedView, RowRef,
     };
     use flint_core::redact::{is_masked_column, is_secret_list};
-    use flint_core::{ClusterId, Column, ColumnRole, Feed, KindId, NamespaceLimit, SyncState};
+    use flint_core::{ClusterId, Column, ColumnRole, Feed, KindId, NamespaceLimit};
 
     use crate::ui::list_combined_usage::{CombinedUsage, MemberSources};
     use crate::ui::list_usage;
 
-    use super::{listing_proves_gone, next_sort_direction};
+    use crate::ui::list_coverage::Gap;
+
+    use super::{MARKER_CHARS, listing_proves_gone, markers, next_sort_direction};
 
     /// What one member's rows cover, which the core keeps private to it.
     #[derive(Debug, Clone, Default)]
@@ -1009,6 +1044,8 @@ pub mod combined {
         pub widths: Arc<[usize]>,
         /// How many rows were measured.
         pub rows: usize,
+        /// The most markers one of them draws beside its name.
+        pub markers: usize,
     }
 
     /// What a combined list draws from: the merged list, plus what the core keeps private to
@@ -1102,6 +1139,17 @@ pub mod combined {
             })
         }
 
+        pub fn is_secret_list(&self) -> bool {
+            self.kind
+                .as_ref()
+                .is_some_and(|kind| is_secret_list(kind.as_str()))
+        }
+
+        /// Whether some member has a colour tag.
+        pub fn any_tag(&self) -> bool {
+            self.list.members().iter().any(|m| m.tag().is_some())
+        }
+
         /// Rows across all members, before any filter.
         pub fn total_rows(&self) -> usize {
             self.list.members().iter().map(|m| m.row_count()).sum()
@@ -1181,21 +1229,32 @@ pub mod combined {
     /// Each column's width in characters over the sampled `rows`, for
     /// [`super::ColumnWidths::update`]. The Cluster column leaves room for its dot.
     fn measure(source: &CombinedSource, rows: &[RowRef], now: i64) -> Vec<usize> {
+        // One tagged cluster sets every name in by its dot's room, as they are cut alike.
+        let tag = if source.any_tag() { 2 } else { 0 };
+        let secrets = source.is_secret_list();
         source
             .columns
             .iter()
             .enumerate()
             .map(|(col, column)| {
                 if list_usage::is_usage(column.role) {
-                    return source.usage.chars(column.role) + list_usage::BAR_ROOM_CHARS;
+                    return source.usage.widths.column_chars(column);
                 }
                 let cells = rows
                     .iter()
                     .map(|&at| match source.list.cell(at, col, now) {
-                        CombinedCell::Cluster { name, tag } => {
-                            name.chars().count() + if tag.is_some() { 2 } else { 0 }
+                        CombinedCell::Cluster { name, .. } => {
+                            crate::ui::list::text_cells(name) + tag
                         }
-                        CombinedCell::Value(text) => text.chars().count(),
+                        CombinedCell::Value(text) => {
+                            let marker = if column.role == ColumnRole::Name {
+                                let snapshot = source.list.members()[at.member()].snapshot();
+                                markers(&snapshot.rows[at.row()], secrets) * MARKER_CHARS
+                            } else {
+                                0
+                            };
+                            text.chars().count() + marker
+                        }
                         CombinedCell::Masked => crate::ui::object::MASK.chars().count(),
                         CombinedCell::Blank => 0,
                     })
@@ -1317,11 +1376,18 @@ pub mod combined {
             .list
             .sample_scope(&query.namespaces, super::SAMPLE_ROWS);
         let widths = measure(source, &sample, now);
+        let secrets = source.is_secret_list();
+        let marks = |at: &RowRef| {
+            let rows = &source.list.members()[at.member()].snapshot().rows;
+            markers(&rows[at.row()], secrets)
+        };
+        let markers = sample.iter().map(marks).max().unwrap_or(0);
         MeasuredWidths {
             list: source.list.clone(),
             namespaces: query.namespaces.clone(),
             widths: widths.into(),
             rows,
+            markers,
         }
     }
 
@@ -1368,16 +1434,20 @@ pub mod combined {
         /// No rows, but a chosen cluster lists only some namespaces: others may hold some.
         NoRowsListed,
         NoMatch,
+        /// No row passes, but a chosen cluster was not read in full or currently: a match may
+        /// be on it.
+        NoMatchInPart,
         /// A chosen cluster holds no rows and is not current, so its contents are unknown.
         Unresolved,
     }
 
-    /// `None` while any row passes. Judged over the clusters `chosen` (empty: all); each
-    /// member's own problem stays on its note.
+    /// `None` while any row passes. Judged over the clusters `chosen` (empty: all), with each
+    /// member's gap in `gaps`.
     pub fn empty_state(
         source: &CombinedSource,
         view: &CombinedView,
         chosen: &[ClusterId],
+        gaps: &[Option<Gap>],
     ) -> Option<EmptyState> {
         if view.matched() > 0 {
             return None;
@@ -1386,19 +1456,21 @@ pub mod combined {
             .list
             .members()
             .iter()
-            .zip(source.coverage.iter())
+            .zip(gaps)
             .filter(|(m, _)| chosen.is_empty() || chosen.iter().any(|c| c == m.cluster()))
             .collect();
+        let has_gap = |test: fn(Gap) -> bool| members.iter().any(|(_, gap)| gap.is_some_and(test));
         Some(if members.iter().any(|(m, _)| m.row_count() > 0) {
-            EmptyState::NoMatch
-        } else if members
-            .iter()
-            .any(|(m, _)| matches!(m.state(), SyncState::Idle | SyncState::Loading))
-        {
+            if has_gap(|_| true) {
+                EmptyState::NoMatchInPart
+            } else {
+                EmptyState::NoMatch
+            }
+        } else if has_gap(Gap::is_loading) {
             EmptyState::Loading
-        } else if members.iter().any(|(m, _)| !m.state().is_current()) {
+        } else if has_gap(|gap| gap != Gap::SomeNamespaces) {
             EmptyState::Unresolved
-        } else if members.iter().any(|(_, c)| c.limit.is_some()) {
+        } else if has_gap(|_| true) {
             EmptyState::NoRowsListed
         } else {
             EmptyState::NoRows
@@ -2004,6 +2076,14 @@ mod tests {
         assert!(!row_finished(&columns, row("Error")));
     }
 
+    /// Namespace (column 1, 170 wide), then Name (column 0, 400 wide), down to their minimums.
+    fn identity_gives(name_min: f32, namespace_min: f32) -> [Give; 2] {
+        [(1, 170. - namespace_min), (0, 400. - name_min)].map(|(at, by)| Give {
+            columns: vec![at],
+            by,
+        })
+    }
+
     // covers UP-20, UP-23: a long pod name must not push Status out of the list beside an open
     // detail pane.
     #[test]
@@ -2018,50 +2098,57 @@ mod tests {
             col("Age", 0, ColumnRole::Age, ColumnType::String),
         ];
         let (name_min, namespace_min) = (118., 84.);
+        let squeeze = |drawn: &mut [(usize, f32)], columns: &[Column], room: f32| {
+            squeeze_identity(
+                drawn,
+                columns,
+                room,
+                &identity_gives(name_min, namespace_min),
+            );
+        };
         // Name 400, Namespace 170 (local-path-storage), Ready 60, Status 152, Restarts 80, Age 76.
         let widths = [400., 170., 60., 152., 80., 76.];
         let drawn = || -> Vec<(usize, f32)> { widths.iter().copied().enumerate().collect() };
         let status_x = |d: &[(usize, f32)]| d[0].1 + d[1].1 + d[2].1;
 
         let mut roomy = drawn();
-        squeeze_identity(&mut roomy, &columns, 1000., name_min, namespace_min);
+        squeeze(&mut roomy, &columns, 1000.);
         assert_eq!(roomy, drawn(), "nothing changes when everything fits");
 
-        // The columns through Status need 782 px (400 + 170 + 60 + 152). A little short: only
-        // Namespace gives way, and the names stay whole.
+        // A little short of the 938 px of every column: only Namespace gives way, and the names
+        // stay whole.
         let mut close = drawn();
-        squeeze_identity(&mut close, &columns, 700., name_min, namespace_min);
+        squeeze(&mut close, &columns, 900.);
         assert_eq!(
             (close[0].1, close[1].1),
-            (400., 88.),
-            "Name and Namespace widths at 700 px"
+            (400., 132.),
+            "Name and Namespace widths at 900 px"
         );
 
-        // Mid-size: Namespace is at its minimum, then Name gives way.
+        // Mid-size: Namespace is at its minimum, then Name gives way, so that Age still shows.
         let mut mid = drawn();
-        squeeze_identity(&mut mid, &columns, 650., name_min, namespace_min);
+        squeeze(&mut mid, &columns, 650.);
         assert_eq!(
             (mid[0].1, mid[1].1),
-            (354., 84.),
+            (198., 84.),
             "Name and Namespace widths at 650 px"
         );
 
-        // Columns after Status overflow into the scroll instead of shrinking the names: the
-        // columns through Status fit in 800 px, the whole row does not.
+        // A column that cannot be in view even with the names at their minimum overflows into
+        // the scroll instead of shrinking them.
+        let mut without = drawn();
+        squeeze(&mut without, &columns, 800.);
         let mut tail = drawn();
         tail.push((6, 300.));
         let mut columns_tail = columns.clone();
         columns_tail.push(col("CPU", 0, ColumnRole::CpuUsage, ColumnType::Number));
-        squeeze_identity(&mut tail, &columns_tail, 800., name_min, namespace_min);
-        assert_eq!(
-            (tail[0].1, tail[1].1),
-            (400., 170.),
-            "a trailing column does not truncate names"
-        );
+        squeeze(&mut tail, &columns_tail, 800.);
+        assert_eq!(tail[..6], without[..], "a trailing column cuts no name");
+        assert_eq!(tail[0].1, 348.);
 
         // The list's 360 px minimum beside a detail pane: Status starts well inside the list.
         let mut tight = drawn();
-        squeeze_identity(&mut tight, &columns, 360., name_min, namespace_min);
+        squeeze(&mut tight, &columns, 360.);
         assert_eq!((tight[0].1, tight[1].1), (name_min, namespace_min));
         assert!(
             360. - status_x(&tight) >= 90.,
@@ -2155,7 +2242,11 @@ mod tests {
             one_namespace: true,
         };
         shed_columns(&mut drawn, &columns, 100., 152., 110., rules, |_| false);
-        squeeze_identity(&mut drawn, &columns, 100., 152., 110.);
+        let name = Give {
+            columns: vec![0],
+            by: 48.,
+        };
+        squeeze_identity(&mut drawn, &columns, 100., &[name]);
         let kept: Vec<_> = drawn
             .iter()
             .map(|&(i, w)| (columns[i].name.as_ref(), w))

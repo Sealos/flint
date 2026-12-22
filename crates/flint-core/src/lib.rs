@@ -12,6 +12,7 @@ pub mod alerts;
 pub mod api_error;
 mod api_path;
 mod auth_plugin;
+mod auth_provider;
 pub mod autoscaler_hold;
 pub mod blast_radius;
 pub mod bootstrap;
@@ -21,6 +22,7 @@ pub mod cluster_sets;
 pub mod cluster_status;
 pub mod combined;
 pub mod compare;
+pub mod conditions;
 mod connection;
 mod core_queue;
 mod credential;
@@ -38,6 +40,7 @@ pub mod fleet;
 pub mod fleet_connect;
 pub mod gitops;
 pub mod handle;
+pub mod held;
 pub mod helm;
 pub mod incident_history;
 pub mod karpenter_protect;
@@ -71,6 +74,7 @@ pub mod rollout_follow;
 pub mod rollout_undo;
 pub mod secret_edit;
 pub mod settings;
+pub mod sign_in_click;
 mod sleep_clock;
 pub mod store;
 pub mod suppressions;
@@ -104,10 +108,11 @@ pub use handle::{
 };
 pub use kind_use::{KindUse, ObjectCount, UseTracker};
 pub use logs::{
-    FilterSpec, Freshness, JOB_UID_LABELS, LatestJob, LineFormat, LineId, LineKey, LineSelection,
-    LineSource, LogFilter, LogLine, LogLines, LogOptions, LogOrder, LogRange, LogSearch, LogSince,
-    LogSnapshot, LogState, LogSubject, LogTarget, PodSet, PodSetStatus, RowEdit, SearchQuery,
-    Severity, StreamStatus, WorkloadKind, WorkloadPod, WorkloadTarget, diff_rows,
+    FilterSpec, Freshness, JOB_UID_LABELS, LatestJob, LevelChoice, LineFormat, LineId, LineKey,
+    LineSelection, LineSource, LogFilter, LogLine, LogLines, LogOptions, LogOrder, LogRange,
+    LogSearch, LogSince, LogSnapshot, LogState, LogSubject, LogTarget, PodSet, PodSetStatus,
+    RowEdit, SearchQuery, Severity, StreamStatus, WorkloadKind, WorkloadPod, WorkloadTarget,
+    diff_rows,
 };
 pub use metrics::{MetricsError, MetricsList, MetricsPoll, NodeMetrics, PodMetrics};
 pub use problems::{

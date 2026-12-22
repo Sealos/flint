@@ -656,6 +656,8 @@ fn side_missing<T>(read: &SideRead<T>) -> Missing {
 fn waiting_snapshot(cluster: &str, now: Timestamp) -> TelemetrySnapshot {
     TelemetrySnapshot {
         suppressed: Vec::new(),
+        hidden: Default::default(),
+        suppressed_count: 0,
         cluster: cluster.into(),
         at: now,
         availability: Availability::Starting,
@@ -670,7 +672,9 @@ fn waiting_snapshot(cluster: &str, now: Timestamp) -> TelemetrySnapshot {
         objects: Arc::default(),
         counts: ProblemSummariser::default().summarise(&ProblemSnapshot::unavailable(), now),
         metrics: MetricsCheck::Waiting,
+        held: Arc::default(),
         capacity: None,
+        unready_nodes: Default::default(),
         pods: None,
         inventory: Inventory::default(),
         rollouts: Arc::default(),

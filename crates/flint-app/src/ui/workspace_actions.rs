@@ -19,14 +19,16 @@ use std::rc::Rc;
 
 use super::super::helm_view::{HelmView, Pane as HelmPane};
 use super::super::registry::{
-    RefreshHelmReleases, SelectHelmRelease, ShowHelmDetails, ShowHelmHistory, ShowHelmManifest,
-    ShowHelmValues,
+    FocusHelmFilter, RefreshHelmReleases, SelectHelmRelease, ShowHelmDetails, ShowHelmHistory,
+    ShowHelmManifest, ShowHelmValues, ToggleHelmProblemsOnly,
 };
 use flint_core::compare::CompareTarget;
+use flint_core::helm::HelmPin;
 use flint_core::keep_watching::SessionKeepWatching;
 
 use super::super::alert_center::inbox::{
     ClearAlertFilters, CloseAlertHistory, SetAlertFilter, ShowAlertHistory, ShowClusterAlerts,
+    suppressions::{EndSuppression, ShowSuppressed, ToggleSuppressed},
 };
 use super::super::compare::{self, CompareView};
 use super::super::confirm::{self, DialogText};
@@ -44,37 +46,40 @@ use super::super::palette::{
 };
 use super::super::registry::{
     About, ActionError, ActionSpec, ActivateTab, AddNamespace, ApplyYamlEdit, Arg, ArgKind,
-    BackToYamlEdit, Bind, CancelConnection, CancelYamlEdit, ChooseLogRange, ClearSelection, Close,
-    CloseActiveTab, CloseDetail, CloseTab, CopyLines, CopyTabError, CopyText, DefaultWatchAllKinds,
-    DefaultWatchOpenViewsOnly, DragSelection, EditYaml, ExtendSelectionDown, ExtendSelectionUp,
-    FocusClusterFilter, FocusFilter, FocusNextPane, FocusPreviousPane, FocusSearch, Forward,
-    ForwardCurrent, GoBack, GoForward, Guards, Hide, HideOthers, JumpToEnd, JumpToStart,
-    LeaveSearch, MaximizeDock, NextMatch, NextTab, OnView, OpenContainerLogs, OpenContainerShell,
+    BackToYamlEdit, Bind, CancelConnection, CancelYamlEdit, ChooseLogLevels, ChooseLogRange,
+    ClearSelection, Close, CloseActiveTab, CloseDetail, CloseTab, CopyLines, CopyTabError,
+    CopyText, CycleLogLevels, DefaultWatchAllKinds, DefaultWatchOpenViewsOnly, DragSelection,
+    EditYaml, ExtendSelectionDown, ExtendSelectionUp, FocusClusterFilter, FocusFilter,
+    FocusNextPane, FocusPreviousPane, FocusSearch, Forward, ForwardCurrent, GoBack, GoForward,
+    GoToYamlProblem, Guards, Hide, HideOthers, JumpToEnd, JumpToStart, LeaveSearch, MaximizeDock,
+    NextMatch, NextTab, NextYamlProblem, OnView, OpenContainerLogs, OpenContainerShell,
     OpenCrossClusterProblem, OpenHome, OpenHomeProblemList, OpenLogs, OpenObject, OpenPodLogs,
-    OpenPreviousLogs, OpenSelectedRow, OpenSelectorLogs, OpenShell, OpenShellWithCommand, OpenView,
-    PaneName, PasteText, PrevMatch, PrevTab, ReconnectLogs, Refresh, RefreshExternalSecret,
-    RefreshExternalSecretsBehindStore, ReloadYamlEdit, RestartShell, RetryConnection,
-    RetryPodStream, ReviewYamlEdit, RunShellCommand, SaveLines, SaveLogs, SaveMatchingLines,
-    SaveScope, SaveSelectedLines, ScrollPageDown, ScrollPageUp, ScrollTabsLeft, ScrollTabsRight,
-    ScrollToBottom, ScrollToTop, SelectAllLines, SelectCluster, SelectFirst, SelectLast,
-    SelectLine, SelectNext, SelectNextLine, SelectPrev, SelectPrevLine, SelectRow, SelectText,
-    SetDockHeight, SetLogContext, SetLogRange, SetLogSince, SetNamespaces, SetPaneWidth, ShowAll,
-    ShowAllNamespaces, ShowOverview, ShowTabList, ShowYaml, SortBy, SortByAscending,
-    SortByDescending, ToggleAnnotations, ToggleClusterSidebar, ToggleClusterSwitcher,
-    ToggleCommandPalette, ToggleErrorsOnly, ToggleGrouped, ToggleHomeHealthy, ToggleHomeLayout,
-    ToggleHomeOrder, ToggleHomeProblems, ToggleLabels, ToggleLogRegex, ToggleManagedFields,
-    ToggleMatchingOnly, ToggleNamespace, ToggleNavSection, ToggleNavigation, ToggleOldRevisions,
-    TogglePause, ToggleProblemGroup, ToggleProblemsOnly, ToggleResourceSwitcher, ToggleSecretValue,
-    ToggleSinceLastLookedCluster, ToggleSources, ToggleTabErrorDetails, ToggleTimestamps,
-    ToggleWide, ToggleWrap, UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
+    OpenPreviousLogs, OpenSelectedRow, OpenSelectorLogs, OpenShell, OpenShellLogs,
+    OpenShellWithCommand, OpenView, PaneName, PasteText, PrevMatch, PrevTab, PreviousYamlProblem,
+    ReconnectLogs, Refresh, RefreshExternalSecret, RefreshExternalSecretsBehindStore,
+    ReloadYamlEdit, RestartShell, RetryConnection, RetryPodStream, ReviewYamlEdit, RunShellCommand,
+    SaveLines, SaveLogs, SaveMatchingLines, SaveScope, SaveSelectedLines, ScrollPageDown,
+    ScrollPageUp, ScrollTabsLeft, ScrollTabsRight, ScrollToBottom, ScrollToTop, SelectAllLines,
+    SelectCluster, SelectFirst, SelectLast, SelectLine, SelectNext, SelectNextLine, SelectPrev,
+    SelectPrevLine, SelectRow, SelectText, SetDockHeight, SetLogContext, SetLogRange, SetLogSince,
+    SetNamespaces, SetPaneWidth, ShowAll, ShowAllNamespaces, ShowOverview, ShowRowMenu,
+    ShowTabList, ShowYaml, SortBy, SortByAscending, SortByDescending, ToggleAnnotations,
+    ToggleClusterSidebar, ToggleClusterSwitcher, ToggleCommandPalette, ToggleGrouped,
+    ToggleHomeHealthy, ToggleHomeLayout, ToggleHomeOrder, ToggleHomeProblems, ToggleLabels,
+    ToggleLogRegex, ToggleManagedFields, ToggleMatchingOnly, ToggleNamespace, ToggleNavSection,
+    ToggleNavigation, ToggleOldRevisions, TogglePause, ToggleProblemGroup, ToggleProblemsOnly,
+    ToggleResourceSwitcher, ToggleSecretValue, ToggleSinceLastLookedCluster, ToggleSources,
+    ToggleTabErrorDetails, ToggleTimestamps, ToggleWide, ToggleWrap, UseDefaultWatchMode,
+    WatchAllKinds, WatchOpenViewsOnly,
 };
 use super::super::registry::{
     ApplyAcrossSet, ContinueFleetRun, DeleteAcrossSet, DismissFleetRun, FleetFromHomeProblem,
     RestartAcrossSet, ScaleAcrossSet, ShowFleetRun, StopFleetRun,
 };
 use super::super::registry::{
-    BackToList, CancelSignIn, DisconnectCluster, Handler, KeepWatchingForSession, ShowHelmReleases,
-    StopWatchingForSession, ToggleKeepWatching, UseSavedKeepWatching,
+    BackToList, CancelSignIn, DisconnectCluster, DismissKubeconfigNotice, DismissRemovedCluster,
+    Handler, KeepWatchingForSession, ShowHelmReleases, StopWatchingForSession,
+    StopWatchingMissingCluster, ToggleKeepWatching, UseSavedKeepWatching,
 };
 use super::super::registry::{
     ClearClusterTag, LockCluster, RenameCluster, SetClusterPinned, SetClusterTag, TrustCluster,
@@ -83,10 +88,13 @@ use super::super::registry::{
 use super::super::registry::{
     ClearHomeFilters, CycleHomeCoverageFilter, CycleHomeSetFilter, CycleHomeSeverityFilter,
     FilterHomeCoverage, FilterHomeVersion, FocusHomeCluster, ShowHomeProblems, SortHomeTable,
-    StopHomeSignIns,
+    StopHomeSignIns, ToggleHomeHeldFilter,
 };
 use super::super::registry::{
-    CompareObject, OpenCompare, RefreshCompare, ToggleCompareSame, ToggleCompareVolatile,
+    CollapseCompareRow, CompareObject, CopyComparePath, CopyCompareValue, OpenCompare,
+    PageDownCompareField, PageUpCompareField, RefreshCompare, ScrollToCompareFieldEnd,
+    ScrollToCompareFieldStart, SelectCompareRow, SelectNextCompareRow, SelectPreviousCompareRow,
+    ToggleCompareRow, ToggleCompareSame, ToggleCompareVolatile,
 };
 use super::super::registry::{
     CordonNode, DeleteObject, DrainNode, HoldReplicas, NamespacePickerNext,
@@ -96,19 +104,21 @@ use super::super::registry::{
     UnprotectNode,
 };
 use super::super::registry::{
-    ForwardPort, OpenForwardedPort, RestartPortForward, ShowPortForwards, StartPortForward,
-    StopAllPortForwards, StopPortForward,
+    DismissForwardFailures, ForwardPort, OpenForwardedPort, RestartPortForward, ShowForwardFailure,
+    ShowPortForward, ShowPortForwards, StartPortForward, StopAllPortForwards, StopPortForward,
 };
 use super::super::registry::{NextProblem, PreviousProblem, SelectProblem, ToggleProblemSwitcher};
+use super::super::registry::{ShowMoreExternalSecrets, ToggleExternalSecretsGroup};
 use super::super::resource_actions::{self, ResourceAction};
 use super::super::shell_dialog;
 use super::super::terminal_view::TerminalView;
 use super::super::ui_state;
 use super::forwards::{Confirmed, STOP_WATCHING_QUESTION, SWITCH_QUESTION};
+use super::on_screen::Without;
 use super::recording::RecordingOffer;
 use super::{MainPanes, Pane, Workspace, confirm_trust, confirm_unlock};
 
-/// A guard: the view `$view` returns (`log`, `shell`, `detail` or `list_wide`) is open and,
+/// A guard: the view `$view` returns (`log`, `shell`, `detail`, `open_detail` or `list_wide`) is open and,
 /// given `$check`, passes it. It expands to a closure that captures nothing, so it is the plain
 /// `fn` the registry's [`Guards`] takes.
 macro_rules! view_open {
@@ -120,12 +130,12 @@ macro_rules! view_open {
     };
 }
 
-/// [`Forward`] without the list's Enter: it opens the selected row only when the rows have focus,
+/// A list's handlers without its Enter: it opens the selected row only when the rows have focus,
 /// so with focus in the navigation or the detail pane the action is not available (and Enter
 /// propagates), rather than reported as done when nothing opens.
 struct NotOnRows<B>(B);
 
-impl<E: InteractiveElement> Bind<ResourceList> for NotOnRows<Forward<E, ResourceList>> {
+impl<B: Bind<ResourceList>> Bind<ResourceList> for NotOnRows<B> {
     fn bind<A: Action>(self, handler: Handler<ResourceList, A>) -> Self {
         if std::any::TypeId::of::<A>() == std::any::TypeId::of::<OpenSelectedRow>() {
             return self;
@@ -167,6 +177,10 @@ impl Workspace {
         .bind::<OpenObject>(Self::open_object)
         .bind::<RefreshExternalSecret>(Self::refresh_external_secret)
         .bind::<RefreshExternalSecretsBehindStore>(Self::refresh_behind_store)
+        .bind::<ToggleExternalSecretsGroup>(|ws, a, _, cx| ws.toggle_external_secrets(&a.row, cx))
+        .bind::<ShowMoreExternalSecrets>(|ws, a, _, cx| {
+            ws.show_more_external_secrets(&a.list, cx);
+        })
         .bind::<OpenHomeProblemList>(Self::open_home_problem_list)
         .bind::<OpenCrossClusterProblem>(Self::open_cross_cluster_problem)
         .bind::<FleetFromHomeProblem>(|this, action, window, cx| {
@@ -186,6 +200,7 @@ impl Workspace {
         .bind::<CycleHomeSeverityFilter>(|ws, _, _, cx| ws.cycle_home_severity_filter(cx))
         .bind::<CycleHomeCoverageFilter>(|ws, _, _, cx| ws.cycle_home_coverage_filter(cx))
         .bind::<CycleHomeSetFilter>(|ws, _, _, cx| ws.cycle_home_set_filter(cx))
+        .bind::<ToggleHomeHeldFilter>(|ws, _, _, cx| ws.toggle_home_held_filter(cx))
         .bind::<ClearHomeFilters>(|ws, _, _, cx| ws.clear_home_filters(cx))
         .bind::<StopHomeSignIns>(|ws, _, _, cx| ws.model.update(cx, |m, _| m.stop_sign_ins()))
         .bind::<SortHomeTable>(|ws, a, _, cx| ws.sort_home_table(&a.column, cx))
@@ -200,6 +215,9 @@ impl Workspace {
         .bind::<ToggleHomeProblems>(|ws, _, _, cx| ws.toggle_home_problems(cx))
         .bind::<SelectCluster>(Self::select_cluster)
         .bind::<ToggleKeepWatching>(Self::toggle_keep_watching)
+        .bind::<StopWatchingMissingCluster>(|ws, a, _, cx| ws.stop_missing_watch(&a.cluster, cx))
+        .bind::<DismissKubeconfigNotice>(|ws, _, _, cx| ws.dismiss_kubeconfig_notice(cx))
+        .bind::<DismissRemovedCluster>(|ws, _, _, cx| ws.dismiss_removed_cluster(cx))
         .bind::<KeepWatchingForSession>(|ws, a, _, cx| {
             ws.keep_watching_for_session(&a.cluster, cx);
         })
@@ -222,6 +240,12 @@ impl Workspace {
                 view.refocus_from_find(window, cx);
                 view.refresh(cx);
             });
+        })
+        .bind::<FocusHelmFilter>(|ws, _, window, cx| {
+            ws.on_helm(cx, |view, cx| view.focus_filter(window, cx));
+        })
+        .bind::<ToggleHelmProblemsOnly>(|ws, _, _, cx| {
+            ws.on_helm(cx, HelmView::toggle_problems);
         })
         .bind::<SelectHelmRelease>(|ws, a, _, cx| {
             ws.on_helm(cx, |view, cx| view.select_named(&a.namespace, &a.name, cx));
@@ -254,6 +278,9 @@ impl Workspace {
         .bind::<CompareObject>(Self::compare_object)
         .bind::<ForwardPort>(Self::forward_port)
         .bind::<ShowPortForwards>(Self::show_port_forwards)
+        .bind::<ShowPortForward>(Self::show_port_forward)
+        .bind::<ShowForwardFailure>(Self::show_forward_failure)
+        .bind::<DismissForwardFailures>(Self::dismiss_forward_failures)
         .bind::<StartPortForward>(Self::start_port_forward)
         .bind::<StopPortForward>(Self::stop_port_forward)
         .bind::<RestartPortForward>(Self::restart_port_forward)
@@ -405,6 +432,7 @@ impl Workspace {
             shell_dialog::open(ws, action, window, cx)
         })
         .bind::<OpenPodLogs>(Self::open_pod_logs)
+        .bind::<OpenShellLogs>(|ws, _, window, cx| ws.open_shell_logs(window, cx))
         .bind::<RetryPodStream>(Self::retry_pod_stream)
         .bind::<SetDockHeight>(|this, action, window, cx| match check_dock_height(action) {
             Ok(()) => {
@@ -422,13 +450,26 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> E {
         let element = Self::bind_actions(OnView::new(element, cx)).into_element();
-        let element =
-            ResourceList::bind_actions(NotOnRows(Forward::new(element, self.list.as_ref())))
-                .0
-                .into_element();
+        let listed = self.list.is_some();
+        let rows = NotOnRows(ForwardCurrent::new(
+            element,
+            listed,
+            cx,
+            Self::reachable_list,
+        ));
+        let element = ResourceList::bind_actions(Without::<_, ShowRowMenu>::new(rows))
+            .into_inner()
+            .0
+            .into_element();
+        let element = ForwardCurrent::new(element, listed, cx, Self::drawn_list)
+            .bind::<ShowRowMenu>(ResourceList::show_selected_row_menu)
+            .into_element();
         // The detail pane follows the selected row, which may change between frames.
-        let detail = ForwardCurrent::new(element, self, cx, |ws| ws.detail.as_ref());
-        let element = DetailView::bind_actions(detail).into_element();
+        let open = self.detail.is_some();
+        let shown = ForwardCurrent::new(element, open, cx, |ws, cx| ws.shown_detail(cx).ok());
+        let element = DetailView::bind_shown_actions(shown).into_element();
+        let bound = ForwardCurrent::new(element, open, cx, |ws, _| ws.detail.as_ref());
+        let element = DetailView::bind_bound_actions(bound).into_element();
         let element = Dock::bind_actions(Forward::new(element, Some(&self.dock))).into_element();
         // Close Dock Tab only while a tab is shown, so the Window menu's item is disabled
         // otherwise and Cmd-W falls through to Close Window.
@@ -456,6 +497,11 @@ impl Workspace {
             .when::<ShowAlertHistory>(alerts_open)
             .when::<ShowClusterAlerts>(|ws, _| ws.can_open_alerts())
             .when::<CloseAlertHistory>(alerts_open)
+            .when::<ToggleSuppressed>(alerts_open)
+            .when::<EndSuppression>(alerts_open)
+            .when::<ShowSuppressed>(|ws, cx| {
+                ws.can_open_alerts() && cx.has_global::<super::super::alert_center::Alerts>()
+            })
             // macOS has these in its app menu; Linux desktops have nothing they would do.
             .when::<BackToList>(|ws, cx| ws.main_panes(cx) == MainPanes::DetailAlone)
             .when::<Hide>(|_, _| cfg!(target_os = "macos"))
@@ -465,6 +511,14 @@ impl Workspace {
                 |_, _| true,
                 |ws, a, cx| ws.check_cluster::<SelectCluster>(&a.cluster, cx),
             )
+            .add::<StopWatchingMissingCluster>(
+                |_, _| true,
+                |ws, a, cx| ws.check_missing_watch(&a.cluster, cx),
+            )
+            .when::<DismissKubeconfigNotice>(|ws, cx| {
+                !ws.model.read(cx).unread_files_to_show().is_empty()
+            })
+            .when::<DismissRemovedCluster>(|ws, cx| ws.model.read(cx).removed_active().is_some())
             .add::<ToggleKeepWatching>(Self::settings_ok, |ws, a, cx| {
                 ws.check_cluster::<ToggleKeepWatching>(&a.cluster, cx)
             })
@@ -589,24 +643,24 @@ impl Workspace {
             .when::<FocusFilter>(view_open!(list_wide))
             .when::<ToggleWide>(|ws, cx| list_wide(ws, cx) == Some(true))
             .when::<ToggleOldRevisions>(|ws, cx| {
-                ws.list
-                    .as_ref()
+                ws.reachable_list(cx)
                     .is_some_and(|list| list.read(cx).has_old_revision_toggle())
             })
             .when::<ToggleProblemsOnly>(|ws, cx| {
-                ws.list
-                    .as_ref()
+                ws.reachable_list(cx)
                     .is_some_and(|list| list.read(cx).has_problem_filter())
             })
             .when::<super::super::list::combined::ToggleCombinedOldRevisions>(|ws, cx| {
-                ws.set_list_shown(cx)
-                    .is_some_and(|run| run.list.read(cx).has_old_revisions_toggle())
+                ws.reachable_set_list(cx)
+                    .is_some_and(|list| list.read(cx).has_old_revisions_toggle())
             })
             .when::<super::super::list::combined::ToggleCombinedProblems>(|ws, cx| {
-                ws.sets
-                    .running
-                    .as_ref()
-                    .is_some_and(|run| run.list.read(cx).has_problem_filter())
+                ws.reachable_set_list(cx)
+                    .is_some_and(|list| list.read(cx).has_problem_filter())
+            })
+            .when::<super::super::list::combined::ToggleGroupsWorstFirst>(|ws, cx| {
+                ws.reachable_set_list(cx)
+                    .is_some_and(|list| list.read(cx).has_problem_filter())
             })
             .add::<SelectRow>(view_open!(list_wide), |ws, a, cx| match &ws.list {
                 Some(l) => l.read(cx).check_select_row(a),
@@ -624,7 +678,7 @@ impl Workspace {
                 Some(l) => l.read(cx).check_sort::<SortByDescending>(&a.0),
                 None => Err(ActionError::unavailable::<SortByDescending>()),
             })
-            // The detail pane's.
+            // The detail pane's: none acts while another view covers it.
             .when::<Refresh>(view_open!(detail))
             .when::<Close>(view_open!(detail))
             .when::<ShowOverview>(view_open!(detail))
@@ -637,7 +691,11 @@ impl Workspace {
             .when::<ApplyYamlEdit>(view_open!(detail, DetailView::can_apply_edit))
             .when::<ReloadYamlEdit>(view_open!(detail, DetailView::can_reload_edit))
             .when::<BackToYamlEdit>(view_open!(detail, DetailView::can_go_back_to_edit))
-            .when::<CancelYamlEdit>(view_open!(detail, DetailView::can_cancel_edit))
+            // Brings the edit in front first.
+            .when::<CancelYamlEdit>(view_open!(open_detail, DetailView::can_cancel_edit))
+            .when::<GoToYamlProblem>(view_open!(detail, DetailView::has_edit_problem))
+            .when::<NextYamlProblem>(view_open!(detail, DetailView::has_several_edit_problems))
+            .when::<PreviousYamlProblem>(view_open!(detail, DetailView::has_several_edit_problems))
             .add::<ToggleSecretValue>(view_open!(detail, DetailView::is_secret), |ws, a, cx| {
                 match detail(ws, cx) {
                     Some(d) => d.check_secret_key(a),
@@ -695,7 +753,7 @@ impl Workspace {
             .add::<OpenShellWithCommand>(
                 // Unlike Shell it does not wait for the pod: its dialog names it.
                 |ws, cx| {
-                    shell_opens::<OpenShellWithCommand>(ws, cx)
+                    shell_opens::<OpenShellWithCommand>(ws, detail(ws, cx), cx)
                         && detail(ws, cx).is_some_and(|d| d.shell_target(None).is_ok())
                 },
                 |ws, a, cx| match (detail(ws, cx), &a.container, &a.pod) {
@@ -707,17 +765,29 @@ impl Workspace {
                     (None, ..) => Err(ActionError::unavailable::<OpenShellWithCommand>()),
                 },
             )
-            .add::<RunShellCommand>(shell_opens::<RunShellCommand>, |ws, a, cx| {
-                match detail(ws, cx) {
+            // Its dialog named the pod, whatever covers the pane since.
+            .add::<RunShellCommand>(
+                |ws, cx| shell_opens::<RunShellCommand>(ws, open_detail(ws, cx), cx),
+                |ws, a, cx| match open_detail(ws, cx) {
                     Some(d) => d.bound_shell_check(a),
                     None => Err(ActionError::unavailable::<RunShellCommand>()),
-                }
-            })
+                },
+            )
             .when::<ForwardPort>(|ws, cx| {
                 ws.sessions_open_here(cx)
                     && detail(ws, cx).is_some_and(|d| d.forward_check::<ForwardPort>().is_ok())
             })
-            .when::<ShowPortForwards>(|ws, _| ws.cluster.is_some())
+            .when::<ShowPortForwards>(|_, _| true)
+            .when::<ShowForwardFailure>(|ws, cx| !ws.forward_failures(cx).is_empty())
+            .when::<DismissForwardFailures>(|ws, cx| !ws.forward_failures(cx).is_empty())
+            .add::<ShowPortForward>(
+                |_, _| true,
+                |ws, a, cx| {
+                    ws.has_forward(a.id, cx)
+                        .then_some(())
+                        .ok_or_else(ActionError::unavailable::<ShowPortForward>)
+                },
+            )
             .when::<StartPortForward>(Self::can_start_forward)
             .when::<StopAllPortForwards>(Self::any_forward_running)
             .add::<StopPortForward>(
@@ -829,6 +899,8 @@ impl Workspace {
             )
             .when::<RefreshHelmReleases>(|ws, cx| ws.dock.read(cx).active_helm().is_some())
             .when::<SelectHelmRelease>(|ws, cx| ws.dock.read(cx).active_helm().is_some())
+            .when::<FocusHelmFilter>(|ws, cx| ws.dock.read(cx).active_helm().is_some())
+            .when::<ToggleHelmProblemsOnly>(|ws, cx| ws.dock.read(cx).active_helm().is_some())
             .when::<ShowHelmDetails>(|ws, cx| ws.dock.read(cx).active_helm().is_some())
             .when::<ShowHelmHistory>(|ws, cx| ws.dock.read(cx).active_helm().is_some())
             .when::<ShowHelmValues>(|ws, cx| ws.dock.read(cx).active_helm().is_some())
@@ -836,6 +908,44 @@ impl Workspace {
             .when::<RefreshCompare>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
             .when::<ToggleCompareSame>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
             .when::<ToggleCompareVolatile>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
+            .when::<SelectNextCompareRow>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
+            .when::<SelectPreviousCompareRow>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
+            .when::<ToggleCompareRow>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
+            .when::<CollapseCompareRow>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
+            .when::<PageUpCompareField>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
+            .when::<PageDownCompareField>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
+            .when::<ScrollToCompareFieldStart>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
+            .when::<ScrollToCompareFieldEnd>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
+            .when::<CopyComparePath>(|ws, cx| ws.compare_row_selected(cx))
+            .add::<SelectCompareRow>(
+                |ws, cx| ws.dock.read(cx).active_compare().is_some(),
+                |ws, a, cx| {
+                    let shown = ws.dock.read(cx).active_compare();
+                    match shown.is_some_and(|view| view.read(cx).shows_row(&a.path)) {
+                        true => Ok(()),
+                        false => Err(ActionError::rejected::<SelectCompareRow>(format!(
+                            "no field {:?} is shown",
+                            a.path
+                        ))),
+                    }
+                },
+            )
+            .add::<CopyCompareValue>(
+                |ws, cx| {
+                    let shown = ws.dock.read(cx).active_compare();
+                    shown.is_some_and(|view| view.read(cx).has_open_field())
+                },
+                |ws, a, cx| {
+                    let shown = ws.dock.read(cx).active_compare();
+                    match shown.is_some_and(|view| view.read(cx).can_copy_value(&a.cluster)) {
+                        true => Ok(()),
+                        false => Err(ActionError::rejected::<CopyCompareValue>(format!(
+                            "no value to copy from {:?} in the opened field",
+                            a.cluster
+                        ))),
+                    }
+                },
+            )
             .add::<OpenSelectorLogs>(
                 |ws, cx| ws.cluster.is_some() && ws.sessions_open_here(cx),
                 |_, a, _| check_selector(a),
@@ -848,6 +958,7 @@ impl Workspace {
                 },
                 |_, a, _| check_pod_logs(a),
             )
+            .when::<OpenShellLogs>(view_open!(shell, TerminalView::offers_logs))
             .add::<RetryPodStream>(
                 |ws, cx| {
                     ws.shown_workload_logs(cx)
@@ -914,7 +1025,10 @@ impl Workspace {
             .when::<ToggleSources>(view_open!(log, LogView::is_workload))
             .when::<ToggleGrouped>(view_open!(log, LogView::is_workload))
             .when::<ToggleMatchingOnly>(view_open!(log))
-            .when::<ToggleErrorsOnly>(view_open!(log))
+            .when::<CycleLogLevels>(view_open!(log))
+            .add::<ChooseLogLevels>(view_open!(log), |_, a, _| {
+                LogView::check_levels(a).map(|_| ())
+            })
             .when::<ToggleLogRegex>(view_open!(log))
             .add::<SetLogContext>(view_open!(log), |_, a, _| LogView::check_context(a.lines))
             .add::<SetLogRange>(view_open!(log), |_, a, _| {
@@ -1084,10 +1198,19 @@ impl Workspace {
         cx: &App,
     ) -> ArgInput {
         let model = self.model.read(cx);
-        let choices = |items: Vec<Choice>| ArgInput::Choices { items, free: false };
+        let choices = |items: Vec<Choice>| ArgInput::Choices {
+            items,
+            free: false,
+            covers: None,
+        };
         match arg.kind {
             ArgKind::Text if spec.name == SelectProblem::name_for_type() => {
-                choices(self.problem_choices(cx))
+                let (items, covers) = self.problem_choices(cx);
+                ArgInput::Choices {
+                    items,
+                    free: false,
+                    covers: Some(covers),
+                }
             }
             ArgKind::Cluster => choices({
                 let names = model.names();
@@ -1131,6 +1254,7 @@ impl Workspace {
                 ArgInput::Choices {
                     items: names.into_iter().map(Choice::plain).collect(),
                     free: true,
+                    covers: None,
                 }
             }
             ArgKind::Kind if self.sets.is_open() && spec.name == OpenView::name_for_type() => {
@@ -1248,11 +1372,17 @@ impl Workspace {
         }
         let focus = match &self.list {
             Some(list) => list.read(cx).focus_handle().clone(),
-            None => self.focus.clone(),
+            None => self.focus_without_list(cx),
         };
         window.focus(&focus, cx);
         // A text field that had focus in the closed view (a list's filter, a log tab's search).
         release_unfocused_input(window, cx);
+    }
+
+    /// Where focus goes back to with no list open: the External Secrets screen, or the workspace.
+    fn focus_without_list(&self, cx: &App) -> FocusHandle {
+        self.external_secrets_focus(cx)
+            .unwrap_or_else(|| self.focus.clone())
     }
 
     fn settings_ok(&self, cx: &App) -> bool {
@@ -1292,10 +1422,10 @@ impl Workspace {
     ) {
         self.refuse_held(why, cx);
         if window.focused(cx).is_none() {
-            let focus = self
-                .list
-                .as_ref()
-                .map_or_else(|| self.focus.clone(), |l| l.read(cx).focus_handle().clone());
+            let focus = self.list.as_ref().map_or_else(
+                || self.focus_without_list(cx),
+                |l| l.read(cx).focus_handle().clone(),
+            );
             window.focus(&focus, cx);
         }
     }
@@ -1370,10 +1500,8 @@ impl Workspace {
         action: &TrustCluster,
         cx: &App,
     ) -> Result<(String, Option<String>), ActionError> {
-        if !self.settings_ok(cx) {
-            return Err(ActionError::rejected::<TrustCluster>(
-                "settings.toml is invalid",
-            ));
+        if let Some(problem) = self.model.read(cx).settings_problem() {
+            return Err(ActionError::rejected::<TrustCluster>(problem.refusal()));
         }
         let server = self.pinnable::<TrustCluster>(&action.cluster, cx)?;
         let model = self.model.read(cx);
@@ -1396,10 +1524,8 @@ impl Workspace {
 
     /// [`UntrustCluster`]: a trusted context (or a stale trust).
     fn check_untrust(&self, action: &UntrustCluster, cx: &App) -> Result<(), ActionError> {
-        if !self.settings_ok(cx) {
-            return Err(ActionError::rejected::<UntrustCluster>(
-                "settings.toml is invalid",
-            ));
+        if let Some(problem) = self.model.read(cx).settings_problem() {
+            return Err(ActionError::rejected::<UntrustCluster>(problem.refusal()));
         }
         self.check_cluster::<UntrustCluster>(&action.cluster, cx)?;
         let summary = self.cluster_summary(&action.cluster, cx).expect("checked");
@@ -1636,6 +1762,51 @@ impl Workspace {
         self.open_logs_bound(request, member, server, true, window, cx);
     }
 
+    /// Opens the logs of the container the shown shell tab found no shell in: on the connection
+    /// that shell was opened on, and of the pod it was opened in. Refused when the context changed
+    /// since, its user or certificate authority at the same server too. The session checks both
+    /// again, and reads nothing of a pod that took the name.
+    fn open_shell_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dock = self.dock.read(cx);
+        let Some((id, view)) = dock.shown_tab().zip(dock.active_terminal()) else {
+            return;
+        };
+        let view = view.read(cx);
+        let Some(opened_on) = view.opened_on().filter(|_| view.offers_logs()).cloned() else {
+            return;
+        };
+        let shell = view.request().clone();
+        let member = self.sets.tab_pin(id).cloned();
+        let now = self
+            .cluster_summary(&shell.cluster, cx)
+            .and_then(|cluster| cluster.read_on());
+        let refusal = self
+            .sessions_blocked(&shell.cluster, cx)
+            .or_else(|| {
+                (now.as_ref() != Some(&opened_on.0)).then(|| {
+                    let shown = self.cluster_names(cx).exact(&shell.cluster);
+                    format!(
+                        "{shown} has changed since this shell was opened. Open the logs from the \
+                         pod"
+                    )
+                })
+            })
+            .or_else(|| {
+                member.as_ref()?;
+                self.set_row_refusal(&shell.cluster, cx)
+            });
+        if let Some(why) = refusal {
+            self.refuse(refused(Opening::Logs, &why), cx);
+            return;
+        }
+        let target = flint_core::LogTarget {
+            namespace: shell.namespace,
+            pod: shell.pod,
+            container: shell.container,
+        };
+        self.open_pod_logs_read(shell.cluster, target, member, opened_on, window, cx);
+    }
+
     /// Reads one failed stream of the shown workload tab again, in that tab's own session: so on
     /// the connection it opened on. Refused when the context changed since that tab opened, or
     /// the pod listed was replaced by another of the same name. No other stream restarts.
@@ -1789,7 +1960,7 @@ impl Workspace {
     }
 
     /// Goes ahead with a pick of a cluster, once its questions are answered.
-    fn pick_cluster(
+    pub(super) fn pick_cluster(
         &mut self,
         action: &SelectCluster,
         window: &mut Window,
@@ -2045,6 +2216,17 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.show_helm_releases_on(action, None, window, cx);
+    }
+
+    /// [`Self::show_helm_releases`], reading on the definition `pin` names when given one.
+    pub(super) fn show_helm_releases_on(
+        &mut self,
+        action: &ShowHelmReleases,
+        pin: Option<HelmPin>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Err(e) = self.check_cluster::<ShowHelmReleases>(&action.cluster, cx) {
             tracing::warn!("{e}");
             return;
@@ -2062,7 +2244,10 @@ impl Workspace {
             cx,
         );
         // A problem can show an existing tab. A new tab reads when its pin arrives.
-        self.on_helm(cx, HelmView::refresh);
+        match pin {
+            Some(pin) => self.on_helm(cx, |view, cx| view.pin_to(pin, cx)),
+            None => self.on_helm(cx, HelmView::refresh),
+        }
         if let (Some(namespace), Some(name)) = (&action.namespace, &action.name) {
             self.on_helm(cx, |view, cx| view.select_when_ready(namespace, name, cx));
         }
@@ -2070,7 +2255,7 @@ impl Workspace {
 
     /// Whether the selected object can be compared across clusters now: `Err` says why not.
     pub(in crate::ui) fn compare_check(&self, cx: &App) -> Result<(), String> {
-        let detail = self.detail_view().ok_or("no object is selected")?;
+        let detail = self.shown_detail(cx)?;
         let origin = &detail.read(cx).object().cluster;
         self.compare_candidates(origin, cx).can_compare(origin)
     }
@@ -2146,6 +2331,22 @@ impl Workspace {
             view.update(cx, |view, cx| {
                 view.reopen(clusters, scope, problem_pair, cx)
             });
+        }
+    }
+
+    /// Whether the compare tab shown has a field selected.
+    fn compare_row_selected(&self, cx: &App) -> bool {
+        let shown = self.dock.read(cx).active_compare();
+        shown.is_some_and(|view| view.read(cx).has_cursor_row())
+    }
+
+    /// Tells each open comparison which members one opened now would be kept to.
+    pub(in crate::ui) fn sync_compare_members(&mut self, cx: &mut Context<Self>) {
+        let views: Vec<_> = self.dock.read(cx).compare_tabs().cloned().collect();
+        for view in views {
+            let origin = view.read(cx).origin().to_owned();
+            let members = self.compare_candidates(&origin, cx).scope;
+            view.update(cx, |view, cx| view.set_members(members, cx));
         }
     }
 
@@ -2386,8 +2587,8 @@ impl Workspace {
     /// The watch-mode menu: the active cluster's own mode (`None`: follow the default), or the
     /// default for all clusters.
     fn set_watch_mode(&mut self, own: bool, mode: Option<WatchMode>, cx: &mut Context<Self>) {
-        if !self.settings_ok(cx) {
-            tracing::warn!("watch mode: settings.toml is invalid");
+        if let Some(problem) = self.model.read(cx).settings_problem() {
+            tracing::warn!("watch mode: {}", problem.refusal());
             return;
         }
         let Some((target, mode)) = watch_mode_change(own, mode, self.cluster.as_deref()) else {
@@ -2562,15 +2763,21 @@ impl Workspace {
     }
 }
 
-/// The detail pane, if one is open.
+/// The detail pane, if one is open and nothing covers it: what its actions act on.
 fn detail<'a>(ws: &Workspace, cx: &'a App) -> Option<&'a DetailView> {
+    ws.shown_detail(cx).ok().map(|d| d.read(cx))
+}
+
+/// The detail pane, covered or not: for the actions of [`DetailView::bind_bound_actions`].
+fn open_detail<'a>(ws: &Workspace, cx: &'a App) -> Option<&'a DetailView> {
     ws.detail.as_ref().map(|d| d.read(cx))
 }
 
-/// Whether a shell can open on the object shown, in some container, as for Open Container Shell.
-fn shell_opens<A: Action>(ws: &Workspace, cx: &App) -> bool {
+/// Whether a shell can open on the object of `detail`, in some container, as for Open Container
+/// Shell.
+fn shell_opens<A: Action>(ws: &Workspace, detail: Option<&DetailView>, cx: &App) -> bool {
     ws.sessions_open_here(cx)
-        && detail(ws, cx)
+        && detail
             .is_some_and(|d| d.shell_check::<A>(None, None).is_ok() || d.shell_picker().is_some())
 }
 
@@ -2670,9 +2877,9 @@ pub(in crate::ui) fn about_dialog() -> DialogText {
     }
 }
 
-/// Whether a list is open, and whether its kind has `-o wide` columns.
+/// Whether a list is open and in reach, and whether its kind has `-o wide` columns.
 fn list_wide(ws: &Workspace, cx: &App) -> Option<bool> {
-    ws.list.as_ref().map(|l| l.read(cx).has_wide_columns())
+    ws.reachable_list(cx).map(|l| l.read(cx).has_wide_columns())
 }
 
 /// A namespace name, trimmed, must not be empty.
@@ -2770,3 +2977,7 @@ mod write_confirm_tests;
 #[cfg(test)]
 #[path = "dock_state_tests.rs"]
 mod dock_state_tests;
+
+#[cfg(test)]
+#[path = "hidden_object_tests.rs"]
+mod hidden_object_tests;

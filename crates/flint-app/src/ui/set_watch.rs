@@ -237,9 +237,10 @@ pub(super) fn member_state(
     }
     parts.extend(match alerts {
         Alerting::NotWatched => None,
-        Alerting::But(Silence::Blocked(_)) | Alerting::On | Alerting::Off { .. } => {
-            Some(format!("alerts {}", alerts.words()))
-        }
+        Alerting::But(Silence::Blocked(_))
+        | Alerting::On
+        | Alerting::Off { .. }
+        | Alerting::Paused => Some(format!("alerts {}", alerts.words())),
         Alerting::But(_) => Some("alerts on, but not now".to_owned()),
     });
     parts.join(" · ")

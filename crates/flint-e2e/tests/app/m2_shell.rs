@@ -577,11 +577,14 @@ fn up_41_sh_fallback_container_picker_and_paste() -> Result<()> {
     assert!(
         state["dialog"]["text"]
             .as_str()
-            .is_some_and(|t| t.contains("did not ask for bracketed paste")),
+            .is_some_and(|t| t.contains("The last line is typed but not run.")),
         "{}",
         state["dialog"]
     );
-    assert_eq!(state["dialog"]["buttons"], json!(["Paste", "Cancel"]));
+    assert_eq!(
+        state["dialog"]["buttons"],
+        json!(["Paste and Run", "Cancel"])
+    );
     assert!(
         !String::from_utf8_lossy(&exec.stdin()).contains("echo one\r"),
         "nothing sent before the answer"
@@ -605,13 +608,16 @@ fn up_41_sh_fallback_container_picker_and_paste() -> Result<()> {
     let state = app.wait_for("/dialog/title", Equals("Paste and run 1 line?".into()))?;
     let text = state["dialog"]["text"].as_str().unwrap_or_default();
     assert!(
-        text.starts_with(&format!(
-            "Into pod {PODINFO}, container podinfo, in namespace demo on {}:\n\n│ echo three\n",
+        text.ends_with(&format!(
+            "\n│ echo three\n\nContext: {}\nNamespace: demo\nPod: {PODINFO}\nContainer: podinfo",
             cluster.context
         )),
         "{text}"
     );
-    assert_eq!(state["dialog"]["buttons"], json!(["Paste", "Cancel"]));
+    assert_eq!(
+        state["dialog"]["buttons"],
+        json!(["Paste and Run", "Cancel"])
+    );
     app.screenshot_themes("up41-shell-paste-one-line-question")?;
     dismiss(&app, "enter")?;
     app.wait_for("/focus", Equals("shell".into()))?;
@@ -773,9 +779,14 @@ fn up_41_a_shell_runs_the_command_i_choose() -> Result<()> {
     app.screenshot_themes("up41-shell-command-missing")?;
     assert_eq!(exec_commands(fake).len(), 3, "nothing else was tried");
 
-    // Another pod takes the name: the tab's command is not restarted in it.
-    let again = fake.pod("demo", WEB).context("the pod")?.sibling(WEB);
-    fake.replace_pod("demo", WEB, again);
+    // It would fail the same way again: no restart is offered for it.
+    assert!(app.dispatch("dock::RestartShell", Value::Null).is_err());
+
+    // Another pod takes the name: a tab's command is not restarted in it.
+    app.dispatch("dock::ActivateTab", json!({"tab": again}))?;
+    app.wait_for("/dock/active", Equals(again.into()))?;
+    let other = fake.pod("demo", WEB).context("the pod")?.sibling(WEB);
+    fake.replace_pod("demo", WEB, other);
     let before = tab_ids(&app.state()?);
     let (_, l) = new_tab(&app, &before, || {
         app.dispatch("dock::RestartShell", Value::Null)?;
@@ -845,7 +856,11 @@ fn up_41_shells_fail_in_plain_words() -> Result<()> {
     let tab = tab_at(&state, i);
     assert_eq!(
         tab["status"],
-        json!({"state": "failed", "reason": "The connection to the shell broke."})
+        json!({
+            "state": "failed",
+            "reason": "The connection to the shell broke. Anything you started may still be \
+                       running in the pod."
+        })
     );
     assert_eq!(tab["status_text"], "Failed");
     assert!(screen(&state, i).iter().any(|r| r == "before-the-break"));
@@ -880,14 +895,21 @@ fn up_41_shells_fail_in_plain_words() -> Result<()> {
 
     // A proxy strips the upgrade's headers: the API server's 400.
     fake.inject(Fault::strip_upgrade().times(1));
-    let (_, state) = restart_fails(&app, fake, i, upgrade)?;
-    let i = tab_index(&state, state["dock"]["active"].as_u64().context("active")?)?;
+    let (restartable, state) = restart_fails(&app, fake, i, upgrade)?;
+    let i = tab_index(&state, restartable)?;
+    let back = || -> Result<()> {
+        app.dispatch("dock::ActivateTab", json!({"tab": restartable}))?;
+        app.wait_for("/dock/active", Equals(restartable.into()))?;
+        Ok(())
+    };
 
-    // RBAC refuses `get` on pods/exec, then `create` (the WebSocket upgrade check).
+    // RBAC refuses `get` on pods/exec, then `create` (the WebSocket upgrade check). A refused
+    // shell would be refused again, so its own tab offers no restart.
     fake.inject(pods_exec().times(1));
-    let (_, state) = restart_fails(&app, fake, i, permission)?;
+    restart_fails(&app, fake, i, permission)?;
     app.screenshot_themes("up41-shell-forbidden")?;
-    let i = tab_index(&state, state["dock"]["active"].as_u64().context("active")?)?;
+    assert!(app.dispatch("dock::RestartShell", Value::Null).is_err());
+    back()?;
     fake.inject(
         Fault::forbidden_as("create")
             .on(&Gvr::core("pods"))
@@ -895,7 +917,7 @@ fn up_41_shells_fail_in_plain_words() -> Result<()> {
             .times(1),
     );
     let (_, state) = restart_fails(&app, fake, i, permission)?;
-    let i = tab_index(&state, state["dock"]["active"].as_u64().context("active")?)?;
+    back()?;
 
     // With the faults used up, Restart Shell gets a shell again.
     let before = tab_ids(&state);
@@ -1100,7 +1122,7 @@ fn up_42_sessions_outlive_navigation() -> Result<()> {
     app.dispatch("dock::ActivateTab", json!({"tab": shell}))?;
     app.wait_for("/focus", Equals("shell".into()))?;
     app.press_key("secondary-w")?;
-    let state = app.wait_for("/dialog/title", Equals("End the shell?".into()))?;
+    let state = app.wait_for("/dialog/title", Equals("Close the shell?".into()))?;
     let text = state["dialog"]["text"].as_str().unwrap_or_default();
     assert!(
         text.contains(&format!(
@@ -1109,7 +1131,7 @@ fn up_42_sessions_outlive_navigation() -> Result<()> {
         )),
         "{text}"
     );
-    assert_eq!(state["dialog"]["buttons"], json!(["End Shell", "Cancel"]));
+    assert_eq!(state["dialog"]["buttons"], json!(["Close Shell", "Cancel"]));
     app.screenshot_themes("up42-close-running-shell")?;
     dismiss(&app, "enter")?;
     let state = app.state()?;
@@ -1117,7 +1139,7 @@ fn up_42_sessions_outlive_navigation() -> Result<()> {
     assert_eq!(a.open_exec_sessions(), 1);
     app.wait_for("/focus", Equals("shell".into()))?;
     app.press_key("secondary-w")?;
-    app.wait_for("/dialog/title", Equals("End the shell?".into()))?;
+    app.wait_for("/dialog/title", Equals("Close the shell?".into()))?;
     app.dispatch("ui::Confirm", Value::Null)?;
     let state = app.wait_for("/dock/tabs", Test::at_most(2))?;
     assert_eq!(tab_ids(&state), [logs, b_logs]);

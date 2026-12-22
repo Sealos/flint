@@ -212,6 +212,8 @@ pub(super) enum Pane {
     Recordings,
     /// The Action Log screen, which stands there too.
     ActionLog,
+    /// The controls of the failed port forwards' notice, over the dock.
+    ForwardNotice,
     Dock,
 }
 
@@ -277,7 +279,8 @@ impl Workspace {
 
     fn move_sidebar_cursor(&mut self, step: isize, cx: &mut Context<Self>) {
         let model = self.model.read(cx);
-        let before = usize::from(model.settings_error.is_some());
+        let before =
+            super::watch_gaps::blocks_before_clusters(model, self.panes.clusters_collapsed);
         let rows = self.sidebar_rows(&model.names(), cx);
         let Some(at) = self.cursor_in(&rows, cx) else {
             return;
@@ -370,11 +373,17 @@ impl Workspace {
             .recordings_focus(cx)
             .map(|focus| (Pane::Recordings, focus)))
         .or_else(|| Some((Pane::ActionLog, self.action_log_focus(cx)?)));
+        // Over the dock, whatever the main area shows.
+        let notice = if self.forward_failures(cx).is_empty() {
+            Vec::new()
+        } else {
+            tab_stops_within(&self.forward_notice_focus, window, cx)
+        };
+        let notice = notice.into_iter().map(|stop| (Pane::ForwardNotice, stop));
         if let Some(screen) = screen.filter(|_| !self.dock_maximized) {
             panes.push(screen);
-            if let Some(dock) = self.dock.read(cx).shown_tab_focus(cx) {
-                panes.push((Pane::Dock, dock));
-            }
+            panes.extend(notice);
+            panes.extend(self.dock_panes(window, cx));
             return panes;
         }
         let home = self.home_shown(cx) && !self.dock_maximized;
@@ -398,6 +407,9 @@ impl Workspace {
         if let Some((overview, _)) = self.dashboard.as_ref().filter(|_| single) {
             panes.push((Pane::Overview, overview.read(cx).focus_handle(cx)));
         }
+        if let Some(screen) = self.external_secrets_focus(cx).filter(|_| single) {
+            panes.push((Pane::List, screen));
+        }
         if let Some(list) = self.list.as_ref().filter(|_| single) {
             panes.push((Pane::List, list.read(cx).focus_handle().clone()));
         }
@@ -408,10 +420,26 @@ impl Workspace {
         {
             panes.push((Pane::Detail, detail.read(cx).focus_handle().clone()));
         }
-        if let Some(dock) = self.dock.read(cx).shown_tab_focus(cx) {
-            panes.push((Pane::Dock, dock));
-        }
+        panes.extend(notice);
+        panes.extend(self.dock_panes(window, cx));
         panes
+    }
+
+    /// The dock's stops: the tab shown and, once its shell ended and takes no keys, that tab's
+    /// buttons (Restart Shell, Copy Error).
+    fn dock_panes(&self, window: &mut Window, cx: &mut App) -> Vec<(Pane, FocusHandle)> {
+        let dock = self.dock.read(cx);
+        let Some(tab) = dock.shown_tab_focus(cx) else {
+            return Vec::new();
+        };
+        let ended = dock
+            .active_terminal()
+            .is_some_and(|shell| !shell.read(cx).is_live());
+        let mut stops = vec![tab.clone()];
+        if ended {
+            stops.extend(tab_stops_within(&tab, window, cx));
+        }
+        stops.into_iter().map(|stop| (Pane::Dock, stop)).collect()
     }
 
     /// Tab (`step` 1) or Shift-Tab (-1): focus moves to the next or previous pane shown,

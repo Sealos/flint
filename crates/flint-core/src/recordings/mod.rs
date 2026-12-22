@@ -12,7 +12,10 @@
 //! any loss in a log stream, that [`LogSource`] stores only a gap marker until the stream restarts.
 
 pub(crate) mod capture;
+mod export;
+mod export_read;
 mod identity;
+mod markers;
 mod read;
 mod schema;
 mod scrub;
@@ -20,8 +23,10 @@ mod store;
 #[cfg(test)]
 mod store_tests;
 pub(crate) mod trigger;
+mod uncaptured;
 mod writer;
 
+pub use export::{ExportError, ExportRange, Exported, export, remove_abandoned_drafts};
 pub use identity::{ConnectionIdentity, IdentityMaterial};
 pub use read::{
     Answer, Contents, Gap, MAX_LISTED, MAX_READ_ROWS, MAX_USAGE_SLOTS, Query, Reader,
@@ -32,6 +37,11 @@ pub use store::{
     Appended, Batch, DATABASE_FILE, EventKind, EventRow, GapReason, LogRow, RecordingError,
     RecordingId, RecordingInfo, RecordingTarget, Retention, SampleRow, Store,
 };
+pub use trigger::{
+    AutoRecordings, MAX_AUTO_FOR, MAX_AUTO_JOBS, MAX_AUTO_PODS, MAX_AUTO_RECORDINGS, NotRecorded,
+    Unrecorded,
+};
+pub use uncaptured::{Missed, ReadWhole, TrackReads, Uncaptured};
 pub use writer::{FlushError, Recorder, RecorderError, Submitted};
 
 /// A recording this Flint runs now, as [`crate::CoreHandle::running_recordings`] publishes it:

@@ -80,7 +80,7 @@ metrics-server, lists show CPU and memory as bars against the row's request and 
 and overviews show sparklines over 1 to 24 hours of history kept in memory.
 
 **Logs and shells.** A bottom dock with pod and workload logs (follow, search, regex, timestamps, previous logs, a
-time range, Matching Lines Only and Errors Only filters, save to a file) and interactive shells into containers.
+time range, Matching Lines Only and severity (Warn+, Errors Only) filters, save to a file) and interactive shells into containers.
 
 **Recordings.** Choose **Record** on a workload or pod from its row menu, its detail pane or the command palette
 (**Record Selected Object**) to keep every pod's logs, the workload's events and its pods' CPU and memory on this
@@ -89,7 +89,8 @@ them and replay one as a timeline of events, CPU and memory tracks and logs: cli
 jumps the logs to that moment, with **Zoom In**, **Zoom Out**, **Earlier** and **Later** to move through the
 recording. Replay works offline, and you can stop, star or delete recordings. Per-cluster **Record trouble**
 (Settings > Cluster overrides, off by default, only while the cluster is kept watching) starts a recording on its own
-when a workload hits `CrashLoopBackOff`, `OOMKilled` or a failed Job (at most 10 pods, 4 such recordings at once) and
+when a workload hits `CrashLoopBackOff`, `OOMKilled` or a failed Job (at most 10 pods and 4 hours, 4 such recordings at
+once; **Recordings** names any failing workload left out) and
 stops it once it has been healthy for 30 minutes, with one notification when it starts.
 
 **Change things, carefully.** On an unlocked cluster: YAML editing with a server dry-run and diff, Secret editing
@@ -104,8 +105,8 @@ local activity, not a team audit log.
 manage them. **Show Helm Releases…** reads releases, with history, masked values and manifest, read-only, straight
 from Helm's records in the cluster with no `helm` needed. Clusters behind an HTTP CONNECT or SOCKS5
 proxy connect through it (a kubeconfig `proxy-url`, the
-`[proxy]` setting or `HTTPS_PROXY`). **Disconnect Cluster…** ends what you opened on a cluster (views, shells, log
-follows, port forwards, edits). A cluster saved as kept watching stays watched in the background after a disconnect;
+`[proxy]` setting or `HTTPS_PROXY`). **Disconnect Cluster…** closes what you opened on a cluster (views, shells, log
+follows, port forwards, edits); a command running in a shell may go on in its pod. A cluster saved as kept watching stays watched in the background after a disconnect;
 **Stop Watching** is the way to stop that.
 
 **Stay light on memory.** In [one measured run](docs/BENCHMARK.md#release-build-an-open-live-list) of the bare arm64
@@ -176,11 +177,11 @@ On macOS 15 and later, Control-click > Open no longer gets past this check. Unti
 quarantined and opens directly.
 
 **Environment.** Opened from Finder, the Dock or Spotlight, Flint gets no terminal environment. It runs your login
-shell once at startup to read its `PATH`, so exec credential plugins (`aws`, `gke-gcloud-auth-plugin`, `kubelogin`)
-are found as in a terminal. If the shell takes longer than 3 seconds or fails, Flint uses the `PATH` it was
-started with plus `/opt/homebrew/bin` and `/usr/local/bin`. Set `path` in `settings.toml` (below) to skip the shell
-and use your own. Only `PATH` is read: a `KUBECONFIG` exported in your shell is not, so Flint reads `~/.kube/config`
-unless you add files with `kubeconfig_paths`.
+shell once at startup, while the window opens, to read its `PATH`, so exec credential plugins (`aws`,
+`gke-gcloud-auth-plugin`, `kubelogin`) are found as in a terminal. If the shell takes longer than 3 seconds or fails,
+Flint uses the `PATH` it was started with plus `/opt/homebrew/bin` and `/usr/local/bin`. Set `path` in `settings.toml`
+(below) to skip the shell and use your own. Only `PATH` is read: a `KUBECONFIG` exported in your shell is not, so
+Flint reads `~/.kube/config` unless you add files with `kubeconfig_paths`.
 
 **Logs.** Flint writes diagnostics to `~/Library/Logs/Flint/flint.log`, including when opened from Finder or the
 Dock. Use **Go > Go to Folder** in Finder to open `~/Library/Logs/Flint/`. Before attaching a log to a bug report,
@@ -306,7 +307,7 @@ choosing a row opens that pod's logs in a tab of its own.
 | ⌘J, ⇧⌘J | Toggle Dock, Show Dock Tabs | anywhere |
 | ⌃⇥, ⌃⇧⇥ | Next, Previous Dock Tab | the dock |
 | ⌘W, ⇧⌘W | Close Dock Tab (the window when no tab is shown), Close Window | anywhere |
-| ␣, T, P, W, M, E | Toggle Pause, Timestamps, Pod Prefix, Line Wrap, Matching Lines Only, Errors Only | a log tab outside the search field |
+| ␣, T, P, W, M, E | Toggle Pause, Timestamps, Pod Prefix, Line Wrap, Matching Lines Only, Cycle Log Levels | a log tab outside the search field |
 | ⌘F, ⌘G, ⇧⌘G | Search Logs, Next Match, Previous Match | a log tab |
 | ⌥⌘R | Toggle Regex Search | a log tab |
 | ⌘S, ⇧⌘S, ⌥⌘S | Save Logs, Save Matching Lines, Save Selected Lines | a log tab |

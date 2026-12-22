@@ -508,7 +508,7 @@ async fn a_narrow_list_cuts_names_in_the_middle(cx: &mut TestAppContext) {
 }
 
 /// One object of `plural` with the real pod columns.
-fn pod_like(plural: &str, name: &str, status: &str) -> Arc<KindSnapshot> {
+pub(super) fn pod_like(plural: &str, name: &str, status: &str) -> Arc<KindSnapshot> {
     let columns: Arc<[Column]> = vec![
         column("Name", ColumnRole::Name, ColumnType::String, 0),
         column("Namespace", ColumnRole::Namespace, ColumnType::String, 0),
@@ -685,6 +685,112 @@ async fn trailing_columns_remain_reachable_by_horizontal_scroll(cx: &mut TestApp
     cx.update_window(window, |_, window, cx| window.render_frame(cx))
         .unwrap();
     assert!(header_end(cx, window, "Memory") <= 400.5);
+}
+
+/// The left edge of `column`'s header and of the painted text `text`, which starts a cell's
+/// padding further right.
+fn header_and_text(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    header: &str,
+    text: &str,
+) -> (f32, f32) {
+    let header = header.to_owned();
+    cx.update_window(window, |_, window, _| {
+        let texts = gpui_kit::base::test_support::texts(window);
+        let found = texts
+            .iter()
+            .find(|painted| painted.text() == text)
+            .unwrap_or_else(|| panic!("{text} is not painted"));
+        (
+            f32::from(window.find(header).bounds().left()),
+            f32::from(found.bounds().left()),
+        )
+    })
+    .unwrap()
+}
+
+/// Asserts that `name` stays put under its header `header` at `left` while `table` is scrolled
+/// all the way to the right, and that the header `last` is then in view with its cells under it.
+pub(super) fn check_kept_when_scrolled(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    table: &gpui_kit::ScrollHandle,
+    kept: &[(&str, &str)],
+    (last, last_text): (&str, &str),
+) {
+    let at_rest: Vec<_> = kept
+        .iter()
+        .map(|(header, text)| header_and_text(cx, window, header, text))
+        .collect();
+    let (last_at_rest, last_text_at_rest) = header_and_text(cx, window, last, last_text);
+    let right = table.max_offset().x;
+    assert!(right > px(0.), "nothing to scroll");
+    table.set_offset(Point::new(-right, px(0.)));
+    cx.update_window(window, |_, window, cx| {
+        window.refresh();
+        window.render_frame(cx);
+    })
+    .unwrap();
+    for ((header, text), before) in kept.iter().zip(at_rest) {
+        assert_eq!(
+            header_and_text(cx, window, header, text),
+            before,
+            "{header} moved"
+        );
+    }
+    let (header, text) = header_and_text(cx, window, last, last_text);
+    assert_eq!(header, last_at_rest - f32::from(right), "{last} scrolled");
+    assert_eq!(
+        text - header,
+        last_text_at_rest - last_at_rest,
+        "{last}'s cell left its header"
+    );
+}
+
+// #1422: reading the columns past the pane's edge does not scroll the object's name away.
+#[gpui_kit::test]
+async fn the_name_stays_in_view_when_scrolled_sideways(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, list) = open_sized(cx, core, "Pods", 400.);
+    let pod = pod_like("pods", "api", "CrashLoopBackOff");
+    show_narrow(cx, window, &list, pod, &[]).await;
+    let table = list.read_with(cx, |list, _| list.hscroll.clone());
+    check_kept_when_scrolled(
+        cx,
+        window,
+        &table,
+        &[("sort-Name", "api")],
+        ("sort-Restarts", "12"),
+    );
+    // The name is where it is drawn: a click on it selects its row.
+    cx.update_window(window, |_, window, cx| {
+        let list = window.find("list-hscroll").bounds();
+        let row = window.find("row-uid-api").bounds();
+        let at = Point::new(px(20.), row.center().y - list.top());
+        window.click_at("list-hscroll", at, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(list.read_with(cx, |list, _| list.has_selection()));
+}
+
+// #1422: every default column is in view at 1280 px, with the cluster sidebar and the navigation
+// open beside the list.
+#[gpui_kit::test]
+async fn every_default_column_is_in_view_at_1280(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let room = 1280. - 200. - 220.;
+    let (window, list) = open_sized(cx, core, "Pods", room);
+    list.update(cx, |list, cx| {
+        list.pin_usage_source(super::list_usage::UsageSource::Unknown, cx);
+    });
+    let pod = pod_like("pods", LONG_POD, "ImagePullBackOff");
+    show_narrow(cx, window, &list, pod, &[]).await;
+    for column in ["Status", "Restarts", "Age", "CPU", "Memory"] {
+        let end = header_end(cx, window, column);
+        assert!(end <= room, "{column} ends at {end}");
+    }
 }
 
 // covers UP-22: a CRD's own Ready printer column is never left out.
@@ -2378,6 +2484,39 @@ async fn a_text_filter_with_no_matches_explains_the_empty_list_with_problems_on(
     );
 }
 
+// #1454: a row kept only because nothing judged it yet is told from a reported problem.
+#[gpui_kit::test]
+async fn a_row_not_judged_yet_is_marked_with_problems_on(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, list) = open(cx, core);
+    show_pod_with_problems_on(cx, &list, "web");
+    list.update(cx, |list, cx| {
+        let rows = [("default", "fresh", 0), ("default", "web", 0)];
+        list.set_snapshot(pods(&rows, SyncState::Synced, 2), cx);
+    });
+    cx.wait_for(window, WAIT, |window, _| {
+        window.try_find("row-uid-fresh").is_some() && window.try_find("row-uid-web").is_some()
+    })
+    .await;
+    let marks = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            ["unjudged-uid-fresh", "unjudged-uid-web"].map(|id| window.try_find(id).is_some())
+        })
+        .unwrap()
+    };
+    assert_eq!(marks(cx), [true, false]);
+    list.update(cx, |list, cx| {
+        list.problems.toggle();
+        cx.notify();
+    });
+    assert_eq!(
+        marks(cx),
+        [false, false],
+        "nothing is hidden, so nothing is marked"
+    );
+}
+
 #[gpui_kit::test]
 async fn a_missing_namespace_keeps_its_way_out_with_problems_on(cx: &mut TestAppContext) {
     let (core, _dir) = core();
@@ -2644,14 +2783,15 @@ fn widen_usage_splits_spare_room_up_to_bar_cap() {
         column("CPU", ColumnRole::CpuUsage, ColumnType::Number, 0),
         column("Memory", ColumnRole::MemoryUsage, ColumnType::Number, 0),
     ];
+    let bars = super::list_usage::UsageWidths::for_tests([4, 4], true);
     let mut drawn = vec![(0, 200.), (1, 160.), (2, 172.)];
-    super::widen_usage(&mut drawn, &columns, 632.);
+    super::widen_usage(&mut drawn, &columns, 632., bars);
     assert_eq!(drawn, vec![(0, 200.), (1, 210.), (2, 222.)]);
 
     // Huge room stops at the bar width cap.
     let mut wide = vec![(0, 200.), (1, 160.), (2, 172.)];
     let max_extra = super::USAGE_BAR_MAX_WIDTH - super::USAGE_BAR_WIDTH;
-    super::widen_usage(&mut wide, &columns, 2000.);
+    super::widen_usage(&mut wide, &columns, 2000., bars);
     assert_eq!(
         wide,
         vec![(0, 200.), (1, 160. + max_extra), (2, 172. + max_extra)]
@@ -2659,8 +2799,14 @@ fn widen_usage_splits_spare_room_up_to_bar_cap() {
 
     // No spare room: unchanged.
     let mut tight = vec![(0, 200.), (1, 160.), (2, 172.)];
-    super::widen_usage(&mut tight, &columns, 500.);
+    super::widen_usage(&mut tight, &columns, 500., bars);
     assert_eq!(tight, vec![(0, 200.), (1, 160.), (2, 172.)]);
+
+    // Without bars the room stays free: a value belongs beside the column before it.
+    let mut plain = vec![(0, 200.), (1, 60.), (2, 90.)];
+    let none = super::list_usage::UsageWidths::for_tests([4, 4], false);
+    super::widen_usage(&mut plain, &columns, 2000., none);
+    assert_eq!(plain, vec![(0, 200.), (1, 60.), (2, 90.)]);
 }
 
 #[test]
@@ -2694,11 +2840,8 @@ fn usage_bar_width_expands_into_extra_column_width() {
     );
 }
 
-// covers #1209: narrow numeric columns are right-sized and the freed width expands metric bars.
-#[gpui_kit::test]
-async fn narrow_numeric_columns_are_right_sized_and_freed_width_goes_to_metric_bars(
-    cx: &mut TestAppContext,
-) {
+/// A pod `api` with a CPU and a memory limit, and what a metrics read says it uses.
+fn limited_pod() -> (Arc<KindSnapshot>, UsageSource) {
     use flint_core::metrics::{ContainerMetrics, Cpu, Memory, PodBudgetCheck, PodMetrics, Usage};
     use flint_core::telemetry::{PodIndex, PodRecord};
 
@@ -2744,12 +2887,21 @@ async fn narrow_numeric_columns_are_right_sized_and_freed_width_goes_to_metric_b
         rows: vec![Arc::new(row)],
         ..(*template).clone()
     });
-    let (core, _dir) = core();
-    let (window, list) = open_sized(cx, core, "Pods", 1100.);
     let source = super::list_usage::UsageSource::Pods(
         Arc::new(usage),
         Some(PodIndex::for_tests(records, Default::default())),
     );
+    (snapshot, source)
+}
+
+// covers #1209: narrow numeric columns are right-sized and the freed width expands metric bars.
+#[gpui_kit::test]
+async fn narrow_numeric_columns_are_right_sized_and_freed_width_goes_to_metric_bars(
+    cx: &mut TestAppContext,
+) {
+    let (snapshot, source) = limited_pod();
+    let (core, _dir) = core();
+    let (window, list) = open_sized(cx, core, "Pods", 1100.);
     list.update(cx, |list, cx| {
         list.pin_usage_source(source, cx);
         list.set_snapshot(snapshot, cx);
@@ -3133,4 +3285,96 @@ async fn hovering_the_status_header_explains_its_sort_order(cx: &mut TestAppCont
             .any(|tip| tip == &format!("Status: problems last\n{}", super::STATUS_SORT_ORDER)),
         "expected healthy-first Status tooltip when sorted descending, got {desc_tips:?}"
     );
+}
+
+// A count opens the objects it counted, whatever the list it reuses was left with: a search and
+// the Problems toggle would each hide them.
+#[gpui_kit::test]
+async fn a_count_takes_off_what_hides_its_rows(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = super::super::support_tests::open_workspace(cx, dir.path()).await;
+    t.connect_alpha(cx, super::super::support_tests::standard_sections())
+        .await;
+    t.dispatch(
+        cx,
+        "workspace::OpenView",
+        serde_json::json!({ "kind": "pods" }),
+    )
+    .unwrap();
+    t.feed_list(
+        cx,
+        super::super::support_tests::pods(&[("demo", "web", 0), ("demo", "api", 0)]),
+    )
+    .await;
+    t.press_key_of(cx, "resource_list::FocusFilter");
+    t.type_text(cx, "api");
+    t.dispatch(
+        cx,
+        "resource_list::ToggleProblemsOnly",
+        serde_json::Value::Null,
+    )
+    .unwrap();
+    let list = t.list(cx).expect("a list is open");
+    let mut counted = super::CountedObjects::default();
+    counted.insert(Some("demo"), "web", Some("uid-web"));
+    let counted = super::ObjectFilter {
+        found_by: Default::default(),
+        label: "held pods".to_owned(),
+        objects: Arc::new(counted),
+    };
+    cx.update_window(t.window, |_, window, cx| {
+        list.update(cx, |list, cx| list.show_counted(counted, window, cx));
+    })
+    .unwrap();
+    let shown = list.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        let state = shown.read(cx).view_state();
+        state.rows.len() == 1 && state.rows[0].name == "web"
+    })
+    .await;
+    let state = list.read_with(cx, |list, _| list.view_state());
+    assert_eq!(state.filter, "");
+    assert!(!state.problems_only);
+    let typed = list.read_with(cx, |list, cx| list.filter.read(cx).value().to_string());
+    assert_eq!(typed, "", "the field says what applies");
+}
+
+// A namespace chosen while the metrics read fails measures the columns again. The room for bars
+// is as the last good read left it, so CPU and Memory are not squeezed below their headers.
+#[gpui_kit::test]
+async fn choosing_a_namespace_during_a_failed_read_keeps_the_usage_columns(
+    cx: &mut TestAppContext,
+) {
+    let (snapshot, source) = limited_pod();
+    let (core, _dir) = core();
+    let (window, list) = open_sized(cx, core, "Pods", 1100.);
+    list.update(cx, |list, cx| {
+        list.pin_usage_source(source, cx);
+        list.set_snapshot(snapshot, cx);
+    });
+    cx.wait_for(window, WAIT, |window, _| {
+        window.try_find("usage-bar-uid-api-CpuUsage").is_some()
+    })
+    .await;
+    cx.run_until_parked();
+    let usage = |cx: &mut TestAppContext| -> Vec<(String, usize)> {
+        let mut columns = list.read_with(cx, |list, _| list.column_chars());
+        columns.retain(|(name, _)| name == "CPU" || name == "Memory");
+        columns
+    };
+    let before = usage(cx);
+    assert_eq!(before.len(), 2);
+
+    list.update(cx, |list, cx| {
+        list.pin_usage_source(UsageSource::Unknown, cx);
+        list.set_namespaces(vec![NARROW_NAMESPACE.to_owned()], cx);
+    });
+    let scoped = list.clone();
+    cx.wait_for(window, WAIT, move |window, cx| {
+        window.try_find("usage-bar-uid-api-CpuUsage").is_none()
+            && scoped.read(cx).rows_namespaces == [NARROW_NAMESPACE]
+    })
+    .await;
+    cx.run_until_parked();
+    assert_eq!(usage(cx), before);
 }

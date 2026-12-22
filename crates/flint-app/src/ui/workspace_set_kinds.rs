@@ -9,6 +9,7 @@ use flint_core::{
 use gpui_kit::*;
 
 use super::super::super::set_kinds::MemberKinds;
+use super::super::super::set_members::MemberHelp;
 use super::Workspace;
 
 impl Workspace {
@@ -35,18 +36,25 @@ impl Workspace {
             .filter(|(m, found)| run.held.contains(m.context()) && found.vouches_for(&kind))
             .map(|(m, _)| m.clone())
             .collect();
-        let signed_out = self.signed_out_members(run, cx);
-        let sign_in = self.member_sign_in(run, cx);
-        let waits = {
-            let model = self.model.read(cx);
-            run.members
-                .iter()
-                .filter_map(|m| {
-                    let wait = model.sign_in_waits_for(m.context())?;
-                    Some((m.context().to_owned(), wait))
-                })
-                .collect()
+        let model = self.model.read(cx);
+        let unconfirmed = members
+            .iter()
+            .filter(|found| {
+                // One with no discovery at all is still connecting, unless its discovery failed.
+                let failed = || {
+                    model
+                        .discovered(&found.cluster)
+                        .is_some_and(|d| d.error.is_some())
+                };
+                !found.may_subscribe(&kind) || (found.discovery.is_none() && failed())
+            })
+            .map(|found| found.cluster.clone())
+            .collect();
+        let help = MemberHelp {
+            unconfirmed,
+            ..self.member_help(run, cx)
         };
+        let dashboard = run.dashboard.clone();
         let note = self.nav.update(cx, |nav, cx| {
             nav.set_cluster_set(Some(members), selected, cx);
             nav.set_kinds().and_then(|set| set.note(&kind))
@@ -54,9 +62,12 @@ impl Workspace {
         self.load_nav_more(cx);
         self.refresh_folding(cx);
         list.update(cx, |list, cx| {
-            list.set_signed_out(signed_out, sign_in, waits, cx);
+            list.set_member_help(help.clone(), cx);
             list.set_kind_note(note, cx)
         });
+        if let Some(dashboard) = dashboard {
+            dashboard.update(cx, |view, cx| view.set_member_help(help, cx));
+        }
         self.release_held(ready, &kind, cx);
         self.refresh_set_external_secrets(cx);
         self.refresh_switcher_later(cx);
@@ -434,6 +445,28 @@ mod tests {
         };
         // Only the member whose discovery can't vouch for the kind waits.
         assert_eq!(t.workspace.read_with(cx, |ws, _| held(ws)), ["kind-alpha"]);
+        // Nothing is on its way from it, so an empty list names it and does not say "Loading".
+        t.workspace.update(cx, |ws, cx| {
+            let list = ws.sets.running.as_ref().unwrap().list.clone();
+            list.update(cx, |list, cx| {
+                list.toggle_cluster_filter("kind-alpha", cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            t.label(cx, "list-placeholder-title").as_deref(),
+            Some("Could not list Sprockets on every cluster")
+        );
+        assert_eq!(
+            t.label(cx, "list-placeholder-detail").as_deref(),
+            Some("kind-alpha: Not confirmed to serve this kind.")
+        );
+        t.workspace.update(cx, |ws, cx| {
+            let list = ws.sets.running.as_ref().unwrap().list.clone();
+            list.update(cx, |list, cx| {
+                list.toggle_cluster_filter("kind-alpha", cx);
+            });
+        });
 
         discovered(cx, &t, "kind-alpha", true);
         cx.run_until_parked();

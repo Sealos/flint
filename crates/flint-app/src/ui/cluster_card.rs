@@ -32,6 +32,7 @@ use super::super::registry;
 use super::super::theme::severity_color;
 use super::super::tooltip_text::cap_width;
 use super::feed::{FeedId, ProblemLists, read};
+use super::held::{self, HeldCount};
 use super::sparkline::{SparklineShape, sparkline_keyboard};
 use super::{
     DashboardStatus, HistoryRange, METRICS_WAITING, MetricTile, MetricsPanel, Missing,
@@ -112,9 +113,9 @@ pub(in crate::ui) enum CardTarget {
     Cluster,
     /// What a count counted.
     Problem {
-        /// As [`super::CATEGORY_NAMES`] names it.
+        /// As [`super::held::COUNT_NAMES`] names it.
         category: &'static str,
-        /// Which kind of short workload, when the count covers several.
+        /// Which kind of short workload or held object, when the count covers several.
         kind: Option<String>,
     },
 }
@@ -341,9 +342,13 @@ pub struct ClusterCard {
     pub feed: Option<FeedId>,
     /// Current problems after settling, from the same snapshot as the counts.
     pub problems: Option<Arc<[Problem]>>,
+    /// How many more current problems suppressions hide from those and from the counts.
+    pub suppressed: usize,
     /// The objects those problems are about, counted once, by worst severity: what the sidebar
     /// badge shows, and what cards are ordered by.
     pub badge: Option<SeverityCounts>,
+    /// What is paused, held or protected on it. It ranks and colours nothing.
+    pub held: Arc<flint_core::held::HeldObjects>,
     /// Its problems were judged in full: none of its kinds or alerts went unchecked or unverified.
     pub complete: bool,
     /// Values from an earlier feed, while the current one starts.
@@ -375,12 +380,19 @@ impl ClusterCard {
         }
     }
 
-    pub(super) fn note(&self) -> Option<String> {
+    pub(in crate::ui) fn note(&self) -> Option<String> {
         let metrics = self.metrics_notice.as_ref().map(MetricsNotice::text);
         let note = match (self.state.note(), metrics) {
             (Some(state), Some(metrics)) => Some(format!("{state} {metrics}")),
             (None, Some(metrics)) => Some(metrics.to_owned()),
             (state, None) => state,
+        };
+        // Its counts alone would read as an all-clear.
+        let suppressed =
+            (self.suppressed > 0).then(|| super::overview::suppressed_note(self.suppressed));
+        let note = match (note, suppressed) {
+            (Some(note), Some(suppressed)) => Some(format!("{note} {suppressed}")),
+            (note, suppressed) => note.or(suppressed),
         };
         if self.high_warning_rate() {
             let reason = "High warning-event rate.";
@@ -462,6 +474,7 @@ impl ClusterCard {
             .iter()
             .filter(|tile| !tile.hidden())
             .map(ProblemTile::description)
+            .chain(held::description(&self.held))
             .collect();
         match self.note() {
             Some(note) => format!("{}: {note} {}", self.shown, counts.join(", ")),
@@ -486,7 +499,9 @@ impl ClusterCard {
         self.short_kinds.clear();
         self.feed = None;
         self.problems = None;
+        self.suppressed = 0;
         self.badge = None;
+        self.held = Arc::default();
         self.complete = false;
         self.carried = false;
     }
@@ -621,9 +636,12 @@ pub(in crate::ui) fn card_with_lists(
         feed: usable.map(FeedId::of),
         // Covered when a kind that can hold a problem was read, whether or not one was found.
         badge,
+        // As the counts are, those of an earlier feed are shown while its own starts.
+        held: usable.map_or_else(Arc::default, |t| Arc::clone(&t.snapshot.held)),
         problems: current
             .filter(|_| badge.is_some())
             .map(|telemetry| counted_problems(&telemetry.snapshot)),
+        suppressed: current.map_or(0, |telemetry| telemetry.snapshot.suppressed_count),
         server: member.server,
         definition: member.definition,
         fingerprint: member.fingerprint,
@@ -986,7 +1004,37 @@ pub(in crate::ui) fn render_card(
             }
             rows
         });
+    let held_rows = held::counts(&card.held).filter(|_| opens).map(
+        |HeldCount {
+             kind, label, count, ..
+         }| {
+            let target = CardTarget::Problem {
+                category: held::HELD,
+                kind: Some(kind.to_owned()),
+            };
+            count_link(
+                format!("set-card-{cluster}-{}-{kind}", held::HELD),
+                (Some(&card.shown), label.to_owned()),
+                (count.to_string(), theme.foreground),
+                None,
+                actions(card, target),
+                focus,
+                theme,
+            )
+            .into_any_element()
+        },
+    );
+    let held_note = opens
+        .then(|| {
+            held::unchecked_note(
+                format!("set-card-held-unchecked-{cluster}"),
+                &card.held,
+                theme,
+            )
+        })
+        .flatten();
     let rows: Vec<_> = rows
+        .chain(held_rows)
         .collect::<Vec<_>>()
         .into_iter()
         .enumerate()
@@ -1028,6 +1076,7 @@ pub(in crate::ui) fn render_card(
         .child(header)
         .children(note)
         .children(rows)
+        .children(held_note)
         .when(card.cpu.is_some() || card.memory.is_some(), |el| {
             let metrics = [("cpu", &card.cpu), ("memory", &card.memory)]
                 .into_iter()

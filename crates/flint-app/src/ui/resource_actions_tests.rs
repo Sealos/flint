@@ -324,7 +324,10 @@ async fn a_forbidden_action_is_disabled_saying_why(cx: &mut TestAppContext) {
         entry(cx, "Delete…"),
         (
             false,
-            Some("your access does not allow delete on deployments in demo".to_owned())
+            Some(
+                "your access does not allow delete on deployments.apps named web in demo"
+                    .to_owned()
+            )
         )
     );
     assert_eq!(entry(cx, "Scale…"), (true, None));
@@ -332,7 +335,7 @@ async fn a_forbidden_action_is_disabled_saying_why(cx: &mut TestAppContext) {
         entry(cx, "Logs"),
         (
             false,
-            Some("your access does not allow get on pods/log in demo".to_owned())
+            Some("your access does not allow get on pods/log named web-1 in demo".to_owned())
         )
     );
     assert!(entry(cx, "Shell").0, "an unknown answer stays enabled");
@@ -376,7 +379,7 @@ async fn a_workloads_logs_button_follows_a_refusal(cx: &mut TestAppContext) {
     assert_eq!(button, Some(true));
     assert_eq!(
         t.description(cx, "detail-logs").as_deref(),
-        Some("your access does not allow get on pods/log in demo")
+        Some("your access does not allow get on pods/log named web-1 in demo")
     );
 }
 
@@ -1149,6 +1152,9 @@ fn answer(method: &str, path: &str, query: &str, body: &[u8], control: &Control)
             (200, stored)
         }
         ("DELETE", WEB) => {
+            while control.hold.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
             if !query.contains("dryRun") {
                 control.deletes.fetch_add(1, Ordering::SeqCst);
             }
@@ -1415,6 +1421,31 @@ async fn the_terminal_keymaps_delete_key_asks_first(cx: &mut TestAppContext) {
         control.deletes.load(Ordering::SeqCst) == 1
     })
     .await;
+}
+
+// covers UP-155: a review that comes back once Home covers its object opens no question there, and
+// says that it was dropped.
+#[gpui_kit::test]
+async fn a_review_that_returns_over_home_is_dropped(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, api) = web_selected_on_local_api(cx, dir.path(), "").await;
+    // The server answers the delete's dry run only once Home is open.
+    api.hold(true);
+    t.dispatch(cx, "workspace::DeleteObject", Value::Null)
+        .unwrap();
+    t.dispatch(cx, "workspace::OpenHome", Value::Null).unwrap();
+    api.hold(false);
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        workspace
+            .read(cx)
+            .action_error()
+            .is_some_and(|why| why.contains("no longer on screen"))
+    })
+    .await;
+    draw(cx, &t);
+    assert!(!t.has_confirmation(cx));
+    assert_eq!(api.deletes(), 0, "only a dry run was sent");
 }
 
 /// Gives the real API call a moment to arrive, as a key that wrongly started a review would.

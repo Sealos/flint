@@ -28,7 +28,9 @@ use flint_core::write::{ReadBinding, Stored, WriteError, WriteProposal};
 use gpui_kit::*;
 
 use super::super::confirm::{self, DialogText};
+use super::super::detail::protected_reason;
 use super::super::external_secrets::store_key;
+use super::super::external_secrets_batches::{Batch, refreshed};
 use super::super::registry::{
     ActionError, RefreshExternalSecret, RefreshExternalSecretsBehindStore,
 };
@@ -49,12 +51,38 @@ pub(in crate::ui) struct Asked {
 pub(in crate::ui) struct StoreRefresh {
     asked: Asked,
     store: StoreKey,
-    targets: Vec<RefreshTarget>,
-    /// Behind the store but beyond [`MAX_TARGETS`]: left for another refresh.
-    left_out: usize,
+    batch: Batch,
+}
+
+/// A store refresh that is running, or ran: where, and behind which store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct StoreRun {
+    cluster: ClusterId,
+    server: Option<String>,
+    store: StoreKey,
+}
+
+impl StoreRun {
+    /// Why no other refresh behind the store may start.
+    fn busy(&self) -> String {
+        format!(
+            "a refresh behind {} is still running; its results will say what it covered",
+            store_name(&self.store)
+        )
+    }
 }
 
 impl Workspace {
+    /// Why nothing on `cluster` may be refreshed now: its writes are paused or it is protected, in
+    /// the words of any other resource action. For display and to refuse early: the core's gate
+    /// decides, whatever this says.
+    pub(super) fn refresh_blocked(&self, cluster: &str, cx: &App) -> Option<String> {
+        self.writes_paused_why(cluster, cx).or_else(|| {
+            self.is_protected(cluster, cx)
+                .then(|| protected_reason(&self.cluster_names(cx).exact(cluster)))
+        })
+    }
+
     /// The screen's cluster and pin, if the screen is open, still reads, and is on the cluster and
     /// server the action was drawn for.
     fn refresh_asked<A: Action>(
@@ -79,6 +107,9 @@ impl Workspace {
             return Err(ActionError::rejected::<A>(
                 "drawn for another cluster than the External Secrets screen shows now",
             ));
+        }
+        if let Some(why) = self.refresh_blocked(&scope.cluster, cx) {
+            return Err(ActionError::rejected::<A>(why));
         }
         if !guard.holds(cx) {
             return Err(ActionError::rejected::<A>(
@@ -117,11 +148,36 @@ impl Workspace {
                     action.namespace, action.name
                 ))
             })?;
+        if let Some(run) = self.running_behind(
+            &asked.cluster,
+            asked.read.pin.server.as_deref(),
+            &target,
+            cx,
+        ) {
+            return Err(ActionError::rejected::<RefreshExternalSecret>(run.busy()));
+        }
         Ok((asked, target))
     }
 
+    /// The refresh running behind a store that `target` reads from: it may write `target` too.
+    fn running_behind(
+        &self,
+        cluster: &str,
+        server: Option<&str>,
+        target: &RefreshTarget,
+        cx: &App,
+    ) -> Option<&StoreRun> {
+        let view = self.external_secrets.as_ref()?.read(cx);
+        self.store_refreshes.iter().find(|run| {
+            run.cluster == cluster
+                && run.server.as_deref() == server
+                && view.reads_from(target, &run.store)
+        })
+    }
+
     /// What [`RefreshExternalSecretsBehindStore`] refreshes: every failing and stale
-    /// `ExternalSecret` behind a store the screen lists, up to [`MAX_TARGETS`].
+    /// `ExternalSecret` behind a store the screen lists, up to [`MAX_TARGETS`]. After a refresh that
+    /// left some out, those come next.
     pub(super) fn refresh_store_targets(
         &self,
         action: &RefreshExternalSecretsBehindStore,
@@ -139,23 +195,30 @@ impl Workspace {
                 )
             },
         )?;
-        let mut targets = self
+        let run = StoreRun {
+            cluster: asked.cluster.clone(),
+            server: asked.read.pin.server.clone(),
+            store: store.clone(),
+        };
+        if self.store_refreshes.contains(&run) {
+            return Err(ActionError::rejected::<RefreshExternalSecretsBehindStore>(
+                run.busy(),
+            ));
+        }
+        let batch = self
             .external_secrets
             .as_ref()
             .map(|view| view.read(cx).behind_store(&store))
-            .unwrap_or_default();
-        if targets.is_empty() {
-            return Err(ActionError::rejected::<RefreshExternalSecretsBehindStore>(
-                "nothing behind this store is failing or stale",
-            ));
-        }
-        let left_out = targets.len().saturating_sub(MAX_TARGETS);
-        targets.truncate(MAX_TARGETS);
+            .filter(|batch| !batch.targets.is_empty())
+            .ok_or_else(|| {
+                ActionError::rejected::<RefreshExternalSecretsBehindStore>(
+                    "nothing behind this store is failing or stale",
+                )
+            })?;
         Ok(StoreRefresh {
             asked,
             store,
-            targets,
-            left_out,
+            batch,
         })
     }
 
@@ -236,7 +299,7 @@ impl Workspace {
             &asked.asked.cluster,
             &asked.asked.read,
             &asked.store,
-            asked.targets.clone(),
+            asked.batch.targets.clone(),
         );
         let handle = window.window_handle();
         let task = cx.spawn(async move |this, cx| {
@@ -299,16 +362,27 @@ impl Workspace {
                 },
             })
             .collect();
+        let run = StoreRun {
+            cluster: review.cluster().clone(),
+            server: review.server().map(str::to_owned),
+            store: asked.store.clone(),
+        };
+        let batch = asked.batch.clone();
         if review.runnable() == 0 {
-            let text = nothing_to_refresh_text(&place, &entries);
+            // They had their turn, so the next refresh reaches those left out.
+            let results: Vec<_> = review
+                .entries()
+                .iter()
+                .filter_map(|entry| {
+                    let error = entry.review().err()?.clone();
+                    Some((entry.target().clone(), RefreshResult::NotReviewed(error)))
+                })
+                .collect();
+            self.remember_refresh(&run, &batch, &results, cx);
+            let text = nothing_to_refresh_text(&place, &entries, &batch);
             return confirm::open(window, cx, text, |_, _| {});
         }
-        let (text, pinned) = review_text(&place, &entries, asked.left_out);
-        let store = asked.store.clone();
-        let (cluster, server) = (
-            review.cluster().to_string(),
-            review.server().map(str::to_owned),
-        );
+        let (text, pinned) = review_text(&place, &entries, &asked.batch);
         let core = self.core(cx).clone();
         let this = cx.weak_entity();
         let handle = window.window_handle();
@@ -318,19 +392,23 @@ impl Workspace {
             if used.replace(true) {
                 return true;
             }
-            let run = core.run_refresh(review.clone());
-            let (this, store, cluster, server) =
-                (this.clone(), store.clone(), cluster.clone(), server.clone());
+            // One asked for before another was confirmed waits for it too.
+            let begun = this.update(cx, |ws, cx| ws.begin_store_refresh(&run, cx));
+            if !begun.unwrap_or(false) {
+                return true;
+            }
+            let running = core.run_refresh(review.clone());
+            let (this, run, batch) = (this.clone(), run.clone(), batch.clone());
             cx.spawn(async move |cx| {
-                let results = run.await;
+                let results = running.await;
                 let _ = cx.update_window(handle, |_, window, cx| {
                     let _ = this.update(cx, |ws, cx| {
-                        let shown = ws.cluster_names(cx).with_real(&cluster);
+                        let shown = ws.cluster_names(cx).with_real(&run.cluster);
                         let place = Place {
                             cluster: &shown,
-                            context: &cluster,
-                            server: server.as_deref(),
-                            store: &store,
+                            context: &run.cluster,
+                            server: run.server.as_deref(),
+                            store: &run.store,
                         };
                         let said: Vec<(RefreshTarget, String)> = results
                             .iter()
@@ -346,6 +424,8 @@ impl Workspace {
                             results_text(&place, &said, refreshed),
                             |_, _| {},
                         );
+                        ws.store_refreshes.retain(|running| *running != run);
+                        ws.remember_refresh(&run, &batch, &results, cx);
                         ws.read_external_secrets_again(cx);
                     });
                 });
@@ -354,6 +434,35 @@ impl Workspace {
             true
         };
         confirm::open_pinned_guarded(window, cx, text, pinned, None, guard, on_ok);
+    }
+
+    /// Marks `run` as running; `false`, saying why, when one behind its store runs already. Kept by
+    /// the window and not the screen, which can be closed and opened again meanwhile.
+    fn begin_store_refresh(&mut self, run: &StoreRun, cx: &mut Context<Self>) -> bool {
+        if self.store_refreshes.contains(run) {
+            self.refuse(format!("Nothing was refreshed: {}.", run.busy()), cx);
+            return false;
+        }
+        self.store_refreshes.push(run.clone());
+        true
+    }
+
+    /// Tells the open screen what became of the refresh `run` of `batch`.
+    fn remember_refresh(
+        &mut self,
+        run: &StoreRun,
+        batch: &Batch,
+        results: &[(RefreshTarget, RefreshResult)],
+        cx: &mut Context<Self>,
+    ) {
+        // The screen may be another cluster's by the time a run ends.
+        if let Some(view) = &self.external_secrets
+            && view.read(cx).is_on(&run.cluster, run.server.as_deref())
+        {
+            view.update(cx, |view, _| {
+                view.refreshed_behind(&run.store, batch, results)
+            });
+        }
     }
 
     /// Has the open screen read again, after a refresh ran.
@@ -424,7 +533,7 @@ const REFRESH_DOES: &str = "The External Secrets operator syncs each from its st
 
 /// The confirmation of a store refresh: what it does, every target (with why one is left out),
 /// then the cluster, server and store, kept on show. Returns how many lines are kept on show.
-fn review_text(place: &Place, entries: &[Entry], left_out: usize) -> (DialogText, usize) {
+fn review_text(place: &Place, entries: &[Entry], batch: &Batch) -> (DialogText, usize) {
     let runnable = entries.iter().filter(|entry| entry.why.is_none()).count();
     let mut lines = vec![
         REFRESH_DOES.to_owned(),
@@ -452,12 +561,7 @@ fn review_text(place: &Place, entries: &[Entry], left_out: usize) -> (DialogText
             single_line(why).trim_end_matches('.')
         ),
     }));
-    if left_out > 0 {
-        lines.push(format!(
-            "{left_out} more behind this store are not included: one refresh covers at most \
-             {MAX_TARGETS}. Refresh again for them."
-        ));
-    }
+    lines.extend(not_included(batch));
     lines.push(String::new());
     let pinned = place.lines();
     let kept = pinned.len();
@@ -478,9 +582,45 @@ fn review_text(place: &Place, entries: &[Entry], left_out: usize) -> (DialogText
     (text, kept)
 }
 
+/// What is behind the store and not in `batch`, and why: one line each.
+fn not_included(batch: &Batch) -> Vec<String> {
+    let mut lines = Vec::new();
+    let words = |n: usize| {
+        if n == 1 {
+            ("is", "it")
+        } else {
+            ("are", "them")
+        }
+    };
+    if batch.left_out > 0 {
+        let (is, them) = words(batch.left_out);
+        lines.push(format!(
+            "{} more behind this store {is} not included: one refresh covers at most \
+             {MAX_TARGETS}. Refresh again for {them}.",
+            batch.left_out
+        ));
+    }
+    if batch.refreshed > 0 {
+        let (is, them) = words(batch.refreshed);
+        lines.push(format!(
+            "{} still failing or stale {is} not included: an earlier refresh from this screen \
+             covered {them}.",
+            batch.refreshed
+        ));
+    }
+    if batch.not_refreshed > 0 {
+        let (is, them) = words(batch.not_refreshed);
+        lines.push(format!(
+            "{} {is} not included: an earlier try from this screen could not refresh {them}.",
+            batch.not_refreshed
+        ));
+    }
+    lines
+}
+
 /// What a store refresh none of whose targets could be reviewed says, instead of a
 /// confirmation.
-fn nothing_to_refresh_text(place: &Place, entries: &[Entry]) -> DialogText {
+fn nothing_to_refresh_text(place: &Place, entries: &[Entry], batch: &Batch) -> DialogText {
     let mut lines: Vec<String> = entries
         .iter()
         .map(|entry| {
@@ -491,14 +631,20 @@ fn nothing_to_refresh_text(place: &Place, entries: &[Entry]) -> DialogText {
             )
         })
         .collect();
+    lines.extend(not_included(batch));
     lines.push(String::new());
     lines.extend(place.lines());
+    let on = format!(
+        "behind {} on {}",
+        confirm::title_name(&single_line(&place.store.name)),
+        confirm::title_name(place.cluster)
+    );
     DialogText {
-        title: format!(
-            "Nothing behind {} on {} can be refreshed",
-            confirm::title_name(&single_line(&place.store.name)),
-            confirm::title_name(place.cluster)
-        ),
+        title: match entries.len() {
+            _ if !batch.is_part() => format!("Nothing {on} can be refreshed"),
+            1 => format!("This ExternalSecret {on} cannot be refreshed"),
+            n => format!("None of these {} {on} can be refreshed", count_of(n)),
+        },
         text: lines.join("\n"),
         ok: "OK".to_owned(),
         cancel: String::new(),
@@ -528,12 +674,6 @@ fn result_text(result: &RefreshResult) -> String {
         // A result this version does not word: nothing says it was refreshed.
         _ => "not known to be refreshed.".to_owned(),
     }
-}
-
-/// Whether `result` is a refresh the cluster kept: one it stored otherwise is not counted.
-fn refreshed(result: &RefreshResult) -> bool {
-    matches!(result, RefreshResult::Refreshed(outcome)
-        if !matches!(outcome.stored, Stored::Altered(_)))
 }
 
 /// The results of a store refresh: one line per target, in the order run, then where.

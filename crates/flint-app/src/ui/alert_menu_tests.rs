@@ -223,7 +223,10 @@ async fn homes_header_counts_the_watched_clusters_that_alert(cx: &mut TestAppCon
         cx.notify();
     });
     cx.run_until_parked();
-    assert_eq!(t.label(cx, "alerts-menu").as_deref(), Some("Alerts: off"));
+    assert_eq!(
+        t.label(cx, "alerts-menu").as_deref(),
+        Some("Alerts: paused")
+    );
 }
 
 #[gpui_kit::test]

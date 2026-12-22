@@ -27,6 +27,9 @@ use crate::ui::{alert_webhook, menu_fit, pending_threshold, registry};
 /// The most clusters that will not alert the menu names. Settings > Alerts names all of them.
 const MOST_NAMED: usize = 10;
 
+/// The button's words while `settings.toml` is not in force.
+const PAUSED: &str = "Alerts: paused";
+
 /// A member of the open set, for its header's menu.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::ui) struct SetMember {
@@ -55,6 +58,7 @@ impl Scope {
                 Alerting::On => "Alerts: on here".to_owned(),
                 Alerting::But(why) => format!("Alerts: on here, but {}", why.text()),
                 Alerting::Off { .. } => "Alerts: off here".to_owned(),
+                Alerting::Paused => PAUSED.to_owned(),
                 Alerting::NotWatched => "Alerts: off here, not watched".to_owned(),
             },
             Self::Set(members) => {
@@ -80,6 +84,7 @@ impl Scope {
                 "Alerts are on for this cluster, but {}: a new problem posts no notification now.",
                 why.text()
             ),
+            Alerting::Paused => "Alerts are paused until settings.toml applies again.".to_owned(),
             Alerting::Off { .. } => {
                 "A new problem on this cluster is listed in Alerts and posts no notification."
                     .to_owned()
@@ -217,6 +222,7 @@ pub(in crate::ui) fn render_button(scope: Scope, cx: &App) -> Option<impl IntoEl
     let state = center.read(cx);
     let model = state.model.read(cx);
     let setting = match state.failing_since {
+        _ if model.settings_error.is_some() => PAUSED.to_owned(),
         Some(_) => "Alerts: checks failing".to_owned(),
         None => scope.setting(model),
     };

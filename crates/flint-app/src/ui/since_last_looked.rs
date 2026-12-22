@@ -14,7 +14,7 @@
 //! listed. "Earlier run" is said once in the header when every incident is from an earlier run,
 //! and on a row only when it differs from the others.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use flint_core::alerts::{AlertEvent, AlertSubject};
 use flint_core::problems::ProblemSeverity;
@@ -29,7 +29,7 @@ use jiff::Timestamp;
 
 use super::alert_center::inbox::ShowClusterAlerts;
 use super::alert_center::{
-    AcknowledgeAlert, AcknowledgeAlerts, OpenAlert, RecentAlert, ShowAlerts,
+    AcknowledgeAlert, AcknowledgeAlerts, Delivery, OpenAlert, RecentAlert, ShowAlerts,
 };
 use super::registry::{self, OpenRecording, ToggleSinceLastLookedCluster};
 use crate::notifications::clean;
@@ -222,6 +222,41 @@ impl SinceLastLooked {
     }
 }
 
+/// How many raises and recoveries that only a summary told have entries of their own, by cluster:
+/// a summary counts them too, and each counts once.
+struct OwnEntries<'a>(HashMap<&'a str, (usize, usize)>);
+
+impl<'a> OwnEntries<'a> {
+    fn of(recent: &[&'a RecentAlert]) -> Self {
+        let mut own: HashMap<&str, (usize, usize)> = HashMap::new();
+        for alert in recent
+            .iter()
+            .filter(|alert| alert.delivery == Delivery::Summarised)
+        {
+            let of = own.entry(&alert.notification.cluster).or_default();
+            match alert.event {
+                AlertEvent::Resolved(_) => of.1 += 1,
+                _ => of.0 += 1,
+            }
+        }
+        Self(own)
+    }
+
+    /// Takes as many as `summary` tells of from those of its clusters. A summary of an earlier
+    /// version, whose recoveries have no entries, keeps its own count.
+    fn take(&mut self, summary: &RecentAlert, new: usize, resolved: usize) -> (usize, usize) {
+        let mut left = (new, resolved);
+        let several = matches!(summary.event, AlertEvent::FleetSummary(_));
+        let cluster = &*summary.notification.cluster;
+        for (_, own) in (self.0.iter_mut()).filter(|(of, _)| several || **of == cluster) {
+            let taken = (own.0.min(left.0), own.1.min(left.1));
+            *own = (own.0 - taken.0, own.1 - taken.1);
+            left = (left.0 - taken.0, left.1 - taken.1);
+        }
+        (new - left.0, resolved - left.1)
+    }
+}
+
 /// Builds the strip summary from `recent` (newest first). Returns `None` when there are no
 /// unacknowledged, unsnoozed incidents since `since`.
 pub(super) fn build<'a>(
@@ -240,11 +275,13 @@ pub(super) fn build<'a>(
         .into_iter()
         .filter(|alert| {
             !alert.acknowledged
+                && !alert.suppressed
                 && alert.snoozed_until.is_none()
                 && since.is_none_or(|cutoff| alert.at >= cutoff)
         })
         .collect();
-    let listed: HashSet<&str> = recent.iter().map(|alert| alert.id()).collect();
+    // What summaries tell of that has an entry of its own here.
+    let mut own = OwnEntries::of(&recent);
     // Each recovery counts once, however many entries tell of it.
     let mut counted = HashSet::new();
     for alert in recent {
@@ -255,9 +292,13 @@ pub(super) fn build<'a>(
             None => IncidentKind::of(&alert.event),
         };
         let (new_count, resolved_count) = match alert.recovery() {
-            Some(_) if alert.counted_in(&listed) => (0, 0),
             Some(recovery) => (0, usize::from(counted.insert(recovery))),
-            None => event_counts(&alert.event),
+            None => {
+                let (new, resolved) = event_counts(&alert.event);
+                // An entry of its own already counts what is left out here.
+                let (own_new, own_resolved) = own.take(alert, new, resolved);
+                (new - own_new, resolved - own_resolved)
+            }
         };
         total_new += new_count;
         total_resolved += resolved_count;
@@ -271,7 +312,12 @@ pub(super) fn build<'a>(
             tag: alert.notification.tag.clone(),
             text: match recovered {
                 Some(at) => format!(
-                    "Recovered at {}: {}",
+                    "{} {}: {}",
+                    if alert.is_outage() {
+                        "Over since"
+                    } else {
+                        "Recovered at"
+                    },
                     format_time(at, now, zone),
                     incident_text(alert)
                 ),
@@ -869,6 +915,7 @@ mod tests {
             server: Some(format!("https://{context}.example")),
             object: None,
             abandoned: false,
+            uncaptured: Default::default(),
         }
     }
 
@@ -1087,6 +1134,40 @@ mod tests {
         // Two Flints raised the same problem.
         let second = raise("two", "2026-12-18T15:00:01Z");
         assert_eq!((beside_a_summary, resolved(&[&second, &first])), (4, 1));
+    }
+
+    #[test]
+    fn what_a_summary_tells_and_has_entries_for_counts_once() {
+        let now: Timestamp = "2026-12-18T16:00:00Z".parse().unwrap();
+        let zone = jiff::tz::TimeZone::UTC;
+        let entry = |tag, cluster, name| {
+            let event = workload_alert(cluster, "app", "Deployment", name, true);
+            let mut entry = recent(tag, cluster, event, "2026-12-18T15:10:00Z", false, false);
+            entry.delivery = Delivery::Summarised;
+            entry
+        };
+        let (a, b) = (entry("a", "prod", "a"), entry("b", "prod", "b"));
+        let other = entry("c", "dev", "c");
+        let summary = |resolved| {
+            let event = AlertEvent::Summary(AlertSummary {
+                cluster: "prod".into(),
+                new: 1,
+                resolved,
+                untracked: 0,
+                highest: None,
+            });
+            recent("sum", "prod", event, "2026-12-18T15:12:00Z", false, false)
+        };
+        let counts = |alerts: &[&RecentAlert]| {
+            let strip = build(alerts.iter().copied(), None, &[], str::to_owned, now, &zone);
+            let strip = strip.unwrap();
+            (strip.total_new, strip.total_resolved)
+        };
+        assert_eq!(counts(&[&summary(2), &a, &b, &other]), (1, 3));
+        // One it tells has no entry here, as in a history of an earlier version.
+        assert_eq!(counts(&[&summary(3), &a, &b]), (1, 3));
+        // Its summary was acknowledged, or never came.
+        assert_eq!(counts(&[&a, &b]), (0, 2));
     }
 
     // The owner's screenshot: rows of one earlier run each said "Earlier run ·"; it is said once.

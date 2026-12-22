@@ -27,6 +27,8 @@ use jiff::Timestamp;
 use serde::Deserialize;
 
 use super::super::focus::{RevealBlocks, Reveals, link_focus_then};
+use super::super::list::combined::render_member_wait;
+use super::super::set_members::MemberHelp;
 pub use super::cluster_card::CardState;
 pub(in crate::ui) use super::cluster_card::unreadable_state;
 use super::cluster_card::{CardActions, CardLayout, CardTarget, card, count_link, render_card};
@@ -334,6 +336,8 @@ pub struct SetDashboardView {
     /// Moves whenever a card's feed changes, so a link drawn before that opens nothing.
     pub(in crate::ui) drawn_feeds: u64,
     pub(in crate::ui) helm: helm::Matrix,
+    /// What each member that needs the person offers on its card.
+    help: MemberHelp,
     focus: FocusHandle,
     scroll: ScrollHandle,
     /// Its totals and cards, scrolled into view as Up and Down reach them.
@@ -367,12 +371,18 @@ impl Focusable for SetDashboardView {
 }
 
 impl SetDashboardView {
+    /// Whether `focus` is the row of a problem listed here.
+    pub fn is_problem_row(&self, focus: &FocusHandle) -> bool {
+        self.model.problems.is_row(focus)
+    }
+
     pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
             home_actions: None,
             model: SetDashboardModel::default(),
             drawn_feeds: 0,
             helm: Default::default(),
+            help: Default::default(),
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             blocks: RevealBlocks::default(),
@@ -418,6 +428,15 @@ impl SetDashboardView {
             }
             self.model = model;
             self.sync_helm(cx);
+            cx.notify();
+        }
+    }
+
+    /// Shows on the cards what `help` offers the members that need the person.
+    pub(in crate::ui) fn set_member_help(&mut self, help: MemberHelp, cx: &mut Context<Self>) {
+        let same = self.help.shows_same(&help);
+        self.help = help;
+        if !same {
             cx.notify();
         }
     }
@@ -562,9 +581,47 @@ impl Render for SetDashboardView {
                     CardLayout::Dashboard,
                     &mut |key, part| reveals.block(key, part, cx).into_any_element(),
                 )
+                // Its values come from a watch of its own: say why a button is under them.
+                .children(
+                    self.help
+                        .failed
+                        .get(&card.cluster)
+                        .filter(|_| card.state.counts())
+                        .map(|why| {
+                            let text = format!("{why} Its background watch still reads it.");
+                            div()
+                                .id(SharedString::from(format!(
+                                    "set-card-failed-{}",
+                                    card.cluster
+                                )))
+                                .aria_label(text.clone())
+                                .text_xs()
+                                .text_color(theme.warning)
+                                .child(text)
+                                .test_support()
+                        }),
+                )
+                .children(self.help.waits.get(&card.cluster).map(|wait| {
+                    let key = format!("set-card-wait-{}", card.cluster);
+                    let row =
+                        h_flex()
+                            .text_xs()
+                            .child(render_member_wait(&card.cluster, wait, theme));
+                    reveals.block(key, row, cx)
+                }))
+                .children(
+                    self.help
+                        .card_action(&card.cluster, &card.shown)
+                        .map(|help| {
+                            let key = format!("set-card-help-{}", card.cluster);
+                            h_flex().child(reveals.block(key, help, cx))
+                        }),
+                )
                 .test_support()
             }))
             .test_support();
+        // Before the reveal order closes: its controls and rows scroll into view like the cards.
+        let (helm, helm_cells) = self.render_helm(&mut reveals, cx);
         let screen = link_focus_then(
             v_flex().id("set-dashboard"),
             focus,
@@ -595,19 +652,18 @@ impl Render for SetDashboardView {
         // The worst incidents come first, the cards under them.
         .child(problems)
         .child(cards)
-        .child(self.render_helm(cx))
+        .child(helm)
         .test_support();
-        div()
-            .size_full()
-            .relative()
-            .child(screen)
-            .when(focus.is_focused(window), |el| {
-                el.child(
-                    super::super::theme::pane_focus_ring(theme)
-                        .id("set-dashboard-focus-ring")
-                        .test_support(),
-                )
-            })
+        let ring = focus.is_focused(window);
+        self.reveal_helm_cell(&helm_cells, window, cx);
+        let theme = cx.theme();
+        div().size_full().relative().child(screen).when(ring, |el| {
+            el.child(
+                super::super::theme::pane_focus_ring(theme)
+                    .id("set-dashboard-focus-ring")
+                    .test_support(),
+            )
+        })
     }
 }
 

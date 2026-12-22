@@ -65,6 +65,8 @@ fn snapshot_judging(
     checked.record_uids(WatchedKind::Pods, judged);
     let mut snapshot = TelemetrySnapshot {
         suppressed: Vec::new(),
+        hidden: Default::default(),
+        suppressed_count: 0,
         cluster: "fixture".into(),
         at,
         availability,
@@ -79,7 +81,9 @@ fn snapshot_judging(
         objects: Arc::default(),
         counts: ProblemSummariser::default().summarise(&ProblemSnapshot::unavailable(), at),
         metrics: Default::default(),
+        held: Default::default(),
         capacity: None,
+        unready_nodes: Default::default(),
         pods: None,
         inventory: Default::default(),
         rollouts: Default::default(),
@@ -122,6 +126,17 @@ pub(super) fn checked_with_pod(name: &str, uid: &str, healthy: &[&str]) -> Clust
         .collect();
     ClusterProblems::read(Some(&snapshot_judging(
         vec![problem],
+        Availability::Checked,
+        KindCheck::Current,
+        judged,
+    )))
+}
+
+/// A cluster checked in full without a problem, whose pass judged the pods `judged`.
+pub(super) fn healthy(judged: &[&str]) -> ClusterProblems {
+    let judged = judged.iter().map(|uid| (*uid).to_owned()).collect();
+    ClusterProblems::read(Some(&snapshot_judging(
+        Vec::new(),
         Availability::Checked,
         KindCheck::Current,
         judged,

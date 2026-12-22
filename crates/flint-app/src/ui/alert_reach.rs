@@ -10,7 +10,6 @@
 
 use flint_core::handle::ClusterSummary;
 use flint_core::keep_watching::KeepWatching;
-use flint_core::settings::Settings;
 use gpui_kit::App;
 
 use super::alert_center::{Alerts, Reading, read_now};
@@ -26,12 +25,6 @@ pub(super) fn global_on(model: &ClustersModel) -> bool {
             .is_on()
 }
 
-/// Whether `cluster`'s own choice turns its alerts off.
-fn off_by_choice(settings: &Settings, cluster: &ClusterSummary) -> bool {
-    settings.cluster_alerts_choice(&cluster.info.name, cluster.info.server.as_deref())
-        == Some(false)
-}
-
 /// Whether `cluster` is watched, as Home counts it.
 fn watched(model: &ClustersModel, cluster: &ClusterSummary, coverage: &Coverage) -> bool {
     coverage.watching()
@@ -44,6 +37,8 @@ fn watched(model: &ClustersModel, cluster: &ClusterSummary, coverage: &Coverage)
 pub(super) enum Alerting {
     /// Nothing looks for its problems.
     NotWatched,
+    /// `settings.toml` is not in force, so nothing says whether to alert, and nothing alerts.
+    Paused,
     /// Its own choice, or the default it follows.
     Off {
         own: bool,
@@ -60,8 +55,18 @@ pub(super) enum Silence {
     Paused,
     Starting,
     Unavailable,
+    /// It is kept watching on another server or proxy than its context has now.
+    Moved,
+    /// Its context is not listed, in the words Home uses.
+    Missing(&'static str),
     /// What keeps every alert from being shown ([`ClustersModel::alerts_blocked`]).
     Blocked(&'static str),
+}
+
+/// Whether a pass finds that `cluster` was watched on another server ([`Reading::Moved`]).
+fn moved(model: &ClustersModel, cluster: &ClusterSummary) -> Option<Silence> {
+    let moved = read_now(model, cluster, |now| matches!(now.reading, Reading::Moved));
+    moved.then_some(Silence::Moved)
 }
 
 /// Why the alert engine would check nothing of `cluster`, if so: it is asked the same as a pass
@@ -114,7 +119,8 @@ impl Silence {
             Self::Paused => "watching is paused",
             Self::Starting => "still starting",
             Self::Unavailable => "it can't be checked now",
-            Self::Blocked(why) => why,
+            Self::Moved => "its server or proxy changed",
+            Self::Missing(why) | Self::Blocked(why) => why,
         }
     }
 }
@@ -146,21 +152,27 @@ impl Alerting {
         if !watched(model, cluster, coverage) {
             return Self::NotWatched;
         }
-        let on = model.settings_error.is_none()
-            && model.settings.alerts_on_while(
-                &cluster.info.name,
-                cluster.info.server.as_deref(),
-                model.any_kept_watching(),
-            );
-        if !on {
-            return Self::Off {
-                own: off_by_choice(&model.settings, cluster),
-            };
+        let server = cluster.info.server.as_deref();
+        if let Some(silent) = Self::by_settings(model, &cluster.info.name, server) {
+            return silent;
         }
-        Silence::unread(coverage, phase)
+        moved(model, cluster)
+            .or_else(|| Silence::unread(coverage, phase))
             .or_else(|| unchecked(model, cluster))
             .or(model.alerts_blocked.map(Silence::Blocked))
             .map_or(Self::On, Self::But)
+    }
+
+    /// What the settings alone make of the context `cluster` on `server`: `None` while they have
+    /// its alerts on.
+    fn by_settings(model: &ClustersModel, cluster: &str, server: Option<&str>) -> Option<Self> {
+        if model.settings_error.is_some() {
+            return Some(Self::Paused);
+        }
+        let settings = &model.settings;
+        let on = settings.alerts_on_while(cluster, server, model.any_kept_watching());
+        let own = settings.cluster_alerts_choice(cluster, server) == Some(false);
+        (!on).then_some(Self::Off { own })
     }
 
     /// Whether its setting is on, working now or not.
@@ -175,6 +187,7 @@ impl Alerting {
             Self::But(why) => format!("on, but {}", why.text()),
             Self::Off { .. } => "off".to_owned(),
             Self::NotWatched => "off: not watched".to_owned(),
+            Self::Paused => "paused".to_owned(),
         }
     }
 
@@ -186,6 +199,7 @@ impl Alerting {
             Self::Off { own: true } => "alerts off by its own setting",
             Self::Off { own: false } => "alerts off by default",
             Self::NotWatched => "not watched",
+            Self::Paused => "paused",
         }
     }
 
@@ -258,6 +272,14 @@ impl Reach {
         clusters: impl Iterator<Item = &'a ClusterSummary>,
     ) -> Self {
         let names = model.names();
+        // As Home shows them, after the listed ones.
+        let missing = model.missing_watches();
+        let missing = missing.iter().map(|missing| WatchedCluster {
+            cluster: missing.cluster.clone(),
+            shown: names.exact(&missing.cluster),
+            state: Alerting::by_settings(model, &missing.cluster, Some(&missing.server))
+                .unwrap_or(Alerting::But(Silence::Missing(missing.word()))),
+        });
         let watched = clusters
             .map(|cluster| (cluster, Alerting::of(model, cluster)))
             .filter(|(_, state)| *state != Alerting::NotWatched)
@@ -266,6 +288,7 @@ impl Reach {
                 shown: names.exact(&cluster.info.name),
                 state,
             })
+            .chain(missing)
             .collect();
         Self {
             global: global_on(model),

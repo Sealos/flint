@@ -40,6 +40,7 @@ use serde_json::Value;
 
 use super::alert_center::inbox::{
     ClearAlertFilters, CloseAlertHistory, SetAlertFilter, ShowAlertHistory, ShowClusterAlerts,
+    suppressions::{EndSuppression, ShowSuppressed, ToggleSuppressed},
 };
 pub use super::alert_center::{
     AcknowledgeAlert, AcknowledgeAlerts, AcknowledgeAllAlerts, InvestigateAlert, OpenAlert,
@@ -48,13 +49,18 @@ pub use super::alert_center::{
 };
 use super::compare::COMPARE_VIEW;
 pub use super::compare::{
-    CompareObject, OpenCompare, RefreshCompare, ToggleCompareSame, ToggleCompareVolatile,
+    CollapseCompareRow, CompareObject, CopyComparePath, CopyCompareValue, OpenCompare,
+    PageDownCompareField, PageUpCompareField, RefreshCompare, ScrollToCompareFieldEnd,
+    ScrollToCompareFieldStart, SelectCompareRow, SelectNextCompareRow, SelectPreviousCompareRow,
+    ToggleCompareRow, ToggleCompareSame, ToggleCompareVolatile,
 };
 pub use super::confirm::ConfirmAlternative;
+pub use super::dashboard::set::helm::OpenSetHelmRelease;
 pub use super::dashboard::set::{OpenSetMember, OpenSetProblem};
 use super::list::combined::{
     SelectCombinedRow, ShowAllCombinedRows, SortCombined, ToggleClusterFilter, ToggleClusterGroup,
     ToggleCombinedOldRevisions, ToggleCombinedProblems, ToggleCombinedWide, ToggleGroupByCluster,
+    ToggleGroupsWorstFirst,
 };
 pub use super::pending_threshold::SetPendingThreshold;
 pub use super::settings_auto_record::EditClusterAutoRecord;
@@ -70,9 +76,10 @@ pub use super::settings_thresholds::{
     EditThreshold, ResetClusterOverrides, TypeThreshold,
 };
 pub use super::settings_view::{
-    ActivateSettingsControl, CloseSettings, EditAppearance, EditDesktopNotifications, EditKeymap,
-    EditWatchMode, FixClusterAlerts, NextSettingsControl, OpenSettings, PreviousSettingsControl,
-    RevertSettings, SaveSettings, ShowSettingsSection,
+    ActivateSettingsControl, CloseSettings, CopySettingsPath, EditAppearance,
+    EditDesktopNotifications, EditKeymap, EditWatchMode, FixClusterAlerts, NextSettingsControl,
+    OpenSettings, PreviousSettingsControl, RevealSettingsFile, RevertSettings, SaveSettings,
+    ShowSettingsSection,
 };
 pub use super::settings_webhook::{
     AddWebhook, EditWebhookPreset, EditWebhookUrl, RemoveWebhook, SendTestWebhook,
@@ -116,6 +123,10 @@ actions!(
 actions!(
     workspace,
     [
+        /// Dismiss the notice about kubeconfig files whose clusters are not listed.
+        DismissKubeconfigNotice,
+        /// Dismiss the notice that the selected cluster was removed from kubeconfig.
+        DismissRemovedCluster,
         /// Open the active cluster's overview.
         OpenClusterOverview,
         /// Open the active cluster's External Secrets screen.
@@ -137,9 +148,11 @@ actions!(
         CycleHomeSeverityFilter,
         /// Cycle the home screen's coverage filter.
         CycleHomeCoverageFilter,
+        /// Show only the clusters with something held on the home screen, or all of them.
+        ToggleHomeHeldFilter,
         /// Cycle the home screen's cluster set filter.
         CycleHomeSetFilter,
-        /// Clear the home screen's severity, coverage, version and set filters.
+        /// Clear the home screen's severity, coverage, held, version and set filters.
         ClearHomeFilters,
         /// Collapse the cluster sidebar to its status markers or expand it.
         ToggleClusterSidebar,
@@ -313,7 +326,13 @@ actions!(
         /// Go back from the diff to the editor.
         BackToYamlEdit,
         /// Discard the edit, asking first if it has changes.
-        CancelYamlEdit
+        CancelYamlEdit,
+        /// Put the cursor on the problem the YAML editor's bar names.
+        GoToYamlProblem,
+        /// Name the next problem in the edited YAML and put the cursor on it.
+        NextYamlProblem,
+        /// Name the previous problem in the edited YAML and put the cursor on it.
+        PreviousYamlProblem
     ]
 );
 
@@ -340,8 +359,12 @@ actions!(
 actions!(
     port_forward,
     [
-        /// Show the active cluster's port-forward panel.
+        /// Show the window's port forwards, on every cluster.
         ShowPortForwards,
+        /// Show the row of the port forward that failed last, while its notice shows.
+        ShowForwardFailure,
+        /// Take the notices of failed port forwards away; their rows stay in the panel.
+        DismissForwardFailures,
         /// Start the forward the panel's form describes.
         StartPortForward,
         /// Stop every port-forward in this window.
@@ -354,6 +377,14 @@ actions!(
 #[action(namespace = port_forward, no_json)]
 #[serde(deny_unknown_fields)]
 pub struct StopPortForward {
+    pub id: u64,
+}
+
+/// Show one port-forward's row in the panel.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = port_forward, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct ShowPortForward {
     pub id: u64,
 }
 
@@ -456,6 +487,8 @@ actions!(
         ReconnectLogs,
         /// Start a new shell once the active shell tab's exited or failed, in a new tab beside it.
         RestartShell,
+        /// Open the logs of the container the active shell tab found no shell in.
+        OpenShellLogs,
         /// Copy the full error text of the active shell or log tab that failed.
         CopyTabError,
         /// Show or hide the full error text of the active shell or log tab that failed.
@@ -481,8 +514,8 @@ actions!(
         ToggleGrouped,
         /// Show only the lines matching the search (with context), or every line.
         ToggleMatchingOnly,
-        /// Show only warnings and errors, or every line.
-        ToggleErrorsOnly,
+        /// Step through all levels, Warn+ (warnings and errors) and errors only.
+        CycleLogLevels,
         /// Read the log search as a regular expression, or as plain text.
         ToggleLogRegex,
         /// Move focus to the log search field.
@@ -590,6 +623,14 @@ pub struct ToggleSinceLastLookedCluster {
     pub cluster: String,
 }
 
+/// Forget the saved watch of a cluster that is no longer in kubeconfig.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct StopWatchingMissingCluster {
+    pub cluster: String,
+}
+
 /// Turn keeping a cluster watched in the background on or off. This never lets a sign-in command
 /// run: that is the cluster's own toggle, which is deliberately not a registered action.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
@@ -680,6 +721,10 @@ actions!(
     [
         /// Read the releases in the Helm releases tab again.
         RefreshHelmReleases,
+        /// Show only the failed and stuck releases in the Helm releases tab, or all again.
+        ToggleHelmProblemsOnly,
+        /// Move focus to the filter over the Helm releases.
+        FocusHelmFilter,
         /// Start each failed pod stream of the merged log tab shown again.
         RetrySetLogStreams,
         /// Show the selected Helm release's details.
@@ -731,6 +776,22 @@ pub struct RecordObject {
     pub fingerprint: u64,
     /// The object's uid as read; empty when the row does not know it: refused.
     pub uid: String,
+    /// The Kubernetes kind: `Pod`, or a workload kind such as `Deployment`.
+    pub kind: String,
+    pub namespace: String,
+    pub name: String,
+}
+
+/// Record a failing workload that automatic recording left out, as the Recordings screen lists
+/// it: by hand, with the logs that led up to its failure. Reads only. Bound to the whole
+/// connection `definition` it was found failing on, and to the object found under the name when
+/// it starts, as an automatic recording is; refused once it is no longer left out.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Action)]
+#[action(namespace = recordings, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct RecordUnrecorded {
+    pub cluster: String,
+    pub definition: u64,
     /// The Kubernetes kind: `Pod`, or a workload kind such as `Deployment`.
     pub kind: String,
     pub namespace: String,
@@ -1005,6 +1066,23 @@ pub struct RefreshExternalSecretsBehindStore {
     pub server: Option<String>,
 }
 
+/// Show or hide what fails behind a root cause on the External Secrets screen.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct ToggleExternalSecretsGroup {
+    pub row: String,
+}
+
+/// Draw more rows of a list on the External Secrets screen.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct ShowMoreExternalSecrets {
+    /// `attention`, `stores`, or a root cause's element id.
+    pub list: String,
+}
+
 /// Open a count on a watched Home card.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
 #[action(namespace = workspace, no_json)]
@@ -1210,6 +1288,12 @@ actions!(
         PreviousSetHelmPage,
         /// Show the next page of the set's Helm matrix.
         NextSetHelmPage,
+        /// Show only the releases of the set's Helm matrix known to differ, or all again.
+        ToggleSetHelmDifferences,
+        /// Scroll the member columns of the set's Helm matrix left.
+        ScrollSetHelmLeft,
+        /// Scroll the member columns of the set's Helm matrix right.
+        ScrollSetHelmRight,
         /// Turn Keep Watching on for every member of the running set that can be, each with its
         /// own sign-in consent.
         WatchClusterSet
@@ -1271,6 +1355,18 @@ pub struct OpenClusterSet {
 #[serde(deny_unknown_fields)]
 pub struct EditClusterSet {
     pub name: String,
+}
+
+/// Connect a member of the open set again now, after its connection failed. It stays in the set.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = cluster_sets, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct RetrySetMember {
+    pub cluster: String,
+    /// The definition of its context the button was drawn with, which the core holds it to. By
+    /// name alone, the one shown now.
+    #[serde(skip)]
+    pub(in crate::ui) definition: Option<u64>,
 }
 
 /// Ask for a new name for a saved set.
@@ -1572,6 +1668,15 @@ pub struct SetLogRange {
 #[serde(deny_unknown_fields)]
 pub struct SetLogSince {
     pub since: String,
+}
+
+/// Choose which severities the active log tab shows, by the words of its menu
+/// ([`flint_core::LevelChoice::label`]).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = logs, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct ChooseLogLevels {
+    pub levels: String,
 }
 
 /// Choose one of the ranges the range menu offers for the active log tab, by its word
@@ -2400,6 +2505,19 @@ pub fn init(cx: &mut App) {
             Err(e) => tracing::error!(keys, "invalid terminal key: {e}"),
         }
     }
+    // Once the shell ended, Tab goes on to the tab's buttons and the next pane, and the page keys
+    // scroll what it printed. Later than the keys above, so first in precedence. Every other key
+    // stays the tab's: one meant for the program as it ends must not act on the app.
+    let ended = Some(parse(ENDED_SHELL));
+    let ended_keys: [(&str, Box<dyn Action>); 4] = [
+        ("tab", Box::new(FocusNextPane)),
+        ("shift-tab", Box::new(FocusPreviousPane)),
+        ("pageup", Box::new(ScrollPageUp)),
+        ("pagedown", Box::new(ScrollPageDown)),
+    ];
+    for (keys, action) in ended_keys {
+        push(&mut bindings, keys, action, &ended, cx);
+    }
     // The pane toggles are the window's, not a text field's: typing in a field never collapses a
     // pane, whichever keys the field's own editing binds.
     let field = Some(parse(TEXT_FIELD));
@@ -2645,27 +2763,24 @@ impl<E: InteractiveElement, V: 'static> Bind<V> for Forward<E, V> {
 /// [`Forward`] to the view `current` finds on `owner` when an action comes, rather than the
 /// one drawn: an action that follows a change of view before the next frame (a key, or an
 /// automation step, right after selecting another row) reaches the new view. Without a view
-/// when drawn, the actions are not handled here.
+/// open when drawn, the actions are not handled here.
 pub struct ForwardCurrent<E, W: 'static, V: 'static> {
     element: E,
     owner: WeakEntity<W>,
-    current: fn(&W) -> Option<&Entity<V>>,
-    shown: bool,
+    current: CurrentView<W, V>,
+    open: bool,
 }
 
+/// The view of `W` an action goes to now, if it may act.
+type CurrentView<W, V> = for<'a> fn(&'a W, &App) -> Option<&'a Entity<V>>;
+
 impl<E: InteractiveElement, W: 'static, V: 'static> ForwardCurrent<E, W, V> {
-    pub fn new(
-        element: E,
-        owner: &W,
-        cx: &Context<W>,
-        current: fn(&W) -> Option<&Entity<V>>,
-    ) -> Self {
-        let shown = current(owner).is_some();
+    pub fn new(element: E, open: bool, cx: &Context<W>, current: CurrentView<W, V>) -> Self {
         Self {
             element,
             owner: cx.weak_entity(),
             current,
-            shown,
+            open,
         }
     }
 
@@ -2676,7 +2791,7 @@ impl<E: InteractiveElement, W: 'static, V: 'static> ForwardCurrent<E, W, V> {
 
 impl<E: InteractiveElement, W: 'static, V: 'static> Bind<V> for ForwardCurrent<E, W, V> {
     fn bind<A: Action>(self, handler: Handler<V, A>) -> Self {
-        if !self.shown {
+        if !self.open {
             return self;
         }
         let owner = self.owner.clone();
@@ -2687,8 +2802,8 @@ impl<E: InteractiveElement, W: 'static, V: 'static> Bind<V> for ForwardCurrent<E
                     let Some(owner) = owner.upgrade() else {
                         return;
                     };
-                    // The view closed since this frame was drawn: nothing to do.
-                    let Some(view) = current(owner.read(cx)).cloned() else {
+                    // The view closed since this frame was drawn, or is covered: nothing to do.
+                    let Some(view) = current(owner.read(cx), cx).cloned() else {
                         return;
                     };
                     view.update(cx, |view, cx| handler(view, action, window, cx));
@@ -2724,11 +2839,21 @@ const LIST_FILTER: &str = "ResourceList > Input";
 /// The bottom dock's key context.
 pub const DOCK: &str = "Dock";
 pub const HELM_TEXT: &str = "HelmText";
+/// The Helm releases tab, and the same while it shows text to find in and copy.
+pub const HELM_TAB: &str = "HelmReleases";
+pub const HELM_TAB_TEXT: &str = "HelmReleases HelmText";
+const HELM_LIST: &str = "HelmReleases && !Input";
+/// The set dashboard's Helm matrix.
+const SET_HELM: &str = "SetHelm";
 const HELM_FIND_INPUT: &str = "HelmText > Input";
 /// A log tab's key context.
 pub const LOG_VIEW: &str = "LogView";
 /// A shell tab's key context.
 pub const TERMINAL: &str = "Terminal";
+/// The same once the shell ended: Tab and the page keys are the app's again.
+pub const TERMINAL_ENDED: &str = "Terminal TerminalEnded";
+/// The identifier [`TERMINAL_ENDED`] adds.
+const ENDED_SHELL: &str = "TerminalEnded";
 /// Plain keys in a log tab, but not while typing in its search field.
 const LOG_PLAIN: &str = "LogView && !Input";
 /// Keys meant for the log tab's search field itself (Esc), which the field passes on.
@@ -2755,6 +2880,7 @@ const RECORDINGS_PLAIN: &str = "Recordings && !Input";
 pub const ACTION_LOG: &str = "ActionLog";
 /// The Action Log screen, outside a text field.
 const ACTION_LOG_PLAIN: &str = "ActionLog && !Input";
+const COMPARE_PLAIN: &str = "Compare && !Input";
 /// Tab between panes: outside text fields, and in the cluster filter, which is a stop of its own.
 const PANE_KEYS: &str = "(Workspace && !Input) || (ClusterFilter > Input)";
 /// The sidebar's rows without its filter or buttons, where Space types a space or clicks a button.
@@ -3130,6 +3256,14 @@ const HOME_FLEET: &[Arg] = &[
         ArgKind::List,
     ),
 ];
+const SUPPRESSION: &[Arg] = &[arg("suppression", "the suppression's id", ArgKind::Text)];
+const EXTERNAL_SECRETS_ROW: &[Arg] =
+    &[arg("row", "the root cause row's element id", ArgKind::Text)];
+const EXTERNAL_SECRETS_LIST: &[Arg] = &[arg(
+    "list",
+    "`attention`, `stores` or a root cause row's element id",
+    ArgKind::Text,
+)];
 const PROBLEM_ROW_ARG: &[Arg] = &[arg("row", "the problem row's element id", ArgKind::Text)];
 const PROBLEM_LOGS: &[Arg] = &[
     arg("row", "the problem row's element id", ArgKind::Text),
@@ -3153,21 +3287,26 @@ const HOME_PROBLEM: &[Arg] = &[
     arg("cluster", "kubeconfig context name", ArgKind::Cluster),
     arg(
         "category",
-        "which problem count",
-        ArgKind::Choice(&super::dashboard::CATEGORY_NAMES),
+        "which count",
+        ArgKind::Choice(&super::dashboard::held::COUNT_NAMES),
     ),
     Arg {
         name: "kind",
-        description: "which kind of short workload",
+        description: "which kind of short workload or held object",
         required: false,
-        kind: ArgKind::Choice(&super::dashboard::SHORT_WORKLOAD_KINDS),
+        kind: ArgKind::Choice(&super::dashboard::held::COUNT_KINDS),
     },
+];
+const SET_HELM_RELEASE: &[Arg] = &[
+    arg("cluster", "the member", ArgKind::Text),
+    arg("namespace", "the release's namespace", ArgKind::Text),
+    arg("name", "the release's name", ArgKind::Text),
 ];
 const SET_PROBLEM: &[Arg] = &[
     arg(
         "category",
-        "which problem count",
-        ArgKind::Choice(&super::dashboard::CATEGORY_NAMES),
+        "which count",
+        ArgKind::Choice(&super::dashboard::held::COUNT_NAMES),
     ),
     Arg {
         name: "cluster",
@@ -3177,9 +3316,9 @@ const SET_PROBLEM: &[Arg] = &[
     },
     Arg {
         name: "kind",
-        description: "which kind of short workload",
+        description: "which kind of short workload or held object",
         required: false,
-        kind: ArgKind::Choice(&super::dashboard::SHORT_WORKLOAD_KINDS),
+        kind: ArgKind::Choice(&super::dashboard::held::COUNT_KINDS),
     },
 ];
 const COMBINED_ROW: &[Arg] = &[
@@ -3217,6 +3356,11 @@ const PROBLEM_CATEGORY: &[Arg] = &[arg(
     "category",
     "which problem tile",
     ArgKind::Choice(&super::dashboard::CATEGORY_NAMES),
+)];
+const HELD_KIND: &[Arg] = &[arg(
+    "kind",
+    "which kind of held object",
+    ArgKind::Choice(&super::dashboard::held::HELD_KINDS),
 )];
 const HISTORY_RANGE: &[Arg] = &[arg(
     "range",
@@ -3300,6 +3444,7 @@ const ROW: &[Arg] = &[
     arg("name", "object name", ArgKind::Text),
 ];
 const RECORDING: &[Arg] = &[arg("id", "the recording's number", ArgKind::Number)];
+const COMPARE_ROW: &[Arg] = &[arg("path", "the field's path", ArgKind::Text)];
 const ACTION_LOG_ENTRY: &[Arg] = &[arg("id", "the entry's id", ArgKind::Text)];
 const RECORD_OBJECT: &[Arg] = &[
     arg("cluster", "kubeconfig context name", ArgKind::Cluster),
@@ -3311,6 +3456,21 @@ const RECORD_OBJECT: &[Arg] = &[
     arg(
         "definition",
         "the cluster's confirmed definition when the row was read, or 0",
+        ArgKind::Number,
+    ),
+    arg(
+        "kind",
+        "Pod, or a workload kind such as Deployment",
+        ArgKind::Text,
+    ),
+    arg("namespace", "namespace name", ArgKind::Namespace),
+    arg("name", "the workload's or pod's name", ArgKind::Text),
+];
+const RECORD_UNRECORDED: &[Arg] = &[
+    arg("cluster", "kubeconfig context name", ArgKind::Cluster),
+    arg(
+        "definition",
+        "the connection definition it was found failing on",
         ArgKind::Number,
     ),
     arg(
@@ -3381,6 +3541,11 @@ const LOG_RANGE: &[Arg] = &[
         kind: ArgKind::Text,
     },
 ];
+const LOG_LEVELS: &[Arg] = &[arg(
+    "levels",
+    "which levels to show",
+    ArgKind::Choice(&["All Levels", "Warn+", "Errors Only"]),
+)];
 const LOG_RANGE_CHOICE: &[Arg] = &[arg(
     "range",
     "how far back to read",
@@ -3630,6 +3795,24 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::Flint, S::Workspace)
         .hidden(),
+        Spec::unit::<ShowSuppressed>(
+            "Show Suppressed Problems",
+            "Open Alerts at the list of what is suppressed, until when, and by whom.",
+        )
+        .of(C::View, S::Workspace),
+        Spec::unit::<ToggleSuppressed>(
+            "Toggle All Suppressed",
+            "Show every suppression in Alerts, or only the first ones.",
+        )
+        .of(C::Flint, S::Workspace)
+        .hidden(),
+        Spec::with_args::<EndSuppression>(
+            "End Suppression…",
+            "End a suppression before it expires, so its problems count and alert again.",
+            SUPPRESSION,
+        )
+        .of(C::Flint, S::Workspace)
+        .hidden(),
         Spec::with_args::<AcknowledgeAlert>(
             "Acknowledge Alert…",
             "Mark one alert as acknowledged.",
@@ -3716,6 +3899,16 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<RevertSettings>(
             "Revert Settings",
             "Drop the unsaved edits in Settings and show settings.toml as it is.",
+        )
+        .of(C::Flint, S::Settings),
+        Spec::unit::<RevealSettingsFile>(
+            "Reveal Settings File",
+            "Show settings.toml in the file manager.",
+        )
+        .of(C::Flint, S::Settings),
+        Spec::unit::<CopySettingsPath>(
+            "Copy Settings File Path",
+            "Copy the path of settings.toml to the clipboard.",
         )
         .of(C::Flint, S::Settings),
         Spec::with_args::<ShowSettingsSection>(
@@ -4103,6 +4296,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Cycle the home screen's coverage filter.",
         )
         .of(C::Cluster, S::Workspace),
+        Spec::unit::<ToggleHomeHeldFilter>(
+            "Toggle Home Held Filter",
+            "Show only the clusters with something paused, held or protected on the home screen, \
+             or all of them.",
+        )
+        .of(C::Cluster, S::Workspace),
         Spec::unit::<CycleHomeSetFilter>(
             "Cycle Home Set Filter",
             "Cycle the home screen's cluster set filter.",
@@ -4197,6 +4396,23 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::Cluster, S::Sidebar)
         .keys(&["space"], Some(SIDEBAR_ROW_KEYS)),
+        Spec::with_args::<StopWatchingMissingCluster>(
+            "Stop Watching Missing Cluster…",
+            "Forget the saved watch of a cluster that is no longer in kubeconfig.",
+            CLUSTER,
+        )
+        .of(C::Cluster, S::Workspace)
+        .hidden(),
+        Spec::unit::<DismissKubeconfigNotice>(
+            "Dismiss Kubeconfig Notice",
+            "Hide the notice about kubeconfig files whose clusters are not listed, until they change.",
+        )
+        .of(C::Cluster, S::Workspace),
+        Spec::unit::<DismissRemovedCluster>(
+            "Dismiss Removed Cluster Notice",
+            "Hide the notice that the selected cluster was removed from kubeconfig.",
+        )
+        .of(C::Cluster, S::Workspace),
         Spec::with_args::<ToggleKeepWatching>(
             "Keep Watching Cluster…",
             "Gather overview data and alerts for a cluster while it is not selected, or stop.",
@@ -4256,6 +4472,17 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Read the releases in the Helm releases tab again.",
         )
         .of(C::Cluster, S::Workspace),
+        Spec::unit::<FocusHelmFilter>(
+            "Filter Helm Releases",
+            "Move focus to the filter over the Helm releases.",
+        )
+        .of(C::Cluster, S::Workspace)
+        .keys(&["/"], Some(HELM_LIST)),
+        Spec::unit::<ToggleHelmProblemsOnly>(
+            "Show Only Helm Problems",
+            "Show only the failed and stuck releases in the Helm releases tab, or all again.",
+        )
+        .of(C::Cluster, S::Workspace),
         Spec::unit::<ShowHelmDetails>("Show Helm Details", "Show the selected release's details.")
             .of(C::Cluster, S::Workspace),
         Spec::unit::<ShowHelmHistory>("Show Helm History", "Show the selected release's history.")
@@ -4279,7 +4506,7 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<PreviousMatchInHelm>("Previous Helm Match", "Go to the previous occurrence.")
             .of(C::Cluster, S::Helm)
             .keys(&["secondary-shift-g"], Some(HELM_TEXT)),
-        Spec::unit::<CopyHelmText>("Copy Helm Text", "Copy the displayed manifest or values with secrets masked.")
+        Spec::unit::<CopyHelmText>("Copy Helm Text", "Copy the displayed manifest or values with secrets masked, or the command for more of a failure reason.")
             .of(C::Cluster, S::Helm)
             .keys(&["secondary-c"], Some("HelmText && !Input")),
         Spec::unit::<CloseHelmFind>("Close Helm Find", "Close the find field and return to the Helm tab.")
@@ -4317,6 +4544,14 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             RECORD_OBJECT,
         )
         .of(C::Detail, S::Workspace)
+        .hidden(),
+        Spec::with_args::<RecordUnrecorded>(
+            "Record Failing Workload…",
+            "Record a failing workload that automatic recording left out, with the logs that \
+             led up to its failure. Reads only.",
+            RECORD_UNRECORDED,
+        )
+        .of(C::View, S::Workspace)
         .hidden(),
         Spec::unit::<StopSelectedRecording>(
             "Stop Recording",
@@ -4550,6 +4785,20 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::Detail, S::Workspace)
         .hidden(),
+        Spec::with_args::<ToggleExternalSecretsGroup>(
+            "Toggle External Secrets Group…",
+            "Show or hide what fails behind a root cause on the External Secrets screen.",
+            EXTERNAL_SECRETS_ROW,
+        )
+        .of(C::View, S::Workspace)
+        .hidden(),
+        Spec::with_args::<ShowMoreExternalSecrets>(
+            "Show More External Secrets Rows…",
+            "Draw more rows of a list on the External Secrets screen.",
+            EXTERNAL_SECRETS_LIST,
+        )
+        .of(C::View, S::Workspace)
+        .hidden(),
         Spec::with_args::<super::dashboard::OpenProblemList>(
             "Open Problem List…",
             "Open the objects behind a problem tile of the cluster overview.",
@@ -4564,6 +4813,13 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::View, S::Dashboard)
         .hidden(),
+        Spec::with_args::<super::dashboard::held::OpenHeldObjects>(
+            "Open Held Objects…",
+            "Open the paused, held or protected objects of one kind the cluster overview counts.",
+            HELD_KIND,
+        )
+        .of(C::View, S::Dashboard)
+        .hidden(),
         Spec::with_args::<super::dashboard::SetHistoryRange>(
             "Set History Range…",
             "Choose the time window for CPU and memory on the cluster overview.",
@@ -4571,6 +4827,11 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::View, S::Dashboard)
         .hidden(),
+        Spec::unit::<super::dashboard::ToggleOverviewProblems>(
+            "Toggle All Overview Problems",
+            "Show every problem row of the cluster overview, or only its top rows.",
+        )
+        .of(C::View, S::Dashboard),
         // Tab moves between panes, so the arrows move between the overview's links.
         Spec::unit::<super::dashboard::FocusNextLink>(
             "Focus Next Overview Link",
@@ -5036,12 +5297,44 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::Cluster, S::ClusterSets)
         .hidden(),
+        Spec::with_args::<RetrySetMember>(
+            "Retry Set Member…",
+            "Connect a member of the open set again now, after its connection failed.",
+            CLUSTER,
+        )
+        .of(C::Cluster, S::ClusterSets),
         Spec::with_args::<OpenSetProblem>(
             "Open Set Problem…",
             "Open the combined list filtered to what a dashboard count counted.",
             SET_PROBLEM,
         )
         .of(C::Cluster, S::ClusterSets)
+        .hidden(),
+        Spec::with_args::<OpenSetHelmRelease>(
+            "Open Set Helm Release…",
+            "Open one member's Helm releases tab on a release of the set's matrix.",
+            SET_HELM_RELEASE,
+        )
+        .of(C::Cluster, S::ClusterSets)
+        .hidden(),
+        Spec::unit::<ToggleSetHelmDifferences>(
+            "Show Only Set Helm Differences",
+            "Show only the releases of the set's Helm matrix known to differ, or all again.",
+        )
+        .of(C::Cluster, S::ClusterSets),
+        Spec::unit::<ScrollSetHelmLeft>(
+            "Scroll Set Helm Columns Left",
+            "Scroll the member columns of the set's Helm matrix left.",
+        )
+        .of(C::Cluster, S::ClusterSets)
+        .keys(&["shift-left"], Some(SET_HELM))
+        .hidden(),
+        Spec::unit::<ScrollSetHelmRight>(
+            "Scroll Set Helm Columns Right",
+            "Scroll the member columns of the set's Helm matrix right.",
+        )
+        .of(C::Cluster, S::ClusterSets)
+        .keys(&["shift-right"], Some(SET_HELM))
         .hidden(),
         Spec::unit::<RefreshSetHelm>(
             "Refresh Set Helm Matrix",
@@ -5099,6 +5392,11 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<ToggleGroupByCluster>(
             "Group Combined List by Cluster",
             "Turn grouping the combined list by cluster on or off.",
+        )
+        .of(C::List, S::CombinedList),
+        Spec::unit::<ToggleGroupsWorstFirst>(
+            "Order Cluster Groups Worst First",
+            "Group the combined list by cluster with the worst problems first, or by name again.",
         )
         .of(C::List, S::CombinedList),
         Spec::unit::<ToggleCombinedWide>(
@@ -5160,6 +5458,21 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<CancelYamlEdit>(
             "Cancel YAML Edit",
             "Discard the edit, asking first if it has changes.",
+        )
+        .of(C::Detail, S::Detail),
+        Spec::unit::<GoToYamlProblem>(
+            "Go to YAML Problem",
+            "Put the cursor on the line of the problem named above the editor.",
+        )
+        .of(C::Detail, S::Detail),
+        Spec::unit::<NextYamlProblem>(
+            "Next YAML Problem",
+            "Go to the next problem in the edited YAML.",
+        )
+        .of(C::Detail, S::Detail),
+        Spec::unit::<PreviousYamlProblem>(
+            "Previous YAML Problem",
+            "Go to the previous problem in the edited YAML.",
         )
         .of(C::Detail, S::Detail),
         Spec::unit::<ToggleLabels>("Toggle Labels", "Expand or collapse the labels.")
@@ -5226,7 +5539,24 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .of(C::Detail, S::Workspace),
         Spec::unit::<ShowPortForwards>(
             "Show Port Forwards",
-            "Show the active cluster's port forwards in the dock.",
+            "Show this window's port forwards, on every cluster, in the dock.",
+        )
+        .of(C::View, S::Workspace),
+        Spec::with_args::<ShowPortForward>(
+            "Show Port Forward…",
+            "Show one port forward's row in the port forward panel.",
+            FORWARD_ID,
+        )
+        .of(C::View, S::Workspace)
+        .hidden(),
+        Spec::unit::<ShowForwardFailure>(
+            "Show Failed Port Forward",
+            "Show the row of the port forward that failed last, while its notice shows.",
+        )
+        .of(C::View, S::Workspace),
+        Spec::unit::<DismissForwardFailures>(
+            "Dismiss Port Forward Failures",
+            "Take the notices of failed port forwards away. Their rows stay in the panel.",
         )
         .of(C::View, S::Workspace),
         Spec::unit::<StopAllPortForwards>(
@@ -5384,6 +5714,69 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Include the fields each cluster assigns for itself.",
         )
         .of(C::Detail, S::Compare),
+        Spec::with_args::<SelectCompareRow>(
+            "Show Compared Field…",
+            "Read one compared field's path and values in full, or close it.",
+            COMPARE_ROW,
+        )
+        .of(C::Detail, S::Compare)
+        .hidden(),
+        Spec::unit::<SelectNextCompareRow>(
+            "Select Next Compared Field",
+            "Move to the next field of the comparison.",
+        )
+        .of(C::Detail, S::Compare)
+        .keys(&["down"], Some(COMPARE_PLAIN)),
+        Spec::unit::<SelectPreviousCompareRow>(
+            "Select Previous Compared Field",
+            "Move to the previous field of the comparison.",
+        )
+        .of(C::Detail, S::Compare)
+        .keys(&["up"], Some(COMPARE_PLAIN)),
+        Spec::unit::<ToggleCompareRow>(
+            "Toggle Full Field Values",
+            "Read the selected field's path and values in full, or close them.",
+        )
+        .of(C::Detail, S::Compare)
+        .keys(&["enter"], Some(COMPARE_PLAIN)),
+        Spec::unit::<CollapseCompareRow>(
+            "Close Full Field Values",
+            "Close the field read in full.",
+        )
+        .of(C::Detail, S::Compare)
+        .keys(&["escape"], Some(COMPARE_PLAIN)),
+        Spec::unit::<PageUpCompareField>(
+            "Page Up in Full Field Values",
+            "Scroll the field read in full up by a page.",
+        )
+        .of(C::Detail, S::Compare)
+        .keys(&["pageup"], Some(COMPARE_PLAIN)),
+        Spec::unit::<PageDownCompareField>(
+            "Page Down in Full Field Values",
+            "Scroll the field read in full down by a page.",
+        )
+        .of(C::Detail, S::Compare)
+        .keys(&["pagedown"], Some(COMPARE_PLAIN)),
+        Spec::unit::<ScrollToCompareFieldStart>(
+            "Scroll to Start of Field Values",
+            "Scroll to the start of the field read in full.",
+        )
+        .of(C::Detail, S::Compare)
+        .keys(&["home"], Some(COMPARE_PLAIN)),
+        Spec::unit::<ScrollToCompareFieldEnd>(
+            "Scroll to End of Field Values",
+            "Scroll to the end of the field read in full.",
+        )
+        .of(C::Detail, S::Compare)
+        .keys(&["end"], Some(COMPARE_PLAIN)),
+        Spec::unit::<CopyComparePath>("Copy Field Path", "Copy the selected field's full path.")
+            .of(C::Detail, S::Compare),
+        Spec::with_args::<CopyCompareValue>(
+            "Copy Field Value…",
+            "Copy the opened field's full value on one cluster. A hidden value is not copied.",
+            CLUSTER,
+        )
+        .of(C::Detail, S::Compare),
         Spec::with_args::<ToggleFleetTarget>(
             "Toggle Fleet Target…",
             "In a fleet action's target list, take a cluster out of the run or put it back.",
@@ -5485,14 +5878,21 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<RestartShell>(
             "Restart Shell",
             "Start a new shell once the active shell tab's exited or failed, in a new tab beside \
-             it (the ended tab keeps its output), on the API server its context points at now.",
+             it (the ended tab keeps its output), on the API server the tab was opened on. Not \
+             after a failure that would only repeat.",
         )
         .of(C::Terminal, S::Dock)
         .keys(RESTART_SHELL, Some(DOCK)),
+        Spec::unit::<OpenShellLogs>(
+            "Open Logs of Shell's Container",
+            "Open the logs of the container the active shell tab found no shell in.",
+        )
+        .of(C::Logs, S::Workspace),
         Spec::unit::<CopyTabError>(
             "Copy Tab Error",
             "Copy the full error text of the active shell or log tab that failed, as the tab has \
-             it (anything hidden from the tab stays hidden).",
+             it (anything hidden from the tab stays hidden), under a line saying where and when \
+             it failed.",
         )
         .of(C::View, S::Dock),
         Spec::unit::<ToggleTabErrorDetails>(
@@ -5558,12 +5958,18 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::Logs, S::Logs)
         .keys(&["m"], Some(LOG_PLAIN)),
-        Spec::unit::<ToggleErrorsOnly>(
-            "Toggle Errors Only",
-            "Show only warnings and errors, or every line.",
+        Spec::unit::<CycleLogLevels>(
+            "Cycle Log Levels",
+            "Step through All Levels, Warn+ (warnings and errors) and Errors Only.",
         )
         .of(C::Logs, S::Logs)
         .keys(&["e"], Some(LOG_PLAIN)),
+        Spec::with_args::<ChooseLogLevels>(
+            "Set Log Levels…",
+            "Which lines the log tab shows: All Levels, Warn+ (warnings and errors) or Errors Only.",
+            LOG_LEVELS,
+        )
+        .of(C::Logs, S::Logs),
         Spec::unit::<ToggleLogRegex>(
             "Toggle Regex Search",
             "Read the log search as a regular expression, or as plain text.",
@@ -6050,6 +6456,8 @@ pub mod tests {
             "workspace::ClearAlertFilters",
             "workspace::ShowAlertHistory",
             "workspace::CloseAlertHistory",
+            "workspace::ToggleSuppressed",
+            "workspace::EndSuppression",
             "workspace::SetPaneWidth",
             "workspace::SetClusterPinned",
             "resource_list::SelectRow",

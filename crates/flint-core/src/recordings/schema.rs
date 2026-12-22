@@ -9,13 +9,19 @@ pub(super) const VERSION: i64 = MIGRATIONS.len() as i64;
 
 /// Each schema change, in order. Version `n` is the database after the first `n`. Only ever
 /// append: a database already at some version has had every step up to it.
-const MIGRATIONS: &[&str] = &[TABLES, OWNERS, INTERRUPTED];
+const MIGRATIONS: &[&str] = &[TABLES, OWNERS, INTERRUPTED, UNCAPTURED, LOSSES];
 
 /// The first version whose recordings name their writer ([`OWNERS`]).
 pub(super) const OWNERS_VERSION: i64 = 2;
 
 /// The first version that marks recordings a gone writer left open ([`INTERRUPTED`]).
 pub(super) const INTERRUPTED_VERSION: i64 = 3;
+
+/// The first version that says what a recording did not capture ([`UNCAPTURED`]).
+pub(super) const UNCAPTURED_VERSION: i64 = 4;
+
+/// The first version that says which logs are missing ([`LOSSES`]).
+pub(super) const LOSSES_VERSION: i64 = 5;
 
 /// The tables holding a recording's rows, each with `id`, `recording_id`, `at_ms` and `bytes`.
 pub(super) const ROW_TABLES: [&str; 3] = ["log_lines", "events", "metric_samples"];
@@ -102,6 +108,68 @@ const OWNERS: &str = "ALTER TABLE recordings ADD COLUMN owner TEXT NOT NULL DEFA
 /// than by its own: it then ends at the last it stored, and still lists as interrupted.
 const INTERRUPTED: &str = "ALTER TABLE recordings
     ADD COLUMN interrupted INTEGER NOT NULL DEFAULT 0 CHECK (interrupted IN (0, 1));";
+
+/// What a recording did not capture, besides its dropped rows and its gaps:
+///
+/// - `full_ms`: when a starred recording reached its size limit and stopped storing.
+/// - `pods_left_out`: the most pods left out at once at an automatic recording's pod limit.
+/// - `events_evicted_ms`, `usage_evicted_ms`: rows up to here made room for newer ones or passed
+///   their age, so nothing can be said of that time any more.
+/// - `events_to_end`, `usage_to_end`: the recording was stopped while its checks still read the
+///   track, so what the last one had not reached yet is only the time since. Never set by a crash.
+/// - `read_spans`: the times over which every check read a track whole.
+/// - `track_reads`: how reading its events and its usage went, check by check. A recording from
+///   before this has no row: how its reads went is not known.
+const UNCAPTURED: &str = "
+ALTER TABLE recordings ADD COLUMN full_ms INTEGER;
+ALTER TABLE recordings
+    ADD COLUMN pods_left_out INTEGER NOT NULL DEFAULT 0 CHECK (pods_left_out >= 0);
+
+ALTER TABLE recordings ADD COLUMN events_evicted_ms INTEGER;
+ALTER TABLE recordings ADD COLUMN usage_evicted_ms INTEGER;
+ALTER TABLE recordings
+    ADD COLUMN events_to_end INTEGER NOT NULL DEFAULT 0 CHECK (events_to_end IN (0, 1));
+ALTER TABLE recordings
+    ADD COLUMN usage_to_end INTEGER NOT NULL DEFAULT 0 CHECK (usage_to_end IN (0, 1));
+
+CREATE TABLE read_spans (
+    id INTEGER PRIMARY KEY,
+    recording_id INTEGER NOT NULL REFERENCES recordings (id) ON DELETE CASCADE,
+    track TEXT NOT NULL CHECK (track IN ('events', 'usage')),
+    from_ms INTEGER NOT NULL,
+    to_ms INTEGER NOT NULL
+) STRICT;
+CREATE INDEX read_spans_by_time ON read_spans (recording_id, track, from_ms);
+
+CREATE TABLE track_reads (
+    recording_id INTEGER NOT NULL REFERENCES recordings (id) ON DELETE CASCADE,
+    track TEXT NOT NULL CHECK (track IN ('events', 'usage')),
+    read_checks INTEGER NOT NULL CHECK (read_checks >= 0),
+    missed_checks INTEGER NOT NULL CHECK (missed_checks >= 0),
+    -- Of the last check that missed: why, and when.
+    missed_why TEXT CHECK (missed_why IN
+        ('denied', 'failed', 'not_installed', 'too_many', 'pods_denied', 'pods_failed',
+         'workload_denied', 'workload_failed')),
+    missed_ms INTEGER,
+    -- When the checks missing now began to; NULL once one reads again.
+    missing_since_ms INTEGER,
+    -- When the last check that did not read all of the track was, missed or not.
+    unread_ms INTEGER,
+    PRIMARY KEY (recording_id, track)
+) STRICT, WITHOUT ROWID;
+";
+
+/// What tells which logs are missing:
+///
+/// - `logs_evicted_ms`: lines up to here made room for newer ones or passed their age.
+/// - indexes that find the marks of lost logs without reading a whole recording: the gap markers,
+///   the only lines stored as truncated, and the events that say a failed container's log could
+///   not be read.
+const LOSSES: &str = "
+ALTER TABLE recordings ADD COLUMN logs_evicted_ms INTEGER;
+CREATE INDEX log_lines_lost ON log_lines (recording_id, at_ms) WHERE truncated = 1;
+CREATE INDEX events_lost ON events (recording_id, at_ms) WHERE reason = 'FailedLogsMissing';
+";
 
 /// Brings a database up to the newest version, each step in a savepoint of its own with its
 /// version, so a step that fails leaves the database at the version before it. A database of a

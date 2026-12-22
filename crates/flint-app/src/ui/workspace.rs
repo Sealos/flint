@@ -62,11 +62,12 @@ use super::palette::CommandPalette;
 use super::recordings::RecordingsView;
 use super::registry::{
     self, AddNamespace, BackToList, CancelYamlEdit, CopyKubeconfigPath, DefaultWatchAllKinds,
-    DefaultWatchOpenViewsOnly, DisconnectCluster, EditYaml, FocusFilter, LockCluster, OnView,
-    OpenClusterOverview, OpenExternalSecrets, OpenObject, OpenView, RenameCluster, RetryConnection,
-    SelectCluster, SelectRow, ShowAllNamespaces, ShowHelmReleases, ShowRowMenu,
-    ShowSettingsSection, ToggleKeepWatching, ToggleNamespace, TrustCluster, UnlockCluster,
-    UntrustCluster, UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
+    DefaultWatchOpenViewsOnly, DisconnectCluster, EditYaml, FocusFilter, GoToYamlProblem,
+    LockCluster, NextYamlProblem, OnView, OpenClusterOverview, OpenExternalSecrets, OpenObject,
+    OpenView, PreviousYamlProblem, RenameCluster, RetryConnection, SelectCluster, SelectRow,
+    ShowAllNamespaces, ShowHelmReleases, ShowOverview, ShowRowMenu, ShowSettingsSection, ShowYaml,
+    ToggleKeepWatching, ToggleNamespace, TrustCluster, UnlockCluster, UntrustCluster,
+    UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
 };
 use super::registry::{KeepWatchingForSession, StopWatchingForSession, UseSavedKeepWatching};
 use super::resource_actions;
@@ -77,6 +78,7 @@ use super::terminal_view::{RestartBlocked, TerminalView};
 use super::theme;
 use super::tooltip_text::{SHOW_DELAY, cap_width};
 use super::ui_state::{self, UiState};
+use super::watch_gaps::SettingsProblem;
 use super::write_confirm;
 use flint_core::display::{self, ClusterNames};
 use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
@@ -338,6 +340,8 @@ pub struct Workspace {
     dashboard_range: HistoryRange,
     /// The active cluster's External Secrets screen, in place of a list.
     external_secrets: Option<Entity<ExternalSecretsView>>,
+    /// The refreshes behind a store that are running.
+    store_refreshes: Vec<es_refresh::StoreRun>,
     /// The Recordings screen, over the main area while it is open.
     recordings: Option<Entity<RecordingsView>>,
     /// The active cluster when the Recordings screen opened: another one closes it.
@@ -466,6 +470,10 @@ pub struct Workspace {
     _list_subscriptions: Vec<Subscription>,
     _detail_subscriptions: Vec<Subscription>,
     _subscriptions: Vec<Subscription>,
+    /// Draws the window again when a forward changes ([`Workspace::open_forwards`]).
+    _forwards: Option<Subscription>,
+    /// Around the controls of the failed forwards' notice, for Tab.
+    forward_notice_focus: FocusHandle,
 }
 
 impl Workspace {
@@ -479,6 +487,8 @@ impl Workspace {
     ) -> Self {
         // Flint Light or Flint Dark, per the `appearance` setting, following macOS live when it
         // is `system`, and re-applied whenever the settings change.
+        // A set's members can change while a comparison of it is open.
+        cx.observe_self(Self::sync_compare_members).detach();
         let appearance = cx.observe_window_appearance(window, |this, window, cx| {
             this.show_appearance(window, cx);
         });
@@ -646,6 +656,7 @@ impl Workspace {
             last_overview: None,
             dashboard_range: HistoryRange::default(),
             external_secrets: None,
+            store_refreshes: Vec::new(),
             recordings: None,
             recordings_over: None,
             action_log: None,
@@ -707,6 +718,8 @@ impl Workspace {
             _tick: tick,
             _list_subscriptions: Vec::new(),
             _detail_subscriptions: Vec::new(),
+            _forwards: None,
+            forward_notice_focus: cx.focus_handle(),
             _subscriptions: vec![
                 // A write that starts or ends, in any window, changes what the menu offers.
                 cx.observe_global::<resource_actions::RunningWrites>(|_, cx| cx.notify()),
@@ -743,9 +756,12 @@ impl Workspace {
     /// it: its text and tooltip ([`super::dock_model::live_badge`]).
     fn live_badge(&self, cluster: &str, cx: &App) -> Option<LiveBadge> {
         let dock = self.dock.read(cx);
+        // Forwards of the server the context is on now: one it has left keeps its own group in
+        // the panel, and says nothing of this cluster.
+        let now = TabCluster::new(cluster, self.shown_server(cluster, cx).as_deref());
         super::dock_model::live_badge(
             dock.open_sessions_on(cluster, cx),
-            dock.live_forwards_on(cluster, cx),
+            dock.forward_counts_on(&now, cx),
         )
     }
 
@@ -911,6 +927,66 @@ impl Workspace {
         self.open_logs_bound(request, member, server, focus, window, cx);
     }
 
+    /// As [`Self::open_logs_read`], of the pod with the uid `opened_on` names only.
+    pub(in crate::ui) fn open_pod_logs_read(
+        &mut self,
+        cluster: String,
+        target: flint_core::LogTarget,
+        member: Option<flint_core::handle::AdmittedMember>,
+        opened_on: (flint_core::handle::ReadOn, String),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use std::hash::{Hash, Hasher};
+        let core = self.session_core(member.as_ref(), cx);
+        let mut binding = std::collections::hash_map::DefaultHasher::new();
+        (read_binding(&opened_on.0), &opened_on.1).hash(&mut binding);
+        let request = LogRequest {
+            cluster,
+            subject: flint_core::LogSubject::Pod(target.clone()),
+            previous: false,
+        };
+        self.open_log_tab(
+            request,
+            member,
+            binding.finish().max(1),
+            |request, window, cx| {
+                LogView::read_on_pod(core, request, target, opened_on, window, cx)
+            },
+            true,
+            window,
+            cx,
+        );
+    }
+
+    /// What a shell of `request` opened now is on: its cluster's connection, and the uid of its
+    /// pod as its dialog or the detail pane it was asked for in has it. `None` when either is not
+    /// known.
+    fn shell_opens_on(
+        &self,
+        request: &ShellRequest,
+        cx: &App,
+    ) -> Option<(flint_core::handle::ReadOn, String)> {
+        let read_on = self.cluster_summary(&request.cluster, cx)?.read_on()?;
+        let shown = || {
+            let detail = self.detail.as_ref()?.read(cx);
+            let object = detail.object();
+            if object.cluster != request.cluster
+                || object.namespace.as_deref() != Some(request.namespace.as_str())
+            {
+                return None;
+            }
+            detail
+                .shell_pods()
+                .into_iter()
+                .chain(detail.shell_pod())
+                .find(|pod| pod.pod == request.pod)?
+                .uid
+        };
+        let uid = request.uid.clone().or_else(shown)?;
+        (!uid.is_empty()).then_some((read_on, uid))
+    }
+
     /// Opens (or shows) the log tab for `request`, its session bound to `member` (a set row's
     /// admitted definition) if any and pinned to `server`.
     pub(in crate::ui) fn open_logs_bound(
@@ -1026,7 +1102,7 @@ impl Workspace {
         let opening = match &key {
             TabKey::Logs(_) => Opening::ReconnectLogs,
             TabKey::Shell(_) => Opening::RestartShell,
-            TabKey::Compare(..) | TabKey::Forwards(_) | TabKey::Helm(_) | TabKey::SetLogs(_) => {
+            TabKey::Compare(..) | TabKey::Forwards | TabKey::Helm(_) | TabKey::SetLogs(_) => {
                 return;
             }
         };
@@ -1058,7 +1134,7 @@ impl Workspace {
             TabKey::Logs(_) => Opening::ReconnectLogs,
             TabKey::Shell(_) => Opening::RestartShell,
             // Runs no session to start again, or (merged logs) one per cluster, each retrying.
-            TabKey::Compare(..) | TabKey::Forwards(_) | TabKey::Helm(_) | TabKey::SetLogs(_) => {
+            TabKey::Compare(..) | TabKey::Forwards | TabKey::Helm(_) | TabKey::SetLogs(_) => {
                 return;
             }
         };
@@ -1113,7 +1189,7 @@ impl Workspace {
                     }
                     // It returned above: these tabs have no session to start again.
                     TabKey::Compare(..)
-                    | TabKey::Forwards(_)
+                    | TabKey::Forwards
                     | TabKey::Helm(_)
                     | TabKey::SetLogs(_) => {
                         unreachable!("these tabs do not restart")
@@ -1212,12 +1288,17 @@ impl Workspace {
             Some(member) => Some(member.server().to_owned()),
             None => self.shown_server(&request.cluster, cx),
         };
+        let opened_on = self.shell_opens_on(&request, cx);
         let id = self.open_tab(
             key,
             cluster,
             |window, cx| {
                 let session = core.exec(request.exec_request(Default::default()).at(server));
-                DockTab::Shell(cx.new(|cx| TerminalView::new(session, request, window, cx)))
+                DockTab::Shell(cx.new(|cx| {
+                    let mut view = TerminalView::new(session, request, window, cx);
+                    view.set_opened_on(opened_on);
+                    view
+                }))
             },
             focus,
             window,
@@ -1235,10 +1316,8 @@ impl Workspace {
             // the endpoint changes. A comparison depends on neither.
             TabKey::Shell(_) | TabKey::Helm(_) => summary.map_or(0, |c| c.definition),
             TabKey::Logs(_) => summary.map_or(0, |c| c.endpoint),
-            // Each member's session is bound on its own, to what that member was read on.
-            TabKey::Compare(..) | TabKey::SetLogs(_) => 0,
-            // Pinned like a shell: the core ends a forward on the same changes.
-            TabKey::Forwards(_) => summary.map_or(0, |c| c.definition),
+            // Each member's session, and each forward, is bound on its own.
+            TabKey::Compare(..) | TabKey::SetLogs(_) | TabKey::Forwards => 0,
         };
         TabCluster::new(context, self.shown_server(context, cx).as_deref()).defined_by(definition)
     }
@@ -1333,6 +1412,7 @@ impl Workspace {
                         c.provisional || c.paused,
                     )
                 });
+        let connections = self.model.read(cx).connections(&cluster);
         let kind = detail.read(cx).object().kind.clone();
         let scalable = self.kind_scale_paths(&cluster, &kind, cx).is_some();
         let thresholds = self
@@ -1353,6 +1433,7 @@ impl Workspace {
             }
             d.set_access_scalable(scalable, cx);
             d.set_access_connection(connection, unsettled, cx);
+            d.note_connections(connections, cx);
         });
     }
 
@@ -1959,8 +2040,13 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let problems = match event {
-            DashboardEvent::OpenFilteredList(category) => view.read(cx).problem_list(*category),
-            DashboardEvent::OpenShortWorkloads(kind) => view.read(cx).short_workloads(kind),
+            DashboardEvent::OpenFilteredList(category) => {
+                view.read(cx).problem_list(*category).cloned()
+            }
+            DashboardEvent::OpenShortWorkloads(kind) => {
+                view.read(cx).short_workloads(kind).cloned()
+            }
+            DashboardEvent::OpenHeldObjects(kind) => view.read(cx).held_list(kind),
             DashboardEvent::CannotOpen(why) => {
                 self.refuse(why.clone(), cx);
                 return;
@@ -1970,7 +2056,7 @@ impl Workspace {
                 return;
             }
         };
-        let Some(problems) = problems.cloned() else {
+        let Some(problems) = problems else {
             return;
         };
         self.open_problem_list(problems, window, cx);
@@ -2005,7 +2091,9 @@ impl Workspace {
         self.navigated(cx);
         self.open_kind(&entry, window, cx);
         if let Some(list) = &self.list {
-            list.update(cx, |list, cx| list.show_only(Some(problems.filter), cx));
+            list.update(cx, |list, cx| {
+                list.show_counted(problems.filter, window, cx);
+            });
         }
     }
 
@@ -2218,6 +2306,9 @@ impl Workspace {
                                     let focus = takes_focus(focus, window, cx);
                                     this.open_shell(request.clone(), focus, window, cx)
                                 }
+                                DetailEvent::WaitEnded(opened, focus) => {
+                                    this.open_after_wait(opened, focus, window, cx)
+                                }
                                 DetailEvent::Refused(why) => this.refuse(why.clone(), cx),
                                 DetailEvent::ConfirmWrite(review, reviewed_on) => this
                                     .confirm_detail_write(review, reviewed_on.clone(), window, cx),
@@ -2359,34 +2450,28 @@ impl Workspace {
                     el.child(pane_title("", traffic_lights, theme))
                 })
                 .child(
-                    list.when_some(model.settings_error.as_ref(), |list, error| {
-                        list.child(settings_error_marker(error, theme))
-                    })
-                    .children(rows.iter().map(|cluster| {
-                        let name = &cluster.info.name;
-                        let active = model.active.as_ref() == Some(name);
+                    list.children(watch_gaps::collapsed_markers(model, theme))
+                        .children(rows.iter().map(|cluster| {
+                            let name = &cluster.info.name;
+                            let active = model.active.as_ref() == Some(name);
 
-                        self.render_cluster_dot(
-                            name,
-                            names.with_real(name),
-                            model.sidebar_status(cluster),
-                            (active, cursor == Some(name.as_str())),
-                            picking.then(|| self.sets.is_picked(name)),
-                            theme,
-                        )
-                    })),
+                            self.render_cluster_dot(
+                                name,
+                                names.with_real(name),
+                                model.sidebar_status(cluster),
+                                (active, cursor == Some(name.as_str())),
+                                picking.then(|| self.sets.is_picked(name)),
+                                theme,
+                            )
+                        })),
                 )
                 .children(self.render_show_navigation(true, theme, cx));
         }
 
         let open_members = sets::sidebar_set_members(self.sets.running.as_ref());
-        if let Some(error) = &model.settings_error {
-            list = list.child(sidebar_error(
-                "settings-error",
-                "settings.toml is invalid. Until it is fixed, nothing is trusted, and clusters on this machine are protected too.",
-                error,
-                theme,
-            ));
+        if let (Some(problem), Some(error)) = (model.settings_problem(), &model.settings_error) {
+            let still = model.still_watched_note();
+            list = list.child(settings_error_card(problem, error, still.as_deref(), theme));
         }
         if !model.loaded {
             list = list.child(
@@ -2935,14 +3020,18 @@ impl Workspace {
                             .into_any_element(),
                     })
                     // The sessions open on this cluster: what disconnecting it would end.
-                    .when_some(live, |col, LiveBadge { label, tip }| {
+                    .when_some(live, |col, LiveBadge { label, tip, failed }| {
                         col.child(
                             div()
                                 .id(SharedString::from(format!("cluster-live-{name}")))
                                 .aria_label(format!("{label}: {tip}"))
                                 .pt_0p5()
                                 .flex()
-                                .child(Tag::secondary().outline().xsmall().child(label))
+                                .child(if failed {
+                                    Tag::danger().outline().xsmall().child(label)
+                                } else {
+                                    Tag::secondary().outline().xsmall().child(label)
+                                })
                                 .tooltip(move |window, cx| {
                                     Tooltip::new(tip.clone()).build(window, cx)
                                 })
@@ -3024,7 +3113,7 @@ impl Workspace {
         let detail = self.detail.as_ref()?.read(cx);
         let summary = self.cluster_summary(&detail.object().cluster, cx)?;
         let tag = self.model.read(cx).cluster_tag(summary)?;
-        Some(cluster_tag::tag_strip(tag, theme))
+        Some(cluster_tag::tag_strip("detail-cluster-tag", tag, theme))
     }
 
     fn render_nav_column(
@@ -3117,7 +3206,14 @@ impl Workspace {
         let name = cluster.info.name.clone();
         let filter = self.ui_state.namespace_filter(&name).to_vec();
         let list = self.list.as_ref().map(|l| l.read(cx));
-        let controls = header_controls(&self.model.read(cx).coverage(cluster), list);
+        let every_namespace = self.external_secrets_open();
+        let controls = header_controls(
+            &self.model.read(cx).coverage(cluster),
+            list,
+            every_namespace,
+        );
+        // What the screen shows, not the filter saved for the lists.
+        let filter = if every_namespace { Vec::new() } else { filter };
         let ns_summary = namespace_button_text(&filter, list.and_then(|l| l.limited_to()));
         let ns_label = namespace_label(&filter, &ns_summary);
 
@@ -3128,6 +3224,8 @@ impl Workspace {
         // The namespaces are not a crumb: the namespace filter next to it already shows them.
         if let Some(list) = list {
             crumbs.push((list.label().to_owned().into(), list.kind().to_string()));
+        } else if every_namespace {
+            crumbs.push((EXTERNAL_SECRETS.into(), EXTERNAL_SECRETS.to_owned()));
         }
         if let Some(detail) = &self.detail {
             let object = detail.read(cx).object();
@@ -3222,7 +3320,10 @@ impl Workspace {
         let controls = set_header_controls(self.set_namespace_filter_shown(cx));
         let default_mode = self.model.read(cx).settings.watch_mode;
         let per_cluster = "Applies to one cluster: select a cluster to change it.";
-        let filter = self.open_set_filter(cx).unwrap_or_default();
+        let filter = self
+            .open_set_filter(cx)
+            .filter(|_| !self.external_secrets_open())
+            .unwrap_or_default();
         let summary = namespace_summary(&filter);
         let namespaces = self.render_namespace_filter(
             &summary,
@@ -3524,7 +3625,11 @@ impl Workspace {
                     .accessibility_label(summary.to_owned())
                     .track_focus(&self.namespace_button_focus)
                     .tab_stop(false)
-                    .tooltip(format!("{tooltip_head}\nFilter by namespace ({kept})")),
+                    .tooltip(if self.external_secrets_open() {
+                        format!("{tooltip_head}\n{EVERY_NAMESPACE}")
+                    } else {
+                        format!("{tooltip_head}\nFilter by namespace ({kept})")
+                    }),
             )
             .content(move |_, window, cx| {
                 // Just opened: its controls have tab stops once this frame is drawn.
@@ -3621,6 +3726,7 @@ impl Workspace {
             header_controls(
                 &self.model.read(cx).coverage(cluster),
                 self.list.as_ref().map(|l| l.read(cx)),
+                self.external_secrets_open(),
             )
             .namespaces
         })
@@ -3828,6 +3934,13 @@ impl Workspace {
         }
     }
 
+    /// Brings the detail in front of the list in a narrow window, for an action on it that runs.
+    fn show_detail_in_front(&mut self, cx: &App) {
+        if self.shown_detail(cx).is_ok() {
+            self.list_in_front = false;
+        }
+    }
+
     /// Brings the list in front of the detail, which stays open with its selection.
     fn back_to_list(&mut self, _: &BackToList, window: &mut Window, cx: &mut Context<Self>) {
         // A key reaches this without the registry's guard.
@@ -3946,7 +4059,7 @@ impl Workspace {
                 .into_any_element();
         }
         let model = self.model.read(cx);
-        if model.loaded && model.clusters.is_empty() {
+        if model.nothing_listed() {
             let text = no_contexts_text(
                 model.kubeconfig_env.as_deref(),
                 !model.kubeconfig_errors.is_empty(),
@@ -4580,48 +4693,27 @@ fn trust_dialog(shown: &str, context: &str, server: &str, previous: Option<&str>
     }
 }
 
-/// An error card at the top of the sidebar. Only a sanitized summary of `error` is shown, in the
-/// card and its tooltip: parse errors can quote the file, which may hold credentials.
-/// The collapsed sidebar's stand-in for the settings error card: a danger marker with the same
-/// message and summary in its tooltip and for assistive technology.
-fn settings_error_marker(error: &str, theme: &Theme) -> AnyElement {
-    let message = "settings.toml is invalid. Until it is fixed, nothing is trusted, and clusters on this machine are protected too.";
-    let summary = safe_error_summary(error);
-    let tip = format!("{message}\n{summary}");
-    div()
-        .id("settings-error")
-        .aria_label(message)
-        .aria_description(summary)
-        .w_full()
-        .h_6()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .rounded(theme.radius)
-        .border_1()
-        .border_color(theme.danger)
-        .bg(theme.danger.opacity(0.1))
-        .text_color(theme.danger)
-        .child("!")
-        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-        .test_support()
-        .into_any_element()
-}
-
-fn sidebar_error(
-    id: &'static str,
-    message: &'static str,
+/// The settings error card at the top of the sidebar. Only a sanitized summary of `error` is
+/// shown, in the card and its tooltip: parse errors can quote the file, which may hold
+/// credentials. What to do, and what holds until then, is never cut.
+fn settings_error_card(
+    problem: SettingsProblem,
     error: &str,
+    still: Option<&str>,
     theme: &Theme,
 ) -> AnyElement {
-    let summary = safe_error_summary(error);
-    let shown = without_settings_path(&summary).to_owned();
-    let tip = summary.clone();
+    let (message, detail) = watch_gaps::settings_text(problem, error, still);
+    let shown = match problem {
+        SettingsProblem::Invalid => div()
+            .line_clamp(2)
+            .child(without_settings_path(&detail).to_owned()),
+        SettingsProblem::RestartNeeded => div().child(detail.clone()),
+    };
+    let tip = detail.clone();
     div()
-        .id(id)
-        .aria_label(message)
-        .aria_description(summary)
+        .id("settings-error")
+        .aria_label(message.clone())
+        .aria_description(detail)
         .mx_1()
         .mb_2()
         .px_2()
@@ -4633,12 +4725,7 @@ fn sidebar_error(
         .text_xs()
         .text_color(theme.danger)
         .child(message)
-        .child(
-            div()
-                .text_color(theme.muted_foreground)
-                .line_clamp(2)
-                .child(shown),
-        )
+        .child(shown.text_color(theme.muted_foreground))
         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         .test_support()
         .into_any_element()
@@ -4647,7 +4734,7 @@ fn sidebar_error(
 /// What the settings error card shows of a parse error: its cause, line and column, without
 /// the path after them, which the card has no room for (its heading names the file, and its
 /// tooltip keeps the whole text). Other errors are shown as they are.
-fn without_settings_path(summary: &str) -> &str {
+pub(in crate::ui) fn without_settings_path(summary: &str) -> &str {
     // The path starts at the first " in " after the cause; an unknown field's name comes before
     // that, and may itself be "in".
     let after_cause = if let Some(rest) = summary.strip_prefix("unknown field ") {
@@ -5076,10 +5163,11 @@ struct HeaderControls {
 fn header_controls(
     coverage: &Coverage,
     list: Option<&super::list::ResourceList>,
+    every_namespace: bool,
 ) -> HeaderControls {
     let stopped = connection_stopped(coverage);
     HeaderControls {
-        namespaces: !stopped && list.is_none_or(|l| l.namespaced()),
+        namespaces: !stopped && !every_namespace && list.is_none_or(|l| l.namespaced()),
         keep_watching: !stopped,
         watch_mode: !stopped,
     }
@@ -5148,6 +5236,12 @@ pub fn namespace_summary(filter: &[String]) -> String {
         many => format!("{} namespaces", many.len()),
     }
 }
+
+/// The External Secrets screens as the header names them.
+const EXTERNAL_SECRETS: &str = "External Secrets";
+
+/// Why the namespace filter is off on an External Secrets screen.
+const EVERY_NAMESPACE: &str = "External Secrets always shows every namespace.";
 
 /// The prefix that names a single namespace chip.
 const NAMESPACE_PREFIX: &str = "Namespace: ";
@@ -5249,6 +5343,8 @@ impl Render for Workspace {
         self.sync_narrow_layout(window_width, window, cx);
         self.sync_usage_visibility(cx);
         self.follow_set_list(cx);
+        self.follow_screen(cx);
+        self.follow_dock_clusters(cx);
         self.two_row_header = self.header_has_two_rows(window_width, cx);
         let names = self.cluster_names(cx);
         self.sync_menus(&names, cx);
@@ -5279,6 +5375,7 @@ impl Render for Workspace {
             .id("workspace")
             .key_context(super::keymap::workspace_context(
                 self.model.read(cx).settings.keymap,
+                self.keys_reach(cx),
             ))
             .map(|el| self.register_actions(el, cx))
             .map(|el| self.register_set_actions(el, cx))
@@ -5315,14 +5412,34 @@ impl Render for Workspace {
                 this.list_in_front = false;
                 this.leave_home();
             }))
-            .capture_action(cx.listener(|this, _: &EditYaml, _, _| this.list_in_front = false))
+            // What shows in the detail brings it in front of the list in a narrow window.
+            .capture_action(cx.listener(|this, _: &EditYaml, _, cx| this.show_detail_in_front(cx)))
+            .capture_action(
+                cx.listener(|this, _: &ShowOverview, _, cx| this.show_detail_in_front(cx)),
+            )
+            .capture_action(cx.listener(|this, _: &ShowYaml, _, cx| this.show_detail_in_front(cx)))
+            .capture_action(
+                cx.listener(|this, _: &GoToYamlProblem, _, cx| this.show_detail_in_front(cx)),
+            )
+            .capture_action(
+                cx.listener(|this, _: &NextYamlProblem, _, cx| this.show_detail_in_front(cx)),
+            )
+            .capture_action(
+                cx.listener(|this, _: &PreviousYamlProblem, _, cx| this.show_detail_in_front(cx)),
+            )
             // A changed draft's Cancel asks (#1328): the edit comes to the front first, so the
             // question opens over it and Keep editing returns there.
-            .capture_action(cx.listener(|this, _: &CancelYamlEdit, _, cx| {
+            .capture_action(cx.listener(|this, _: &CancelYamlEdit, window, cx| {
                 if this
                     .unapplied_edit(cx)
                     .is_some_and(|detail| detail.read(cx).can_cancel_edit())
                 {
+                    this.close_settings(window, cx);
+                    if this.settings_page.open {
+                        // Its own unsaved edits are asked about first: the YAML edit stays.
+                        cx.stop_propagation();
+                        return;
+                    }
                     this.list_in_front = false;
                     this.leave_home();
                 }
@@ -5391,12 +5508,19 @@ impl Render for Workspace {
                     )
                     .when(!self.dock_maximized, |el| {
                         el.child(
-                            h_flex()
+                            v_flex()
                                 .flex_1()
                                 .min_h_0()
                                 .w_full()
                                 .when(main_under_traffic_lights, |el| el.pt(px(HEADER_HEIGHT)))
-                                .child(self.render_main(window_width, theme, cx)),
+                                .children(self.kubeconfig_notices(theme, cx))
+                                .child(
+                                    h_flex().flex_1().min_h_0().w_full().child(self.render_main(
+                                        window_width,
+                                        theme,
+                                        cx,
+                                    )),
+                                ),
                         )
                     })
                     // Over the dock too, so a refusal or a drain is seen with the dock maximized.
@@ -5407,6 +5531,7 @@ impl Render for Workspace {
                         cx,
                     ))
                     .children(super::fleet_view::run_strip(self, theme, cx))
+                    .children(self.render_forward_failures(theme, cx))
                     .when_some(self.action_error.clone(), |el, why| {
                         el.child(refusal_strip(why, theme))
                     })
@@ -5526,6 +5651,10 @@ mod actions;
 
 #[path = "workspace_disconnect.rs"]
 mod disconnect;
+#[path = "workspace_dock_clusters.rs"]
+mod dock_clusters;
+#[path = "workspace_on_screen.rs"]
+mod on_screen;
 
 #[path = "workspace_external_secrets.rs"]
 mod external_secrets_entry;
@@ -5539,6 +5668,9 @@ mod action_log_entry;
 #[path = "workspace_es_refresh.rs"]
 mod es_refresh;
 
+#[path = "workspace_forward_notices.rs"]
+mod forward_notices;
+
 #[path = "workspace_forwards.rs"]
 pub(in crate::ui) mod forwards;
 
@@ -5551,6 +5683,11 @@ mod home_tests;
 
 #[path = "workspace_keys.rs"]
 mod keys;
+
+#[path = "workspace_watch_gaps.rs"]
+mod watch_gaps;
+#[cfg(test)]
+pub(in crate::ui) use watch_gaps::Revealed;
 
 #[path = "workspace_problem_menu.rs"]
 mod problem_menu;

@@ -266,15 +266,16 @@ async fn closing_a_running_shell_asks_first(cx: &mut TestAppContext) {
     ] {
         ask(cx, action, id);
         let dialog = shown_dialog(cx, window).expect("a question");
-        assert_eq!(dialog.title, "End the shell?");
+        assert_eq!(dialog.title, "Close the shell?");
         assert_eq!(
             dialog.text,
-            "Closing this tab ends the shell in pod web-1, container app, in namespace demo on \
-             test, and anything still running in it. Its output is not kept."
+            "Closing this tab ends Flint's connection to the shell in pod web-1, container app, in \
+             namespace demo on test. A command still running in it may go on in the pod. What \
+             this tab shows is not kept."
         );
         assert_eq!(
             (dialog.ok.as_str(), dialog.default_cancel),
-            ("End Shell", true)
+            ("Close Shell", true)
         );
         cx.update_window(window, |_, window, cx| window.press(key, cx))
             .unwrap();
@@ -446,9 +447,10 @@ fn assert_tab_title(
     kind: &str,
     title: &str,
 ) {
-    assert_eq!(
-        tab_label(cx, window, id).unwrap(),
-        format!("{kind}: {title} on test")
+    let label = tab_label(cx, window, id).unwrap();
+    assert!(
+        label.starts_with(&format!("{kind}: {title} on test, ")),
+        "{label}"
     );
     let entry = dock.read_with(cx, |dock, cx| dock.list_entry(id, cx).unwrap());
     assert!(
@@ -592,13 +594,11 @@ async fn tabs_name_their_cluster(cx: &mut TestAppContext) {
     let (window, dock) = open_dock(cx);
     let logs = open_logs(cx, window, &dock, &core);
     let (shell, _fake) = open_shell(cx, window, &dock);
-    assert_eq!(
-        tab_label(cx, window, logs).as_deref(),
-        Some("Logs: web-1 · app on test")
-    );
+    let label = tab_label(cx, window, logs).unwrap();
+    assert!(label.starts_with("Logs: web-1 · app on test, "), "{label}");
     assert_eq!(
         tab_label(cx, window, shell).as_deref(),
-        Some("Shell: demo/web-1 · app on test")
+        Some("Shell: demo/web-1 · app on test, live")
     );
     cx.update_window(window, |_, window, _| {
         assert!(
@@ -817,11 +817,17 @@ async fn the_active_tab_stays_in_view(cx: &mut TestAppContext) {
     draw(cx, window);
     let entries = cx
         .update_window(window, |_, window, _| {
-            let menu = window.within("popup-menu");
-            (0usize..)
-                .map_while(|ix| menu.try_find(ix))
-                .map(|item| item.label().unwrap_or_default().to_owned())
-                .collect::<Vec<_>>()
+            let mut menu = window.within("popup-menu");
+            let mut entries = Vec::new();
+            for ix in 0usize.. {
+                if menu.try_find(ix).is_none() {
+                    break;
+                }
+                // Its text names the entry: an entry with a tag's swatch has no label.
+                let text = menu.within(ix).find(super::menu_fit::MENU_NOTE);
+                entries.push(text.value().unwrap_or_default().to_owned());
+            }
+            entries
         })
         .unwrap();
     assert_eq!(entries.len(), 8, "{entries:?}");
@@ -1172,8 +1178,8 @@ const STAGING: &str = "arn:aws:eks:eu-west-1:222222222222:cluster/main";
 fn shell_chip(dock: &Entity<Dock>, id: u64, cx: &mut TestAppContext) -> (String, String, bool) {
     dock.read_with(cx, |d, cx| match d.tab(id).unwrap() {
         DockTab::Shell(view) => {
-            let (label, tooltip, repointed) = view.read(cx).chip().clone();
-            (label.to_string(), tooltip.to_string(), repointed)
+            let chip = view.read(cx).chip();
+            (chip.label.to_string(), chip.tooltip.to_string(), chip.stale)
         }
         _ => panic!("a shell"),
     })
@@ -1532,6 +1538,76 @@ async fn hidden_tabs_are_counted_and_reachable(cx: &mut TestAppContext) {
     assert_eq!(tab_place(cx, window, first), "in");
 }
 
+/// The clipboard holds `said` in full, under one line naming `what` failed, where and when.
+fn assert_copied(cx: &mut TestAppContext, what: &str, said: &str) {
+    let copied = cx.read_from_clipboard().and_then(|i| i.text()).unwrap();
+    let (lead, error) = copied.split_once('\n').expect("a line above the error");
+    let named = format!("{what} pod web-1, container app, in namespace demo on test, ");
+    assert!(lead.starts_with(&named) && lead.ends_with(" UTC"), "{lead}");
+    assert_eq!(error, said);
+}
+
+// covers UP-41: a shell that must fail the same way again is not restarted, by its key or its
+// action; one whose connection broke is.
+#[gpui_kit::test]
+async fn a_shell_that_must_fail_again_does_not_restart(cx: &mut TestAppContext) {
+    use flint_core::ExecFailureKind as Kind;
+    let (window, dock) = open_dock(cx);
+    let (restarts, _subscription) = record_restarts(cx, &dock);
+    let (id, mut fake) = open_shell(cx, window, &dock);
+    for (kind, said, restarts_again) in [
+        (Kind::Server, "pods \"web-1\" is forbidden: no", false),
+        (Kind::MissingShell, "no sh", false),
+        (Kind::Connection, "reset", true),
+    ] {
+        fake.set_state(ExecState::Failed(flint_core::ExecFailure::new(kind, said)));
+        draw(cx, window);
+        restarts.borrow_mut().clear();
+        assert_eq!(
+            dock.read_with(cx, |d, cx| d.restartable(false, cx)),
+            restarts_again.then_some(id),
+            "{kind:?}"
+        );
+        dispatch(cx, window, "dock::RestartShell");
+        cx.update_window(window, |_, window, cx| {
+            window.press(registry::RESTART_SHELL[0], cx)
+        })
+        .unwrap();
+        draw(cx, window);
+        assert_eq!(restarts.borrow().len(), if restarts_again { 2 } else { 0 });
+    }
+}
+
+// covers UP-42: a tab's accessible label and its row in the tab list say how its shell ended, and
+// change with it while the dot stays the same.
+#[gpui_kit::test]
+async fn a_tab_says_how_its_shell_ended(cx: &mut TestAppContext) {
+    let (window, dock) = open_dock(cx);
+    let (id, mut fake) = open_shell(cx, window, &dock);
+    let failed = |kind, said: &str| ExecState::Failed(flint_core::ExecFailure::new(kind, said));
+    for (state, said) in [
+        (ExecState::Connecting, "starting"),
+        (ExecState::Exited { code: Some(3) }, "exited, code 3"),
+        (
+            failed(flint_core::ExecFailureKind::Connection, "reset"),
+            "connection broke",
+        ),
+        (
+            failed(flint_core::ExecFailureKind::MissingShell, "no sh"),
+            "no shell in image",
+        ),
+    ] {
+        fake.set_state(state);
+        draw(cx, window);
+        assert_eq!(
+            tab_label(cx, window, id),
+            Some(format!("Shell: demo/web-1 · app on test, {said}"))
+        );
+        let entry = dock.read_with(cx, |d, cx| d.list_entry(id, cx)).unwrap();
+        assert!(entry.ends_with(&format!(" · {said}")), "{entry}");
+    }
+}
+
 // covers #271: a failed shell offers Copy error, which copies what the core said in full.
 #[gpui_kit::test]
 async fn a_failed_shell_copies_its_error(cx: &mut TestAppContext) {
@@ -1560,10 +1636,7 @@ async fn a_failed_shell_copies_its_error(cx: &mut TestAppContext) {
     })
     .unwrap();
     draw(cx, window);
-    assert_eq!(
-        cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
-        Some(said)
-    );
+    assert_copied(cx, "Shell in", said);
     // A permission refusal fails the same way again: Copy error stays, Restart shell goes.
     cx.update_window(window, |_, window, _| {
         assert!(window.try_find("terminal-restart").is_none());
@@ -1622,7 +1695,7 @@ async fn a_failed_shells_copy_hides_credentials(cx: &mut TestAppContext) {
         .unwrap();
         draw(cx, window);
         let copied = cx.read_from_clipboard().and_then(|i| i.text()).unwrap();
-        assert_eq!(copied, shown);
+        assert_copied(cx, "Shell in", &shown);
         assert!(!copied.contains("s3cr3tvalue99"), "{copied}");
         assert!(!copied.contains("abcdefghijklmnop0123"), "{copied}");
         // Not a permission refusal: starting again can work.
@@ -1671,17 +1744,11 @@ async fn a_failed_log_tab_copies_its_error(cx: &mut TestAppContext) {
     cx.update_window(window, |_, window, cx| window.click("log-copy-error", cx))
         .unwrap();
     draw(cx, window);
-    assert_eq!(
-        cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
-        Some(said)
-    );
+    assert_copied(cx, "Logs of", said);
     // By its action too, as the palette runs it.
     cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("other".into()));
     dispatch(cx, window, "dock::CopyTabError");
-    assert_eq!(
-        cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
-        Some(said)
-    );
+    assert_copied(cx, "Logs of", said);
     // The details toggle is a palette action too, for a tab that has an error.
     let detail_shown = |cx: &mut TestAppContext| {
         cx.update_window(window, |_, window, _| {

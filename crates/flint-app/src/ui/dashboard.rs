@@ -41,6 +41,8 @@ pub(in crate::ui) mod cluster_card;
 pub(in crate::ui) mod cross_cluster;
 #[path = "dashboard_feed.rs"]
 mod feed;
+#[path = "dashboard_held.rs"]
+pub(in crate::ui) mod held;
 #[path = "dashboard_overview.rs"]
 pub(in crate::ui) mod overview;
 pub(in crate::ui) use overview::HELM_RELEASES_KIND;
@@ -60,6 +62,8 @@ mod sparkline;
 mod state;
 #[path = "dashboard_tiles.rs"]
 mod tiles;
+#[path = "dashboard_unready.rs"]
+mod unready;
 
 use feed::DrawnLinks;
 pub(in crate::ui) use feed::{FEED_START_TIMEOUT, FeedId, LastOverview};
@@ -111,11 +115,7 @@ const METRICS_SERVER_VERSION: &str = "v0.9.1";
 /// shown unambiguously: empty (kubectl reads `--context ''` as no override), or holding a control
 /// or invisible character.
 pub fn install_command(context: &str) -> Option<String> {
-    let showable = !context.is_empty()
-        && !context
-            .chars()
-            .any(|c| c.is_control() || flint_core::display::is_invisible(c));
-    showable.then(|| {
+    showable(context).then(|| {
         format!(
             "kubectl --context {} apply -f https://github.com/kubernetes-sigs/metrics-server/\
          releases/download/{METRICS_SERVER_VERSION}/components.yaml",
@@ -124,9 +124,17 @@ pub fn install_command(context: &str) -> Option<String> {
     })
 }
 
+/// Whether a context's name can be shown in a command without misleading.
+pub(in crate::ui) fn showable(context: &str) -> bool {
+    !context.is_empty()
+        && !context
+            .chars()
+            .any(|c| c.is_control() || flint_core::display::is_invisible(c))
+}
+
 /// `value` as one POSIX shell word: left bare when it holds only characters the shell never
 /// treats specially, otherwise in single quotes with each embedded quote closed and escaped.
-fn shell_word(value: &str) -> String {
+pub(in crate::ui) fn shell_word(value: &str) -> String {
     let plain = !value.is_empty()
         && !value.starts_with('-')
         && value
@@ -341,7 +349,9 @@ actions!(
         /// Move focus to the next link on the cluster overview.
         FocusNextLink,
         /// Move focus to the previous link on the cluster overview.
-        FocusPreviousLink
+        FocusPreviousLink,
+        /// Show every problem row of the cluster overview, or only its top rows.
+        ToggleOverviewProblems
     ]
 );
 
@@ -352,6 +362,8 @@ pub enum DashboardEvent {
     OpenFilteredList(ProblemCategory),
     /// Show this kind's short workloads.
     OpenShortWorkloads(&'static str),
+    /// Show this kind's held objects.
+    OpenHeldObjects(&'static str),
     /// A row's object was not opened. Holds why, to show.
     CannotOpen(String),
     /// Another history range was picked.
@@ -413,8 +425,11 @@ pub struct DashboardModel {
     pub problems: ProblemsPanel,
     pub warnings: WarningsPanel,
     pub capacity: CapacityPanel,
+    pub unready: unready::UnreadyNodes,
     pub metrics: MetricsPanel,
     pub inventory: InventoryPanel,
+    /// What is paused, held or protected: no problem, and said apart from them.
+    pub held: Arc<flint_core::held::HeldObjects>,
 }
 
 /// Whether the cluster could be checked.
@@ -653,6 +668,12 @@ impl DashboardModel {
             snapshot.availability,
             Availability::Checked | Availability::Partial
         );
+        let mut capacity = capacity_panel(snapshot.capacity.as_ref(), input.node_usage);
+        let unready = unready::leave_out(
+            &mut capacity,
+            snapshot.capacity.as_ref(),
+            &snapshot.unready_nodes,
+        );
         Self {
             status: status(&snapshot.availability, snapshot),
             tiles: ProblemCategory::ALL
@@ -660,17 +681,20 @@ impl DashboardModel {
                 .map(|category| tile(category, input))
                 .collect(),
             problems: problems_panel(
-                snapshot.counted_problems(),
+                &cluster_card::counted_problems(snapshot),
                 snapshot.settling.len(),
+                snapshot.suppressed_count,
                 readable,
                 !snapshot.unchecked.is_empty() || !snapshot.unverified.is_empty(),
                 &scope,
                 input.now,
             ),
             warnings: warnings(input, &scope),
-            capacity: capacity_panel(snapshot.capacity.as_ref(), input.node_usage),
+            capacity,
+            unready,
             metrics: metrics(input),
             inventory: inventory_panel(&snapshot.inventory, &snapshot.version, &scope),
+            held: Arc::clone(&snapshot.held),
         }
     }
 }
@@ -1469,6 +1493,8 @@ fn cleaned(text: &str) -> String {
 /// Draws a [`DashboardModel`].
 pub struct DashboardView {
     range: HistoryRange,
+    /// Every problem row is shown, and not only the top ones.
+    problems_expanded: bool,
     model: DashboardModel,
     /// The objects behind each tile, read together with `model`.
     lists: ProblemLists,
@@ -1486,6 +1512,7 @@ impl DashboardView {
         Self {
             model,
             range: HistoryRange::default(),
+            problems_expanded: false,
             lists: ProblemLists::new(),
             focus: cx.focus_handle(),
             blocks: RevealBlocks::default(),
@@ -1498,9 +1525,14 @@ impl DashboardView {
     pub fn bind_actions<B: Bind<Self>>(bind: B) -> B {
         bind.bind::<OpenProblemList>(Self::open_list)
             .bind::<OpenShortWorkloads>(Self::open_short_workloads)
+            .bind::<held::OpenHeldObjects>(Self::open_held)
             .bind::<SetHistoryRange>(|this, action, _, cx| {
                 this.range = action.range;
                 cx.emit(DashboardEvent::HistoryRangeChanged(action.range));
+                cx.notify();
+            })
+            .bind::<ToggleOverviewProblems>(|this, _, _, cx| {
+                this.problems_expanded = !this.problems_expanded;
                 cx.notify();
             })
             .bind::<FocusNextLink>(|this, _, window, cx| this.move_focus(true, window, cx))
@@ -1580,6 +1612,26 @@ impl DashboardView {
         }
     }
 
+    /// The held objects of `kind`, as last read.
+    pub fn held_list(&self, kind: &str) -> Option<ProblemList> {
+        held::list(&self.model.held, kind)
+    }
+
+    fn open_held(
+        &mut self,
+        action: &held::OpenHeldObjects,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.shows_current_feed(cx) {
+            self.refresh(cx);
+            return;
+        }
+        if self.held_list(action.kind).is_some() {
+            cx.emit(DashboardEvent::OpenHeldObjects(action.kind));
+        }
+    }
+
     fn open_short_workloads(
         &mut self,
         action: &OpenShortWorkloads,
@@ -1634,8 +1686,16 @@ impl Render for DashboardView {
                 &mut reveals,
                 cx,
             ))
+            .children(held::section(
+                &self.model.held,
+                &self.focus,
+                theme,
+                &mut reveals,
+                cx,
+            ))
             .child(tiles::problems_section(
                 &self.model.problems,
+                self.problems_expanded,
                 &links,
                 starting,
                 theme,
@@ -1651,6 +1711,7 @@ impl Render for DashboardView {
             ))
             .child(tiles::capacity_section(
                 &self.model.capacity,
+                &self.model.unready,
                 starting,
                 theme,
             ))

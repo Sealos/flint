@@ -95,6 +95,10 @@ fn the_confirmation_says_what_reconnects_and_what_ends() {
         "{text}"
     );
     assert!(text.contains("1 shell and 3 log streams open"), "{text}");
+    assert!(
+        text.contains("A command still running in the shell may go on in the pod."),
+        "{text}"
+    );
     assert!(!text.contains(SECRET), "{text}");
 
     let none = impact_text(&ProxySetting::default(), 0, LiveSessions::default());
@@ -160,10 +164,17 @@ fn the_report_names_what_reconnected_and_what_did_not() {
 
 #[test]
 fn the_keyboard_reaches_the_fields_and_apply() {
-    let ids: Vec<String> = stops(Section::Network, false, Default::default(), 0, 0, 0)
-        .into_iter()
-        .map(|stop| stop.id().to_string())
-        .collect();
+    let ids: Vec<String> = stops(
+        Section::Network,
+        Default::default(),
+        Default::default(),
+        0,
+        0,
+        0,
+    )
+    .into_iter()
+    .map(|stop| stop.id().to_string())
+    .collect();
     for id in [
         "settings-proxy-url",
         "settings-no-proxy",

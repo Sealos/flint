@@ -20,12 +20,14 @@ use super::super::super::dashboard::set::{
     self, AGE_OUT_INTERVAL, CardState, MemberRead, OpenSetMember, OpenSetProblem, SetCard,
     SetDashboardModel, SetDashboardView, category_named, kind_entry,
 };
-use super::super::super::dashboard::{FeedId, ProblemList, ProblemLists};
+use super::super::super::dashboard::{FeedId, ProblemList, ProblemLists, held};
 use super::super::super::focus::release_unfocused_input;
 use super::super::super::registry::{
     ActionError, Bind, CompareSetHelmVersions, NextSetHelmPage, OpenClusterSetDashboard,
-    PreviousSetHelmPage, RefreshSetHelm, ShowClusterSetList,
+    OpenSetHelmRelease, PreviousSetHelmPage, RefreshSetHelm, ScrollSetHelmLeft, ScrollSetHelmRight,
+    ShowClusterSetList, ShowHelmReleases, ToggleSetHelmDifferences,
 };
+use super::super::super::set_members::{MemberCause, failure_text};
 use super::Workspace;
 
 /// The list of `category` to open: the one of `kind`, or the only one.
@@ -80,6 +82,22 @@ impl Workspace {
             .bind::<RefreshSetHelm>(|ws, _, _, cx| {
                 if let Some(view) = ws.set_dashboard() {
                     view.update(cx, SetDashboardView::refresh_helm);
+                }
+            })
+            .bind::<OpenSetHelmRelease>(Self::open_set_helm_release)
+            .bind::<ToggleSetHelmDifferences>(|ws, _, _, cx| {
+                if let Some(view) = ws.set_dashboard() {
+                    view.update(cx, SetDashboardView::toggle_helm_differences);
+                }
+            })
+            .bind::<ScrollSetHelmLeft>(|ws, _, _, cx| {
+                if let Some(view) = ws.set_dashboard() {
+                    view.update(cx, |view, cx| view.scroll_helm(false, cx));
+                }
+            })
+            .bind::<ScrollSetHelmRight>(|ws, _, _, cx| {
+                if let Some(view) = ws.set_dashboard() {
+                    view.update(cx, |view, cx| view.scroll_helm(true, cx));
                 }
             })
             .bind::<CompareSetHelmVersions>(|ws, _, _, cx| {
@@ -190,6 +208,7 @@ impl Workspace {
         release_unfocused_input(window, cx);
         self.nav.update(cx, |nav, cx| nav.set_overview(true, cx));
         self.hold_set_usage(cx);
+        self.refresh_set_kinds(cx);
         self.refresh_set_dashboard(cx);
         cx.notify();
     }
@@ -270,6 +289,23 @@ impl Workspace {
         Some(CardState::blocked(why, paused))
     }
 
+    /// What the card of `cluster` says when its connection in the open set failed. A failure is
+    /// not a wait: the card says why, whatever its feed last knew.
+    fn failed_connection(&self, cluster: &str, cx: &App) -> Option<CardState> {
+        if self.home.dashboard.is_some() {
+            return None;
+        }
+        let run = self.sets.running.as_ref()?;
+        if !matches!(
+            self.set_member_cause(run, cluster, cx),
+            Some(MemberCause::Failed(_))
+        ) {
+            return None;
+        }
+        let report = run.reports.iter().find(|r| r.cluster == cluster)?;
+        failure_text(report).map(CardState::Unavailable)
+    }
+
     /// The feed `cluster` runs now and its state, from one read.
     fn feed_state(&self, cluster: &str, cx: &App) -> Option<(FeedId, Availability)> {
         #[cfg(test)]
@@ -329,11 +365,18 @@ impl Workspace {
         if let Some(state) = self.dashboard_block(&card.cluster, cx) {
             return Some(state);
         }
-        let Some((feed, availability)) = self.feed_state(&card.cluster, cx) else {
-            return Some(CardState::Waiting);
+        let waiting = || {
+            self.failed_connection(&card.cluster, cx)
+                .unwrap_or(CardState::Waiting)
         };
-        set::unreadable_state(&availability)
-            .or_else(|| (card.feed.as_ref() != Some(&feed)).then_some(CardState::Waiting))
+        let Some((feed, availability)) = self.feed_state(&card.cluster, cx) else {
+            return Some(waiting());
+        };
+        match set::unreadable_state(&availability) {
+            Some(CardState::Waiting) => Some(waiting()),
+            Some(state) => Some(state),
+            None => (card.feed.as_ref() != Some(&feed)).then(waiting),
+        }
     }
 
     /// Takes down, on the spot, every card whose member or feed no longer backs it.
@@ -371,6 +414,15 @@ impl Workspace {
             let cluster = member.context();
             let mut blocked = self.dashboard_block(cluster, cx);
             let telemetry = self.admitted_feed(member, blocked.is_none(), cx);
+            // A feed of its own, kept watching, may still read a cluster whose connection in
+            // the set failed: its values stay.
+            if blocked.is_none()
+                && telemetry.as_ref().is_none_or(|telemetry| {
+                    set::unreadable_state(&telemetry.snapshot.availability).is_some()
+                })
+            {
+                blocked = self.failed_connection(cluster, cx);
+            }
             let coverage = model.coverage_of(cluster);
             if self.home.dashboard.is_some()
                 && blocked.is_none()
@@ -599,6 +651,70 @@ impl Workspace {
         }
     }
 
+    /// Whether a cell's release can open: the member still admitted, still on the server its
+    /// releases were read from, and showing the feed the cell was drawn with.
+    pub(in super::super) fn check_set_helm_release(
+        &self,
+        action: &OpenSetHelmRelease,
+        cx: &App,
+    ) -> Result<(), ActionError> {
+        let cluster = action.cluster.as_str();
+        let refused = |why: String| {
+            ActionError::rejected::<OpenSetHelmRelease>(format!("this release can't open: {why}"))
+        };
+        let shown = self.cluster_names(cx).exact(cluster);
+        let Some(view) = self.set_dashboard() else {
+            return Err(refused("the set dashboard is closed.".to_owned()));
+        };
+        if let Some(why) = self.dashboard_refusal(cluster, cx) {
+            return Err(refused(why));
+        }
+        let server = view
+            .read(cx)
+            .helm
+            .server_of(cluster, &action.namespace, &action.name);
+        let now = self
+            .cluster_summary(cluster, cx)
+            .and_then(|summary| summary.info.server.as_deref());
+        if server.is_none()
+            || server != now
+            || drawn_earlier(&view, action.drawn, cx)
+            || !self.card_is_current(&view, cluster, cx)
+        {
+            return Err(refused(format!(
+                "{shown} changed since its releases were read. Refresh the Helm releases."
+            )));
+        }
+        Ok(())
+    }
+
+    /// Opens the member's Helm releases tab on the release, leaving the dashboard as it is.
+    fn open_set_helm_release(
+        &mut self,
+        action: &OpenSetHelmRelease,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(error) = self.check_set_helm_release(action, cx) {
+            self.refuse(error.for_person(), cx);
+            return;
+        }
+        // The tab reads on what the matrix was read on: a kubeconfig read again since the check
+        // is refused there, and no other server's release is shown in the cell's name.
+        let Some(pin) = self
+            .set_dashboard()
+            .and_then(|view| view.read(cx).helm.pin_of(&action.cluster))
+        else {
+            return;
+        };
+        let show = ShowHelmReleases {
+            cluster: action.cluster.clone(),
+            namespace: Some(action.namespace.clone()),
+            name: Some(action.name.clone()),
+        };
+        self.show_helm_releases_on(&show, Some(pin), window, cx);
+    }
+
     fn open_set_problem(
         &mut self,
         action: &OpenSetProblem,
@@ -608,6 +724,10 @@ impl Workspace {
         let Some(view) = self.set_dashboard() else {
             return;
         };
+        if action.category == held::HELD {
+            self.open_set_held(&view, action, window, cx);
+            return;
+        }
         let Some(category) = category_named(&action.category) else {
             return;
         };
@@ -681,6 +801,41 @@ impl Workspace {
             }
             None => format!("{label} on every cluster"),
         };
+        self.navigated(cx);
+        self.show_set_kind(id, kind_label.to_owned(), window, cx);
+        if let Some(run) = &self.sets.running {
+            run.list.update(cx, |list, cx| {
+                list.show_objects(label, Arc::new(objects), cx)
+            });
+        }
+    }
+
+    /// Opens the held objects a member's card counted, in the combined list.
+    fn open_set_held(
+        &mut self,
+        view: &Entity<SetDashboardView>,
+        action: &OpenSetProblem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(cluster), Some(kind)) = (action.cluster.as_deref(), action.kind.as_deref())
+        else {
+            return;
+        };
+        let list = (!drawn_earlier(view, action.drawn, cx)
+            && self.card_is_current(view, cluster, cx))
+        .then(|| held::list(&view.read(cx).model.card(cluster)?.held, kind))
+        .flatten();
+        let Some((list, (id, kind_label))) =
+            list.and_then(|list| kind_entry(list.kind).map(|entry| (list, entry)))
+        else {
+            self.rebuild_set_dashboard(cx);
+            return;
+        };
+        let mut objects = CombinedObjects::default();
+        list.filter.objects.add_to(cluster, &mut objects);
+        let shown = self.cluster_names(cx).exact(cluster);
+        let label = format!("{} on {shown}", list.filter.label);
         self.navigated(cx);
         self.show_set_kind(id, kind_label.to_owned(), window, cx);
         if let Some(run) = &self.sets.running {

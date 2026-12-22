@@ -123,6 +123,8 @@ pub struct ExternalSecretsRowState {
     pub failure: String,
     pub message: String,
     pub last_synced: String,
+    /// Rows behind this root cause that are not drawn: a closed group, or one past its limit.
+    pub hidden_behind: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -398,9 +400,11 @@ pub struct ExternalSecretsSetMemberState {
     pub id: String,
     pub cluster: String,
     pub shown: String,
-    /// `counted`, `empty`, `loading`, `forbidden`, `unreadable`, `no_operator`, `not_confirmed`,
-    /// `waiting` or `blocked`.
+    /// `counted`, `partly_read`, `out_of_date`, `empty`, `loading`, `forbidden`, `unreadable`,
+    /// `no_operator`, `not_confirmed`, `waiting` or `blocked`.
     pub state: &'static str,
+    /// What fails on it, of what was read (`1 store not ready, 2 External Secrets failing`).
+    pub failures: Option<String>,
     pub detail: String,
 }
 
@@ -424,6 +428,8 @@ pub struct ExternalSecretsSetRowState {
     pub namespace: Option<String>,
     pub failure: String,
     pub message: String,
+    /// As [`ExternalSecretsRowState::hidden_behind`].
+    pub hidden_behind: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -743,6 +749,8 @@ pub enum Main {
         /// The line on top: how many watched clusters were fully checked, need sign-in or are
         /// unavailable.
         coverage: String,
+        /// Why saved watches and alerts are stopped, if `settings.toml` is not in force.
+        paused: Option<String>,
         /// The cards are ordered worst first, and not in the sidebar's order.
         worst_first: bool,
         /// Whether Home is showing the compact table instead of cards.
@@ -786,6 +794,11 @@ pub enum Main {
         visible_lines: Vec<String>,
         /// The recording the screen's actions act on.
         selected: Option<i64>,
+        /// What the open timeline says it has no data for: its empty tracks and the notes
+        /// under them.
+        notes: Vec<String>,
+        /// The failing workloads the list says are not recorded, and why.
+        not_recorded: Vec<String>,
     },
     /// The Action Log screen, over everything else in the main area.
     ActionLog {
@@ -806,6 +819,10 @@ pub struct RecordingState {
     pub target: String,
     pub running: bool,
     pub starred: bool,
+    /// Its state as its row says it: "Live", "Full: no longer recording".
+    pub state: Option<&'static str>,
+    /// What its row says is missing: "Capture incomplete: 12 rows lost".
+    pub incomplete: Option<String>,
 }
 
 /// The home screen's sign-ins of several watched clusters at once.
@@ -963,7 +980,8 @@ pub struct ListState {
     /// The Problems toggle is on.
     pub problems_only: bool,
     /// What replaces the rows, if anything: `loading`, `unavailable`, `failed`,
-    /// `reconnecting`, `empty` or `no_match`.
+    /// `reconnecting`, `empty`, `no_match`, or `no_match_in_part` when a cluster of a set was
+    /// not read in full.
     pub placeholder: Option<&'static str>,
     pub banners: Vec<Banner>,
 }
@@ -1172,6 +1190,10 @@ pub struct CompareTabState {
     pub sides: Vec<CompareSideState>,
     /// Each row shown, as `path: value, value`.
     pub rows: Vec<String>,
+    /// How old the read is, as the tab says it.
+    pub read: Option<String>,
+    /// The row opened in full, as its path and each cluster's lines.
+    pub expanded: Option<Vec<String>>,
 }
 
 /// One cluster's column in a compare tab.
@@ -1233,9 +1255,10 @@ pub enum TabStatusState {
     Exited { code: Option<i32> },
     /// The shell's session was closed.
     Closed,
-    /// A tab with no session that shows what it lists as it changes (port-forwards, a
-    /// comparison).
+    /// A tab with no session that shows what it lists as it changes (port-forwards).
     Watching,
+    /// A tab that read once and does not follow changes (a comparison).
+    Read,
 }
 
 /// A log tab.
@@ -1279,7 +1302,10 @@ impl LogTabState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FilterState {
     pub matching_only: bool,
-    pub errors_only: bool,
+    /// Which severities are shown, as the menu words it.
+    pub levels: &'static str,
+    /// Lines the severity filter left out that state no level.
+    pub without_level: usize,
     /// Lines shown around each line that passes.
     pub context: usize,
     /// Rows shown while filtered (`None`: every line is shown).

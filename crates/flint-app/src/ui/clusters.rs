@@ -28,6 +28,7 @@ use super::alert_reach::Alerting;
 use super::cluster_tag;
 use super::nav::NavPanel;
 use super::tooltip_text::{cap_width, shorten_path};
+use super::watch_gaps::choice_against_saved;
 use super::workspace::{WRITES_PAUSED_TIP, protection_text, server_text};
 
 /// The most automatic recording starts the model keeps for the alert center to announce.
@@ -137,10 +138,16 @@ pub struct ClustersModel {
     /// request done: the trust [`ClustersModel::settings`] holds no longer counts for what is
     /// shown.
     stopping_trust: HashMap<ClusterId, u64>,
+    /// How many times each cluster has connected, for what was read on an earlier connection.
+    connections: HashMap<ClusterId, u64>,
     /// The newest Trust or Stop Trusting request the core has finished.
     pub(in crate::ui) trust_settled: u64,
     /// Why `settings.toml` could not be read. While set, nothing is trusted.
     pub settings_error: Option<String>,
+    /// [`Self::settings_error`] is only that the file, readable again, waits for a restart.
+    pub(in crate::ui) settings_restart_needed: bool,
+    /// What stopped being watched without anyone choosing it.
+    pub(in crate::ui) gaps: super::watch_gaps::WatchGaps,
     /// The last error not tied to a cluster connection (for example a settings write). Cleared
     /// when the user issues the next command; if that one fails, its error replaces it.
     pub last_error: Option<String>,
@@ -224,6 +231,11 @@ pub(in crate::ui) struct PickedCluster {
 }
 
 impl ClustersModel {
+    /// How many times `cluster` has connected since the app started.
+    pub(in crate::ui) fn connections(&self, cluster: &str) -> u64 {
+        self.connections.get(cluster).copied().unwrap_or_default()
+    }
+
     /// `settings` are the ones loaded at startup, until the core reports its own.
     pub fn new(
         core: CoreHandle,
@@ -252,6 +264,8 @@ impl ClustersModel {
             stopping_trust: HashMap::new(),
             trust_settled: 0,
             settings_error: None,
+            settings_restart_needed: false,
+            gaps: Default::default(),
             last_error: None,
             alerts_blocked: None,
             discovery: HashMap::new(),
@@ -273,6 +287,7 @@ impl ClustersModel {
             navigation_epoch: 0,
             picked: None,
             first_reads: Default::default(),
+            connections: Default::default(),
             problem_counts: Default::default(),
             names: Default::default(),
             #[cfg(test)]
@@ -286,6 +301,18 @@ impl ClustersModel {
     fn apply(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
             Event::ClustersChanged(snapshot) => {
+                let counted = self.problem_counts.get_mut();
+                let keep = &self.keep_watching;
+                self.gaps.files_seen(&snapshot.paths);
+                self.gaps.clusters_changed(
+                    &self.clusters,
+                    &snapshot.clusters,
+                    |name| {
+                        let counts = counted.get(name).and_then(|(_, counts)| *counts);
+                        (counts, keep.get(name).and_then(choice_against_saved))
+                    },
+                    jiff::Timestamp::now(),
+                );
                 replace_clusters(
                     &mut self.discovery,
                     &mut self.ahead,
@@ -301,6 +328,7 @@ impl ClustersModel {
                 self.kubeconfig_errors = snapshot.errors.clone();
                 self.kubeconfig_paths = snapshot.paths.clone();
                 self.loaded = true;
+                self.forget_changed_dismissals();
                 if let Some(requested) = self.startup_cluster.take() {
                     match startup_cluster(&requested, &self.clusters) {
                         Some(id) => {
@@ -327,7 +355,11 @@ impl ClustersModel {
                     .push_back((self.next_auto_recording, started));
             }
             Event::ActiveChanged(active) => self.active = active,
+            Event::ActiveRemoved(cluster) => self.gaps.active_removed(cluster),
             Event::ConnectionChanged { cluster, state } => {
+                if matches!(state, ConnectionState::Connected(_)) {
+                    *self.connections.entry(cluster.clone()).or_default() += 1;
+                }
                 if let Some(c) = self.clusters.iter_mut().find(|c| c.info.name == cluster) {
                     c.state = state;
                 }
@@ -346,8 +378,11 @@ impl ClustersModel {
             Event::SettingsChanged {
                 settings,
                 error,
+                restart_needed,
                 trust_settled,
             } => {
+                self.note_settings(error.is_none());
+                self.settings_restart_needed = restart_needed;
                 self.settings = settings;
                 self.settings_error = error;
                 self.trust_settled = trust_settled;
@@ -522,9 +557,12 @@ impl ClustersModel {
         self.keep_watching.clone()
     }
 
-    /// Whether any cluster is kept watching now, a session-only watch included.
+    /// Whether any cluster is meant to be kept watching: a session-only watch, one that waits to be
+    /// confirmed on another server, and one that kubeconfig no longer lists, included. What every screen says of alerts never chosen.
     pub fn any_kept_watching(&self) -> bool {
         any_watching(&self.keep_watching)
+            || self.keep_watching.values().any(watch_moved)
+            || !self.missing_watches().is_empty()
     }
 
     /// The sign-ins of several watched clusters asked for at once, until dismissed.
@@ -2107,6 +2145,14 @@ pub(super) fn watch_enabled(view: &KeepWatchView) -> bool {
         KeepWatching::NeedsConfirming => view.route.is_some() && view.route == view.grant_route,
         KeepWatching::Paused | KeepWatching::Off => false,
     }
+}
+
+/// Whether a watch waits to be confirmed because its context has another server or proxy now.
+pub(super) fn watch_moved(view: &KeepWatchView) -> bool {
+    view.status == KeepWatching::NeedsConfirming
+        && view.route.is_some()
+        && view.grant_route.is_some()
+        && view.route != view.grant_route
 }
 
 /// Whether any of `views` is a cluster kept watching now.

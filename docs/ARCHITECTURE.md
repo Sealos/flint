@@ -140,11 +140,22 @@ CLI or a different UI later. And if GPUI ever has to be replaced, the work is li
 - Connecting runs the context's auth: client certificates, tokens, and exec plugins (`aws`,
   `gke-gcloud-auth-plugin`, `kubelogin`, …). `kube` handles all of these.
 - **PATH:** apps started from Finder (or from some Linux desktop launchers) do not get the user's shell `PATH`, so
-  exec plugins and `helm` would not be found. When Flint starts, it runs the user's shell once as an interactive login shell (`$SHELL -ilc env`), so that
-  both `.zprofile` and `.zshrc` are read. The call has a timeout. If it fails, Flint falls back to the current `PATH`
-  plus `/opt/homebrew/bin:/usr/local/bin`. A `path` value in `settings.toml` overrides all of this. Flint sets the
-  result as its own process `PATH` before starting the tokio runtime or any threads, because `kube` starts exec
-  plugins with Flint's own environment. VS Code does the same.
+  exec plugins would not be found. When Flint starts, it runs the user's shell once as an interactive login shell (`$SHELL -ilc env`), so that
+  both `.zprofile` and `.zshrc` are read. The call has a timeout (3 s), which counts starting the shell too. If it fails, Flint falls back to the current
+  `PATH` plus `/opt/homebrew/bin:/usr/local/bin`. A `path` value in `settings.toml` overrides all of this.
+  - **The window does not wait for the shell** (`env_path`). It runs on a thread of its own while the window opens and
+    lists the clusters. Clusters whose credential runs no program connect at once. What needs the `PATH` waits for the
+    answer, or for the fallback: a connection with an exec plugin or an auth provider (its connect timeout starts
+    after the wait), and giving a background sign-in or a one-time sign-in, which binds the program it resolves to. If
+    a background sign-in was saved ([ADR-0012](./adr/0012-keep-recently-used-clusters-warm.md)), the cluster manager
+    does nothing at all until then: the consent could not be checked, and would look lost.
+  - **The answer never becomes Flint's own environment.** Other threads run by then, and changing the environment of a
+    process with several threads is unsound. Flint passes the `PATH` to each program it starts, and looks programs up
+    on it through `env_path::app_path`, never through the environment. Before the answer that lookup finds nothing,
+    so a consent can't be bound to another program than the one that will run. kube starts an auth provider's command
+    itself, with Flint's environment, so Flint rewrites that command to one that sets `PATH` first
+    (`auth_provider`). Only a `path` from `settings.toml` is also set in the environment, before any thread starts.
+    The desktop's own URL opener on Linux, started by GPUI, gets the `PATH` Flint was started with.
 - **Dead connections:** API server connections use TCP keepalive as client-go does (first probe after 30 s idle,
   then every 30 s, 9 probes), so a connection that died silently (the Mac slept, the network or VPN changed) fails
   and its log stream, watch or shell reconnects or ends instead of waiting forever. There is no read timeout: it would
@@ -433,16 +444,17 @@ history is not taken for a quiet pod (#254).
 - **Severity** is classified once per line on arrival. **Search** (`LogSearch`) remembers how far it scanned, so
   following with a search open scans only new lines; there is no index. A search is plain text, matched in the
   rows drawn as they are drawn. **Filtering** (`LogFilter`, #264) works the same way: "Matching lines only" (with 0
-  to 100 lines of context, as `grep -C`) and "Errors" (warnings and errors, by the severity rules below) keep the
+  to 100 lines of context, as `grep -C`) and a choice of levels (`LevelChoice`: All Levels, Warn+ or Errors Only,
+  by the severity rules below; it counts the lines it leaves out that state no level) keep the
   ids of the lines shown, scan only new lines when the tab is drawn, and run their first scan, and any catch-up of
   more than 20,000 lines, on the core's threads (`CoreHandle::filter_logs`), so a 100k-line buffer filters without
   holding up a frame. The list then has one item per row shown; copies and saves of a filtered tab write the rows
   it shows. **Selection** (`LineSelection`) is a range of line ids that shrinks when its start is evicted, and is
   what copy reads.
 - **Highlighting:** the view colors each line by its severity with the theme's error and warning tokens. The rules
-  live in `logs::classify`: case-insensitive whole words; `ERROR`, `FATAL`, `panic`, and any word ending in
-  `Exception` or `Error` (such as `NullPointerException`) mark an error; `WARN` and `WARNING` mark a warning; an
-  error wins over a warning.
+  live in `logs/level.rs` (UP-43): a level the line states (JSON or logfmt fields, klog's letter) decides, and
+  words decide only for a line that states none. `LogLine::leveled` says which lines did. It runs for every line,
+  so it allocates nothing and is linear in the line.
 - **Copy** puts the selected lines on the clipboard as shown (with timestamps only when they are shown) and without
   redaction. In a workload session copy keeps the
   `[pod/container]` prefix unless the view hides it (`LineSelection::text_as`). "As shown" means the same parts:
@@ -563,7 +575,7 @@ adds a `DockTab` and `TabKey` variant; the module documentation lists the steps.
 - **Listing and badges.** The count button, Show Dock Tabs (`dock::ShowTabList`, Shift-Cmd-J, or the button at the
   strip's end) lists every tab with its cluster and status and shows the one picked (`dock::ActivateTab`). A sidebar
   cluster with shells, log streams (a Previous Logs tab still reading too) or port forwards open on it carries a
-  `N live` badge. With no tab, the strip is hidden and the dock says how to open logs or a shell.
+  `N live` badge, and counts the port forwards that failed there apart (`N live, M failed`). With no tab, the strip is hidden and the dock says how to open logs or a shell.
 
 **From rows** (UP-47): Logs (`detail::OpenLogs`, ⌘L), Previous Logs (`detail::OpenPreviousLogs`, ⇧⌘L) and Shell
 (`detail::OpenShell`, ⇧⌘E) act on the selected row, which the detail pane shows, so the keys, the palette, the pane's
@@ -698,6 +710,11 @@ opens in a tab in the bottom dock.
     claim the server moved (`NotStartedStale`, or `EndedStale` once its connection is open). A log
     session opened on a removed context ends at once. Ending drops the exec connection, as closing
     the session does, so no stream stays open on the old server.
+- **A command may outlive its tab (#261).** Closing a shell tab, quitting, disconnecting and a re-pointed context all end
+  Flint's connection and send the pod nothing, as `kubectl exec` does when it is cut off. A shell, and a command
+  running in it, may go on in the pod, and Flint cannot see whether they do, so every question that precedes it says
+  "may go on". Sending Ctrl-C and Ctrl-D on close was tried and dropped: it destroyed tmux and screen sessions with the
+  jobs in them, and still left nested shells, REPLs and full-screen editors behind.
 - **Input budget (#256).** A session holds at most 1 MiB of input (`exec::INPUT_BUDGET`) that the pod has not read:
   what waits for the session task, what is kept for the next shell while the first may turn out not to exist, and
   what waits for the pod's stdin. `ExecSession::write` and `paste` reserve their bytes with an atomic update (never
@@ -773,10 +790,17 @@ opens in a tab in the bottom dock.
   Ctrl-Shift); Shift-Page Up/Down and Shift-Home/End
   scroll the tab instead of reaching the program; mouse reporting (programs that ask for clicks) is not sent, the
   mouse always selects.
+  Once the shell ended, the context adds `TerminalEnded`, where Tab and Shift-Tab move between the tab's buttons and
+  the panes and Page Up/Down scroll. The other keys stay bound to nothing, so one meant for the program as it ends
+  does not act on the app.
 - **Pasting.** A paste holding any line break (one line ending in Return too) into a program that did not ask for
   bracketed paste (BusyBox `sh` never does) would run each line as it arrives, so the tab asks first ("Paste 3
-  lines?", "Paste and run 1 line?"), naming the pod, container, namespace and cluster and showing the first lines
-  with control characters drawn as symbols. Enter cancels; only Paste sends it. Whether the program has
+  lines?", "Paste and run 1 line?"), keeping the context, namespace, pod and container on show over the whole text
+  (up to 20,000 characters or 1,000 lines, saying what is left out), with control characters drawn as symbols. A
+  control character other than a tab acts as a key even inside a bracketed paste (Ctrl-C), so text holding one is
+  asked about in any mode. Enter cancels; only the paste button sends it, and only to the shell attempt it was asked
+  for, while it still takes pastes the way the question said (`ExecSession::ask_paste`, `paste_confirmed`): as typed
+  lines, or as one paste without its escape characters. Whether the program has
   bracketed paste on is the core's call when the paste arrives (`ExecSession::paste_if_bracketed`), not the tab's
   last snapshot: bash turns it off while it runs a command. A clipboard over 256 KB is refused with a note rather
   than queued: the session's input channel is unbounded (#152).
@@ -863,7 +887,9 @@ metric tracks. A time range can be exported.
 it, and picks another one if that pod goes away. The user picks the local port, or lets Flint choose a free one, and
 can forward several ports of one target at once.
 
-A panel lists the active forwards: target, local and remote port, and state, with stop buttons. Ports named `http`
+One panel per window (`port_forward_view.rs`, `TabKey::Forwards`) lists its forwards, grouped by the context and server
+each was started on: target, local and remote port, and state, with stop buttons. One that fails by itself is announced
+over the dock (`workspace_forward_notices.rs`) until it is dismissed or its row is shown. Ports named `http`
 or `web`, or with `appProtocol` `http`, get an **Open in browser** action for `http://127.0.0.1:<port>`. Ports named
 `https`, or with `appProtocol` `https`, open `https://127.0.0.1:<port>`. Unnamed ports offer Open in browser from the
 row's context menu. Forwards bind to `127.0.0.1` only.

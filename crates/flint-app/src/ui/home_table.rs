@@ -19,6 +19,7 @@ use gpui_kit::*;
 use super::cluster_tag::tag_dot;
 use super::dashboard::NO_VALUE;
 use super::dashboard::cluster_card::{self, CardTone, WORRY_CRITICAL, WORRY_NONE, WORRY_WARNING};
+use super::dashboard::held;
 use super::focus::Reveals;
 use super::home::{self, HomeCard, OnSignIn, Standing, WatchedCard};
 use super::icons::FlintIcon;
@@ -160,6 +161,8 @@ pub(super) struct HomeFilter {
     pub severity: SeverityFilter,
     pub coverage: CoverageFilter,
     pub version: VersionFilter,
+    /// Only clusters with something paused, held or protected.
+    pub held: bool,
 }
 
 impl HomeFilter {
@@ -194,6 +197,7 @@ impl HomeFilter {
         self.severity != SeverityFilter::All
             || self.coverage != CoverageFilter::All
             || self.version != VersionFilter::All
+            || self.held
     }
 }
 
@@ -201,17 +205,19 @@ impl HomeFilter {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RowHealth {
     Healthy,
+    /// Nothing counts, and suppressions hide problems.
+    Suppressed,
     Unknown,
     Warning,
     Critical,
 }
 
 impl RowHealth {
-    /// Worst highest: Critical (3) > Warning (2) > Unknown (1) > Healthy (0).
+    /// Worst highest: Critical (3) > Warning (2) > Unknown, Suppressed (1) > Healthy (0).
     pub(super) fn rank(self) -> u8 {
         match self {
             Self::Healthy => 0,
-            Self::Unknown => 1,
+            Self::Unknown | Self::Suppressed => 1,
             Self::Warning => 2,
             Self::Critical => 3,
         }
@@ -222,6 +228,7 @@ impl RowHealth {
             Self::Critical => "critical",
             Self::Warning => "warning",
             Self::Unknown => "unknown",
+            Self::Suppressed => "suppressed",
             Self::Healthy => "healthy",
         }
     }
@@ -241,13 +248,16 @@ pub(super) fn row_health(watched: &WatchedCard<'_>) -> RowHealth {
     }
     if is_healthy_checked(watched) {
         RowHealth::Healthy
+    } else if watched.standing() == Standing::Checked && home.card.suppressed > 0 {
+        RowHealth::Suppressed
     } else {
         RowHealth::Unknown
     }
 }
 
 /// Whether `watched` is healthy and fully checked, so it can fold into the "N healthy clusters"
-/// line: fully checked standing, no problems, no threshold warnings, and not stale.
+/// line: fully checked standing, no problems, none suppressed, no threshold warnings, and not
+/// stale.
 pub(super) fn is_healthy_checked(watched: &WatchedCard<'_>) -> bool {
     if watched.standing() != Standing::Checked {
         return false;
@@ -255,19 +265,23 @@ pub(super) fn is_healthy_checked(watched: &WatchedCard<'_>) -> bool {
     let Some(home) = watched.card else {
         return false;
     };
-    !home.stale() && home.card.worry() == WORRY_NONE && home.card.tone() == CardTone::Plain
+    !home.stale()
+        && home.card.suppressed == 0
+        && home.card.worry() == WORRY_NONE
+        && home.card.tone() == CardTone::Plain
 }
 
 /// Whether healthy, fully checked clusters should fold into the summary line.
 ///
-/// Expanding manually, filtering for healthy clusters, by coverage or by version, or searching by
-/// name shows matching healthy clusters directly rather than hiding them behind the fold.
+/// Expanding manually, filtering for healthy clusters, by coverage, by version or for holds, or
+/// searching by name shows matching healthy clusters directly rather than hiding them behind the fold.
 pub(super) fn should_fold_healthy(filter: &HomeFilter, healthy_expanded: bool) -> bool {
     !healthy_expanded
         && filter.query.trim().is_empty()
         && filter.severity != SeverityFilter::Healthy
         && filter.coverage == CoverageFilter::All
         && filter.version == VersionFilter::All
+        && !filter.held
 }
 
 /// Splits `watched` indices into `(attention, healthy)`, preserving their order.
@@ -285,12 +299,24 @@ pub(super) fn partition_healthy(watched: &[WatchedCard<'_>]) -> (Vec<usize>, Vec
 }
 
 /// Text of the healthy-clusters fold line: "1 healthy cluster" or "N healthy clusters".
-pub(super) fn healthy_fold_label(count: usize) -> String {
-    if count == 1 {
-        "1 healthy cluster".to_owned()
-    } else {
-        format!("{count} healthy clusters")
+/// `holds` follows it: what is held on them ([`held::sum`]).
+pub(super) fn healthy_fold_label(count: usize, holds: Option<String>) -> String {
+    let clusters = if count == 1 { "cluster" } else { "clusters" };
+    match holds {
+        Some(holds) => format!("{count} healthy {clusters} · {holds}"),
+        None => format!("{count} healthy {clusters}"),
     }
+}
+
+/// What the clusters of `healthy` hold together, for [`healthy_fold_label`].
+pub(super) fn fold_holds<'a>(
+    healthy: impl IntoIterator<Item = &'a WatchedCard<'a>>,
+) -> Option<String> {
+    held::sum(
+        healthy
+            .into_iter()
+            .filter_map(|item| item.card.map(|home| &*home.card.held)),
+    )
 }
 
 /// Whether `cluster` / `shown` matches `query` using the sidebar's fuzzy matcher.
@@ -356,7 +382,72 @@ pub(super) fn matches_filter(
     if !severity_ok {
         return false;
     }
-    filter.coverage.keeps(watched.standing()) && filter.version.matches(watched.version())
+    filter.coverage.keeps(watched.standing())
+        && filter.version.matches(watched.version())
+        && (!filter.held || holds(watched) != Holds::None)
+}
+
+/// What is known of the holds on a watched cluster.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Holds {
+    /// Every kind is read now, and nothing is held.
+    None,
+    Some,
+    /// Nothing held was found, but not every kind is read now: some could not be, or the values are
+    /// an earlier feed's while its own starts.
+    Unchecked,
+}
+
+pub(super) fn holds(watched: &WatchedCard<'_>) -> Holds {
+    let Some(card) = watched.card.map(|home| &home.card) else {
+        return Holds::Unchecked;
+    };
+    if held::counts(&card.held).next().is_some() {
+        Holds::Some
+    } else if card.state.counts() && !card.carried && held::all_known(&card.held) {
+        Holds::None
+    } else {
+        Holds::Unchecked
+    }
+}
+
+/// The clusters the Held filter keeps, before the filters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct HeldClusters {
+    pub held: usize,
+    pub unchecked: usize,
+    /// Some cluster that was read could not say what it holds.
+    pub unreadable: bool,
+}
+
+impl HeldClusters {
+    pub(super) fn of(watched: &[WatchedCard<'_>]) -> Self {
+        let mut all = Self::default();
+        for item in watched {
+            match holds(item) {
+                Holds::Some => all.held += 1,
+                Holds::Unchecked => all.unchecked += 1,
+                Holds::None => {}
+            }
+            all.unreadable |= item
+                .card
+                .is_some_and(|home| held::unchecked(&home.card.held).is_some());
+        }
+        all
+    }
+
+    /// Whether the filter has something to say.
+    pub(super) fn offers_filter(self) -> bool {
+        self.held > 0 || self.unreadable
+    }
+
+    /// "Held (2)", or "Held (2, 1 not checked)".
+    pub(super) fn label(self) -> String {
+        match self.unchecked {
+            0 => format!("Held ({})", self.held),
+            unchecked => format!("Held ({}, {unchecked} not checked)", self.held),
+        }
+    }
 }
 
 /// Whether an unwatched row matches `filter`. Unwatched clusters match only when no severity,
@@ -489,6 +580,8 @@ pub(super) struct TableRow {
     pub age: Option<u64>,
     pub updated_text: String,
     pub stale: bool,
+    /// "Held: 3", or that it was not checked, with the kinds in the tooltip.
+    pub held: Option<(String, String)>,
 }
 
 fn standing_label(standing: Standing) -> &'static str {
@@ -569,7 +662,10 @@ impl TableRow {
             .clone()
             .or_else(|| watched.session_tip.map(str::to_owned))
             .or_else(|| watched.card.and_then(|home| home.card.state.note()));
-        let (problems, problems_text) = format_problems(watched.card, standing);
+        let (problems, mut problems_text) = format_problems(watched.card, standing);
+        if let Some(hidden) = (watched.card.map(|home| home.card.suppressed)).filter(|n| *n > 0) {
+            problems_text.push_str(&format!(" ({hidden} suppressed)"));
+        }
         let cpu = watched.card.and_then(|home| home.card.cpu.as_ref());
         let memory = watched.card.and_then(|home| home.card.memory.as_ref());
         let age = watched.card.and_then(|home| home.age);
@@ -596,8 +692,19 @@ impl TableRow {
             age,
             updated_text,
             stale,
+            held: watched.card.and_then(|home| held_text(&home.card.held)),
         }
     }
+}
+
+fn held_text(held: &flint_core::held::HeldObjects) -> Option<(String, String)> {
+    let total: usize = held::counts(held).map(|count| count.count).sum();
+    let text = if total > 0 {
+        format!("Held: {total}")
+    } else {
+        "Holds not checked".to_owned()
+    };
+    Some((text, held::description(held)?))
 }
 
 /// Compares two optional values, always placing `None` last regardless of `descending`.
@@ -725,7 +832,7 @@ fn health_color(health: RowHealth, theme: &Theme) -> Hsla {
     match health {
         RowHealth::Critical => severity_color(Some(ProblemSeverity::Critical), theme),
         RowHealth::Warning => severity_color(Some(ProblemSeverity::Warning), theme),
-        RowHealth::Unknown => theme.muted_foreground,
+        RowHealth::Unknown | RowHealth::Suppressed => theme.muted_foreground,
         RowHealth::Healthy => theme.success,
     }
 }
@@ -739,8 +846,15 @@ fn problems_color(row: &TableRow, theme: &Theme) -> Hsla {
 }
 
 /// Renders the expandable "N healthy clusters" toggle line, shared between Cards and Compact mode.
-pub(super) fn render_healthy_fold(count: usize, expanded: bool, theme: &Theme) -> impl IntoElement {
-    let label = healthy_fold_label(count);
+///
+/// `holds` says what those clusters hold, which folding them would hide.
+pub(super) fn render_healthy_fold(
+    count: usize,
+    holds: Option<String>,
+    expanded: bool,
+    theme: &Theme,
+) -> impl IntoElement {
+    let label = healthy_fold_label(count, holds);
     let chevron = if expanded { "▾" } else { "▸" };
     let action_hint = if expanded {
         format!("{label}, expanded. Activate to fold.")
@@ -837,7 +951,7 @@ fn render_table_row(
     let shown = &watched.shown;
     let health_dot = status_dot(
         health_color(row.health, theme),
-        row.health != RowHealth::Unknown,
+        !matches!(row.health, RowHealth::Unknown | RowHealth::Suppressed),
     );
     let name_btn = Button::new(SharedString::from(format!("home-open-{cluster}")))
         .xsmall()
@@ -932,6 +1046,19 @@ fn render_table_row(
                 )
                 .when_some(watched.keep.as_ref(), |el, keep| {
                     el.child(home::keep_button_element(cluster, shown, keep))
+                })
+                .when_some(row.held.clone(), |el, (text, tip)| {
+                    el.child(
+                        div()
+                            .id(SharedString::from(format!("home-table-held-{cluster}")))
+                            .aria_label(tip.clone())
+                            .flex_none()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(text)
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                            .test_support(),
+                    )
                 }),
         )
         // Coverage
@@ -1108,7 +1235,12 @@ pub(super) fn render_table(
         if fold_healthy || healthy_expanded {
             table = table.child(div().px_2().py_1().child(reveals.block(
                 "healthy-fold",
-                render_healthy_fold(healthy.len(), !fold_healthy, theme),
+                render_healthy_fold(
+                    healthy.len(),
+                    fold_holds(healthy.iter().map(|(watched, _)| *watched)),
+                    !fold_healthy,
+                    theme,
+                ),
                 cx,
             )));
         }
@@ -1137,14 +1269,15 @@ mod tests {
 
     use super::super::clusters::Coverage;
     use super::super::dashboard::cluster_card::{CardState, ClusterRead};
+    use super::super::dashboard::held::tests::held as held_of;
     use super::super::home::{self, HOME_PAD_X, HomeCard, HomeRead, STALE_AFTER_SECS, WatchedCard};
     use super::super::version_skew::VersionFilter;
     use super::super::workspace::{DEFAULT_SIDEBAR_WIDTH, MIN_WINDOW_SIZE};
     use super::{
-        COMPACT_THRESHOLD, CoverageFilter, HomeFilter, SeverityFilter, SortColumn, TableRow,
-        TableSort, compact_table_fixed_width, healthy_fold_label, is_healthy_checked,
-        matches_filter, matches_name, matches_unwatched, partition_healthy, resolve_layout,
-        should_fold_healthy, sort_rows, table_row_groups,
+        COMPACT_THRESHOLD, CoverageFilter, HeldClusters, HomeFilter, SeverityFilter, SortColumn,
+        TableRow, TableSort, compact_table_fixed_width, fold_holds, healthy_fold_label,
+        is_healthy_checked, matches_filter, matches_name, matches_unwatched, partition_healthy,
+        resolve_layout, should_fold_healthy, sort_rows, table_row_groups,
     };
 
     fn watching() -> Coverage {
@@ -1221,6 +1354,7 @@ mod tests {
             cancel: false,
             unreachable: None,
             alerts_off: false,
+            missing: None,
         }
     }
 
@@ -1367,8 +1501,19 @@ mod tests {
 
     #[test]
     fn healthy_fold_label_pluralizes() {
-        assert_eq!(healthy_fold_label(1), "1 healthy cluster");
-        assert_eq!(healthy_fold_label(5), "5 healthy clusters");
+        assert_eq!(healthy_fold_label(1, None), "1 healthy cluster");
+        assert_eq!(healthy_fold_label(5, None), "5 healthy clusters");
+        // A hold on a folded cluster is named on the line that hides its card.
+        let mut holding = make_card("ctx-a", CardState::Live, None);
+        holding.card.held = std::sync::Arc::new(held_of([Some(0), Some(2), Some(0)]));
+        let item = watched("ctx-a", "Alpha", watching(), Some(&holding));
+        assert!(is_healthy_checked(&item));
+        assert_eq!(
+            healthy_fold_label(1, fold_holds([&item])),
+            "1 healthy cluster · held HPAs: 2"
+        );
+        let row = TableRow::from_watched(&item);
+        assert_eq!(row.held, Some(("Held: 2".into(), "Held HPAs: 2".into())));
     }
 
     #[test]
@@ -1446,6 +1591,56 @@ mod tests {
         assert!(matches_filter(&a, None, &healthy_only, None));
         assert!(!matches_filter(&b, None, &healthy_only, None));
         assert!(!matches_filter(&d, None, &healthy_only, None));
+
+        // Holds: a healthy cluster with one is kept, and never folded away. One not checked for
+        // them is kept as well: it is not known to hold nothing.
+        let holding = |held| {
+            let mut card = make_card("ctx-a", CardState::Live, None);
+            card.card.held = std::sync::Arc::new(held_of(held));
+            card
+        };
+        let cards = [
+            holding([Some(1), Some(0), Some(0)]),
+            holding([Some(0), None, Some(0)]),
+            holding([Some(0), Some(0), Some(0)]),
+        ];
+        let items: Vec<_> = cards
+            .iter()
+            .map(|card| watched("ctx-a", "Alpha", watching(), Some(card)))
+            .chain([watched("ctx-x", "Unread", watching(), None)])
+            .collect();
+        let by_held = HomeFilter {
+            held: true,
+            ..Default::default()
+        };
+        let kept: Vec<bool> = items
+            .iter()
+            .map(|item| matches_filter(item, None, &by_held, None))
+            .collect();
+        assert_eq!(kept, [true, true, false, true]);
+        // Values carried from an earlier feed, while the cluster reconnects, check nothing now.
+        let mut reconnecting = holding([Some(0), Some(0), Some(0)]);
+        reconnecting.card.carried = true;
+        let item = watched("ctx-a", "Alpha", watching(), Some(&reconnecting));
+        assert!(matches_filter(&item, None, &by_held, None));
+        assert_eq!(HeldClusters::of(&[item]).unchecked, 1);
+        assert!(!should_fold_healthy(&by_held, false));
+        assert!(by_held.has_local_filters());
+        let all = HeldClusters::of(&items);
+        assert_eq!(all.label(), "Held (1, 2 not checked)");
+        assert!(all.offers_filter());
+        assert!(
+            HeldClusters::of(&items[1..2]).offers_filter(),
+            "HPAs unread"
+        );
+        assert!(!HeldClusters::of(&items[2..]).offers_filter());
+        assert_eq!(
+            TableRow::from_watched(&items[1]).held,
+            Some((
+                "Holds not checked".into(),
+                "Holds could not be checked: HPAs.".into()
+            ))
+        );
 
         // Coverage filter.
         let unchecked = HomeFilter {
@@ -1584,6 +1779,32 @@ mod tests {
         assert!(matches_name("kind-alpha", "kind-alpha", "ka"));
         assert!(!matches_name("staging", "Staging", "prd"));
         assert!(matches_name("staging", "Staging", "   "));
+    }
+
+    #[test]
+    fn a_cluster_with_suppressed_problems_is_not_folded_as_healthy() {
+        let healthy = make_card("a", CardState::Live, Some(Vec::new()));
+        let mut hidden = make_card("b", CardState::Live, Some(Vec::new()));
+        hidden.card.suppressed = 2;
+        assert_eq!(hidden.card.note().as_deref(), Some("2 suppressed."));
+        let items = vec![
+            watched("a", "a", watching(), Some(&healthy)),
+            watched("b", "b", watching(), Some(&hidden)),
+        ];
+        assert_eq!(partition_healthy(&items), (vec![1], vec![0]));
+        // Neither the compact table nor the Healthy filter calls it healthy.
+        let row = TableRow::from_watched(&items[1]);
+        assert_eq!(row.health.label(), "suppressed");
+        assert_eq!(row.problems_text, "0 (2 suppressed)");
+        let filter = HomeFilter {
+            severity: SeverityFilter::Healthy,
+            ..Default::default()
+        };
+        let kept = |item| matches_filter(item, None, &filter, None);
+        assert_eq!([kept(&items[0]), kept(&items[1])], [true, false]);
+        // A cluster that went down keeps no count of what it hid.
+        hidden.card.take_down(CardState::Waiting);
+        assert_eq!(hidden.card.suppressed, 0);
     }
 
     #[test]

@@ -171,7 +171,8 @@ A test-only control socket lets e2e tests and agents drive the real app. The cod
     if hidden); `active` is the shown tab's id, which `dock::ActivateTab` and `dock::CloseTab` take. Each tab:
     - `id`, `kind` (`pod_logs`, `workload_logs`, `previous_logs`, `shell`, `compare`,
       `port_forwards`, `helm_releases`), `title` (in full), `active`, `focused`.
-    - `cluster`: `{context, server, chip, repointed, removed}`, the server without credentials;
+    - `cluster`: `{context, server, chip, repointed, removed}`, the server without credentials; `context` and `chip`
+      are empty for `port_forwards`, which holds every cluster's: each of its `listing.rows` names its own;
     - `status`, by `state`: `connecting`; `streaming`; `reconnecting {attempt, back_off, reason}`; `ended {reason,
       pod_deleted}` (all read, the pod deleted, or a shell the tab ended); `failed {reason}`; `running {command}`;
       `exited {code}`; `closed`. Reasons are the words the tab shows (an error it has no words for as its
@@ -261,7 +262,9 @@ A Rust crate of helpers and integration tests: the fake API server (below), and 
 
 - **`App`** (`flint_e2e::app`): runs `flint` built with `--features automation` (see "Binaries" below) with:
   - a scratch `FLINT_CONFIG_DIR` (mode 0700, under `/tmp` so the socket path stays short) and a scratch `HOME`;
-  - a `settings.toml` with a fixed `path` (no login shell);
+  - a `settings.toml` with a fixed `path` (no login shell), unless `AppOptions::login_shell` gives a `SHELL` to ask.
+    A debug build then gives that shell `FLINT_SHELL_TIMEOUT_MS` in place of its 3 s, so a test does not race the
+    limit;
   - exactly the `KUBECONFIG` the test gives, or none with `AppOptions::no_kubeconfig()` (the app then looks in the
     scratch `HOME`, finds nothing, and the automation channel allows that only because `HOME` is not the account's
     home and has no `.kube/config`). Inherited `KUBECONFIG` and `FLINT_*` variables are dropped, and

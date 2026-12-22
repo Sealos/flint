@@ -2,14 +2,15 @@ use std::path::PathBuf;
 
 use super::*;
 use crate::auth_plugin::tests::{FakePlugin, live};
-use crate::connection::member::MemberState;
-use crate::handle::{AdmittedMember, CoreConfig};
+use crate::connection::member::{AttemptOutcome, MemberAction, MemberEvent, MemberState, Pause};
+use crate::handle::{AdmittedMember, CoreConfig, FailedNext};
 use crate::manager::keep_watching_lists::{WARM_KINDS, WARM_LIST_CLUSTERS};
 use crate::manager::{Changed, Cluster};
 use crate::protection::SessionUnlocks;
 use crate::read::KindId;
 use crate::settings::ClusterPin;
 use crate::settings::Settings;
+use crate::sign_in_click::SignInClick;
 use crate::watch::HubRegistry;
 
 /// A manager with one context, `dev`, signing in with `plugin`, and nothing selected.
@@ -1344,7 +1345,12 @@ fn dev_member(manager: &ClusterManager) -> AdmittedMember {
 fn click_sign_in(manager: &mut ClusterManager) -> Result<(), String> {
     let view = manager.keep_watching_views()["dev"].clone();
     let member = dev_member(manager);
-    manager.sign_in_member(&member, view.definition, view.shown_sign_in, Instant::now())
+    manager.sign_in_member(
+        &member,
+        view.definition,
+        view.shown_sign_in,
+        SignInClick::now(),
+    )
 }
 
 // The click runs the member's plugin once, with no input, and grants nothing more: no consent
@@ -1384,6 +1390,213 @@ async fn a_signed_out_member_signs_in_once_from_the_set_view() {
     assert_eq!(manager.keep_status("dev"), KeepWatching::Off);
 }
 
+// A click on a failed member's Retry (`member_retry.rs`): it connects now, not when its backoff
+// ends, and stays a background member of the set.
+
+/// Leaves member `id` failed, its attempt over and its backoff running.
+fn fail_member(manager: &mut ClusterManager, id: &str) {
+    let now = Instant::now();
+    if !matches!(manager.members[id].state(), MemberState::Connecting) {
+        manager.apply_member(id, MemberEvent::ConnectionLost, now);
+        manager.carry_out(id, MemberAction::StartNow, now);
+    }
+    let failed = crate::SafeErrorText::reduced("refused");
+    if let Some(attempt) = manager.stop_attempt(id, failed.clone()) {
+        manager.finish_member_attempt(id, Some(attempt), AttemptOutcome::Failed(failed), now);
+    }
+    if !matches!(manager.members[id].state(), MemberState::Failed { .. }) {
+        // Its attempt was refused before it started: what a network failure leaves, by hand.
+        let reason = crate::SafeErrorText::reduced("refused");
+        manager.apply_member(id, MemberEvent::ConnectionLost, now);
+        manager.schedule.dequeue(&id.to_owned());
+        let attempt = manager.schedule.start_active(&id.to_owned());
+        assert!(manager.members.get_mut(id).unwrap().begin_attempt(attempt));
+        manager.finish_member_attempt(id, Some(attempt), AttemptOutcome::Failed(reason), now);
+    }
+    assert!(matches!(
+        manager.members[id].state(),
+        MemberState::Failed { .. }
+    ));
+}
+
+/// The Retry of `member`, as its button was drawn.
+fn retry(manager: &mut ClusterManager, member: &AdmittedMember) -> Result<(), String> {
+    let definition = manager.cluster(member.context()).unwrap().fingerprint;
+    manager.retry_member(member, definition)
+}
+
+fn attempting(manager: &ClusterManager, id: &str) -> bool {
+    manager.cluster(id).unwrap().member_attempt.is_some()
+}
+
+#[tokio::test]
+async fn a_failed_member_connects_again_when_retried() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let (mut manager, _, members) = signed_out_members(&plugin, config.path().to_owned());
+    fail_member(&mut manager, "other");
+    assert_eq!(manager.failed_next("other"), FailedNext::Retry);
+    assert!(!attempting(&manager, "other"), "its backoff runs");
+
+    retry(&mut manager, &members[1]).expect("it can be retried");
+
+    assert_eq!(*manager.members["other"].state(), MemberState::Connecting);
+    assert!(attempting(&manager, "other"), "started, not only queued");
+    assert_eq!(manager.active.as_deref(), Some("third"), "nothing selected");
+    assert!(manager.members.contains_key("dev"), "the set goes on");
+}
+
+// A retry is no consent: a member whose sign-in runs a program needs its Sign In, whether it
+// waits for one, failed in the background, failed while selected, or was canceled.
+#[tokio::test]
+async fn a_retry_runs_no_sign_in() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let (mut manager, _, members) = signed_out_members(&plugin, config.path().to_owned());
+    let dev = &members[0];
+    retry(&mut manager, dev).expect("nothing to retry");
+
+    fail_member(&mut manager, "dev");
+    assert_eq!(manager.failed_next("dev"), FailedNext::SignIn);
+    assert!(retry(&mut manager, dev).unwrap_err().contains("Sign In"));
+
+    manager.active = Some("dev".to_owned());
+    manager.sync_roles();
+    assert_eq!(manager.failed_next("dev"), FailedNext::SignIn);
+    assert!(retry(&mut manager, dev).unwrap_err().contains("Sign In"));
+
+    manager.active = Some("third".to_owned());
+    manager.sync_roles();
+    let reason = crate::SafeErrorText::reduced("canceled");
+    manager.apply_member("dev", MemberEvent::Canceled { reason }, Instant::now());
+    assert!(retry(&mut manager, dev).unwrap_err().contains("Sign In"));
+    assert!(!attempting(&manager, "dev"));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(plugin.starts().is_empty());
+
+    // Its Sign In is what runs it, once.
+    click_sign_in(&mut manager).expect("a failed member can sign in");
+    wait_for_a_start(&plugin).await;
+}
+
+// With background sign-in on, the backoff's own retry runs the program, so a Retry may too:
+// under that consent, with no one to answer it. Selected, it may prompt, so it may not.
+#[tokio::test]
+async fn a_retry_under_consent_runs_the_sign_in_as_the_backoff_does() {
+    let plugin = FakePlugin::hanging();
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
+    allow(&mut manager).await;
+    open_set(&mut manager);
+    plugin.wait_started().await;
+    fail_member(&mut manager, "dev");
+    let member = dev_member(&manager);
+    assert_eq!(manager.failed_next("dev"), FailedNext::Retry);
+
+    retry(&mut manager, &member).expect("the person lets it run");
+    let slot = manager.cluster("dev").unwrap();
+    assert!(slot.access.unattended(), "under the consent, unattended");
+
+    fail_member(&mut manager, "dev");
+    let started = plugin.starts().len();
+    manager.active = Some("dev".to_owned());
+    manager.sync_roles();
+    assert!(retry(&mut manager, &member).is_err());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(plugin.starts().len(), started);
+}
+
+// #1166: a Retry starts its connection the way every start does, so while Flint's `PATH` is still
+// being looked up it runs no program; it does once the PATH is known. The PATH is the process's,
+// so this runs in a child process of its own.
+#[test]
+fn a_retry_waits_for_the_path_as_every_start_does() {
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "manager::keep_watching::tests::retry_waits_child",
+            "--exact",
+            "--nocapture",
+        ])
+        .env(RETRY_CHILD, "1")
+        .status()
+        .unwrap();
+    assert!(status.success(), "the child failed");
+}
+
+/// Set for the child of [`a_retry_waits_for_the_path_as_every_start_does`].
+const RETRY_CHILD: &str = "FLINT_TEST_RETRY_PATH_CHILD";
+
+#[tokio::test]
+async fn retry_waits_child() {
+    if std::env::var_os(RETRY_CHILD).is_none() {
+        return;
+    }
+    let plugin = FakePlugin::hanging();
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
+    allow(&mut manager).await;
+    open_set(&mut manager);
+    plugin.wait_started().await;
+    fail_member(&mut manager, "dev");
+    let member = dev_member(&manager);
+    let started = plugin.starts().len();
+
+    // From here on the PATH is being looked up.
+    crate::env_path::expect_for_tests();
+    retry(&mut manager, &member).expect("the person lets it run");
+    assert!(attempting(&manager, "dev"), "its connection started");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        plugin.starts().len(),
+        started,
+        "nothing runs before the PATH is known"
+    );
+
+    crate::env_path::answer_for_tests("/usr/bin:/bin");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while plugin.starts().len() == started {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("it runs once the PATH is known");
+}
+
+#[tokio::test]
+async fn a_member_that_is_not_as_drawn_is_not_retried() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let (mut manager, _, members) = signed_out_members(&plugin, config.path().to_owned());
+    let other = &members[1];
+    fail_member(&mut manager, "other");
+    let drawn = manager.cluster("other").unwrap().fingerprint;
+
+    // Another server, another definition, or none known.
+    let mut moved = other.clone();
+    moved.pin = ClusterPin::new("other", "http://127.0.0.1:2");
+    assert!(retry(&mut manager, &moved).is_err());
+    assert!(manager.retry_member(other, drawn.map(|d| d ^ 1)).is_err());
+    assert!(manager.retry_member(other, None).is_err());
+
+    // Paused.
+    let now = Instant::now();
+    manager.apply_member("other", MemberEvent::Paused(Pause::Held), now);
+    assert!(retry(&mut manager, other).unwrap_err().contains("paused"));
+    manager.apply_member("other", MemberEvent::Resumed(Pause::Held), now);
+
+    // Its connection waits for it to be selected: a load replaced its definition meanwhile.
+    manager.cluster_mut("other").unwrap().awaits_selection = true;
+    assert_eq!(manager.failed_next("other"), FailedNext::Select);
+    assert!(retry(&mut manager, other).unwrap_err().contains("select"));
+    manager.cluster_mut("other").unwrap().awaits_selection = false;
+    assert!(!attempting(&manager, "other"), "nothing started");
+
+    // Disconnected: the admission itself is over.
+    manager.disconnect_cluster("other".to_owned()).await;
+    assert!(retry(&mut manager, other).is_err());
+    assert!(!attempting(&manager, "other"));
+}
+
 // The sign-in window runs from the click: the sign-in held for the member's attempt counts from
 // the click's instant, and a click already older than the window is refused and holds nothing.
 #[tokio::test]
@@ -1394,12 +1607,12 @@ async fn a_sign_in_window_runs_from_the_click() {
     let view = manager.keep_watching_views()["dev"].clone();
     let member = dev_member(&manager);
 
-    let expired = Instant::now().checked_sub(Duration::from_secs(61)).unwrap();
+    let expired = SignInClick::aged(Duration::from_secs(61));
     let refused = manager.sign_in_member(&member, view.definition, view.shown_sign_in, expired);
     assert!(refused.unwrap_err().contains("too long ago"));
     assert!(manager.signing_in.is_empty());
 
-    let clicked = Instant::now().checked_sub(Duration::from_secs(30)).unwrap();
+    let clicked = SignInClick::aged(Duration::from_secs(30));
     manager
         .sign_in_member(&member, view.definition, view.shown_sign_in, clicked)
         .expect("in time");
@@ -1411,9 +1624,7 @@ async fn a_sign_in_window_runs_from_the_click() {
         .lease();
     assert_eq!(
         lease.sign_in_slot().and_then(|slot| slot.by),
-        Some(tokio::time::Instant::from_std(
-            clicked + Duration::from_secs(60)
-        )),
+        Some(tokio::time::Instant::from_std(clicked.window_ends())),
         "not when it arrived"
     );
 }
@@ -1428,9 +1639,7 @@ async fn a_window_ending_before_the_launch_runs_nothing() {
     let ahead = hold_the_slot(&manager, "third").await;
     let view = manager.keep_watching_views()["dev"].clone();
     let member = dev_member(&manager);
-    let clicked = Instant::now()
-        .checked_sub(Duration::from_millis(59_800))
-        .unwrap();
+    let clicked = SignInClick::aged(Duration::from_millis(59_800));
     manager
         .sign_in_member(&member, view.definition, view.shown_sign_in, clicked)
         .expect("in time");
@@ -1445,6 +1654,40 @@ async fn a_window_ending_before_the_launch_runs_nothing() {
     assert!(plugin.starts().is_empty());
 }
 
+// The computer sleeps while a click waits for the sign-in slot: on wake its window is long over,
+// though the timer that waits stood still, and its program does not start.
+#[tokio::test]
+async fn a_click_from_before_a_sleep_runs_nothing() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let (mut manager, _) = signed_out_set(&plugin, config.path().to_owned());
+    let ahead = hold_the_slot(&manager, "third").await;
+    let view = manager.keep_watching_views()["dev"].clone();
+    let member = dev_member(&manager);
+    let clicked = SignInClick::now();
+    manager
+        .sign_in_member(&member, view.definition, view.shown_sign_in, clicked)
+        .expect("in time");
+    until_waiting(&manager, "dev", true).await;
+
+    crate::sleep_clock::fake::sleep(Duration::from_secs(3600));
+    drop(ahead);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    assert!(plugin.starts().is_empty(), "the plugin ran");
+    let access = manager.cluster("dev").unwrap().access.clone();
+    let lease = access.grant(CredentialSource::Plugin).lease();
+    assert!(lease.once_used(), "the click is used up");
+    while let Ok(message) = manager.internal_rx.as_mut().unwrap().try_recv() {
+        manager.handle_internal(message).await;
+    }
+    let state = dev_state(&manager);
+    assert!(
+        matches!(state, MemberState::SignInNeeded { .. }),
+        "asks for another click: {state:?}"
+    );
+}
+
 // A click made on a view that no longer shows the definition is refused, and runs nothing.
 #[tokio::test]
 async fn a_stale_sign_in_click_is_refused() {
@@ -1456,11 +1699,19 @@ async fn a_stale_sign_in_click_is_refused() {
     let shown = view.shown_sign_in.unwrap();
     let definition = view.definition.unwrap();
 
-    let stale_plugin =
-        manager.sign_in_member(&member, view.definition, Some(shown ^ 1), Instant::now());
-    let stale_definition =
-        manager.sign_in_member(&member, Some(definition ^ 1), Some(shown), Instant::now());
-    let no_plugin = manager.sign_in_member(&member, view.definition, None, Instant::now());
+    let stale_plugin = manager.sign_in_member(
+        &member,
+        view.definition,
+        Some(shown ^ 1),
+        SignInClick::now(),
+    );
+    let stale_definition = manager.sign_in_member(
+        &member,
+        Some(definition ^ 1),
+        Some(shown),
+        SignInClick::now(),
+    );
+    let no_plugin = manager.sign_in_member(&member, view.definition, None, SignInClick::now());
 
     for refused in [stale_plugin, stale_definition, no_plugin] {
         assert!(refused.unwrap_err().contains("changed"));
@@ -1505,7 +1756,7 @@ async fn only_a_signed_out_member_in_the_set_signs_in() {
     let (mut manager, _, members) = signed_out_members(&plugin, config.path().to_owned());
     let other = members[1].clone();
     let view = manager.keep_watching_views()["other"].clone();
-    let refused = manager.sign_in_member(&other, view.definition, None, Instant::now());
+    let refused = manager.sign_in_member(&other, view.definition, None, SignInClick::now());
     assert!(
         refused.unwrap_err().contains("not waiting"),
         "other connects"
@@ -1517,7 +1768,12 @@ async fn only_a_signed_out_member_in_the_set_signs_in() {
     manager.set_running_set(Vec::new());
     assert!(manager.signing_in.is_empty(), "leaving forgets it");
     let view = manager.keep_watching_views()["dev"].clone();
-    let gone = manager.sign_in_member(&member, view.definition, view.shown_sign_in, Instant::now());
+    let gone = manager.sign_in_member(
+        &member,
+        view.definition,
+        view.shown_sign_in,
+        SignInClick::now(),
+    );
     assert!(gone.is_err(), "no longer a member");
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(plugin.starts().is_empty());

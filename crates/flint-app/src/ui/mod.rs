@@ -29,6 +29,7 @@ mod blast_text;
 mod closing;
 #[cfg(test)]
 mod closing_tests;
+mod cluster_chip;
 mod cluster_name;
 mod cluster_tag;
 mod clusters;
@@ -44,8 +45,12 @@ mod dock;
 mod dock_model;
 #[cfg(test)]
 mod dock_tests;
+mod error_copy;
 mod external_secrets;
+mod external_secrets_batches;
+mod external_secrets_rows;
 mod external_secrets_set;
+mod external_secrets_tiles;
 mod fleet_plan;
 mod fleet_view;
 mod focus;
@@ -61,6 +66,7 @@ mod keep_watching;
 mod keymap;
 mod list;
 mod list_combined_usage;
+mod list_coverage;
 mod list_model;
 mod list_namespaces;
 #[cfg(test)]
@@ -83,12 +89,14 @@ mod palette;
 mod palette_model;
 mod pending_threshold;
 mod port_forward_view;
+mod problem_coverage;
 mod quit_flush;
 mod quit_prompt;
 mod recordings;
 mod recordings_model;
 #[cfg(test)]
 mod recordings_tests;
+mod recordings_uncaptured;
 mod registry;
 mod resource_actions;
 mod row_menu;
@@ -143,6 +151,7 @@ mod validated_field;
 mod version_skew;
 #[cfg(any(test, feature = "automation"))]
 mod view_state;
+mod watch_gaps;
 mod workspace;
 mod write_binding;
 mod write_confirm;
@@ -189,10 +198,14 @@ pub fn run(boot: Bootstrap) {
             None
         }
     };
+    // Only in the instance that goes on, and before the core, which waits for its answer.
+    boot.start_path_lookup();
     let core = match CoreHandle::start(boot.core_config()) {
         Ok(core) => core,
         Err(e) => {
             tracing::error!("could not start the core runtime: {e}");
+            // The login shell leads a session of its own: nothing else ends it.
+            flint_core::bootstrap::stop_path_lookup();
             flint_core::bootstrap::flush_logs();
             std::process::exit(1);
         }
@@ -271,6 +284,7 @@ pub fn run(boot: Bootstrap) {
         let relaunch_reaches = instance_file.is_some();
         cx.on_app_quit(move |cx| {
             let flush = quit_flush::QuitFlush::join(cx);
+            flint_core::bootstrap::stop_path_lookup();
             // Background sign-ins end first: nothing else would stop them on the way out.
             let plugins = quitting.stop_keep_watching();
             if let Some(file) = &instance_file {

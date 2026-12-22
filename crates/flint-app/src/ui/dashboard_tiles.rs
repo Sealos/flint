@@ -4,23 +4,27 @@
 
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Selectable as _, Sizable as _, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::cluster_card::{level_color, sparkline_color};
+use super::cross_cluster::{showing, view_all_label};
 use super::overview::{
     CAPACITY_UNKNOWN, CapacityCard, CapacityPanel, InventoryCount, InventoryPanel, MAX_NODE_ROWS,
     MAX_PROBLEM_ROWS, NO_PROBLEMS, NO_PROBLEMS_SO_FAR, NodeRow, PROBLEMS_UNKNOWN, ProblemRow,
-    ProblemsPanel,
+    ProblemsPanel, suppressed_note, with_suppressed,
 };
 use super::sparkline::sparkline_keyboard;
+use super::unready::{UnreadyNodes, WHAT_IS_LEFT_OUT};
 use super::{
     DashboardModel, DashboardStatus, DrawnLinks, HistoryRange, INSTALL_HINT, INSTALL_NEEDS_RENAME,
     MAX_WARNING_ROWS, METRICS_WAITING, MetricTile, MetricsPanel, NO_WARNINGS, OpenProblemList,
-    OpenShortWorkloads, ProblemList, ProblemLists, ProblemTile, SetHistoryRange, WarningRow,
-    WarningsPanel, history_note,
+    OpenShortWorkloads, ProblemList, ProblemLists, ProblemTile, SetHistoryRange,
+    ToggleOverviewProblems, WarningRow, WarningsPanel, history_note,
 };
+use crate::ui::alert_center::inbox::suppressions::show_button;
 use crate::ui::focus::Reveals;
 use crate::ui::list_usage_bar::BarLevel;
 use crate::ui::registry;
@@ -404,6 +408,7 @@ fn metric_tile(
 /// The individual problems, each opening its object on this cluster.
 pub fn problems_section(
     panel: &ProblemsPanel,
+    expanded: bool,
     links: &DrawnLinks,
     starting: bool,
     theme: &Theme,
@@ -425,30 +430,48 @@ pub fn problems_section(
         .into_any_element(),
         ProblemsPanel::Rows {
             rows,
-            total,
             settling,
+            suppressed,
             incomplete,
         } => {
-            let empty = incomplete_or_clear(*incomplete);
+            let empty = with_suppressed(incomplete_or_clear(*incomplete), *suppressed);
+            let shown = if expanded {
+                rows.len()
+            } else {
+                rows.len().min(MAX_PROBLEM_ROWS)
+            };
             v_flex()
                 .w_full()
                 .min_w_0()
                 .when(rows.is_empty(), |el| {
-                    el.child(note("dashboard-problems-empty", empty.to_owned(), muted))
+                    el.child(note("dashboard-problems-empty", empty, muted))
                 })
-                .children(rows.iter().enumerate().map(|(index, row)| {
+                .children(rows[..shown].iter().enumerate().map(|(index, row)| {
                     reveals.block(
                         format!("problem-{index}"),
                         problem_row(index, row, links, theme),
                         cx,
                     )
                 }))
-                .when(*total > MAX_PROBLEM_ROWS, |el| {
-                    el.child(note(
-                        "dashboard-problems-more",
-                        format!("Showing the {MAX_PROBLEM_ROWS} most urgent of {total}."),
-                        muted,
-                    ))
+                .when(shown < rows.len(), |el| {
+                    let text = showing(shown, rows.len());
+                    el.child(note("dashboard-problems-more", text, muted))
+                })
+                .when(rows.len() > MAX_PROBLEM_ROWS, |el| {
+                    let focus = links.focus.clone();
+                    el.child(
+                        reveals.block(
+                            "problems-view-all",
+                            h_flex().text_color(muted).child(
+                                Button::new("dashboard-problems-view-all")
+                                    .xsmall()
+                                    .ghost()
+                                    .label(view_all_label(expanded, rows.len()))
+                                    .on_click(registry::on_click_in(focus, ToggleOverviewProblems)),
+                            ),
+                            cx,
+                        ),
+                    )
                 })
                 .when(*settling > 0, |el| {
                     el.child(note(
@@ -456,6 +479,18 @@ pub fn problems_section(
                         format!("{settling} more may still settle by themselves."),
                         muted,
                     ))
+                })
+                .when(*suppressed > 0, |el| {
+                    let button = show_button("dashboard-problems-show-suppressed");
+                    let line = h_flex()
+                        .gap_2()
+                        // An empty list has said how many already.
+                        .when(!rows.is_empty(), |el| {
+                            let text = suppressed_note(*suppressed);
+                            el.child(note("dashboard-problems-suppressed", text, muted))
+                        })
+                        .child(button);
+                    el.child(reveals.block("problems-suppressed", line, cx))
                 })
                 .when(*incomplete && !rows.is_empty(), |el| {
                     el.child(note(
@@ -534,51 +569,65 @@ fn problem_row(
 }
 
 /// What is left of each resource, then the nodes, most allocated first.
-pub fn capacity_section(panel: &CapacityPanel, starting: bool, theme: &Theme) -> impl IntoElement {
-    let body = match panel {
-        CapacityPanel::Unknown => note(
-            "dashboard-capacity-unknown",
-            if starting {
-                "Checking capacity…"
-            } else {
-                CAPACITY_UNKNOWN
-            }
-            .to_owned(),
-            theme.muted_foreground,
-        )
-        .into_any_element(),
-        CapacityPanel::Known {
-            cards,
-            rows,
-            total_nodes,
-            usage_note,
-        } => v_flex()
-            .gap_2()
-            .w_full()
-            .min_w_0()
-            .child(
-                h_flex().flex_wrap().gap_2().w_full().children(
-                    cards
-                        .iter()
-                        .enumerate()
-                        .map(|(index, card)| capacity_card(index, card, theme)),
-                ),
+pub fn capacity_section(
+    panel: &CapacityPanel,
+    unready: &UnreadyNodes,
+    starting: bool,
+    theme: &Theme,
+) -> impl IntoElement {
+    let body =
+        match panel {
+            CapacityPanel::Unknown => note(
+                "dashboard-capacity-unknown",
+                if starting {
+                    "Checking capacity…"
+                } else {
+                    CAPACITY_UNKNOWN
+                }
+                .to_owned(),
+                theme.muted_foreground,
             )
-            .when_some(usage_note.clone(), |el, text| {
-                el.child(note("dashboard-usage-note", text, theme.warning))
-            })
-            .when(!rows.is_empty(), |el| {
-                el.child(allocation_table(rows, theme))
-            })
-            .when(*total_nodes > MAX_NODE_ROWS, |el| {
-                el.child(note(
-                    "dashboard-nodes-more",
-                    format!("Showing the {MAX_NODE_ROWS} most allocated of {total_nodes} nodes."),
-                    theme.muted_foreground,
-                ))
-            })
             .into_any_element(),
-    };
+            CapacityPanel::Known {
+                cards,
+                rows,
+                total_nodes,
+                usage_note,
+            } => v_flex()
+                .gap_2()
+                .w_full()
+                .min_w_0()
+                .child(h_flex().flex_wrap().gap_2().w_full().children(
+                    cards.iter().enumerate().map(|(index, card)| {
+                        let left_out = unready.left_out.as_ref().map(|all| &all[index]);
+                        capacity_card(index, card, left_out, theme)
+                    }),
+                ))
+                .when_some(unready.note.clone(), |el, text| {
+                    el.child(
+                        div()
+                            .id("dashboard-unready-hover")
+                            .tooltip(|window, cx| Tooltip::new(WHAT_IS_LEFT_OUT).build(window, cx))
+                            .child(note("dashboard-unready-note", text, theme.warning)),
+                    )
+                })
+                .when_some(usage_note.clone(), |el, text| {
+                    el.child(note("dashboard-usage-note", text, theme.warning))
+                })
+                .when(!rows.is_empty(), |el| {
+                    el.child(allocation_table(rows, unready, theme))
+                })
+                .when(*total_nodes > MAX_NODE_ROWS, |el| {
+                    el.child(note(
+                        "dashboard-nodes-more",
+                        format!(
+                            "Showing the {MAX_NODE_ROWS} most allocated of {total_nodes} nodes."
+                        ),
+                        theme.muted_foreground,
+                    ))
+                })
+                .into_any_element(),
+        };
     section("Capacity left", theme).child(body)
 }
 
@@ -591,14 +640,26 @@ fn capacity_line(label: &'static str, value: String, theme: &Theme) -> impl Into
         .child(div().truncate().child(value))
 }
 
-fn capacity_card(index: usize, card: &CapacityCard, theme: &Theme) -> impl IntoElement {
+fn capacity_card(
+    index: usize,
+    card: &CapacityCard,
+    left_out: Option<&String>,
+    theme: &Theme,
+) -> impl IntoElement {
+    let label = match left_out {
+        Some(amount) => format!(
+            "{}; what is left leaves out {amount} on cordoned or NotReady nodes",
+            card.description()
+        ),
+        None => card.description(),
+    };
     let filled = card
         .requested_percent
         .map_or(0., |p| p.min(100) as f32 / 100.);
     let over = card.requested_percent.is_some_and(|p| p > 100);
     v_flex()
         .id(("dashboard-capacity", index))
-        .aria_label(card.description())
+        .aria_label(label)
         .flex_1()
         .min_w(px(METRIC_MIN_WIDTH))
         .p_3()
@@ -660,7 +721,20 @@ fn table_cell(text: impl Into<SharedString>) -> Div {
     div().flex_1().min_w_0().truncate().child(text.into())
 }
 
-fn allocation_table(rows: &[NodeRow], theme: &Theme) -> impl IntoElement {
+/// The node's name, after why it takes no new pods.
+fn node_cell(name: &str, mark: Option<&'static str>, theme: &Theme) -> Div {
+    let Some(mark) = mark else {
+        return table_cell(name.to_owned());
+    };
+    h_flex()
+        .flex_1()
+        .min_w_0()
+        .gap_1()
+        .child(div().flex_none().text_color(theme.warning).child(mark))
+        .child(table_cell(name.to_owned()))
+}
+
+fn allocation_table(rows: &[NodeRow], unready: &UnreadyNodes, theme: &Theme) -> impl IntoElement {
     let header = h_flex()
         .w_full()
         .min_w_0()
@@ -681,15 +755,20 @@ fn allocation_table(rows: &[NodeRow], theme: &Theme) -> impl IntoElement {
         .min_w_0()
         .child(header)
         .children(rows.iter().enumerate().map(|(index, row)| {
+            let mark = unready.marks.get(&row.name).copied();
+            let label = match mark {
+                Some(mark) => format!("{}, {mark}", row.label()),
+                None => row.label(),
+            };
             h_flex()
                 .id(("dashboard-node", index))
-                .aria_label(row.label())
+                .aria_label(label)
                 .w_full()
                 .min_w_0()
                 .gap_3()
                 .h(crate::ui::text_size::at_base(24.))
                 .text_xs()
-                .child(table_cell(row.name.clone()))
+                .child(node_cell(&row.name, mark, theme))
                 .child(table_cell(row.cpu_requested.clone()))
                 .child(table_cell(row.memory_requested.clone()))
                 .child(table_cell(row.pods.clone()))

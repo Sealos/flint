@@ -11,6 +11,7 @@ use super::super::confirm::{self, DialogText};
 use super::super::dock_model::LiveSessions;
 use super::super::port_forward_view;
 use super::super::registry::{ActionError, DisconnectCluster};
+use super::super::terminal_model::ShellEnd;
 use super::Workspace;
 use super::forwards::{ANOTHER_QUESTION_OPEN, Confirmed};
 
@@ -40,16 +41,16 @@ fn what_stays(name: &str, watched: bool) -> String {
 /// lists (when any) by disconnecting `name`, which stays watched in the background if
 /// `watched`.
 fn confirm_dialog(name: &str, live: LiveSessions, forwards: &str, watched: bool) -> DialogText {
-    let (verb, output) = match live.total() {
-        1 => ("ends", "Its"),
-        _ => ("end", "Their"),
+    let (verb, output, back) = match live.total() {
+        1 => ("ends", "Its", "it does not come back by itself"),
+        _ => ("end", "Their", "they do not come back by themselves"),
     };
     let mut text = String::new();
     if !live.is_empty() {
         text.push_str(&format!(
-            "{} on this cluster {verb} now. {output} output stays in the dock, and the commands \
-             do not come back. ",
+            "{} on this cluster {verb} now. {output} output stays in the dock, and {back}.{} ",
             live.described(),
+            live.shells_leave(),
         ));
     }
     if !forwards.is_empty() {
@@ -74,8 +75,9 @@ fn done_note(name: &str, live: LiveSessions, watched: bool) -> String {
         format!("Disconnected {name}.")
     } else {
         format!(
-            "Disconnected {name} and ended {}. The output stays in the dock.",
-            live.described()
+            "Disconnected {name} and closed {}. The output stays in the dock.{}",
+            live.described(),
+            live.shells_leave()
         )
     };
     if watched {
@@ -173,7 +175,8 @@ impl Workspace {
             &port_forward_view::describe_forwards(&groups),
             watched,
         );
-        confirm::open(window, cx, dialog, move |window, cx| {
+        let marks = self.disconnect_marks(&cluster, named.forwards(), cx);
+        confirm::open_marked(window, cx, dialog, marks, move |window, cx| {
             let (cluster, named) = (cluster.clone(), named.clone());
             let _ = view.update(cx, |_, cx| {
                 cx.defer_in(window, move |ws, window, cx| {
@@ -189,8 +192,9 @@ impl Workspace {
         let watched = stays_watched(self.model.read(cx).keep_watching(cluster));
         // Counted before the shells end. Log tabs are ended by the core.
         let live = self.dock.read(cx).live_sessions_on(cluster, cx);
-        self.dock
-            .update(cx, |dock, cx| dock.end_shells_on(cluster, SHELL_ENDED, cx));
+        self.dock.update(cx, |dock, cx| {
+            dock.end_shells_on(cluster, ShellEnd::Disconnected, SHELL_ENDED, cx)
+        });
         // Before the core answers, so losing the selection does not close an open set.
         self.sets.mark_disconnected(cluster);
         self.model

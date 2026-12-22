@@ -15,15 +15,39 @@ use zbus::{
     zvariant::{ObjectPath, Value},
 };
 
-use super::{ACTIONS, Choice, Icon, State};
+use super::{ACTIONS, Choice, Icon, SignInRow, State};
 
 const ITEM: &str = "/StatusNotifierItem";
 const MENU: &str = "/Menu";
 const WATCHER: &str = "org.kde.StatusNotifierWatcher";
 
+/// The menu id of the first sign-in row.
+const FIRST_SIGN_IN: i32 = 5;
+
+/// The menu id of each cluster that ever had a sign-in row. A click can be on a menu drawn before
+/// the rows changed, so an id never names another cluster.
+#[derive(Default)]
+struct SignInIds(Vec<String>);
+
+impl SignInIds {
+    fn id(&mut self, row: &SignInRow) -> i32 {
+        let known = self.0.iter().position(|cluster| *cluster == row.cluster);
+        let at = known.unwrap_or_else(|| {
+            self.0.push(row.cluster.clone());
+            self.0.len() - 1
+        });
+        FIRST_SIGN_IN + at as i32
+    }
+
+    fn cluster(&self, id: i32) -> Option<&String> {
+        self.0.get(usize::try_from(id - FIRST_SIGN_IN).ok()?)
+    }
+}
+
 #[derive(Clone)]
 struct Item {
     current: Arc<Mutex<(u32, State)>>,
+    sign_in_ids: Arc<Mutex<SignInIds>>,
     send: Sender<Choice>,
 }
 
@@ -50,6 +74,7 @@ impl Item {
         match self.current.lock().unwrap().1.icon {
             Icon::Watching => "network-transmit-receive",
             Icon::NotChecked => "network-offline",
+            Icon::Blocked => "network-error",
             Icon::Warning => "dialog-warning",
             Icon::Critical => "dialog-error",
         }
@@ -95,10 +120,11 @@ impl Menu {
     fn rows(&self) -> (u32, Vec<Layout>) {
         let current = self.0.current.lock().unwrap();
         let (revision, state) = &*current;
-        // IDs 1..=3 are stable commands. Informational rows never dispatch.
+        // IDs 1..=3 are stable commands and 4 is the summary, which never dispatches.
         let mut rows = vec![row(4, state.summary.clone(), false)];
-        for (i, name) in state.sign_in.iter().enumerate() {
-            rows.push(row(5 + i as i32, format!("Sign in needed: {name}"), false));
+        let mut ids = self.0.sign_in_ids.lock().unwrap();
+        for sign_in in &state.sign_in {
+            rows.push(row(ids.id(sign_in), sign_in.text(), true));
         }
         for (i, (_, label)) in ACTIONS.iter().enumerate() {
             rows.push(row(1 + i as i32, label.to_string(), true));
@@ -156,11 +182,17 @@ impl Menu {
     }
 
     fn event(&self, id: i32, event: &str, _data: Value<'_>, _timestamp: u32) {
-        if event == "clicked"
-            && id > 0
-            && let Some((choice, _)) = ACTIONS.get(id as usize - 1)
-        {
-            let _ = self.0.send.try_send(*choice);
+        if event != "clicked" || id <= 0 {
+            return;
+        }
+        let choice = match ACTIONS.get(id as usize - 1) {
+            Some((choice, _)) => Some(choice.clone()),
+            None => (self.0.sign_in_ids.lock().unwrap())
+                .cluster(id)
+                .map(|cluster| Choice::SignIn(cluster.clone())),
+        };
+        if let Some(choice) = choice {
+            let _ = self.0.send.try_send(choice);
         }
     }
 
@@ -224,6 +256,7 @@ pub(super) fn start(send: Sender<Choice>, cx: &App) -> impl FnMut(Option<State>)
         }
         let item = Item {
             current: Arc::new(Mutex::new((1, state))),
+            sign_in_ids: Arc::default(),
             send: send.clone(),
         };
         let (changed, rx) = async_channel::bounded(1);
@@ -245,15 +278,21 @@ mod tests {
     #[test]
     fn only_a_click_on_a_command_dispatches() {
         let (send, choices) = async_channel::unbounded();
-        let state = super::super::state(1, std::iter::empty(), vec!["Quit".to_owned()]).unwrap();
+        let row = |cluster: &str| SignInRow {
+            cluster: cluster.to_owned(),
+            label: cluster.to_owned(),
+        };
+        let rows = vec![row("Quit"), row("beta")];
+        let state = super::super::state(1, std::iter::empty(), rows, Default::default()).unwrap();
         let menu = Menu(Item {
             current: Arc::new(Mutex::new((1, state))),
+            sign_in_ids: Arc::default(),
             send,
         });
         let (revision, (_, _, children)) = menu.get_layout(0, -1, vec![]);
         assert_eq!(revision, 1);
-        assert_eq!(children.len(), 5);
-        for id in [0, 4, 5, -1] {
+        assert_eq!(children.len(), 6);
+        for id in [0, 4, 7, -1] {
             menu.event(id, "clicked", Value::from(0), 0);
         }
         menu.event(3, "hovered", Value::from(0), 0);
@@ -262,5 +301,10 @@ mod tests {
             menu.event(id, "clicked", Value::from(0), 0);
             assert_eq!(choices.try_recv(), Ok(command));
         }
+        // Once the first row is gone, the second keeps its id.
+        menu.0.current.lock().unwrap().1.sign_in.remove(0);
+        menu.get_layout(0, -1, vec![]);
+        menu.event(6, "clicked", Value::from(0), 0);
+        assert_eq!(choices.try_recv(), Ok(Choice::SignIn("beta".to_owned())));
     }
 }

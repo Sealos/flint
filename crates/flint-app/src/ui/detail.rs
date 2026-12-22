@@ -8,6 +8,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use flint_core::conditions::{ConditionHealth, condition_health};
 use flint_core::read::event_time;
 use flint_core::table::{human_duration, unix_now};
 use flint_core::{ClusterId, CoreHandle, KindId, ObjectDetail, SyncState, WorkloadKind};
@@ -43,6 +44,7 @@ use super::registry::{
     ShowYaml, StopSelectedRecording, ToggleAnnotations, ToggleLabels, ToggleManagedFields,
     ToggleSecretValue, UnlockCluster,
 };
+use super::row_menu::pod_choices;
 use super::shell_command::ShellCommand;
 use super::terminal_model::ShellRequest;
 use super::workspace::recording::RecordButton;
@@ -111,6 +113,8 @@ pub enum DetailEvent {
     OpenLogs(LogRequest, TakeFocus),
     /// Open (or show) a shell tab in a container of the pod, or of a workload's ready pod.
     OpenShell(ShellRequest, TakeFocus),
+    /// The Logs or Shell that waited for its object can open now.
+    WaitEnded(Opened, TakeFocus),
     /// Logs or Shell was refused, or could not be done once what it waited for loaded: one
     /// sentence saying what and why ([`refused`]), for the window to say.
     Refused(String),
@@ -233,6 +237,8 @@ pub struct DetailView {
     /// Why no session can open on the object's cluster (it is not connected), as the workspace
     /// says it (`Workspace::sessions_blocked`): Logs and Shell are disabled, saying so.
     sessions_blocked: Option<String>,
+    /// How many times the object's cluster has connected, as the workspace says it.
+    connections: u64,
     /// What the Record button offers, as the workspace says it; `None` for an object that
     /// cannot be recorded.
     record_button: Option<RecordButton>,
@@ -396,6 +402,7 @@ impl DetailView {
             current_wanted: false,
             pending: None,
             sessions_blocked: None,
+            connections: 0,
             record_button: None,
             record_moved: None,
             protected: false,
@@ -1266,8 +1273,9 @@ impl DetailView {
         })
     }
 
-    /// For pods and workloads: Shell (in a workload's first ready pod), with a container picker
-    /// when the pod has several app containers. When Shell cannot open (no ready pod, a pod
+    /// For pods and workloads: Shell (in a workload's first ready pod), with a picker of the ready
+    /// pods when a workload has several, as its row's menu has, else a container picker when the
+    /// pod has several app containers. When Shell cannot open (no ready pod, a pod
     /// list that failed, a finished or deleted pod) it shows disabled, saying why.
     fn render_shell_button(&self) -> Option<AnyElement> {
         if self.subject == Subject::Other {
@@ -1297,6 +1305,10 @@ impl DetailView {
         }
         let keys = registry::key_hint("secondary-shift-e");
         let shell = self.shell_pod();
+        let pods = self.shell_pods();
+        if let (Some(shell), true) = (&shell, pods.len() > 1) {
+            return Some(pod_shell_button(button, pods, &shell.pod, &keys));
+        }
         let button = match (&shell, self.subject) {
             (Some(shell), Subject::Workload(_)) => button.tooltip(format!(
                 "Open a shell in {} in the dock ({keys})",
@@ -1725,6 +1737,7 @@ impl DetailView {
                         "metadata.managedFields is hidden."
                     }),
             )
+            .children(self.render_syntax_only())
             .when(has_managed && self.edit.is_none(), |el| {
                 el.child(
                     Button::new("toggle-managed-fields")
@@ -1886,8 +1899,10 @@ impl DetailView {
                 v_flex()
                     .gap_1()
                     .children(o.conditions.iter().enumerate().map(|(i, c)| {
-                        let color =
-                            self.status_color(condition_color(&c.type_, &c.status, theme), theme);
+                        let color = self.status_color(
+                            condition_color(&c.type_, &c.status, &c.reason, theme),
+                            theme,
+                        );
                         let age = timestamp_age(&c.last_transition, now);
                         v_flex()
                             .id(("condition", i))
@@ -2330,6 +2345,30 @@ pub(in crate::ui) fn shell_item(
     (item, action)
 }
 
+/// Shell as a menu of a workload's ready `pods`, the rows its row's Shell submenu has; the key
+/// still opens the `first` at once.
+fn pod_shell_button(button: Button, pods: Vec<ShellPod>, first: &str, keys: &str) -> AnyElement {
+    with_dropdown_chevron(button)
+        .tooltip(format!("Choose a pod ({keys} opens {first}, the default)"))
+        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
+            menu_record::record(cx, "detail-shell", || {
+                pod_choices(&pods)
+                    .into_iter()
+                    .map(|choice| menu_record::Entry::new(choice.label, true))
+                    .collect()
+            });
+            let menu = fit_picker(menu, window, cx).label("Pod");
+            pod_choices(&pods).into_iter().fold(menu, |menu, choice| {
+                let key: Option<Box<dyn Action>> =
+                    choice.key.then(|| Box::new(OpenShell) as Box<dyn Action>);
+                menu.item(
+                    picker_item(choice.label, key).on_click(registry::on_click(choice.action)),
+                )
+            })
+        })
+        .into_any_element()
+}
+
 fn with_dropdown_chevron(button: Button) -> Button {
     button.dropdown_caret(true)
 }
@@ -2478,6 +2517,7 @@ mod usage;
 #[path = "detail_usage_ring.rs"]
 mod ring;
 
+pub use actions::Opened;
 pub(in crate::ui) use actions::{
     Opening, PROTECTED_NOTE, PickedPod, ShellPod, protected_reason, reason, refused,
 };
@@ -2512,65 +2552,49 @@ fn unlock_tooltip(cluster: &str) -> String {
     )
 }
 
-/// Conditions whose `"True"` status indicates an unhealthy or pressure state, so `"False"` is
-/// healthy and `"True"` is an active problem.
-fn is_negative_condition(condition_type: &str) -> bool {
-    matches!(
-        condition_type,
-        "MemoryPressure"
-            | "DiskPressure"
-            | "PIDPressure"
-            | "NetworkUnavailable"
-            | "OutOfDisk"
-            | "Unschedulable"
-            | "Degraded"
-            | "Failing"
-            | "Failed"
-            | "ReplicaFailure"
-            | "Stalled"
-            | "DisruptionTarget"
-            | "ScalingLimited"
-    )
-}
-
-fn condition_color(condition_type: &str, status: &str, theme: &Theme) -> Hsla {
-    let negative = is_negative_condition(condition_type);
-    match (status, negative) {
-        ("True", false) | ("False", true) => theme.success,
-        ("False", false) | ("True", true) => theme.danger,
-        _ => theme.muted_foreground,
+/// The colour of a condition's dot and status: what [`condition_health`] says of it, the rule
+/// the problem detectors use too.
+fn condition_color(condition_type: &str, status: &str, reason: &str, theme: &Theme) -> Hsla {
+    let reason = Some(reason).filter(|reason| !reason.is_empty());
+    match condition_health(condition_type, status, reason) {
+        ConditionHealth::Healthy => theme.success,
+        ConditionHealth::Warning => theme.warning,
+        ConditionHealth::Failing => theme.danger,
+        ConditionHealth::Neutral => theme.muted_foreground,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        container_label, is_negative_condition, picker_hint, shell_label, timestamp_age,
-        unlock_tooltip,
+        condition_color, container_label, picker_hint, shell_label, timestamp_age, unlock_tooltip,
     };
+    use gpui_kit::component::ActiveTheme as _;
 
-    #[test]
-    fn negative_polarity_conditions_are_recognized() {
-        for ty in [
-            "MemoryPressure",
-            "DiskPressure",
-            "PIDPressure",
-            "NetworkUnavailable",
-            "ReplicaFailure",
-            "Failed",
-            "Degraded",
-        ] {
-            assert!(
-                is_negative_condition(ty),
-                "{ty} should be negative polarity"
-            );
-        }
-        for ty in ["Ready", "Available", "Initialized", "ContainersReady"] {
-            assert!(
-                !is_negative_condition(ty),
-                "{ty} should be positive polarity"
-            );
-        }
+    #[gpui_kit::test]
+    fn condition_colours_follow_the_shared_rule(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            let theme = cx.theme();
+            let color = |type_, status| condition_color(type_, status, "", theme);
+            assert_eq!(color("Fallback", "True"), theme.danger);
+            assert_eq!(color("Fallback", "False"), theme.success);
+            for type_ in [
+                "Paused",
+                "Drifted",
+                "Consolidatable",
+                "Active",
+                "SomethingNew",
+            ] {
+                for status in ["True", "False"] {
+                    let drawn = color(type_, status);
+                    assert_eq!(drawn, theme.muted_foreground, "{type_} {status}");
+                }
+            }
+            let limited = |reason| condition_color("ScalingLimited", "True", reason, theme);
+            assert_eq!(limited("TooFewReplicas"), theme.muted_foreground);
+            assert_eq!(limited("TooManyReplicas"), theme.warning);
+        });
     }
 
     #[test]
