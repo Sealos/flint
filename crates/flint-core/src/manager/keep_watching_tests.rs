@@ -487,6 +487,7 @@ async fn a_file_change_ends_a_members_sign_in_in_progress() {
             settings: false,
             rearm: false,
             kubeconfig_rewritten: true,
+            folder_files: Vec::new(),
         }))
         .await;
 
@@ -615,6 +616,7 @@ async fn a_detected_edit_ends_a_running_plugin_without_calling_it_a_failure() {
             settings: false,
             rearm: false,
             kubeconfig_rewritten: true,
+            folder_files: Vec::new(),
         }))
         .await;
 

@@ -1569,6 +1569,9 @@ fn cluster_details_without_source(
     // The connection's own details (its server's version), beside the state the store names.
     let state = match (coverage, &cluster.state) {
         (Coverage::Reconnecting { error }, _) => reconnecting_text(error),
+        (Coverage::Failed(message), _) if message.waits_for_connect() => {
+            format!("Not connected. {message}")
+        }
         (Coverage::Failed(message), _) => format!("Connection failed: {message}"),
         (_, ConnectionState::Connected(v)) => format!("Connected, Kubernetes {}", v.git_version),
         (_, other) => state_label(other).to_owned(),

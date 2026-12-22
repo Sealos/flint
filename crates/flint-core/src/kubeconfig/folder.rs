@@ -10,6 +10,7 @@
 //!   not hold the clusters after it. One that gave something when it last loaded still fails, and
 //!   so does a folder that is gone ([`fail_lost`]).
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -22,6 +23,39 @@ pub const MAX_ENTRIES: usize = 500;
 pub const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 /// The most bytes read from one folder.
 pub const MAX_FOLDER_BYTES: u64 = 32 * 1024 * 1024;
+
+thread_local! {
+    /// The files this thread reads only up to [`MAX_FILE_BYTES`] now. A loader takes a plain list
+    /// of paths, so what is a folder's file reaches the step that reads it this way.
+    static LIMITED: RefCell<HashSet<PathBuf>> = RefCell::default();
+}
+
+/// Runs `read`, which reads each of `files` only up to the limit.
+fn with_limited<T>(files: &HashSet<PathBuf>, read: impl FnOnce() -> T) -> T {
+    LIMITED.with(|limited| limited.borrow_mut().clone_from(files));
+    let result = read();
+    LIMITED.with(|limited| limited.borrow_mut().clear());
+    result
+}
+
+/// How many bytes of the file at `path` may be read now: a file listed by itself has no limit.
+pub(super) fn limit_of(path: &Path) -> u64 {
+    LIMITED.with(|limited| {
+        if limited.borrow().contains(path) {
+            MAX_FILE_BYTES
+        } else {
+            u64::MAX
+        }
+    })
+}
+
+/// Why a file over the limit is not read.
+pub(super) fn too_large() -> String {
+    format!(
+        "the file is larger than {} MiB",
+        MAX_FILE_BYTES / 1024 / 1024
+    )
+}
 
 /// A file in a configured folder that gave nothing and holds nothing back.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,10 +218,7 @@ impl Listing {
                 .too_large
                 .into_iter()
                 .filter(|p| !paths.contains(p))
-                .map(|path| {
-                    let limit = MAX_FILE_BYTES / 1024 / 1024;
-                    (path, format!("the file is larger than {limit} MiB"))
-                });
+                .map(|path| (path, too_large()));
             listing.failed.extend(too_large);
             let not_files = found.not_files.into_iter();
             listing
@@ -206,6 +237,15 @@ impl Listing {
         self.failed.iter().any(|(failed, _)| failed == path)
     }
 
+    /// The files to read, in order.
+    pub fn files(&self) -> Vec<PathBuf> {
+        self.paths
+            .iter()
+            .filter(|path| !self.folders.contains(path) && !self.unread(path))
+            .cloned()
+            .collect()
+    }
+
     /// Each of [`Self::paths`] as it stands, to tell whether it changed during a read.
     pub fn inputs(&self) -> Vec<InputFile> {
         self.paths
@@ -217,6 +257,8 @@ impl Listing {
                     InputFile::Folder { listed: true }
                 } else if self.unread(path) {
                     InputFile::unread(path)
+                } else if self.members.contains(path) {
+                    InputFile::up_to(path, MAX_FILE_BYTES)
                 } else {
                     InputFile::of(path)
                 }
@@ -239,13 +281,7 @@ impl Listing {
         if !self.has_folder() {
             return load(&self.paths);
         }
-        let files: Vec<PathBuf> = self
-            .paths
-            .iter()
-            .filter(|path| !self.folders.contains(path) && !self.unread(path))
-            .cloned()
-            .collect();
-        let mut loaded = load(&files);
+        let mut loaded = with_limited(&self.members, || load(&self.files()));
         loaded.paths.clone_from(&self.paths);
         loaded.folders.clone_from(&self.folders);
         self.skip_other_files(&mut loaded);
@@ -267,15 +303,9 @@ impl Listing {
             }
             !skip
         });
-        let gives: HashSet<&PathBuf> = loaded
-            .cluster_sources
-            .values()
-            .chain(loaded.user_sources.values())
-            .collect();
-        for (path, names) in &loaded.defines {
-            if names.is_empty()
-                && self.members.contains(path)
-                && !gives.contains(path)
+        for (path, _) in &loaded.defines {
+            if self.members.contains(path)
+                && !loaded.gives(path)
                 && !loaded.blank.contains(path)
                 && is_something_else(path)
             {

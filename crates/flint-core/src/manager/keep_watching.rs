@@ -552,7 +552,7 @@ pub(super) type Sealed = Vec<(ClusterId, Arc<PluginConsent>)>;
 /// [`LaunchVerdict::Same`] only for the whole context definition `fingerprint` and the plugin
 /// definition and program `seal` was made over. Unlike a consent's check, another file list is no
 /// change by itself: only what defines the context counts. A file that could not be read is no
-/// reason to refuse only when it comes after every file that loaded, so it can't shadow any part
+/// reason to refuse only when it comes after every file that gave something, so it can't shadow any part
 /// of the definition; otherwise nothing is confirmed.
 fn selected_verdict(
     config: &LaunchFiles,
@@ -567,7 +567,8 @@ fn selected_verdict(
         crate::kubeconfig::paths_for_settings(&config.base, &settings, config.home.as_deref());
     let loaded = crate::kubeconfig::load_folders(&listed, &config.base, &config.known);
     let at = |path: &PathBuf| loaded.paths.iter().position(|p| p == path);
-    let last_loaded = loaded.defines.iter().filter_map(|(path, _)| at(path)).max();
+    let giving = loaded.defines.iter().filter(|(path, _)| loaded.gives(path));
+    let last_loaded = giving.filter_map(|(path, _)| at(path)).max();
     let shadows = loaded
         .errors
         .iter()
@@ -906,7 +907,7 @@ impl ClusterManager {
         if self.once_feed_holds(id) {
             return KeepWatching::Watching;
         }
-        if self.keep.voided.contains(id) {
+        if self.keep.voided.contains(id) || self.moved.holds_watch(id) {
             return KeepWatching::NeedsConfirming;
         }
         let agreed = match &*self.sign_in(id) {
@@ -1882,6 +1883,7 @@ impl ClusterManager {
 
     /// Before the write that adds `id`'s entry: a stop or a turn-off before it no longer counts.
     fn starting_keep_watching(&mut self, id: &str) {
+        self.moved.lift_watch(id);
         self.keep_watching_acted_on(id);
         self.keep.voided.remove(id);
         self.keep.turned_off.remove(id);
@@ -2285,6 +2287,7 @@ impl ClusterManager {
                         self.emit(Event::Error(route_changed(&id)));
                     }
                     Ok(entry) => {
+                        self.moved.lift_watch(&id);
                         self.keep_watching_acted_on(&id);
                         self.keep.voided.remove(&id);
                         self.keep

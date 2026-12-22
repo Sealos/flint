@@ -300,8 +300,6 @@ impl ContextHistory {
     pub fn record(&mut self, loaded: &LoadedKubeconfig) {
         let ranks = Ranks::of(loaded);
         self.failing = !loaded.errors.is_empty();
-        // A failed file ranked above `path` (or at it, with `or_at`) could define what `path`
-        // does. A file no longer in the list ranks nowhere.
         // What each file defines, as of its last load. A file that no longer exists defines
         // nothing; a failed one keeps what it defined last.
         self.defines.retain(|path, _| ranks.unknown(path));

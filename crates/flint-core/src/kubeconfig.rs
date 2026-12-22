@@ -107,6 +107,15 @@ pub struct LoadedKubeconfig {
 }
 
 impl LoadedKubeconfig {
+    /// Whether `path` gave the merge something: a context, shadowed or not, or a winning cluster
+    /// or user entry.
+    pub(crate) fn gives(&self, path: &Path) -> bool {
+        (self.defines.iter()).any(|(file, names)| file == path && !names.is_empty())
+            || (self.cluster_sources.values())
+                .chain(self.user_sources.values())
+                .any(|file| file == path)
+    }
+
     pub fn context(&self, name: &str) -> Option<&ContextInfo> {
         self.contexts.iter().find(|c| c.name == name)
     }
@@ -401,6 +410,12 @@ pub fn load(paths: &[PathBuf]) -> LoadedKubeconfig {
     }
 }
 
+/// The files behind `paths` as they are now, with each folder, but for those in `files_only`,
+/// replaced by the files read from it, in order.
+pub fn listed_files(paths: &[PathBuf], files_only: &[PathBuf]) -> Vec<PathBuf> {
+    folder::Listing::of(paths, files_only).files()
+}
+
 /// [`load`] with the folders among `paths` read too, but for those in `files_only`, and with the
 /// files in `known`, which gave something when they last loaded, counted as failed when their
 /// folder no longer shows them ([`folder::fail_lost`]).
@@ -446,7 +461,7 @@ fn read_config(path: &Path) -> Result<Kubeconfig, String> {
 }
 
 /// [`read_config`] from `file`, just opened at `path`.
-fn read_opened(path: &Path, mut file: std::fs::File) -> Result<Kubeconfig, String> {
+fn read_opened(path: &Path, file: std::fs::File) -> Result<Kubeconfig, String> {
     use std::io::Read;
     let failed = |e: std::io::Error| KubeconfigError::ReadConfig(e, path.into()).to_string();
     let meta = file.metadata().map_err(failed)?;
@@ -454,7 +469,13 @@ fn read_opened(path: &Path, mut file: std::fs::File) -> Result<Kubeconfig, Strin
         return Err("not a regular file".to_owned());
     }
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(failed)?;
+    let limit = folder::limit_of(path);
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(failed)?;
+    if bytes.len() as u64 > limit {
+        return Err(folder::too_large());
+    }
     let text = decode_config(bytes).map_err(failed)?;
     let mut config = Kubeconfig::from_yaml(&text).map_err(|e| e.to_string())?;
     if let Some(dir) = path.parent() {
@@ -619,6 +640,11 @@ impl FileIdentity {
 
 impl InputFile {
     fn of(path: &Path) -> Self {
+        Self::up_to(path, u64::MAX)
+    }
+
+    /// [`Self::of`], reading at most `limit` bytes.
+    fn up_to(path: &Path, limit: u64) -> Self {
         use std::io::ErrorKind;
         // Known from the path alone: opening a FIFO or a device can have effects of its own.
         if let Ok(meta) = std::fs::metadata(path)
@@ -627,7 +653,7 @@ impl InputFile {
             return InputFile::Special(FileIdentity::of(&meta));
         }
         match open_nonblocking(path) {
-            Ok(file) => Self::from_open(path, file),
+            Ok(file) => Self::from_open(path, file, limit),
             // Asked after the open failed, so a link that appeared before that failure is seen.
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
                 if dangling_link(path) {
@@ -649,8 +675,9 @@ impl InputFile {
         }
     }
 
-    /// What `file`, just opened at `path`, holds.
-    fn from_open(path: &Path, mut file: std::fs::File) -> Self {
+    /// What `file`, just opened at `path`, holds. One that grew past `limit` since it was listed
+    /// is changing: the next pass lists it as too large.
+    fn from_open(path: &Path, file: std::fs::File, limit: u64) -> Self {
         use std::io::Read;
         let meta = match file.metadata() {
             Ok(meta) => meta,
@@ -661,8 +688,11 @@ impl InputFile {
             return InputFile::Special(identity);
         }
         let mut bytes = Vec::new();
-        if let Err(e) = file.read_to_end(&mut bytes) {
+        if let Err(e) = file.take(limit.saturating_add(1)).read_to_end(&mut bytes) {
             return InputFile::Failed(e.kind());
+        }
+        if bytes.len() as u64 > limit {
+            return InputFile::Changing;
         }
         // The handle keeps a replaced file readable, so only the path can say it is gone.
         match std::fs::metadata(path) {
@@ -1117,16 +1147,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = write(dir.path(), "a", &dev_at("https://old"));
         let quiet = open_nonblocking(&path).unwrap();
-        assert!(InputFile::from_open(&path, quiet).held_still());
+        assert!(InputFile::from_open(&path, quiet, u64::MAX).held_still());
 
         let replaced = open_nonblocking(&path).unwrap();
         let next = write(dir.path(), "next", &dev_at("https://new"));
         std::fs::rename(&next, &path).unwrap();
-        assert!(!InputFile::from_open(&path, replaced).held_still());
+        assert!(!InputFile::from_open(&path, replaced, u64::MAX).held_still());
 
         let removed = open_nonblocking(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
-        assert!(!InputFile::from_open(&path, removed).held_still());
+        assert!(!InputFile::from_open(&path, removed, u64::MAX).held_still());
     }
 
     // covers UP-06: the step that opens and parses a file refuses a FIFO itself, so a path that

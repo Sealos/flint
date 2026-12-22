@@ -142,7 +142,10 @@ CLI or a different UI later. And if GPUI ever has to be replaced, the work is li
     ("What a load confirms" below) holds for them. A read is consistent only if the folder shows the same files at its
     end. A folder that can't be listed fails with every file it showed before. A file that does not parse and has none of
     a kubeconfig's keys is skipped instead of failed, unless it gave something when it last loaded. The folder takes one
-    watch, not one per file; a link in it adds the folder of its target.
+    watch, not one per file; a link in it adds the folder of its target. A context whose definition moves to another file
+    of the folder waits until it is connected by hand (`manager/moved_definition.rs`), asked where a connection starts as
+    a disconnect's mark is. A changed file that gave nothing when last read is only noted: the next read says whether it
+    was a kubeconfig being written, and ends forwards and plugin runs only then.
 - Connecting runs the context's auth: client certificates, tokens, and exec plugins (`aws`,
   `gke-gcloud-auth-plugin`, `kubelogin`, …). `kube` handles all of these.
 - **PATH:** apps started from Finder (or from some Linux desktop launchers) do not get the user's shell `PATH`, so

@@ -4201,7 +4201,11 @@ impl Workspace {
                 v_flex()
                     .gap_1()
                     .max_w(px(640.))
-                    .child(div().text_color(theme.danger).child("Connection failed"))
+                    .child(if message.waits_for_connect() {
+                        div().child("Not connected")
+                    } else {
+                        div().text_color(theme.danger).child("Connection failed")
+                    })
                     .child(
                         div()
                             .text_sm()
@@ -4213,9 +4217,10 @@ impl Workspace {
                         theme,
                     ))
                     .child(
-                        div()
-                            .pt_2()
-                            .child(theme::retry_button("connection-retry", RetryConnection)),
+                        div().pt_2().child(
+                            theme::retry_button("connection-retry", RetryConnection)
+                                .when(message.waits_for_connect(), |b| b.label("Connect")),
+                        ),
                     ),
             ),
             _ => centered(connection_progress::connecting(

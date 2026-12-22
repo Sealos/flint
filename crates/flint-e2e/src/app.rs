@@ -1279,7 +1279,10 @@ fn kubeconfig_files(kubeconfig: Option<OsString>, scratch: &Scratch) -> teardown
 fn kubeconfig_files_in(kubeconfig: Option<&OsStr>, home: &Path, config_dir: &Path) -> Vec<PathBuf> {
     let base = flint_core::kubeconfig::base_paths(kubeconfig, Some(home));
     match flint_core::settings::load_settings(config_dir) {
-        Ok(settings) => flint_core::kubeconfig::paths_for_settings(&base, &settings, Some(home)),
+        Ok(settings) => {
+            let paths = flint_core::kubeconfig::paths_for_settings(&base, &settings, Some(home));
+            flint_core::kubeconfig::listed_files(&paths, &base)
+        }
         Err(_) => base,
     }
 }

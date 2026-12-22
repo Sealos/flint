@@ -50,6 +50,11 @@ Behaviour that is accepted for now. Each entry says what happens and what stays 
   `contexts:` counts as a broken kubeconfig, since it may be one. Keep such notes as Markdown, or outside the folder.
 - **An emptied folder is a folder without clusters.** If a volume unmounts and leaves an empty folder in its place, the
   clusters are taken as removed. They come back with the volume, and writes reviewed before that are refused.
+- **Some changes are only seen at the next one.** If a symbolic link higher in the folder's path is moved, or another
+  machine changes a folder on a network share, the system may report nothing, and the list stays as it was until the next
+  change Flint hears of. A write still reads the files first, and is refused if its cluster changed.
+- **That a cluster waits to be connected is not saved.** After a restart, a cluster kept watching with a static token on
+  the same server is watched again on the definition it has then.
 - **On Linux, Add… picks files only.** Add a folder to `kubeconfig_paths` in `settings.toml` by hand.
 
 ## Alerts and confirmations

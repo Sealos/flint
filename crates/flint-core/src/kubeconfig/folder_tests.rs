@@ -3,7 +3,7 @@
 
 use std::os::unix::fs::PermissionsExt as _;
 
-use super::super::{FileRead, load, load_folders};
+use super::super::{FileRead, listed_files, load, load_folders, open_nonblocking, read_config};
 use super::*;
 use crate::recheck::ContextHistory;
 
@@ -307,6 +307,39 @@ fn a_file_over_the_size_limit_fails_alone() {
     assert!(loaded.errors[0].1.contains("larger than 4 MiB"));
     assert!(!history.provisional("before"));
     assert!(history.provisional("after"), "it may define this one");
+}
+
+// The size is checked again on the bytes: a file can grow after it was listed.
+#[test]
+fn a_file_that_grew_past_the_limit_is_not_read_whole() {
+    let folder = Folder::with(&[("a.yaml", &config("dev", "a"))]);
+    let path = folder.file("a.yaml");
+    let open = || open_nonblocking(&path).unwrap();
+    let size = std::fs::metadata(&path).unwrap().len();
+    assert!(InputFile::from_open(&path, open(), size).held_still());
+    assert!(!InputFile::from_open(&path, open(), size - 1).held_still());
+
+    let grown = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    grown.set_len(MAX_FILE_BYTES + 1).unwrap();
+    let limited = HashSet::from([path.clone()]);
+    let read = with_limited(&limited, || read_config(&path).map(drop));
+    assert_eq!(read, Err(too_large()));
+    let listed_alone = read_config(&path).map(drop);
+    assert_ne!(listed_alone, Err(too_large()), "no limit of its own");
+}
+
+#[test]
+fn the_files_behind_a_folder_are_listed_in_its_place() {
+    let folder = Folder::with(&[("b.yaml", ""), ("a.yaml", ""), (".hidden", "")]);
+    let files = listed_files(&[PathBuf::from("/first"), folder.path()], &[]);
+    assert_eq!(
+        files,
+        [
+            PathBuf::from("/first"),
+            folder.file("a.yaml"),
+            folder.file("b.yaml")
+        ]
+    );
 }
 
 #[test]

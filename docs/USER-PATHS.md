@@ -113,9 +113,17 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - A path in `kubeconfig_paths` may be a folder with one file per cluster. Its files are read in the order of their names
   (compared byte by byte: `10` before `2`, `B` before `a`), in the folder's place in the list, and the first file that
   defines a name wins. A file that is also listed by itself keeps its own place. A file put in the folder shows its
-  clusters by itself, and no sign-in command runs for it.
-  - A new file that sorts before another one can take over a context. That is a changed definition as an edit is: a write
-    reviewed before it is refused, sessions end, and an unlock or an allowed sign-in does not carry over.
+  clusters by itself, and no sign-in command runs because of it.
+  - A new file that sorts before another one can take over a context, or the cluster or user entry it names. A cluster
+    whose definition moves to another file of the folder waits until I connect it again, whether it is selected, in the
+    open set or kept watching. The main area says "Not connected", names the file and offers Connect; a cluster kept
+    watching asks to be confirmed. Its session unlock and its allowed background sign-in end, and a write reviewed before
+    is refused, also when the server is the same. Its shells and log tabs end when the server or proxy is another one; on
+    the same server those already open go on. A cluster trusted in Settings stays trusted on its server.
+  - An edit within the same file, and the same definition in another file, behave as for a listed file: the cluster
+    connects again by itself, and an unlock holds on the same server.
+  - Saving a file that gives nothing, such as a note or a sign-in command's own cache, ends no port-forward and no
+    running sign-in.
   - A file in it that is broken, half-written or can't be read counts as a listed one does: it is named, what it defined
     stays, and writes to clusters it could redefine wait. A folder that can't be read, or that is gone after it gave a
     cluster, is treated the same: its clusters stay, held, until it is back or its path is removed in Settings.
