@@ -952,7 +952,20 @@ Deferred until cluster sets are scheduled (#199).
 - **Then** one notification names the cluster, and opening the alert opens that cluster and no other.
 - Select **Alerts** in the sidebar, choose **Show Alerts** in View or the command palette, use the tray,
   or press Cmd-Shift-A (Ctrl-Shift-A on Linux). The active cluster stays connected.
-- Filter by cluster, saved set, namespace, workload, problem, time and severity. The view groups alerts by cluster, with critical
+- The header's Alerts button says what holds where it is drawn. On Home and in Alerts it counts watched clusters
+  ("Alerts on for 8 of 10 watched"), and its menu names those with alerts off and changes only what holds for every
+  cluster. In one cluster's header it reads "Alerts: on here" or "Alerts: off here", its tooltip says whether problems are
+  still found after I leave the cluster, and its menu has that cluster's choices under its name. In a set's header the
+  menu lists the members by name, each with its own choices. A choice is refused if the context moved to another server
+  since the menu was opened.
+- A cluster's choice is also in its sidebar row's menu (**Alerts**) and on its heading in Alerts. A watched cluster whose
+  own setting turns alerts off has a muted bell in the sidebar, and one that posts none while others do says "alerts
+  off" on its Home card or has the bell in its table row.
+- Settings > Alerts says how many watched clusters will alert ("9 of 12 watched clusters will alert.") and names each
+  other one with why (alerts off, sign-in needed, paused, starting or unavailable, as Home counts them) and a button
+  that goes to its alert setting or to Home.
+- Filter by cluster, saved set, namespace, workload, problem, time, severity and state (**Active only**: problems not
+  known to have recovered). The view groups alerts by cluster, with critical
   problems first. Each row shows how long ago it was raised. Snoozed and acknowledged alerts stay visible.
   **Several clusters** holds fleet summaries. Alerts from a changed context are listed separately,
   excluded from current sets and unavailable to open. **Incident History** on a row shows the
@@ -963,14 +976,21 @@ Deferred until cluster sets are scheduled (#199).
   **Snooze 24 h** (or **Unsnooze**) and **Investigate with agent** when available.
   When the alert matches a live problem, its menu also offers the problem row's Logs, Previous Logs and Record actions where supported.
   Snoozing removes only that entry from the badge until the snooze ends. New problems still notify.
-  **Acknowledge All** applies across clusters, including alerts hidden by filters.
+- When a problem recovers, its alert says "Recovered at" with the time and no longer counts in the sidebar or its
+  cluster's heading. The entry and its acknowledgement stay, and the same problem raised again is a new alert. Losing
+  sight of a cluster never marks a problem recovered.
+- **Acknowledge All N** acknowledges every alert listed, and with a filter active **Acknowledge N Shown** acts only on the
+  alerts shown: hidden ones stay new. On Home, "Since you last looked" has the same button for the incidents it covers,
+  and says how many of them, and how many critical ones, have no row there; "+N more" opens Alerts on the rest.
+  **Undo** is offered for 10 seconds and gives back exactly those alerts, with their snoozes.
 - Alert history includes clusters with alerts off and lasts up to 30 days, subject to limits of 4096 events
   and 4 MiB on disk. A problem that returns on the same object after resolution counts as a recurrence.
   Each entry says when it was raised. One from an earlier run says so too, keeps its acknowledgement and
   snooze, and shows once its context points at the API server it was raised on; opening it goes to that context only while it still does. A
   history file that cannot be read starts the view empty and never stops Flint from starting.
 - **Send Test Notification** in Settings > Alerts (or the command palette, which opens that page) works even with desktop alerts off, and never asks the system for permission: only turning notifications on does. Settings shows the system's answer beside the test button and reports delivery for real alerts separately. The last permission answer and the last real delivery stay shown after alerts are turned off; a refusal is shown once. Clicking a test notification does not bring Flint forward.
-- Tests: e2e (`flint-e2e/tests/app/notifications.rs`), ui (`ui/alert_inbox_tests.rs`).
+- Tests: e2e (`flint-e2e/tests/app/notifications.rs`), ui (`ui/alert_inbox_tests.rs`, `ui/alert_menu_tests.rs`,
+  `ui/alert_reach_tests.rs`, `ui/alert_undo_tests.rs`).
 
 ### UP-164 Get alerts on my phone or in Slack through a webhook
 - **Given** Settings > Alert webhook, off by default: with no webhook added it reads "Off: no webhook added. Nothing
@@ -988,6 +1008,8 @@ Deferred until cluster sets are scheduled (#199).
 - Each webhook shows its host, when consent was given and its last delivery, with **Send Test** and **Remove**, which
   withdraws the consent. The URL is a secret: it is kept in `alert-webhooks.toml` beside `settings.toml`, readable only
   by me, and never shown, logged or put in an error past its scheme and host. At most four webhooks.
+- While `alert-webhooks.toml` cannot be read, nothing is sent: the section reads "Paused" with why, whatever it lists,
+  and Alerts and the Alerts menu say it too.
 - Tests: unit (`flint-core/src/alert_webhook_tests.rs`: local receiver, consent, payload, retry), ui
   (`ui/alert_webhook_tests.rs`, `ui/settings_webhook_tests.rs`).
 

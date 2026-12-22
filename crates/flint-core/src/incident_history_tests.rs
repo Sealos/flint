@@ -38,6 +38,7 @@ fn incident(cluster: &str, minute: i64, event: AlertEvent) -> Incident {
         body: format!("Node is not ready: n{minute}"),
         delivery: IncidentDelivery::Off,
         acknowledged: false,
+        undone_acks: 0,
         snoozed_until: None,
         event,
     }
@@ -469,6 +470,25 @@ fn the_copy_changed_more_often_wins_and_an_acknowledgement_stays() {
     theirs.acknowledged = false;
     theirs.revision = 4;
     assert_eq!(newer(ours, theirs.clone()), theirs);
+}
+
+#[test]
+fn an_undone_acknowledgement_wins_over_the_copy_saved_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = IncidentStore::new(dir.path());
+    let mut incident = plain("prod", 0);
+    (incident.acknowledged, incident.revision) = (true, 1);
+    store.save(1, vec![incident.clone()]).unwrap();
+    incident.acknowledged = false;
+    (incident.undone_acks, incident.revision) = (1, 2);
+    store.save(2, vec![incident.clone()]).unwrap();
+    assert_eq!(load(dir.path()), [incident.clone()]);
+
+    // Acknowledged again after the undo, by either copy.
+    let mut again = incident.clone();
+    (again.acknowledged, again.revision) = (true, 3);
+    assert!(newer(incident.clone(), again.clone()).acknowledged);
+    assert!(newer(again, incident).acknowledged);
 }
 
 #[test]

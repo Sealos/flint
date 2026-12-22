@@ -198,6 +198,8 @@ pub struct WebhookView {
     pub error: Option<String>,
     /// The file could not be read: nothing can be added over it.
     pub unreadable: bool,
+    /// Why nothing is sent now ([`alert_webhook::paused`]).
+    pub paused: Option<String>,
     /// Withdrawn here but still named in the file, shown to their host: a restart or another
     /// Flint would send there.
     pub lingering: Vec<String>,
@@ -218,9 +220,23 @@ impl WebhookView {
                 .collect(),
             error: alert_webhook::error(cx).map(str::to_owned),
             unreadable: alert_webhook::unreadable(cx),
+            paused: alert_webhook::paused(cx),
             lingering: alert_webhook::lingering(cx),
         }
     }
+}
+
+/// The state line while the file cannot be read, naming what was removed here and may still be in
+/// it: another Flint would send there once it can read the file.
+fn state_paused(view: &WebhookView) -> String {
+    let mut text = format!("Paused: {}", view.paused.as_deref().unwrap_or_default());
+    if !view.lingering.is_empty() {
+        text.push_str(&format!(
+            " Removed here but maybe still in the file: {}.",
+            view.lingering.join(", ")
+        ));
+    }
+    text
 }
 
 /// The section's rows, in [`WebhookStop::row`] order.
@@ -231,7 +247,10 @@ pub fn body(page: &SettingsPage, view: &WebhookView, theme: &Theme) -> Vec<AnyEl
         group("What is sent", WHAT_IS_SENT, false, theme)
             .child({
                 let on = saved.iter().any(|row| row.consented);
+                let danger = view.paused.is_some() || !view.lingering.is_empty();
                 let state = match (on, view.lingering.is_empty()) {
+                    // First: whatever is listed below, nothing is sent.
+                    _ if view.paused.is_some() => state_paused(view),
                     (true, true) => {
                         "On for the webhooks below, for clusters whose notifications are on."
                             .to_owned()
@@ -255,7 +274,7 @@ pub fn body(page: &SettingsPage, view: &WebhookView, theme: &Theme) -> Vec<AnyEl
                 div()
                     .id("settings-webhook-state")
                     .text_xs()
-                    .when(!view.lingering.is_empty(), |el| el.text_color(theme.danger))
+                    .when(danger, |el| el.text_color(theme.danger))
                     .aria_label(state.clone())
                     .child(state)
                     .test_support()
@@ -315,7 +334,7 @@ pub fn body(page: &SettingsPage, view: &WebhookView, theme: &Theme) -> Vec<AnyEl
                 .child(note)
                 .test_support()
         }))
-        .children(view.error.clone().map(|why| {
+        .children(view.error.clone().filter(|_| !view.unreadable).map(|why| {
             div()
                 .id("settings-webhook-error")
                 .text_xs()

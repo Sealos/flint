@@ -12,6 +12,7 @@
 
 // module-tests: incident_history_tests.rs
 
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
@@ -99,6 +100,9 @@ pub struct Incident {
     pub body: String,
     pub delivery: IncidentDelivery,
     pub acknowledged: bool,
+    /// How many times its acknowledgement was undone. Of two copies, the higher says whether it
+    /// is acknowledged.
+    pub undone_acks: u32,
     pub snoozed_until: Option<Timestamp>,
     /// Its `cluster` (a fleet summary's `first`) is [`Self::cluster`].
     pub event: AlertEvent,
@@ -131,6 +135,8 @@ struct Record {
     body: String,
     delivery: IncidentDelivery,
     acknowledged: bool,
+    #[serde(default)]
+    undone_acks: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     snoozed_until: Option<String>,
     event: EventRecord,
@@ -215,6 +221,7 @@ impl Record {
             body: incident.body.clone(),
             delivery: incident.delivery,
             acknowledged: incident.acknowledged,
+            undone_acks: incident.undone_acks,
             snoozed_until: incident.snoozed_until.map(|until| until.to_string()),
             event,
         }
@@ -324,6 +331,7 @@ impl Record {
             body: self.body,
             delivery: self.delivery,
             acknowledged: self.acknowledged,
+            undone_acks: self.undone_acks,
             snoozed_until,
             event,
         })
@@ -623,10 +631,15 @@ fn merged(held: &HashSet<String>, ours: Vec<Incident>, theirs: Vec<Incident>) ->
     merged
 }
 
-/// Of two copies of one incident, the one changed more often. An acknowledgement is never
-/// taken back, so either copy's counts.
+/// Of two copies of one incident, the one changed more often. Either copy's acknowledgement
+/// counts, unless the other undid it since.
 fn newer(ours: Incident, theirs: Incident) -> Incident {
-    let acknowledged = ours.acknowledged || theirs.acknowledged;
+    let acknowledged = match ours.undone_acks.cmp(&theirs.undone_acks) {
+        Ordering::Greater => ours.acknowledged,
+        Ordering::Less => theirs.acknowledged,
+        Ordering::Equal => ours.acknowledged || theirs.acknowledged,
+    };
+    let undone_acks = ours.undone_acks.max(theirs.undone_acks);
     let recording = ours.recording.or(theirs.recording);
     let mut newer = if theirs.revision > ours.revision {
         theirs
@@ -634,6 +647,7 @@ fn newer(ours: Incident, theirs: Incident) -> Incident {
         ours
     };
     newer.acknowledged = acknowledged;
+    newer.undone_acks = undone_acks;
     newer.recording = newer.recording.or(recording);
     if acknowledged {
         newer.snoozed_until = None;

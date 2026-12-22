@@ -39,12 +39,12 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::alert_center::inbox::{
-    ClearAlertFilters, CloseAlertHistory, SetAlertFilter, ShowAlertHistory,
+    ClearAlertFilters, CloseAlertHistory, SetAlertFilter, ShowAlertHistory, ShowClusterAlerts,
 };
 pub use super::alert_center::{
     AcknowledgeAlert, AcknowledgeAlerts, AcknowledgeAllAlerts, InvestigateAlert, OpenAlert,
     SendTestNotification, SetClusterAlerts, ShowAlerts, SnoozeAlert, ToggleDesktopNotifications,
-    UnsnoozeAlert,
+    UndoAcknowledgeAlerts, UnsnoozeAlert,
 };
 use super::compare::COMPARE_VIEW;
 pub use super::compare::{
@@ -71,8 +71,8 @@ pub use super::settings_thresholds::{
 };
 pub use super::settings_view::{
     ActivateSettingsControl, CloseSettings, EditAppearance, EditDesktopNotifications, EditKeymap,
-    EditWatchMode, NextSettingsControl, OpenSettings, PreviousSettingsControl, RevertSettings,
-    SaveSettings, ShowSettingsSection,
+    EditWatchMode, FixClusterAlerts, NextSettingsControl, OpenSettings, PreviousSettingsControl,
+    RevertSettings, SaveSettings, ShowSettingsSection,
 };
 pub use super::settings_webhook::{
     AddWebhook, EditWebhookPreset, EditWebhookUrl, RemoveWebhook, SendTestWebhook,
@@ -2906,7 +2906,7 @@ const ALERT_FILTER: &[Arg] = &[
     arg(
         "field",
         "alert filter",
-        ArgKind::Choice(&["Cluster", "Set", "Namespace", "Severity"]),
+        ArgKind::Choice(&["Cluster", "Set", "Namespace", "Severity", "State"]),
     ),
     Arg {
         name: "value",
@@ -3617,6 +3617,13 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::Flint, S::Workspace)
         .hidden(),
+        Spec::with_args::<ShowClusterAlerts>(
+            "Show Cluster Alerts…",
+            "Show the alerts of one cluster.",
+            SINCE_CLUSTER,
+        )
+        .of(C::Flint, S::Workspace)
+        .hidden(),
         Spec::unit::<CloseAlertHistory>(
             "Close Alert History",
             "Return to the filtered alerts list.",
@@ -3654,6 +3661,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<AcknowledgeAllAlerts>(
             "Acknowledge All Alerts",
             "Mark every alert in the inbox as acknowledged.",
+        )
+        .of(C::Flint, S::App)
+        .hidden(),
+        Spec::unit::<UndoAcknowledgeAlerts>(
+            "Undo Acknowledge",
+            "Make the alerts acknowledged together a moment ago new again.",
         )
         .of(C::Flint, S::App)
         .hidden(),
@@ -3723,6 +3736,13 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             EDIT_KEYMAP,
         )
         .of(C::Flint, S::Settings),
+        Spec::with_args::<FixClusterAlerts>(
+            "Fix Cluster Alerts…",
+            "Show where a watched cluster that will not alert can be made to.",
+            CLUSTER,
+        )
+        .of(C::Flint, S::Settings)
+        .hidden(),
         Spec::with_args::<EditDesktopNotifications>(
             "Edit Desktop Notifications…",
             "Turn desktop notifications on or off in the Settings draft.",

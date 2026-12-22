@@ -160,6 +160,10 @@ impl TrackerInput<'_> {
 }
 
 impl super::AlertTracker {
+    fn bulk_action_on_all(&self) -> super::AcknowledgeAllAlerts {
+        self.bulk_action(self.recent().map(|r| r.notification.tag.as_str()))
+    }
+
     pub(super) fn record(
         &mut self,
         event: AlertEvent,
@@ -586,7 +590,7 @@ fn a_resolved_problem_can_raise_a_fresh_unacknowledged_alert() {
     ));
     assert_eq!(tracker.unacknowledged_count(), 0);
 
-    let all = tracker.bulk_action();
+    let all = tracker.bulk_action_on_all();
     tracker.acknowledge_all(&all);
     assert!(tracker.recent().all(|r| r.acknowledged));
     let sent = feed(&mut tracker, &prod, vec![bad_node(PROD, "n1")], at(1225));
@@ -641,7 +645,7 @@ fn a_feed_restarting_while_connected_keeps_open_alerts() {
 fn a_long_outage_is_reported_once_and_recovery_raises_nothing_old() {
     let prod = connected(PROD);
     let mut tracker = tracker();
-    raised(&mut tracker, &prod, "n1");
+    let first = raised(&mut tracker, &prod, "n1");
     let lost = summary(
         PROD,
         ConnectionState::Failed(flint_core::SafeErrorText::reduced("x")),
@@ -658,7 +662,56 @@ fn a_long_outage_is_reported_once_and_recovery_raises_nothing_old() {
     let back = feed(&mut tracker, &prod, vec![bad_node(PROD, "n1")], at(950));
     assert_eq!(back.len(), 1);
     assert!(back[0].title.starts_with("Cluster available"));
+    // The outage is over. The problem from before it is not said to be.
+    assert_eq!(tracker.unacknowledged_count(), 1);
+    let recovered = |tag: &str| tracker.find(tag).unwrap().recovered_at();
+    assert_eq!(recovered(&reported[0].tag), Some(at(950)));
+    assert_eq!(recovered(&first.tag), None);
+}
+
+#[test]
+fn a_recovered_problem_is_no_longer_open_and_a_second_raise_is() {
+    let prod = connected(PROD);
+    let other = connected("other");
+    let mut tracker = tracker();
+    let first = raised(&mut tracker, &prod, "n1");
+    // The same problem on another cluster is another incident.
+    let elsewhere = tracker
+        .record(
+            tracker.find(&first.tag).unwrap().event.clone(),
+            &input(&other, Reading::NotWatched),
+            at(600),
+        )
+        .tag;
     assert_eq!(tracker.unacknowledged_count(), 2);
+    feed(&mut tracker, &prod, vec![], at(610));
+    assert_eq!(
+        tracker.find(&first.tag).unwrap().recovered_at(),
+        None,
+        "clear for too short a time to be called recovered"
+    );
+    let resolved = feed(&mut tracker, &prod, vec![], at(1210));
+    let entry = tracker.find(&first.tag).unwrap();
+    assert_eq!(entry.recovered_at(), Some(at(1210)));
+    assert!(!entry.acknowledged, "recovering acknowledges nothing");
+    assert_eq!(tracker.find(&resolved[0].tag).unwrap().recovered_at(), None);
+    assert_eq!(tracker.find(&elsewhere).unwrap().recovered_at(), None);
+    assert_eq!(tracker.unacknowledged_count(), 1);
+
+    let again = feed(&mut tracker, &prod, vec![bad_node(PROD, "n1")], at(1225));
+    assert_eq!(tracker.find(&again[0].tag).unwrap().recovered_at(), None);
+    assert_eq!(
+        tracker.find(&first.tag).unwrap().recovered_at(),
+        Some(at(1210))
+    );
+    assert_eq!(tracker.unacknowledged_count(), 2);
+
+    // Read back in another run, the first is still recovered.
+    let mut later = super::AlertTracker::new("later".to_owned());
+    later.restore(tracker.incidents());
+    later.resume(at(1300), |_| Some(AlertOrigin::of(&prod)));
+    let recovered = later.recent().filter(|r| r.recovered_at().is_some());
+    assert_eq!(recovered.count(), 1);
 }
 
 #[test]
@@ -1779,7 +1832,7 @@ async fn acknowledging_in_the_inbox_updates_the_rows_and_count(cx: &mut TestAppC
     assert_eq!(state(cx).unacknowledged, 2);
     assert_eq!(
         t.label(cx, "alerts-menu").as_deref(),
-        Some("Alerts: off (2)")
+        Some("Alerts: off here (2)")
     );
     t.dispatch(cx, "workspace::ShowAlerts", serde_json::Value::Null)
         .unwrap();
@@ -3130,7 +3183,7 @@ fn a_restored_alert_whose_context_loses_its_server_leaves_the_inbox_untouched() 
     tracker.observe(&[input(&serverless, Reading::NotWatched)], at(800));
     assert_eq!(tracker.recent().count(), 0);
     assert_eq!(tracker.unacknowledged_count(), 0, "not on the badge");
-    let all = tracker.bulk_action();
+    let all = tracker.bulk_action_on_all();
     tracker.acknowledge_all(&all);
     assert_eq!(tracker.incidents(), before.incidents(), "kept as it was");
 
@@ -3477,7 +3530,7 @@ fn bulk_acknowledgement_skips_new_and_changed_alerts() {
     let prod = connected(PROD);
     let mut tracker = tracker();
     let first = raised(&mut tracker, &prod, "n1");
-    let action = tracker.bulk_action();
+    let action = tracker.bulk_action_on_all();
     tracker.snooze(&first.tag, at(601), 1);
     let sent = feed(
         &mut tracker,
@@ -3489,42 +3542,11 @@ fn bulk_acknowledgement_skips_new_and_changed_alerts() {
     tracker.acknowledge_all(&action);
     assert!(tracker.find(&first.tag).unwrap().snoozed_until.is_some());
     assert!(!tracker.find(&sent[0].tag).unwrap().acknowledged);
-    let all = tracker.bulk_action();
+    let all = tracker.bulk_action_on_all();
     tracker.acknowledge_all(&all);
     assert!(
         tracker
             .recent()
             .all(|r| r.acknowledged && r.snoozed_until.is_none())
     );
-}
-
-#[gpui_kit::test]
-async fn header_distinguishes_overrides_from_global_default(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    let t = open_workspace(cx, dir.path()).await;
-    cx.update(|cx| super::install_with(&t.model, Arc::new(CountingSender::default()), cx));
-    for (global, choice, readable, want) in [
-        (false, Some(true), true, "Alerts: default off · 1 on"),
-        (false, Some(true), false, "Alerts: off"),
-        (true, Some(false), true, "Alerts: default on · 1 off"),
-        (true, None, true, "Alerts: on"),
-        (false, None, true, "Alerts: off"),
-    ] {
-        t.model.update(cx, |model, cx| {
-            let settings = Arc::make_mut(&mut model.settings);
-            settings.desktop_notifications = Some(global);
-            settings.cluster_alerts = choice
-                .into_iter()
-                .map(|enabled| flint_core::settings::ClusterAlerts {
-                    context: "kind-alpha".into(),
-                    server: t.server.clone(),
-                    enabled,
-                })
-                .collect();
-            model.settings_error = (!readable).then(|| "Unreadable".into());
-            cx.notify();
-        });
-        cx.run_until_parked();
-        assert_eq!(t.label(cx, "alerts-menu").as_deref(), Some(want));
-    }
 }

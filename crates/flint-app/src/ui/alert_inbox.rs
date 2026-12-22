@@ -20,12 +20,15 @@ use gpui_kit::*;
 use jiff::Timestamp;
 use serde::Deserialize;
 
+use super::menu::Choices;
 use super::{
     AcknowledgeAlert, AlertOrigin, InvestigateAlert, OpenAlert, RecentAlert, SNOOZE_HOURS,
     SnoozeAlert, UnsnoozeAlert, earlier_run_label, menu_row,
 };
+use crate::ui::alert_reach::Reach;
 use crate::ui::notice::notice;
-use crate::ui::{menu_fit, registry};
+use crate::ui::since_last_looked::FLEET_KEY;
+use crate::ui::{alert_webhook, menu_fit, registry};
 
 /// The least of a cluster's name its entry shows.
 const MIN_NAME_CHARS: usize = 8;
@@ -92,6 +95,8 @@ pub(super) struct Row {
     pub level: Level,
     pub acknowledged: bool,
     pub snoozed: bool,
+    /// When the problem it raised was found clear again, if it was.
+    pub recovered: Option<String>,
     /// When it was raised.
     pub when: String,
     /// Why no notification was shown for it, when none was.
@@ -179,6 +184,8 @@ impl Row {
             level: Level::of(&alert.event),
             acknowledged: alert.acknowledged,
             snoozed: alert.snoozed_until.is_some(),
+            recovered: (alert.recovered_at())
+                .map(|at| format!("Recovered at {}", short_time(at, now, zone))),
             when: if alert.earlier_run {
                 earlier_run_label(alert.at, now, zone)
             } else {
@@ -200,17 +207,24 @@ impl Row {
         !self.acknowledged
     }
 
-    /// Counted as new: open, not snoozed, and something to act on.
-    fn is_new(&self) -> bool {
-        self.open() && !self.snoozed && self.level.needs_attention()
+    /// A problem not known to have recovered, acknowledged or not.
+    fn active(&self) -> bool {
+        self.level.needs_attention() && self.recovered.is_none()
     }
 
-    /// The row starts with its state when acknowledged or snoozed.
+    /// Counted as new: open, not snoozed, and something to act on.
+    fn is_new(&self) -> bool {
+        self.open() && !self.snoozed && self.active()
+    }
+
+    /// The row starts with its state when acknowledged, snoozed or recovered.
     pub(super) fn label(&self) -> String {
         if self.acknowledged {
             format!("Acknowledged: {}", self.text)
         } else if self.snoozed {
             format!("Snoozed: {}", self.text)
+        } else if let Some(recovered) = &self.recovered {
+            format!("{recovered}: {}", self.text)
         } else {
             self.text.clone()
         }
@@ -240,6 +254,8 @@ pub(super) fn short_time(at: Timestamp, now: Timestamp, zone: &jiff::tz::TimeZon
 pub(super) struct Group {
     /// What the cluster is called on screen.
     pub label: String,
+    /// The context, while it still is the cluster that raised them.
+    pub cluster: Option<Arc<str>>,
     pub rows: Vec<Row>,
 }
 
@@ -320,10 +336,15 @@ pub(super) fn group(
             Some((_, group)) => group.rows.push(row),
             None => {
                 let label = label(&source);
+                let cluster = match &source {
+                    Source::Cluster(context) => Some(Arc::clone(context)),
+                    Source::Changed { .. } | Source::Fleet => None,
+                };
                 groups.push((
                     source,
                     Group {
                         label,
+                        cluster,
                         rows: vec![row],
                     },
                 ));
@@ -546,6 +567,7 @@ enum FilterField {
     Problem,
     Time,
     Severity,
+    State,
 }
 
 impl FilterField {
@@ -558,6 +580,7 @@ impl FilterField {
             Self::Problem => "Problem",
             Self::Time => "Time",
             Self::Severity => "Severity",
+            Self::State => "State",
         }
     }
 }
@@ -587,6 +610,15 @@ pub(in crate::ui) struct ShowAlertHistory {
 #[serde(deny_unknown_fields)]
 pub(in crate::ui) struct CloseAlertHistory;
 
+/// Open Alerts on one cluster's alerts.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub(in crate::ui) struct ShowClusterAlerts {
+    /// Its context, or [`FLEET_KEY`] for the fleet-wide summaries.
+    pub cluster: String,
+}
+
 impl Workspace {
     pub(in crate::ui) fn bind_alert_actions<B: registry::Bind<Self>>(bind: B) -> B {
         bind.bind::<SetAlertFilter>(|ws, action, _, cx| {
@@ -610,6 +642,13 @@ impl Workspace {
         .bind::<CloseAlertHistory>(|ws, _, _, cx| {
             ws.change_alert_filters(|f| f.history_tag = None, cx)
         })
+        .bind::<ShowClusterAlerts>(|ws, action, window, cx| {
+            ws.open_alerts(window, cx);
+            // Alerts of a context that changed since are listed apart: with nothing under the
+            // cluster's own name, show everything rather than an empty list.
+            let label = listed_label(&action.cluster, cx);
+            ws.change_alert_filters(|f| f.only_cluster(label), cx)
+        })
     }
 }
 
@@ -620,6 +659,9 @@ pub(in crate::ui) struct Filters {
     history_tag: Option<String>,
 }
 
+/// The State filter's choice: problems not known to have recovered.
+const ACTIVE_ONLY: &str = "Active only";
+
 const WINDOWS: [(&str, i64); 3] = [
     ("Last hour", 3600),
     ("Last 24 hours", 86400),
@@ -627,6 +669,19 @@ const WINDOWS: [(&str, i64); 3] = [
 ];
 
 impl Filters {
+    /// Whether any filter may hide an alert.
+    fn active(&self) -> bool {
+        !self.choices.is_empty()
+    }
+
+    /// Shows only the alerts listed under `label`, or all of them.
+    fn only_cluster(&mut self, label: Option<String>) {
+        self.history_tag = None;
+        self.choices.clear();
+        self.choices
+            .extend(label.map(|label| (FilterField::Cluster, label)));
+    }
+
     fn matches(&self, cluster: &str, row: &Row) -> bool {
         self.choices.iter().all(|(&field, value)| match field {
             FilterField::Cluster => cluster == value,
@@ -638,6 +693,7 @@ impl Filters {
                 .iter()
                 .any(|&(label, seconds)| label == value && row.age_seconds <= seconds),
             FilterField::Severity => row.level.heading() == value,
+            FilterField::State => value == ACTIVE_ONLY && row.active(),
         })
     }
 
@@ -668,11 +724,30 @@ impl Filters {
     }
 }
 
-fn acknowledge_label<'a>(rows: impl Iterator<Item = &'a Row>) -> String {
-    match rows.filter(|row| row.snoozed).count() {
-        0 => "Acknowledge All".into(),
-        n => format!("Acknowledge All (including {n} snoozed)"),
+/// The bulk button's words for `rows`, the ones it acknowledges: how many, whether they are all
+/// there are or those a filter shows, and how many of them are snoozed.
+fn acknowledge_label(rows: &[&Row], filtered: bool) -> String {
+    let count = rows.len();
+    let label = if filtered {
+        format!("Acknowledge {count} Shown")
+    } else {
+        format!("Acknowledge All {count}")
+    };
+    match rows.iter().filter(|row| row.snoozed).count() {
+        0 => label,
+        n => format!("{label} (including {n} snoozed)"),
     }
+}
+
+/// What Alerts lists `cluster`'s alerts under, if it lists any there.
+fn listed_label(cluster: &str, cx: &App) -> Option<String> {
+    let center = cx.try_global::<super::Alerts>()?.0.read(cx);
+    let groups = center.inbox(&[], &[], cx);
+    let group = groups.into_iter().find(|group| match &group.cluster {
+        Some(context) => **context == *cluster,
+        None => cluster == FLEET_KEY && group.label == FLEET_LABEL,
+    });
+    Some(group?.label)
 }
 
 pub(in crate::ui) fn render(
@@ -687,13 +762,20 @@ pub(in crate::ui) fn render(
     let failing = center
         .failing_text(Timestamp::now(), &jiff::tz::TimeZone::system())
         .map(|text| notice("alerts-failing", text, cx.theme().warning).test_support());
+    let webhook = alert_webhook::paused(cx).map(|why| {
+        let text = format!("Alert webhook paused: {why}");
+        notice("alerts-webhook-paused", text, cx.theme().danger).test_support()
+    });
     let rows = || groups.iter().flat_map(|group| group.rows.iter());
     let mut bar = h_flex()
         .flex_wrap()
         .gap_2()
         .flex_none()
         .child(heading(center.view_count(), rows().count()))
-        .children(super::render_button(cx));
+        .children(super::menu::render_button(
+            super::menu::Scope::Fleet(Reach::of(center.model.read(cx))),
+            cx,
+        ));
     let history = filters.history_tag.as_ref().and_then(|tag| {
         groups
             .iter()
@@ -747,6 +829,7 @@ pub(in crate::ui) fn render(
                 FilterField::Severity,
                 rows().map(|r| r.level.heading().to_owned()).collect(),
             ))
+            .child(filters.picker(FilterField::State, BTreeSet::from([ACTIVE_ONLY.to_owned()])))
             .child(
                 Button::new("alerts-clear")
                     .xsmall()
@@ -755,14 +838,32 @@ pub(in crate::ui) fn render(
                     .label("Clear Filters")
                     .on_click(registry::on_click(ClearAlertFilters)),
             );
-        if center.view_count() > 0 {
-            let acknowledge = center.tracker.bulk_action();
+        let filtered = filters.active();
+        let chosen: Vec<&Row> = groups
+            .iter()
+            .flat_map(|group| {
+                (group.rows.iter())
+                    .filter(|row| row.open() && (!filtered || filters.matches(&group.label, row)))
+            })
+            .collect();
+        if !chosen.is_empty() {
+            let acknowledge = center
+                .tracker
+                .bulk_action(chosen.iter().map(|row| row.tag.as_str()));
+            let hidden = rows().filter(|row| row.open()).count() - chosen.len();
             bar = bar.child(
                 Button::new("alerts-ack-all")
                     .xsmall()
                     .tab_stop(true)
-                    .label(acknowledge_label(rows()))
-                    .tooltip("Acknowledge every alert, including those hidden by filters")
+                    .label(acknowledge_label(&chosen, filtered))
+                    .tooltip(if hidden > 0 {
+                        format!(
+                            "Acknowledge only the alerts shown. {hidden} hidden by the filters \
+                             stay as they are."
+                        )
+                    } else {
+                        "Acknowledge every alert listed here".to_owned()
+                    })
                     .on_click(registry::on_click(acknowledge)),
             );
         }
@@ -823,7 +924,17 @@ pub(in crate::ui) fn render(
             continue;
         }
         visible.extend(group.rows.iter().map(|r| r.tag.clone()));
-        list = list.child(div().flex_none().pt_2().child(group.title(80)));
+        let choices = (group.cluster.as_ref())
+            .and_then(|cluster| Choices::of(center.model.read(cx), cluster));
+        list = list.child(
+            h_flex()
+                .flex_none()
+                .flex_wrap()
+                .pt_2()
+                .gap_2()
+                .child(group.title(80))
+                .children(choices.map(Choices::heading_button)),
+        );
         if history.is_none() {
             group.rows.sort_by_key(|row| (!row.is_new(), row.level));
         }
@@ -834,6 +945,7 @@ pub(in crate::ui) fn render(
                 .text_xs()
                 .child(row.level.heading())
                 .child(format!("{} ago · {}", row.age, row.when))
+                .children(row.recovered.clone())
                 .children(row.unsent.clone())
                 .when_some(row.recording.clone(), |controls, recording| {
                     controls.child(
@@ -910,7 +1022,9 @@ pub(in crate::ui) fn render(
         .p_3()
         .gap_2()
         .child(bar)
+        .children(webhook)
         .children(failing)
+        .children(super::undo::render(cx))
         .child(list)
         .into_any_element()
 }

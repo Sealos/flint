@@ -33,6 +33,7 @@ fn row(tag: &str, level: Level) -> Row {
         level,
         acknowledged: false,
         snoozed: false,
+        recovered: None,
         when: "Raised 10:00".to_owned(),
         unsent: None,
         replay: None,
@@ -155,6 +156,7 @@ fn a_changed_identity_and_several_clusters_get_entries_of_their_own() {
 fn a_long_cluster_name_is_cut_in_its_middle_and_keeps_its_counts() {
     let group = Group {
         label: format!("{} (changed) #2", "x".repeat(80)),
+        cluster: None,
         rows: vec![row("c", Level::Critical)],
     };
     let title = group.title(50);
@@ -171,6 +173,7 @@ fn a_cluster_entry_counts_what_is_new_and_all_it_holds() {
     acknowledged.acknowledged = true;
     let group = Group {
         label: "prod".to_owned(),
+        cluster: None,
         rows: vec![
             row("c1", Level::Critical),
             row("c2", Level::Critical),
@@ -187,6 +190,7 @@ fn a_cluster_entry_counts_what_is_new_and_all_it_holds() {
 
     let quiet = Group {
         label: "dev".to_owned(),
+        cluster: None,
         rows: vec![row("r", Level::Other)],
     };
     assert_eq!(quiet.title(usize::MAX), "dev: nothing new (1 alert)");
@@ -236,6 +240,46 @@ fn filters_intersect_on_the_same_alert() {
 }
 
 #[test]
+fn a_recovered_alert_is_not_new_and_active_only_hides_it() {
+    let mut recovered = row("r", Level::Critical);
+    recovered.recovered = Some("Recovered at 10:05".into());
+    let mut acknowledged = row("k", Level::Critical);
+    acknowledged.acknowledged = true;
+    assert_eq!(recovered.label(), "Recovered at 10:05: alert r");
+    let mut filters = super::Filters::default();
+    assert!(!filters.active());
+    filters
+        .choices
+        .insert(super::FilterField::State, super::ACTIVE_ONLY.into());
+    assert!(filters.active());
+    assert!(!filters.matches("c", &recovered));
+    assert!(!filters.matches("c", &row("o", Level::Other)));
+    assert!(filters.matches("c", &row("w", Level::Warning)));
+    assert!(filters.matches("c", &acknowledged), "still going on");
+
+    let group = Group {
+        label: "prod".to_owned(),
+        cluster: None,
+        rows: vec![recovered, row("w", Level::Warning)],
+    };
+    assert_eq!(group.title(usize::MAX), "prod: 1 warning (2 alerts)");
+}
+
+#[test]
+fn only_a_cluster_as_it_is_now_can_be_chosen_from_its_heading() {
+    let groups = group(
+        [
+            (on("a"), row("now", Level::Warning)),
+            (Source::Fleet, row("fleet", Level::Warning)),
+            (changed("a", 2), row("old", Level::Warning)),
+        ],
+        label,
+    );
+    let named: Vec<Option<&str>> = groups.iter().map(|g| g.cluster.as_deref()).collect();
+    assert_eq!(named, [Some("a"), None, None]);
+}
+
+#[test]
 fn age_is_elapsed_time_even_across_days_or_clock_skew() {
     assert_eq!(super::age(-1), "<1m");
     assert_eq!(super::age(90), "1m");
@@ -268,7 +312,7 @@ async fn filtering_and_snoozing_from_the_sidebar_affects_only_the_chosen_alert(
     assert!(t.find(cx, beta_actions.clone()).is_some());
     assert_eq!(
         t.label(cx, "alerts-ack-all").as_deref(),
-        Some("Acknowledge All")
+        Some("Acknowledge All 2")
     );
 
     t.click(cx, "alerts-filter-Cluster");
@@ -295,7 +339,7 @@ async fn filtering_and_snoozing_from_the_sidebar_affects_only_the_chosen_alert(
     );
     t.click(cx, "alerts-clear");
     t.click(cx, "alerts-filter-Cluster");
-    // All, alpha, beta. The snoozed alpha is hidden but still affected.
+    // All, alpha, beta. The snoozed alpha is hidden, so it is left alone.
     for key in ["down", "down", "down", "enter"] {
         t.press(cx, key);
     }
@@ -303,7 +347,12 @@ async fn filtering_and_snoozing_from_the_sidebar_affects_only_the_chosen_alert(
     assert!(t.find(cx, beta_actions).is_some());
     assert_eq!(
         t.label(cx, "alerts-ack-all").as_deref(),
-        Some("Acknowledge All (including 1 snoozed)")
+        Some("Acknowledge 1 Shown")
+    );
+    t.click(cx, "alerts-clear");
+    assert_eq!(
+        t.label(cx, "alerts-ack-all").as_deref(),
+        Some("Acknowledge All 2 (including 1 snoozed)")
     );
 }
 

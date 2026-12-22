@@ -24,6 +24,7 @@ use gpui_kit::component::Theme;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::*;
 
+use super::alert_reach::RowAlerts;
 use super::cluster_tag;
 use super::nav::NavPanel;
 use super::tooltip_text::{cap_width, shorten_path};
@@ -824,6 +825,7 @@ impl ClustersModel {
         let (phase, problems) = self.sidebar_read(cluster, &coverage);
         SidebarStatus {
             details: cluster_details(self, cluster, &coverage, phase, problems),
+            muted: RowAlerts::of(self, cluster, &coverage).is_some_and(|alerts| alerts.marked),
             phase,
             coverage,
             problems,
@@ -1178,6 +1180,8 @@ pub struct SidebarStatus {
     pub coverage: Coverage,
     pub problems: Option<ProblemBadge>,
     pub pinned: bool,
+    /// Its own setting turns its alerts off while alerts are on in general.
+    pub muted: bool,
     pub details: String,
 }
 
@@ -1557,11 +1561,13 @@ fn cluster_details_without_source(
         Coverage::Connecting { .. } => format!("{}{wait}{problems}{pin}", coverage.label()),
         _ => format!("{state}\n{}{wait}{problems}{pin}", coverage.label()),
     };
+    let alerts = RowAlerts::of(model, cluster, coverage)
+        .map_or_else(String::new, |alerts| format!("\n{}", alerts.text()));
     let tag_line = model
         .cluster_tag(cluster)
         .map_or_else(String::new, |t| format!("\n{}", cluster_tag::tag_text(t)));
     format!(
-        "{name}\n{}\n{state}\n{}{tag_line}",
+        "{name}\n{}\n{state}{alerts}\n{}{tag_line}",
         server_text(cluster.info.server.as_deref()),
         if model.writes_paused(cluster) {
             WRITES_PAUSED_TIP.to_owned()

@@ -18,14 +18,17 @@ pub enum FlintIcon {
     ShieldCheck,
     /// A cluster pinned to the top of the sidebar.
     Pin,
+    /// A watched cluster whose alerts are off.
+    BellOff,
 }
 
 impl FlintIcon {
-    const ALL: [FlintIcon; 4] = [
+    const ALL: [FlintIcon; 5] = [
         FlintIcon::Lock,
         FlintIcon::LockOpen,
         FlintIcon::ShieldCheck,
         FlintIcon::Pin,
+        FlintIcon::BellOff,
     ];
 
     fn asset_path(self) -> &'static str {
@@ -34,6 +37,7 @@ impl FlintIcon {
             FlintIcon::LockOpen => "icons/flint/lock-open.svg",
             FlintIcon::ShieldCheck => "icons/flint/shield-check.svg",
             FlintIcon::Pin => "icons/flint/pin.svg",
+            FlintIcon::BellOff => "icons/flint/bell-off.svg",
         }
     }
 
@@ -43,6 +47,7 @@ impl FlintIcon {
             FlintIcon::LockOpen => include_bytes!("../../assets/icons/lock-open.svg"),
             FlintIcon::ShieldCheck => include_bytes!("../../assets/icons/shield-check.svg"),
             FlintIcon::Pin => include_bytes!("../../assets/icons/pin.svg"),
+            FlintIcon::BellOff => include_bytes!("../../assets/icons/bell-off.svg"),
         }
     }
 }

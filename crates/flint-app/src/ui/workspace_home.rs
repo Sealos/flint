@@ -26,6 +26,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jiff::Timestamp;
 
+use super::super::alert_center::menu::{
+    Scope as AlertScope, render_button as render_alerts_button,
+};
+use super::super::alert_reach::Reach;
 use super::super::clusters::{Coverage, PickedCluster};
 use super::super::dashboard::FeedId;
 use super::super::dashboard::cluster_card::{
@@ -1095,6 +1099,8 @@ impl Workspace {
         let model = self.model.read(cx);
         let names = model.names();
         let settings_ok = model.settings_error.is_none();
+        let ids = plan.watched.iter().map(|(cluster, _)| cluster.as_str());
+        let reach = Reach::over(model, ids);
         let mut watched: Vec<_> = plan
             .watched
             .into_iter()
@@ -1123,6 +1129,7 @@ impl Workspace {
                     .filter(|card| unreachable.is_none() || card.card.carried)
                     .filter(|card| blocked.is_none() || card.card.state.note() == blocked);
                 WatchedCard {
+                    alerts_off: reach.is_muted(&cluster),
                     coverage,
                     keep,
                     card,
@@ -1262,6 +1269,7 @@ impl Workspace {
             fleet,
             problems,
             since_last_looked,
+            reach,
             error: self.home.sign_in_error.clone(),
             sign_ins,
             unwatched,
@@ -1466,8 +1474,10 @@ impl Workspace {
         let on_sign_ins: OnSignIns = Rc::new(move |click, cx| {
             let _ = workspace.update(cx, |ws, cx| ws.sign_in_home_clusters(click, cx));
         });
+        let view = self.home_view(cx);
+        let alerts = AlertScope::Fleet(view.reach.clone());
         let page = home::render(
-            &self.home_view(cx),
+            &view,
             &actions,
             &SignInClicks {
                 one: on_sign_in,
@@ -1481,7 +1491,7 @@ impl Workspace {
                 blocks: &self.home.blocks,
                 focused: self.home.focused,
             },
-            super::super::alert_center::render_button(cx).map(IntoElement::into_any_element),
+            render_alerts_button(alerts, cx).map(IntoElement::into_any_element),
             cx,
         );
         let Some(set) = self.large_home_set(cx) else {

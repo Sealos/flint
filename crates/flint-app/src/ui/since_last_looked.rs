@@ -4,7 +4,9 @@
 //!
 //! Read-only display: each entry links to its alert ([`OpenAlert`]), to its recording when one
 //! exists ([`OpenRecording`]), and acknowledges through the existing inbox acknowledge
-//! ([`AcknowledgeAlert`] / [`AcknowledgeAlerts`]). Hidden when there is nothing new.
+//! ([`AcknowledgeAlert`] / [`AcknowledgeAlerts`]). Acknowledge All says how many incidents it
+//! covers, and a line under it how many of those are not on screen. Hidden when there is nothing
+//! new.
 //!
 //! Each cluster is one line of counts ("homelab 19 new, 1 resolved") until it is expanded
 //! ([`ToggleSinceLastLookedCluster`]), so a busy night never pushes Home's problem list below the
@@ -23,7 +25,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jiff::Timestamp;
 
-use super::alert_center::{AcknowledgeAlert, AcknowledgeAlerts, OpenAlert, RecentAlert};
+use super::alert_center::inbox::ShowClusterAlerts;
+use super::alert_center::{
+    AcknowledgeAlert, AcknowledgeAlerts, OpenAlert, RecentAlert, ShowAlerts,
+};
 use super::registry::{self, OpenRecording, ToggleSinceLastLookedCluster};
 use crate::notifications::clean;
 
@@ -181,6 +186,37 @@ impl SinceLastLooked {
             .iter()
             .flat_map(|cluster| cluster.incidents.iter().map(|i| i.tag.clone()))
             .collect()
+    }
+
+    /// How many incidents have no row on screen, in a folded cluster or past the most shown, and
+    /// how many of those are critical.
+    fn not_shown(&self) -> (usize, usize) {
+        let hidden = self.clusters.iter().enumerate().flat_map(|(at, cluster)| {
+            let shown = if at < MAX_CLUSTERS_SHOWN && cluster.expanded {
+                MAX_PER_CLUSTER_SHOWN
+            } else {
+                0
+            };
+            cluster.incidents.iter().skip(shown)
+        });
+        hidden.fold((0, 0), |(all, critical), incident| {
+            let is_critical = incident.kind == IncidentKind::Critical;
+            (all + 1, critical + usize::from(is_critical))
+        })
+    }
+
+    /// What Acknowledge All covers beyond the rows on screen, if anything.
+    pub(super) fn not_shown_text(&self) -> Option<String> {
+        let (all, critical) = self.not_shown();
+        let noun = if all == 1 { "incident" } else { "incidents" };
+        let verb = if all == 1 { "is" } else { "are" };
+        match (all, critical) {
+            (0, _) => None,
+            (all, 0) => Some(format!("{all} {noun} {verb} not shown here.")),
+            (all, critical) => Some(format!(
+                "{all} {noun} {verb} not shown here, {critical} of them critical."
+            )),
+        }
     }
 }
 
@@ -415,6 +451,7 @@ pub(super) fn render(summary: &SinceLastLooked, theme: &Theme) -> impl IntoEleme
     if summary.all_earlier_run {
         header_title.push_str(" · earlier run");
     }
+    let (tags, not_shown) = (summary.tags(), summary.not_shown_text());
     let more_clusters = summary.clusters.len().saturating_sub(MAX_CLUSTERS_SHOWN);
 
     v_flex()
@@ -460,14 +497,31 @@ pub(super) fn render(summary: &SinceLastLooked, theme: &Theme) -> impl IntoEleme
                     Button::new("home-since-acknowledge-all")
                         .xsmall()
                         .ghost()
-                        .label("Acknowledge All")
-                        .accessibility_label("Acknowledge all incidents since you last looked")
-                        .tooltip("Acknowledge every incident since you last looked.")
-                        .on_click(registry::on_click(AcknowledgeAlerts {
-                            tags: summary.tags(),
-                        })),
+                        .label(format!("Acknowledge All {}", tags.len()))
+                        .accessibility_label(format!(
+                            "Acknowledge all {} incidents since you last looked",
+                            tags.len()
+                        ))
+                        .tooltip(match &not_shown {
+                            Some(hidden) => format!(
+                                "Acknowledge every incident since you last looked. {hidden}"
+                            ),
+                            None => "Acknowledge every incident since you last looked.".to_owned(),
+                        })
+                        .on_click(registry::on_click(AcknowledgeAlerts { tags })),
                 ),
         )
+        .when_some(not_shown, |el, text| {
+            el.child(
+                div()
+                    .id("home-since-not-shown")
+                    .aria_label(text.clone())
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(text)
+                    .test_support(),
+            )
+        })
         .child(
             v_flex().gap_1().children(
                 summary
@@ -479,12 +533,21 @@ pub(super) fn render(summary: &SinceLastLooked, theme: &Theme) -> impl IntoEleme
         )
         .when(more_clusters > 0, |el| {
             el.child(
-                div()
-                    .id("home-since-more-clusters")
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(format!("+{more_clusters} more clusters in Alerts"))
-                    .test_support(),
+                h_flex().child(
+                    Button::new("home-since-more-clusters")
+                        .xsmall()
+                        .link()
+                        .tab_stop(true)
+                        .label(format!(
+                            "+{more_clusters} more {} in Alerts",
+                            if more_clusters == 1 {
+                                "cluster"
+                            } else {
+                                "clusters"
+                            }
+                        ))
+                        .on_click(registry::on_click(ShowAlerts)),
+                ),
             )
         })
         .test_support()
@@ -558,11 +621,20 @@ fn render_cluster(
         })
         .when(cluster.expanded && extra > 0, |el| {
             el.child(
-                div()
-                    .pl_3()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(format!("+{extra} more in Alerts")),
+                h_flex().pl_3().child(
+                    Button::new(SharedString::from(format!("home-since-more-{key}")))
+                        .xsmall()
+                        .link()
+                        .tab_stop(true)
+                        .label(format!("+{extra} more in Alerts"))
+                        .accessibility_label(format!(
+                            "Show {extra} more incidents of {} in Alerts",
+                            cluster.cluster
+                        ))
+                        .on_click(registry::on_click(ShowClusterAlerts {
+                            cluster: key.clone(),
+                        })),
+                ),
             )
         })
 }

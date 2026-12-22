@@ -729,6 +729,8 @@ pub(super) struct WatchedCard<'a> {
     /// Why its card shows no values, or a note beside carried ones: a connection issue
     /// ([`unreachable_text`]) or a blocked cluster whose current card has not arrived yet.
     pub unreachable: Option<String>,
+    /// It posts no alerts, while others do ([`super::alert_reach::Reach::muted`]).
+    pub alerts_off: bool,
 }
 
 impl WatchedCard<'_> {
@@ -788,6 +790,8 @@ pub(super) struct HomeView<'a> {
     pub filter: HomeFilter,
     /// New and resolved incidents per cluster since the user last looked (#1307).
     pub since_last_looked: Option<SinceLastLooked>,
+    /// Which of the watched clusters post alerts, whatever the filter shows.
+    pub reach: super::alert_reach::Reach,
     /// Why the last Sign in was refused.
     pub error: Option<String>,
     /// The sign-ins of several clusters at once (#1306).
@@ -931,6 +935,11 @@ fn status_of(watched: &WatchedCard<'_>) -> (SharedString, String) {
             |word| keep_watching::for_session(word, watched.session),
         ),
     });
+    let text = if watched.alerts_off {
+        SharedString::from(format!("{text} · alerts off"))
+    } else {
+        text
+    };
     let tip = match watched.session_tip {
         Some(tip) => format!("{text}. {tip}"),
         None => text.to_string(),
@@ -1616,6 +1625,7 @@ pub(super) fn render(
         .when_some(view.since_last_looked.as_ref(), |el, summary| {
             el.child(super::since_last_looked::render(summary, theme))
         })
+        .children(super::alert_center::undo::render(cx))
         .when_some(view.error.clone(), |el, error| {
             el.child(
                 div()
@@ -2544,6 +2554,7 @@ mod tests {
                 waiting_for: None,
                 cancel: false,
                 unreachable: None,
+                alerts_off: false,
             })
             .collect()
     }
@@ -2634,6 +2645,7 @@ mod tests {
                         healthy_expanded: true,
                         filter: Default::default(),
                         since_last_looked: None,
+                        reach: Default::default(),
                         error: None,
                         sign_ins: Default::default(),
                     },
@@ -2829,6 +2841,7 @@ mod tests {
                         healthy_expanded: true,
                         filter: Default::default(),
                         since_last_looked: None,
+                        reach: Default::default(),
                         error: None,
                         sign_ins: Default::default(),
                     },
@@ -2997,6 +3010,7 @@ mod tests {
                         healthy_expanded: true,
                         filter: Default::default(),
                         since_last_looked: None,
+                        reach: Default::default(),
                         error: None,
                         sign_ins: Default::default(),
                     },
@@ -3175,6 +3189,7 @@ mod tests {
                         healthy_expanded: true,
                         filter: Default::default(),
                         since_last_looked: None,
+                        reach: Default::default(),
                         error: None,
                         sign_ins: Default::default(),
                     },
@@ -3630,6 +3645,7 @@ mod tests {
             waiting_for: None,
             cancel: false,
             unreachable: unreachable.map(str::to_owned),
+            alerts_off: false,
         };
         // A healthy card first in the sidebar, a sign-in row after it: "2 watched" lands on the
         // row, which is drawn first.
@@ -3717,6 +3733,7 @@ mod tests {
             waiting_for: None,
             cancel: false,
             unreachable: unreachable.map(str::to_owned),
+            alerts_off: false,
         };
         let coverage = FleetCoverage::of(&[
             card(

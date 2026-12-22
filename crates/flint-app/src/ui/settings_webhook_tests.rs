@@ -30,7 +30,7 @@ fn the_consent_names_the_host_and_what_is_sent_never_the_path() {
 
 #[test]
 fn the_keyboard_reaches_every_control() {
-    let ids: Vec<String> = stops(Section::Webhook, false, Default::default(), 0, 2)
+    let ids: Vec<String> = stops(Section::Webhook, false, Default::default(), 0, 2, 0)
         .into_iter()
         .map(|stop| stop.id().to_string())
         .collect();
@@ -236,4 +236,69 @@ async fn consent_holds_only_for_the_url_it_was_asked_over(cx: &mut TestAppContex
 fn the_section_says_where_the_url_is_kept() {
     assert!(ADD_TEXT.contains("alert-webhooks.toml"), "{ADD_TEXT}");
     assert!(ADD_TEXT.contains(store::STORE_FILE));
+}
+
+const PAUSED: &str = "Paused: alert-webhooks.toml cannot be read, so nothing is sent.";
+
+/// The state line, while a file that cannot be read keeps every webhook from being sent to.
+fn assert_paused(cx: &mut TestAppContext, t: &TestWorkspace) {
+    let line = t.label(cx, "settings-webhook-state").unwrap();
+    assert!(line.starts_with(PAUSED), "{line}");
+    assert!(line.contains("could not parse"), "{line}");
+    assert!(t.find(cx, "settings-webhook-error").is_none(), "said once");
+}
+
+#[gpui_kit::test]
+async fn a_file_unreadable_at_launch_reads_paused_in_settings_and_alerts(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(store::STORE_FILE), "not = [toml").unwrap();
+    let t = show_webhook(cx, dir.path()).await;
+    assert_paused(cx, &t);
+    assert!(!t.has_confirmation(cx));
+
+    cx.update(|cx| {
+        super::alert_center::install_with(
+            &t.model,
+            std::sync::Arc::new(crate::notifications::FreedesktopSender),
+            cx,
+        );
+    });
+    t.click(cx, "settings-close");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    t.dispatch(cx, "workspace::ShowAlerts", Value::Null)
+        .unwrap();
+    assert!(t.find(cx, "alerts-webhook-paused").is_some());
+
+    // Fixed, and looked at again as Alerts opens.
+    std::fs::remove_file(dir.path().join(store::STORE_FILE)).unwrap();
+    t.dispatch(cx, "workspace::ShowAlerts", Value::Null)
+        .unwrap();
+    cx.run_until_parked();
+    assert!(t.find(cx, "alerts-webhook-paused").is_none());
+}
+
+#[gpui_kit::test]
+async fn a_file_that_breaks_later_reads_paused_over_the_webhooks_listed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let url = "https://ntfy.sh/topic".to_owned();
+    let saved = store::Destination {
+        preset: Preset::Ntfy,
+        url: url.clone(),
+        consent: Some(store::Consent {
+            url,
+            at: "2026-12-22T10:00:00Z".into(),
+        }),
+    };
+    store::save(dir.path(), &[saved]).unwrap();
+    let t = show_webhook(cx, dir.path()).await;
+    let line = t.label(cx, "settings-webhook-state").unwrap();
+    assert!(line.starts_with("On for the webhooks below"), "{line}");
+
+    std::fs::write(dir.path().join(store::STORE_FILE), "not = [toml").unwrap();
+    cx.update(alert_webhook::reload).await;
+    cx.run_until_parked();
+    assert_eq!(state(cx, &t).settings.webhook.saved.len(), 1);
+    assert_paused(cx, &t);
 }

@@ -26,7 +26,7 @@ use flint_core::compare::CompareTarget;
 use flint_core::keep_watching::SessionKeepWatching;
 
 use super::super::alert_center::inbox::{
-    ClearAlertFilters, CloseAlertHistory, SetAlertFilter, ShowAlertHistory,
+    ClearAlertFilters, CloseAlertHistory, SetAlertFilter, ShowAlertHistory, ShowClusterAlerts,
 };
 use super::super::compare::{self, CompareView};
 use super::super::confirm::{self, DialogText};
@@ -454,6 +454,7 @@ impl Workspace {
             .when::<SetAlertFilter>(alerts_open)
             .when::<ClearAlertFilters>(alerts_open)
             .when::<ShowAlertHistory>(alerts_open)
+            .when::<ShowClusterAlerts>(|ws, _| ws.can_open_alerts())
             .when::<CloseAlertHistory>(alerts_open)
             // macOS has these in its app menu; Linux desktops have nothing they would do.
             .when::<BackToList>(|ws, cx| ws.main_panes(cx) == MainPanes::DetailAlone)

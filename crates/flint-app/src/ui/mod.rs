@@ -11,6 +11,7 @@ mod action_log_model;
 #[cfg(test)]
 mod action_log_tests;
 mod alert_center;
+mod alert_reach;
 mod alert_webhook;
 #[cfg(test)]
 mod alert_webhook_tests;

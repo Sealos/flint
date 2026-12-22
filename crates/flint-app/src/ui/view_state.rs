@@ -214,6 +214,10 @@ pub struct SettingsState {
     pub alerts_refusal: Option<String>,
     pub alerts_delivery: Option<String>,
     pub alerts_test: Option<String>,
+    /// How many watched clusters will alert, as the section says it.
+    pub alerts_reach: Option<String>,
+    /// The contexts of the watched clusters that will not.
+    pub alerts_silent: Vec<String>,
     pub watch_mode: &'static str,
     pub log_buffer_lines: u32,
     pub log_buffer_mib: u32,

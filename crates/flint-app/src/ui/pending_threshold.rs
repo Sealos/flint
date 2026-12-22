@@ -1,5 +1,5 @@
 //! The control for how long a pod may stay Pending before it counts as a problem: a submenu of
-//! the header's Alerts menu, for all clusters and for the active one. The value is the typed
+//! the header's Alerts menu, for all clusters and for the one the header is about. The value is the typed
 //! `pending_pod_seconds` threshold, and the core applies a change to running feeds.
 
 use flint_core::settings::{ClusterPin, Settings};
@@ -43,25 +43,28 @@ fn duration_label(seconds: u32) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PendingChoices {
     global: u32,
-    /// The active cluster, if it has a server to bind an override to.
+    /// The cluster the menu is about, if it has a server to bind an override to.
     cluster: Option<ClusterChoice>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ClusterChoice {
     id: String,
+    /// Its name as shown.
+    shown: String,
     own: Option<u32>,
 }
 
 impl PendingChoices {
-    fn of_settings(settings: &Settings, active: Option<(&str, &str)>) -> Self {
+    fn of_settings(settings: &Settings, cluster: Option<(&str, &str, String)>) -> Self {
         let global = settings
             .thresholds
             .global
             .get(METRIC)
             .unwrap_or(METRIC.default_value());
-        let cluster = active.map(|(id, server)| ClusterChoice {
+        let cluster = cluster.map(|(id, server, shown)| ClusterChoice {
             id: id.to_owned(),
+            shown,
             own: settings
                 .thresholds
                 .clusters
@@ -72,12 +75,15 @@ impl PendingChoices {
         Self { global, cluster }
     }
 
-    pub(super) fn of(model: &ClustersModel) -> Self {
-        let active = model.active_cluster().and_then(|active| {
-            let server = active.info.server.as_deref()?;
-            Some((active.info.name.as_str(), server))
+    /// `cluster` is the one the menu is about, `None` where it changes only what holds for all.
+    pub(super) fn of(model: &ClustersModel, cluster: Option<&str>) -> Self {
+        let cluster = cluster.and_then(|cluster| {
+            let summary = model.clusters.iter().find(|c| c.info.name == cluster)?;
+            let server = summary.info.server.as_deref()?;
+            let name = summary.info.name.as_str();
+            Some((name, server, model.names().exact(name)))
         });
-        Self::of_settings(&model.settings, active)
+        Self::of_settings(&model.settings, cluster)
     }
 
     /// The value in force where the menu was opened.
@@ -118,7 +124,7 @@ pub(super) fn submenu(
         let Some(cluster) = &choices.cluster else {
             return sub;
         };
-        sub = sub.separator().label("This cluster").item(
+        sub = sub.separator().label(cluster.shown.clone()).item(
             PopupMenuItem::new(format!(
                 "Use the default ({})",
                 duration_label(choices.global)
@@ -193,16 +199,16 @@ mod tests {
     }
 
     #[test]
-    fn the_title_shows_the_value_in_force_for_the_active_cluster() {
+    fn the_title_shows_the_value_in_force_for_the_menus_cluster() {
         let dir = tempfile::tempdir().unwrap();
         let pin = ClusterPin::new("prod", SERVER);
         flint_core::settings::set_threshold(dir.path(), None, METRIC, Some(120)).unwrap();
         let settings =
             flint_core::settings::set_threshold(dir.path(), Some(&pin), METRIC, Some(300)).unwrap();
 
-        let here = PendingChoices::of_settings(&settings, Some(("prod", SERVER)));
+        let here = PendingChoices::of_settings(&settings, Some(("prod", SERVER, "prod".into())));
         assert_eq!(here.title(), "Pending Pods: after 5 minutes");
-        let elsewhere = PendingChoices::of_settings(&settings, Some(("dev", SERVER)));
+        let elsewhere = PendingChoices::of_settings(&settings, Some(("dev", SERVER, "dev".into())));
         assert_eq!(elsewhere.title(), "Pending Pods: after 2 minutes");
         let none = PendingChoices::of_settings(&Settings::default(), None);
         assert_eq!(none.title(), "Pending Pods: after 5 minutes");

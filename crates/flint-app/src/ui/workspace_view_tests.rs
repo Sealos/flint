@@ -79,6 +79,7 @@ async fn collapsed_cluster_dots_show_and_name_problems(cx: &mut TestAppContext) 
                 coverage: Coverage::OffThisSession,
                 problems,
                 pinned: false,
+                muted: false,
                 details: String::new(),
             };
             let dot = ws

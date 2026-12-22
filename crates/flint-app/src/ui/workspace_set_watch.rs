@@ -14,6 +14,7 @@ use flint_core::handle::AdmittedMember;
 use flint_core::keep_watching::{BackgroundSignIn, SetWatchOutcome};
 use gpui_kit::*;
 
+use super::super::super::alert_center::menu::SetMember;
 use super::super::super::registry::{Bind, WatchClusterSet};
 use super::super::super::set_watch::{self, Standing, WatchNote, WatchPlan};
 use super::{RunningSet, Workspace};
@@ -36,6 +37,20 @@ impl Workspace {
                     && summary.info.server.as_deref() == Some(member.server())
                     && member.same_endpoint(summary)
             })
+    }
+
+    /// The running set's members, for its header's Alerts menu: one no longer what the set opened
+    /// is offered no choice under its name.
+    pub(in super::super) fn set_alert_members(&self, cx: &App) -> Vec<SetMember> {
+        self.sets.running.as_ref().map_or_else(Vec::new, |run| {
+            run.members
+                .iter()
+                .map(|member| SetMember {
+                    cluster: member.context().to_owned(),
+                    current: self.set_member_current(run, member, cx),
+                })
+                .collect()
+        })
     }
 
     /// What "Watch Set" would ask now for the running set: the members still on the server and
