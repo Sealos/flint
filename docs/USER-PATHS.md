@@ -1416,8 +1416,9 @@ Deferred until cluster sets are scheduled (#199).
 - **Counted.** A cluster's card, on Home and in a set, and its overview count paused or held ScaledObjects, held HPAs
   and protected nodes, each hidden at zero, in the text's own colour. Clicking a count opens its kind's list filtered
   to those objects, and a **Held** filter on Home shows only the clusters with one. A hold is never a problem: it
-  changes no problem count, order or alert. A kind Flint cannot read is named as not checked. The Nodes list has a **NodePool** column, from Karpenter's
-  `karpenter.sh/nodepool` label, drawn only while some node has one; it is text and does not open the NodePool.
+  changes no problem count, order or alert. A kind Flint cannot read is named as not checked.
+- **NodePool.** The Nodes list has a **NodePool** column, from Karpenter's `karpenter.sh/nodepool` label,
+  drawn only while some node has one; it is text and does not open the NodePool.
 - The actions are for one node on one cluster: none runs across a cluster set.
 - Tests: unit (`crates/flint-core/src/karpenter_protect.rs`, `crates/flint-core/src/write_actions.rs`,
   `crates/flint-app/src/ui/write_confirm.rs`), ui (`crates/flint-app/src/ui/resource_actions.rs`,
