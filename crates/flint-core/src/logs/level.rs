@@ -2,15 +2,17 @@
 //! `level`/`severity` field, or klog's leading letter), and from whole words only when a line
 //! states none.
 //!
-//! It runs for every line that arrives, so it allocates nothing and reads each part of a line at
-//! most once: a structured lookup either finds the level or gives up in one pass over the line
-//! (a line is at most [`super::MAX_LINE_BYTES`]), and the logfmt lookup stops at the first word
-//! of prose.
+//! It runs for every line that arrives, so it allocates nothing and passes over a line a few
+//! times at most (a line is at most [`super::MAX_LINE_BYTES`]); the logfmt lookup stops at the
+//! first word of prose.
+//!
+//! In doubt a line is an error, or states no level and is counted by a filter that leaves it
+//! out: it is never quietly taken for harmless.
 
 use super::line::Severity;
 
 /// What [`severity_of`] found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Classification {
     pub severity: Severity,
     /// The line says how severe it is. A line that does not is only [`Severity::Normal`]
@@ -29,12 +31,12 @@ impl Classification {
 
 pub(crate) fn severity_of(text: &str) -> Classification {
     let body = text.trim_start();
-    let stated = if body.starts_with('{') {
-        json_level(body)
-    } else {
-        klog_level(body).or_else(|| logfmt_level(body))
-    };
-    stated.map_or_else(|| from_words(text), Classification::stated)
+    if is_json(body) {
+        return json_severity(body);
+    }
+    klog_level(body)
+        .or_else(|| logfmt_level(body))
+        .map_or_else(|| from_words(text), Classification::stated)
 }
 
 /// A level by name, as loggers write them.
@@ -89,30 +91,81 @@ fn numbered_level(number: &str) -> Option<Severity> {
     }
 }
 
-/// How much a field's name says it is the line's level: a `severity` can also be data the line
-/// is about (an alert's), so a `level` wins over it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LevelKey {
-    Level,
-    Severity,
+fn is_one_of(word: &str, names: &[&str]) -> bool {
+    names.iter().any(|n| word.eq_ignore_ascii_case(n))
 }
 
-fn level_key(key: &str) -> Option<LevelKey> {
-    let is = |names: &[&str]| names.iter().any(|n| key.eq_ignore_ascii_case(n));
-    if is(&[
-        "level",
-        "lvl",
-        "loglevel",
-        "log.level",
-        "log_level",
-        "levelname",
-        "@level",
-    ]) {
-        Some(LevelKey::Level)
-    } else if is(&["severity"]) {
-        Some(LevelKey::Severity)
-    } else {
-        None
+/// Whether a field states the line's level. A line may have several, by name and by number:
+/// the most severe one counts.
+fn is_level_key(key: &str) -> bool {
+    is_one_of(
+        key,
+        &[
+            "level",
+            "lvl",
+            "loglevel",
+            "log.level",
+            "log_level",
+            "levelname",
+            "@level",
+            "severity",
+        ],
+    )
+}
+
+/// Whether a JSON line's field holds its message.
+fn is_message_key(key: &str) -> bool {
+    is_one_of(
+        key,
+        &[
+            "msg",
+            "message",
+            "log",
+            "event",
+            "short_message",
+            "@m",
+            "@message",
+        ],
+    )
+}
+
+/// Whether a JSON line's field reports an error when it is not empty.
+fn is_error_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("err")
+        || ["error", "errors", "exception"]
+            .iter()
+            .any(|suffix| ends_with_ignore_ascii_case(key, suffix))
+}
+
+/// The levels a structured line states, gathered field by field.
+#[derive(Default)]
+struct Stated {
+    named: Option<Severity>,
+    number: Option<Severity>,
+    /// A number from 0 to 3, which syslog reads as an error.
+    low: Option<Severity>,
+    /// The line has a verbosity field `v`, so a low number counts verbosity, not severity.
+    verbosity: bool,
+}
+
+impl Stated {
+    fn name(&mut self, name: &str) {
+        self.named = self.named.max(named_level(name));
+    }
+
+    fn number(&mut self, number: &str) {
+        let level = numbered_level(number);
+        if number.parse::<u32>().is_ok_and(|n| n <= 3) {
+            self.low = self.low.max(level);
+        } else {
+            self.number = self.number.max(level);
+        }
+    }
+
+    /// The most severe level stated.
+    fn severity(&self) -> Option<Severity> {
+        let low = self.low.filter(|_| !self.verbosity);
+        self.named.max(self.number).max(low)
     }
 }
 
@@ -135,12 +188,18 @@ fn skip_spaces(bytes: &[u8], mut at: usize) -> usize {
     at
 }
 
-/// The level of a line that is a JSON object, from its top-level fields. Read as text rather
-/// than parsed, so a line that was cut still states its level.
-fn json_level(text: &str) -> Option<Severity> {
+/// Whether `text` opens as a JSON object does, rather than as `{main} started`.
+fn is_json(text: &str) -> bool {
+    text.strip_prefix('{')
+        .is_some_and(|rest| rest.trim_start().starts_with(['"', '}']))
+}
+
+/// Calls `field` with each top-level key of the object `text` opens with, and the text its
+/// value starts. Read as text rather than parsed, so a line that was cut still has its fields.
+/// Returns what follows the object.
+fn json_fields<'a>(text: &'a str, mut field: impl FnMut(&'a str, &'a str)) -> &'a str {
     let bytes = text.as_bytes();
     let mut depth = 0usize;
-    let mut severity = None;
     let mut at = 0;
     while at < bytes.len() {
         match bytes[at] {
@@ -148,7 +207,7 @@ fn json_level(text: &str) -> Option<Severity> {
             b'}' | b']' => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
-                    break;
+                    return &text[at + 1..];
                 }
             }
             b'"' => {
@@ -156,26 +215,9 @@ fn json_level(text: &str) -> Option<Severity> {
                     break;
                 };
                 let colon = skip_spaces(bytes, end + 1);
-                if depth == 1
-                    && bytes.get(colon) == Some(&b':')
-                    && let Some(key) = level_key(&text[at + 1..end])
-                {
-                    let value = skip_spaces(bytes, colon + 1);
-                    let found = if bytes.get(value) == Some(&b'"') {
-                        string_end(bytes, value + 1)
-                            .and_then(|end| named_level(&text[value + 1..end]))
-                    } else {
-                        let digits = bytes[value.min(bytes.len())..]
-                            .iter()
-                            .take_while(|b| b.is_ascii_digit())
-                            .count();
-                        numbered_level(&text[value..value + digits])
-                    };
-                    match key {
-                        LevelKey::Level if found.is_some() => return found,
-                        LevelKey::Level => {}
-                        LevelKey::Severity => severity = severity.or(found),
-                    }
+                if depth == 1 && bytes.get(colon) == Some(&b':') {
+                    let value = skip_spaces(bytes, colon + 1).min(bytes.len());
+                    field(&text[at + 1..end], &text[value..]);
                 }
                 at = end;
             }
@@ -183,7 +225,77 @@ fn json_level(text: &str) -> Option<Severity> {
         }
         at += 1;
     }
-    severity
+    ""
+}
+
+/// The text of the string `value` opens, up to where a cut line ends.
+fn string_value(value: &str) -> Option<&str> {
+    let inner = value.strip_prefix('"')?;
+    Some(string_end(inner.as_bytes(), 0).map_or(inner, |end| &inner[..end]))
+}
+
+/// Values that say there is nothing to report.
+const NOTHING: [&str; 7] = ["", "null", "nil", "<nil>", "none", "false", "0"];
+
+/// Whether the JSON value `value` starts is empty, null, false or zero.
+fn is_empty_value(value: &str) -> bool {
+    // A string a cut line left open may have gone on to say something.
+    if let Some(inner) = value.strip_prefix('"') {
+        return string_end(inner.as_bytes(), 0)
+            .is_some_and(|end| is_one_of(&inner[..end], &NOTHING));
+    }
+    if let Some(inner) = value.strip_prefix('[') {
+        return inner.trim_start().starts_with(']');
+    }
+    if let Some(inner) = value.strip_prefix('{') {
+        return inner.trim_start().starts_with('}');
+    }
+    let end = value
+        .find([',', '}', ']', ' ', '\t'])
+        .unwrap_or(value.len());
+    is_one_of(&value[..end], &NOTHING)
+}
+
+/// The severity of a JSON line: from its own level fields, else from the words of its message
+/// and error fields. What a nested object holds is data the line is about, and a line with
+/// none of those fields states nothing.
+fn json_severity(text: &str) -> Classification {
+    let mut stated = Stated::default();
+    let after = json_fields(text, |key, value| {
+        if key == "v" {
+            stated.verbosity = true;
+        } else if is_level_key(key) {
+            if let Some(name) = string_value(value) {
+                stated.name(name);
+            } else {
+                let digits = value.bytes().take_while(u8::is_ascii_digit).count();
+                stated.number(&value[..digits]);
+            }
+        }
+    });
+    if let Some(severity) = stated.severity() {
+        return Classification::stated(severity);
+    }
+    let mut judged = from_words(after);
+    json_fields(text, |key, value| {
+        if is_error_key(key) {
+            if !is_empty_value(value) {
+                judged = judged.max(Classification::stated(Severity::Error));
+            }
+        } else if is_message_key(key)
+            && let Some(message) = string_value(value)
+        {
+            // Each line inside the message is read as one, and its escape joins no word.
+            for line in message
+                .split("\\n")
+                .flat_map(|part| part.split("\\t"))
+                .flat_map(|part| part.split("\\r"))
+            {
+                judged = judged.max(from_words(line));
+            }
+        }
+    });
+    judged
 }
 
 /// The level of a klog line, `E1218 12:00:00.000000 …`, from its first letter.
@@ -206,7 +318,7 @@ fn klog_level(text: &str) -> Option<Severity> {
 /// only where the line opens with a pair, as `-O level=3` does not.
 fn logfmt_level(text: &str) -> Option<Severity> {
     let bytes = text.as_bytes();
-    let mut severity = None;
+    let mut stated = Stated::default();
     let mut opens_with_pair = false;
     let mut first = true;
     let mut at = skip_spaces(bytes, 0);
@@ -240,55 +352,89 @@ fn logfmt_level(text: &str) -> Option<Severity> {
                 .map_or(bytes.len(), |n| start + n);
             (&text[start..end], end)
         };
-        if let Some(key) = level_key(&text[at..key_end]) {
-            let found = named_level(value)
-                .or_else(|| opens_with_pair.then(|| numbered_level(value)).flatten());
-            match key {
-                LevelKey::Level if found.is_some() => return found,
-                LevelKey::Level => {}
-                LevelKey::Severity => severity = severity.or(found),
+        let key = &text[at..key_end];
+        if key == "v" {
+            stated.verbosity = true;
+        } else if is_level_key(key) {
+            stated.name(value);
+            if opens_with_pair {
+                stated.number(value);
             }
         }
         at = skip_spaces(bytes, next);
     }
-    severity
+    stated.severity()
 }
 
 /// Severity from whole words (runs of letters, digits and `_`), for a line that states no
 /// level. Case-insensitive: `fatal`, `panic`, and any word ending in `Exception` or `Error` mark
-/// an error, `warn` and `warning` a warning. An error wins over a warning. A field that says
-/// there is no error (`"error":null`, `hasError=false`) and "no error found" do not count.
-/// An uppercase `INFO`, `DEBUG`, `TRACE` or `NOTICE` states an ordinary line.
+/// an error, `warn` and `warning` a warning. `critical`, `crit`, `alert`, `emerg` and `err` do
+/// so only where they stand as the line's level ([`stands_as_level`]), as logrus' `ERRO`,
+/// `FATA` and `PANI` do before `[`. An error wins over a warning. An `error` or `hasError` key
+/// whose whole value is empty ([`says_none`]) and "no error found" do not count. An uppercase
+/// `INFO`, `DEBUG`, `TRACE` or `NOTICE`, or one in brackets, states an ordinary line.
 fn from_words(text: &str) -> Classification {
     let word_char = |c: char| c.is_alphanumeric() || c == '_';
     let mut severity = Severity::Normal;
     let mut known = false;
     let mut previous = "";
+    // Only timestamps and other numbers came before.
+    let mut leading = true;
     let mut rest = text;
     while let Some(start) = rest.find(word_char) {
         let tail = &rest[start..];
         let end = tail.find(|c| !word_char(c)).unwrap_or(tail.len());
         let (word, after) = tail.split_at(end);
+        let before = &text[..text.len() - tail.len()];
+        let logrus = after.starts_with('[');
         if is_error_word(word) {
-            if !says_none(after) && !denied(previous, word, after) {
+            if !says_none(before, word, after) && !denied(previous, word, after) {
                 return Classification::stated(Severity::Error);
             }
-        } else if word.eq_ignore_ascii_case("warn") || word.eq_ignore_ascii_case("warning") {
+        } else if (logrus && matches!(word, "ERRO" | "FATA" | "PANI"))
+            || (is_one_of(word, &["critical", "crit", "alert", "emerg", "err"])
+                && stands_as_level(before, word, after, leading))
+        {
+            return Classification::stated(Severity::Error);
+        } else if is_one_of(word, &["warn", "warning"]) {
             severity = Severity::Warning;
             known = true;
-        } else if matches!(word, "INFO" | "DEBUG" | "TRACE" | "NOTICE") {
+        } else if matches!(word, "INFO" | "DEBUG" | "TRACE" | "NOTICE")
+            || (logrus && matches!(word, "DEBU" | "TRAC"))
+            || (is_one_of(word, &["info", "debug", "trace", "notice"])
+                && is_bracketed(before, after))
+        {
             known = true;
         }
+        leading &= word.starts_with(|c: char| c.is_ascii_digit());
         previous = word;
         rest = after;
     }
     Classification { severity, known }
 }
 
+/// `[crit]`, or Apache's `[core:crit]`.
+fn is_bracketed(before: &str, after: &str) -> bool {
+    before.ends_with(['[', ':']) && after.starts_with(']')
+}
+
+/// Whether `word` is where a line states its level rather than in running text: in brackets,
+/// or in capitals at the start (`CRITICAL:root:`) or between `|` or `-` separators.
+fn stands_as_level(before: &str, word: &str, after: &str, leading: bool) -> bool {
+    if is_bracketed(before, after) {
+        return true;
+    }
+    if word.bytes().any(|b| b.is_ascii_lowercase()) {
+        return false;
+    }
+    let separated = |separator: char| {
+        before.trim_end().ends_with(separator) && after.trim_start().starts_with(separator)
+    };
+    leading || separated('|') || separated('-')
+}
+
 fn is_error_word(word: &str) -> bool {
-    ["fatal", "panic"]
-        .iter()
-        .any(|w| word.eq_ignore_ascii_case(w))
+    is_one_of(word, &["fatal", "panic"])
         || ends_with_ignore_ascii_case(word, "error")
         || ends_with_ignore_ascii_case(word, "exception")
 }
@@ -298,38 +444,50 @@ fn ends_with_ignore_ascii_case(word: &str, suffix: &str) -> bool {
     w.len() >= s.len() && w[w.len() - s.len()..].eq_ignore_ascii_case(s)
 }
 
-/// Whether what follows an error word gives it an empty, null, false or zero value, and nothing
-/// more: `error: none of the replicas answered` is still an error.
-fn says_none(after: &str) -> bool {
-    let after = after.strip_prefix('"').unwrap_or(after).trim_start();
-    let (pair, value) = match after.as_bytes().first() {
-        Some(b'=') => (true, &after[1..]),
-        Some(b':') => (false, &after[1..]),
-        _ => return false,
+/// Whether `word` is an error field's name, as a JSON (`"error": null`) or logfmt
+/// (`error=nil`) key, and its whole value says there is none. An exception's name
+/// (`KeyError: None`) is no such field, and `error = permission denied` no such value.
+fn says_none(before: &str, word: &str, after: &str) -> bool {
+    if !is_one_of(word, &["error", "err", "errors", "hasError"]) {
+        return false;
+    }
+    if before.ends_with('"')
+        && let Some(rest) = after.strip_prefix('"')
+    {
+        return rest.trim_start().strip_prefix(':').is_some_and(|value| {
+            let value = value.trim_start();
+            !value.is_empty() && is_empty_value(value)
+        });
+    }
+    let Some(value) = after.strip_prefix('=') else {
+        return false;
     };
-    // `error=` with nothing after it is an empty value; `error:` may go on to the next line.
-    if pair && (value.is_empty() || value.starts_with(' ')) {
-        return true;
-    }
-    let value = value.trim_start();
-    if value.starts_with("\"\"") || value.starts_with("''") {
-        return true;
-    }
-    let value = value.strip_prefix(['"', '\'']).unwrap_or(value);
-    ["null", "nil", "<nil>", "none", "false", "0"]
-        .iter()
-        .any(|empty| {
-            value
-                .get(..empty.len())
-                .is_some_and(|head| head.eq_ignore_ascii_case(empty))
-                && match value[empty.len()..].chars().next() {
-                    None | Some(',' | '}' | ']' | ')' | ';' | '"' | '\'') => true,
-                    Some(c) => pair && c.is_whitespace(),
-                }
-        })
+    let (empty, rest) = if let Some(quoted) = value.strip_prefix('"') {
+        match string_end(quoted.as_bytes(), 0) {
+            Some(end) => (is_one_of(&quoted[..end], &NOTHING), &quoted[end + 1..]),
+            None => return false,
+        }
+    } else if let Some(rest) = value
+        .strip_prefix("[]")
+        .or_else(|| value.strip_prefix("{}"))
+    {
+        (true, rest)
+    } else {
+        let end = value.find([' ', '\t']).unwrap_or(value.len());
+        let token = value[..end].trim_end_matches([',', ';', ')']);
+        // `error= x` is not an empty value; `error=` at the end of a line is.
+        (
+            is_one_of(token, &NOTHING) && (!token.is_empty() || value.trim().is_empty()),
+            &value[end..],
+        )
+    };
+    // Nothing more, or the next pair: `error=none of the replicas answered` is an error.
+    let rest = rest.trim_start_matches([' ', '\t', ',', ';', ')']);
+    let next = rest.split([' ', '\t']).next().unwrap_or_default();
+    empty && (next.is_empty() || next.contains('='))
 }
 
-/// "No error found", "no errors" at the end of a line.
+/// "No error found", "no error" at the end of a line.
 fn denied(previous: &str, word: &str, after: &str) -> bool {
     if !(previous.eq_ignore_ascii_case("no") && word.eq_ignore_ascii_case("error")) {
         return false;
@@ -377,7 +535,7 @@ mod tests {
                 Normal,
                 true,
             ),
-            (r#"{"severity":"critical","level":"info"}"#, Normal, true),
+            (r#"{"severity":"critical","level":"info"}"#, Error, true),
             // Cut off mid-line: the level before the cut still counts.
             (r#"{"level":"error","msg":"a very lo"#, Error, true),
             // A nested or quoted level is not the line's.
@@ -451,20 +609,102 @@ mod tests {
             ("errors: 0", Normal, false),
             ("ERROR_CODE=0", Normal, false),
             ("errorCount=0", Normal, false),
+            ("all good", Normal, false),
+            ("", Normal, false),
+        ]);
+    }
+
+    /// Formats met in the wild: the line, its severity, and whether it states a level (a line
+    /// that does not is counted by a severity filter that leaves it out).
+    // covers UP-43
+    #[test]
+    fn each_known_format_reads_as_it_should() {
+        check(&[
+            // Exception names are never empty fields.
+            ("java.lang.NullPointerException: null", Error, true),
+            ("DEBUG KeyError: None", Error, true),
+            ("INFO ValueError: 0", Error, true),
+            ("lastError: nil", Error, true),
+            // An error field is empty only as a whole.
             (r#"done "error":null"#, Normal, false),
+            (r#"done "error" : null, "n": 1"#, Normal, false),
+            (r#"done "error":[]"#, Normal, false),
+            (r#"done "error":{}"#, Normal, false),
+            (r#"done "error":"""#, Normal, false),
             ("done hasError=false", Normal, false),
-            ("done error= retries=1", Normal, false),
-            (r#"done err_error="" x"#, Normal, false),
-            ("done lastError: nil", Normal, false),
-            ("no error found", Normal, false),
-            ("finished, no error", Normal, false),
+            ("done error= ", Normal, false),
+            ("done error=nil retries=1", Normal, false),
+            (r#"done error="" x=1"#, Normal, false),
+            (r#"error="nil pointer dereference""#, Error, true),
+            (r#"error="0 of 3 nodes are available""#, Error, true),
+            ("error=none of the replicas answered", Error, true),
+            ("upload failed, error = permission denied", Error, true),
+            ("upload failed, error= permission denied", Error, true),
             ("error: none of the replicas answered", Error, true),
             ("error=timeout", Error, true),
             ("Error:", Error, true),
             ("error: 0x1f", Error, true),
+            ("no error found", Normal, false),
+            ("finished, no error", Normal, false),
             ("there is no error handler", Error, true),
-            ("all good", Normal, false),
-            ("", Normal, false),
+            // The most severe of the levels stated.
+            (r#"{"level":40,"levelname":"ERROR"}"#, Error, true),
+            (r#"{"levelname":"WARNING","level":50}"#, Error, true),
+            (r#"{"level":"info","severity":"error"}"#, Error, true),
+            (r#"{"severity":"info","log.level":"warn"}"#, Warning, true),
+            ("level=info severity=crit", Error, true),
+            ("level=warn lvl=info", Warning, true),
+            // A JSON line with no level: its message and error fields.
+            (
+                r#"{"template":{"level":"error"},"msg":"saved"}"#,
+                Normal,
+                false,
+            ),
+            (r#"{"template":{"level":"error"}}"#, Normal, false),
+            (r#"{"note":"panic"}"#, Normal, false),
+            (r#"{"msg":"request failed: TimeoutError"}"#, Error, true),
+            (r#"{"message":"x\nFATAL y"}"#, Error, true),
+            (r#"{"log":"WARN slow\n","stream":"stderr"}"#, Warning, true),
+            (
+                r#"{"msg":"sync","error":"connection refused"}"#,
+                Error,
+                true,
+            ),
+            (r#"{"msg":"sync","err":{"code":5}}"#, Error, true),
+            (r#"{"msg":"sync","error" : null}"#, Normal, false),
+            (r#"{"msg":"sync","errors":[]}"#, Normal, false),
+            (
+                r#"{"msg":"sync","error":"nil pointer dereference"}"#,
+                Error,
+                true,
+            ),
+            (r#"{"msg":"cut off in an err"#, Normal, false),
+            (r#"{"a":1} ERROR after it"#, Error, true),
+            ("{main} ERROR boom", Error, true),
+            // A level word where a level stands.
+            ("CRITICAL:root:disk full", Error, true),
+            ("2024/01/01 12:00:00 [crit] 7#7: x", Error, true),
+            ("[alert] x", Error, true),
+            ("[emerg] bind() failed", Error, true),
+            ("[core:crit] x", Error, true),
+            ("2024-01-01 12:00:00 - app - CRITICAL - x", Error, true),
+            ("12:00 | EMERG | x", Error, true),
+            ("alert template saved", Normal, false),
+            ("the critical path", Normal, false),
+            ("saved the ALERT rule", Normal, false),
+            ("[notice] started", Normal, true),
+            ("ERRO[0000] failed", Error, true),
+            ("FATA[0001] x", Error, true),
+            ("PANI[0001] x", Error, true),
+            ("WARN[0001] x", Warning, true),
+            ("DEBU[0001] x", Normal, true),
+            ("ERRO of judgement", Normal, false),
+            // A low number is syslog's, unless the line counts verbosity.
+            (r#"{"level":0,"msg":"x"}"#, Error, true),
+            (r#"{"level":0,"v":0,"msg":"x"}"#, Normal, false),
+            (r#"{"v":2,"level":2,"msg":"x"}"#, Normal, false),
+            (r#"{"level":0,"v":0,"levelname":"info"}"#, Normal, true),
+            ("level=0 v=1 msg=x", Normal, false),
         ]);
     }
 
@@ -472,8 +712,8 @@ mod tests {
     fn long_lines() -> [String; 4] {
         let fill = |unit: &str| unit.repeat(super::super::MAX_LINE_BYTES / unit.len());
         [
-            format!(r#"{{"a":[{}],"level":"error"}}"#, fill(r#"{"b":"c\"d"},"#)),
-            format!("{} level=error", fill("k=v ")),
+            format!(r#"{{"a":[{}],"level":"crit"}}"#, fill(r#"{"b":"c\"d"},"#)),
+            format!("{} level=err", fill("k=v ")),
             format!("{} error", fill("error=nil ")),
             fill("{\"\\"),
         ]

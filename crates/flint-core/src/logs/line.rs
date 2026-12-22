@@ -19,7 +19,7 @@ pub type LineId = u64;
 pub const MAX_LINE_BYTES: usize = 64 * 1024;
 
 /// How a line is highlighted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum Severity {
     #[default]
     Normal,

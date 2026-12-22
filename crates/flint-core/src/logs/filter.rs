@@ -100,6 +100,8 @@ pub struct LogFilter {
     /// The lines left out for their severity that state no level, by id (scanned in that
     /// order).
     unleveled: VecDeque<LineId>,
+    /// How many of `unleveled` are shown all the same, as context.
+    unleveled_shown: usize,
     /// The order `passed` and `rows` are in.
     order: LogOrder,
     /// Lines below this id have been scanned.
@@ -161,8 +163,14 @@ impl LogFilter {
     }
 
     /// How many lines the severity filter left out that state no level: they may be of any.
+    /// A line shown as context is not left out.
     pub fn hidden_without_level(&self) -> usize {
-        self.unleveled.len()
+        self.unleveled.len() - self.unleveled_shown
+    }
+
+    /// Whether `key`'s line is one of `unleveled`.
+    fn is_unleveled(unleveled: &VecDeque<LineId>, key: &LineKey) -> bool {
+        unleveled.binary_search(&key.id()).is_ok()
     }
 
     /// Catches up with `lines`: drops rows that were evicted and scans lines not seen yet.
@@ -198,6 +206,10 @@ impl LogFilter {
                 }
             } else if !line.leveled && self.matches(line) {
                 self.unleveled.push_back(id);
+                // Already there as context, if an earlier scan stopped short of it.
+                if self.rows.binary_search(&key).is_ok() {
+                    self.unleveled_shown += 1;
+                }
             }
         }
         self.scanned_to = self.scanned_to.max(reached);
@@ -255,6 +267,7 @@ impl LogFilter {
         self.passed.clear();
         self.rows.clear();
         self.unleveled.clear();
+        self.unleveled_shown = 0;
         self.scanned_to = 0;
         self.evicted_to = 0;
         self.gaps.clear();
@@ -279,6 +292,13 @@ impl LogFilter {
                 continue;
             }
             self.edits.extend(steps);
+            let unleveled = &self.unleveled;
+            let count = |keys: &[LineKey]| {
+                keys.iter()
+                    .filter(|key| Self::is_unleveled(unleveled, key))
+                    .count()
+            };
+            self.unleveled_shown = self.unleveled_shown + count(&new) - count(&old);
             shift += new.len() as isize - (cut_end - cut) as isize;
             parts.push((cut, cut_end, new));
         }
@@ -404,11 +424,20 @@ impl LogFilter {
             return 0;
         }
         self.evicted_to = first;
-        let gone = self.unleveled.partition_point(|id| *id < first);
-        self.unleveled.drain(..gone);
         let passes = self.passed.len();
         let before = self.rows.len();
         let context = self.spec.context > 0;
+        // The evicted lines shown as context are no longer counted among them.
+        let gone = self.unleveled.partition_point(|id| *id < first);
+        if self.unleveled_shown > 0 {
+            let shown = self
+                .rows
+                .iter()
+                .filter(|key| key.id() < first && Self::is_unleveled(&self.unleveled, key))
+                .count();
+            self.unleveled_shown -= shown;
+        }
+        self.unleveled.drain(..gone);
         if self.order == LogOrder::Arrival {
             let drop = self.passed.partition_point(|key| key.id() < first);
             self.passed.drain(..drop);
@@ -712,6 +741,49 @@ mod tests {
         let mut all = LogFilter::new(matching("output", 0));
         all.update(&lines.view());
         assert_eq!(all.hidden_without_level(), 0);
+    }
+
+    // covers UP-48
+    #[test]
+    fn a_line_shown_as_context_is_not_counted_as_left_out() {
+        let trace = [
+            "plain one",
+            "plain two",
+            "ERROR failed",
+            "  at frame one",
+            "  at frame two",
+            "plain three",
+        ];
+        let mut lines = buffer(&trace, 8);
+        let spec = FilterSpec {
+            levels: LevelChoice::Errors,
+            context: 1,
+            ..FilterSpec::default()
+        };
+        let mut filter = LogFilter::new(spec.clone());
+        filter.update(&lines.view());
+        assert_eq!(rows(&filter), [1, 2, 3]);
+        assert_eq!(filter.hidden_without_level(), 3);
+        // As lines come and go, the count stays what a fresh filter finds.
+        for text in [
+            "plain",
+            "ERROR again",
+            "plain",
+            "plain",
+            "ERROR last",
+            "plain",
+        ] {
+            lines.push(LogLine::parse(text, false));
+            filter.update(&lines.view());
+            let mut fresh = LogFilter::new(spec.clone());
+            fresh.update(&lines.view());
+            assert_eq!(rows(&filter), rows(&fresh), "{text}");
+            assert_eq!(
+                filter.hidden_without_level(),
+                fresh.hidden_without_level(),
+                "{text}"
+            );
+        }
     }
 
     // covers UP-48: Flint's own notice about the stream is no line a severity filter may drop.

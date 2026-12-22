@@ -1259,6 +1259,67 @@ async fn the_toolbar_is_one_row_and_notices_replace_each_other(cx: &mut TestAppC
     }
 }
 
+// covers UP-48: around the width where every toggle is drawn, a workload tab with Errors Only,
+// Matching and a count of lines with no level keeps every control on the one row.
+#[gpui_kit::test]
+async fn a_filtered_toolbar_keeps_its_buttons_on_screen(cx: &mut TestAppContext) {
+    for width in [980., 1000., 1040.] {
+        let (core, _dir) = core();
+        let (window, view) = open_sized(cx, core, workload_request(), width);
+        let mut lines = Feed::new(100_000);
+        feed(cx, &view, lines.push(0, 20_000).streaming());
+        view.update(cx, |v, cx| v.set_query("line".into(), cx));
+        run(
+            cx,
+            window,
+            "logs::ToggleMatchingOnly",
+            serde_json::Value::Null,
+        );
+        run(
+            cx,
+            window,
+            "logs::ChooseLogLevels",
+            serde_json::json!({"levels": "Errors Only"}),
+        );
+        cx.wait_for(window, WAIT, |window, cx| {
+            let v = view.read(cx);
+            !v.searching && !v.filter_pending() && window.try_find("log-next-match").is_some()
+        })
+        .await;
+        let state = view.read_with(cx, |v, _| v.view_state());
+        assert_eq!(state.filter.without_level, 16_000);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let toolbar = window.find("log-toolbar").bounds();
+            assert_eq!(
+                f32::from(toolbar.size.height),
+                crate::ui::workspace::HEADER_HEIGHT,
+                "one row at {width}"
+            );
+            for id in [
+                "log-search",
+                "log-prev-match",
+                "log-next-match",
+                "log-regex",
+                "log-matching-only",
+                "log-context",
+                "log-errors-only",
+                "log-save",
+                "log-range",
+            ] {
+                let b = window.find(id).bounds();
+                assert!(
+                    f32::from(b.size.width) > 0. && f32::from(b.origin.x + b.size.width) <= width,
+                    "{id} fits at {width}: {b:?}"
+                );
+            }
+            window.remove_window();
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+}
+
 // #1340: at a common dock width of 860 px, Wrap, Errors and Save stay pinned on the toolbar,
 // the overflow menu lists only the collapsed controls, and an active filter shows a chip.
 #[gpui_kit::test]
