@@ -200,7 +200,11 @@ fn a_context_that_is_back_and_needs_a_sign_in_is_told_as_that() {
             ..input(&prod, Reading::NotWatched)
         };
         for second in [grace + 1, grace + 200] {
-            assert!(tracker.observe(&[paused.clone()], at(second)).is_empty());
+            assert!(
+                tracker
+                    .observe(std::slice::from_ref(&paused), at(second))
+                    .is_empty()
+            );
         }
         assert_eq!(open(&tracker), [NotInKubeconfig], "nothing new is known");
 
