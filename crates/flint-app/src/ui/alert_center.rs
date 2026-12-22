@@ -43,6 +43,7 @@ use flint_core::incident_history::{
 };
 use flint_core::keep_watching::{KeepWatchView, KeepWatching};
 use flint_core::problems::ProblemKind;
+use flint_core::suppressions::Suppression;
 use flint_core::telemetry::{
     Availability, ClusterTelemetry, FailureCause, FeedDiscovery, KeptCoverage, KindCheck,
     TelemetrySnapshot,
@@ -530,6 +531,10 @@ pub enum Delivery {
     Off,
     /// Never sent: too many waited for the permission to notify.
     Dropped,
+    /// Never sent: a suppression hid its problem.
+    Suppressed,
+    /// Not sent on its own: a summary counted it.
+    Summarised,
 }
 
 impl Delivery {
@@ -544,6 +549,8 @@ impl Delivery {
             Self::Dropped => {
                 "Not sent: too many alerts were waiting for permission to notify.".to_owned()
             }
+            Self::Suppressed => "Not sent: its problem was suppressed.".to_owned(),
+            Self::Summarised => "Not sent on its own: a summary counted it.".to_owned(),
         }
     }
 
@@ -552,6 +559,8 @@ impl Delivery {
         match self {
             Self::Off => IncidentDelivery::Off,
             Self::Dropped => IncidentDelivery::Dropped,
+            Self::Suppressed => IncidentDelivery::Suppressed,
+            Self::Summarised => IncidentDelivery::Summarised,
             Self::Accepted => IncidentDelivery::Accepted,
             Self::Cancelled => IncidentDelivery::Cancelled,
             Self::Refused(DeliveryError::NotPermitted) => IncidentDelivery::NotPermitted,
@@ -567,6 +576,8 @@ impl Delivery {
         match stored {
             IncidentDelivery::Off => Self::Off,
             IncidentDelivery::Dropped => Self::Dropped,
+            IncidentDelivery::Suppressed => Self::Suppressed,
+            IncidentDelivery::Summarised => Self::Summarised,
             IncidentDelivery::Accepted => Self::Accepted,
             IncidentDelivery::Cancelled => Self::Cancelled,
             IncidentDelivery::NotPermitted => Self::Refused(DeliveryError::NotPermitted),
@@ -587,6 +598,8 @@ impl Delivery {
             Self::Cancelled => "cancelled",
             Self::Off => "off",
             Self::Dropped => "dropped",
+            Self::Suppressed => "suppressed",
+            Self::Summarised => "summarised",
             Self::Refused(DeliveryError::NotPermitted) => "not_permitted",
             Self::Refused(DeliveryError::NeedsAppBundle) => "needs_app_bundle",
             Self::Refused(DeliveryError::Unanswered) => "unknown",
@@ -611,6 +624,9 @@ pub struct RecentAlert {
     /// and notification delivery are independent, so each new event notifies with a fresh,
     /// unacknowledged tag.
     pub acknowledged: bool,
+    /// A suppression hides its problem: it is no new alert until nothing does. Its snooze and
+    /// acknowledgement stay as they are.
+    pub suppressed: bool,
     pub snoozed_until: Option<Timestamp>,
     /// When it was raised.
     pub at: Timestamp,
@@ -648,6 +664,13 @@ impl RecentAlert {
         self.revision = self.revision.saturating_add(1);
     }
 
+    /// It only keeps that a problem started while suppressed. It is no alert until it is told.
+    pub(super) fn never_told(&self) -> bool {
+        self.delivery == Delivery::Suppressed
+            && (self.suppressed || self.acknowledged)
+            && matches!(self.event, AlertEvent::Raised(_))
+    }
+
     /// Whether it belongs to `cluster` on `server`.
     fn belongs(&self, cluster: &str, server: Option<&str>) -> bool {
         &*self.notification.cluster == cluster && self.origin.pin.server.as_deref() == server
@@ -667,6 +690,7 @@ impl RecentAlert {
             body: self.notification.body.clone(),
             delivery: self.delivery.stored(),
             acknowledged: self.acknowledged,
+            suppressed: self.suppressed,
             snoozed_until: self.snoozed_until,
             event: self.event.clone(),
         })
@@ -689,6 +713,7 @@ impl RecentAlert {
             origin,
             delivery,
             acknowledged,
+            suppressed: false,
             snoozed_until: None,
             at,
             history: IncidentHistory::new(at),
@@ -819,6 +844,7 @@ impl AlertTracker {
         deliver: bool,
         now: Timestamp,
     ) -> Notification {
+        let listed = self.supersede_suppressed(&event, origin);
         let tag = self.next_tag();
         let notification = Notification::from_event(&event, label).tagged(tag);
         if deliver {
@@ -837,12 +863,20 @@ impl AlertTracker {
                 Delivery::Off
             },
             acknowledged: false,
+            suppressed: false,
             snoozed_until: None,
             at: now,
             history: IncidentHistory::new(now),
             recording: None,
             earlier_run: false,
         });
+        if let (Some(listed), Some(entry)) = (listed, self.recent.back_mut()) {
+            // The same incident, told only now.
+            entry.id = listed.id;
+            entry.revision = listed.revision.saturating_add(1);
+            entry.history.first_seen = listed.history.first_seen;
+            entry.recording = listed.recording;
+        }
         self.trim();
         notification
     }
@@ -857,15 +891,15 @@ impl AlertTracker {
         while self.recent.len() > MAX_INCIDENTS {
             // Replay needs each resolution until the raises it closes have aged out,
             // even when the resolution itself was acknowledged.
-            let oldest = self
-                .recent
-                .iter()
-                .position(|r| r.acknowledged && !matches!(r.event, AlertEvent::Resolved(_)))
+            // One still marked is needed once its suppression ends.
+            let first = |wanted: fn(&RecentAlert) -> bool| {
+                self.recent.iter().position(|r| !r.suppressed && wanted(r))
+            };
+            let oldest = first(|r| r.acknowledged && !matches!(r.event, AlertEvent::Resolved(_)))
                 .or_else(|| {
-                    self.recent.iter().position(|r| {
-                        !matches!(r.event, AlertEvent::Raised(_) | AlertEvent::Resolved(_))
-                    })
+                    first(|r| !matches!(r.event, AlertEvent::Raised(_) | AlertEvent::Resolved(_)))
                 })
+                .or_else(|| first(|_| true))
                 .unwrap_or(0);
             self.recent.remove(oldest);
         }
@@ -887,8 +921,9 @@ impl AlertTracker {
     ) -> bool {
         let keep = |at| now.duration_since(at) <= incident_history::DEFAULT_MAX_AGE;
         let before = (self.recent.len(), self.waiting.len());
-        self.recent.retain(|r| keep(r.at));
-        self.waiting.retain(|i| keep(i.at));
+        // One still hidden is kept, or it could not be told once it shows.
+        self.recent.retain(|r| keep(r.at) || r.suppressed);
+        self.waiting.retain(|i| keep(i.at) || i.suppressed);
         let mut resumed = before != (self.recent.len(), self.waiting.len());
         for incident in std::mem::take(&mut self.waiting) {
             let context = present(&incident.cluster);
@@ -915,6 +950,7 @@ impl AlertTracker {
                 origin,
                 delivery: Delivery::restored(incident.delivery),
                 acknowledged: incident.acknowledged,
+                suppressed: incident.suppressed,
                 snoozed_until: incident.snoozed_until,
                 at: incident.at,
                 history: incident.history,
@@ -991,7 +1027,7 @@ impl AlertTracker {
             snapshot: Some(
                 self.recent
                     .iter()
-                    .filter(|r| !r.acknowledged)
+                    .filter(|r| !r.acknowledged && !r.suppressed)
                     .map(|r| (r.id.clone(), r.revision))
                     .collect(),
             ),
@@ -1001,6 +1037,7 @@ impl AlertTracker {
     fn acknowledge_all(&mut self, action: &AcknowledgeAllAlerts) {
         for alert in &mut self.recent {
             if alert.acknowledged
+                || alert.suppressed
                 || action
                     .snapshot
                     .as_ref()
@@ -1058,6 +1095,7 @@ impl AlertTracker {
             .iter()
             .filter(|r| {
                 !r.acknowledged
+                    && !r.suppressed
                     && r.snoozed_until.is_none()
                     && inbox::Level::of(&r.event).needs_attention()
             })
@@ -1142,6 +1180,8 @@ pub struct AlertRowState {
     pub body: String,
     pub delivery: &'static str,
     pub acknowledged: bool,
+    /// A suppression hides its problem.
+    pub suppressed: bool,
     pub snoozed: bool,
     /// When it was raised.
     pub at: String,
@@ -1161,6 +1201,12 @@ pub struct AlertCenter {
     pass_again: bool,
     /// The last pass ended less than [`PASS_GAP`] ago, or failed less than [`PASS_EVERY`] ago.
     resting: bool,
+    /// The suppressions being ended, by [`Suppression::id`]. No pass starts until their marks are cleared, or it would take
+    /// one that is gone for one that expired.
+    ending: Vec<String>,
+    /// What the clusters' feeds hold, in place of the core's.
+    #[cfg(test)]
+    read_for_test: Option<Box<dyn Fn() -> TelemetrySnapshot>>,
     /// What the passes dropped in a row read, for the next one to judge first. Empty while one is
     /// under way, which holds it.
     earlier: Vec<Seen>,
@@ -1445,6 +1491,9 @@ impl AlertCenter {
             running: None,
             pass_again: false,
             resting: false,
+            ending: Vec::new(),
+            #[cfg(test)]
+            read_for_test: None,
             earlier: Vec::new(),
             failing_since: None,
             enabled: false,
@@ -1737,6 +1786,14 @@ impl AlertCenter {
                     feed.as_ref().map(|feed| &feed.snapshot),
                     found.and_then(|found| found.discovery.as_ref()),
                 );
+                #[cfg(test)]
+                let held = match &self.read_for_test {
+                    Some(read) => Held::Feed {
+                        snapshot: Arc::new(read()),
+                        discovery: Some(Arc::new(ClusterDiscovery::new(Vec::new()))),
+                    },
+                    None => held,
+                };
                 let standing = Standing {
                     cluster: Arc::from(id),
                     origin: AlertOrigin::of(summary),
@@ -1772,14 +1829,72 @@ impl AlertCenter {
         if self.tracker.expire_snoozes(now) || rules_changed {
             cx.notify();
         }
-        if self.running.is_some() || self.resting {
+        if self.running.is_some() || self.resting || !self.ending.is_empty() {
             self.pass_again = true;
             return;
         }
         self.start_pass(cx);
     }
 
+    /// The entries whose alert `rule` alone hides, as the checks would read its cluster now.
+    fn hidden_by_alone(&self, rule: &Suppression, cx: &App) -> Vec<String> {
+        let (view, held) = self.view(cx);
+        let clusters = view.clusters.iter().zip(&held);
+        let seen = (clusters.into_iter())
+            .find(|(standing, _)| {
+                *standing.cluster == *rule.cluster
+                    && standing.origin.pin.server.as_ref() == Some(&rule.server)
+            })
+            .and_then(|(_, held)| held.problems_of(rule.kind));
+        let mut others = self.model.read(cx).core().problem_suppressions();
+        // This one and those that go with it.
+        others.retain(|other| !self.ending.contains(&other.id()));
+        (self.tracker).hidden_by_alone(rule, &others, seen.as_deref(), Timestamp::now())
+    }
+
+    /// Ends `rule` on disk and then clears its marks in the inbox, with no check in between.
+    /// Returns whether it could be saved.
+    pub(super) fn end_suppression(
+        &mut self,
+        rule: Suppression,
+        cx: &mut Context<Self>,
+    ) -> async_channel::Receiver<bool> {
+        let id = rule.id();
+        self.ending.push(id.clone());
+        let (done, saved) = async_channel::bounded(1);
+        let core = self.model.read(cx).core().clone();
+        // Decided on what is hidden now: once the rule is gone, its feed shows it at any moment.
+        let tags = self.hidden_by_alone(&rule, cx);
+        let (cluster, ended_id) = (rule.cluster.clone(), id.clone());
+        let ended = cx.background_spawn(async move { core.end_suppression(&id) });
+        cx.spawn(async move |this, cx| {
+            let ended = ended.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(at) = this.ending.iter().position(|ending| *ending == ended_id) {
+                    this.ending.swap_remove(at);
+                }
+                if matches!(ended, Ok(true)) {
+                    let judge = Arc::clone(&this.judge);
+                    let followed = |key: &AlertKey| judge.hides(&cluster, key);
+                    let opened = this.tracker.open_again(&tags, followed, Timestamp::now());
+                    drop(judge);
+                    Arc::make_mut(&mut this.judge).open_again(&cluster, &opened);
+                }
+                cx.notify();
+                this.pass(cx);
+            });
+            let _ = done.try_send(ended.is_ok());
+        })
+        // Checks wait for this, whoever asked for it.
+        .detach();
+        saved
+    }
+
     fn start_pass(&mut self, cx: &mut Context<Self>) {
+        if !self.ending.is_empty() {
+            self.pass_again = true;
+            return;
+        }
         self.pass_again = false;
         let (view, held) = self.view(cx);
         let before = self.tracker.inbox_version();
@@ -1901,10 +2016,9 @@ impl AlertCenter {
             self.link_recordings(cx);
         }
         self.held.retain(|n| {
-            !self
-                .tracker
-                .find(&n.tag)
-                .is_some_and(|entry| matches!(entry.delivery, Delivery::Cancelled))
+            !self.tracker.find(&n.tag).is_some_and(|entry| {
+                matches!(entry.delivery, Delivery::Cancelled | Delivery::Suppressed)
+            })
         });
         if after != before {
             cx.notify();
@@ -2408,7 +2522,7 @@ impl AlertCenter {
         let model = self.model.read(cx);
         let names = model.names();
         let (now, zone) = (Timestamp::now(), jiff::tz::TimeZone::system());
-        let rows = self.tracker.recent().map(|alert| {
+        let rows = self.recent_alerts().map(|alert| {
             let investigate = investigation_in(alert, model, &names).map(drop);
 
             let source = match &alert.event {
@@ -2511,16 +2625,18 @@ impl AlertCenter {
     /// What `cluster`'s newest alert of this run says, if it was raised by the cluster as it is
     /// defined now. A summary over several clusters belongs to none of them.
     pub(in crate::ui) fn latest_alert(&self, cluster: &ClusterSummary) -> Option<String> {
-        self.tracker
-            .recent()
-            .filter(|r| !r.earlier_run && !matches!(r.event, AlertEvent::FleetSummary(_)))
+        self.recent_alerts()
+            .filter(|r| {
+                !r.earlier_run && !r.suppressed && !matches!(r.event, AlertEvent::FleetSummary(_))
+            })
             .find(|r| *r.notification.cluster == *cluster.info.name && r.origin.holds(cluster))
             .map(|r| r.notification.body.clone())
     }
 
-    /// Every incident currently in the inbox, newest first (current run and earlier runs).
+    /// Every incident currently in the inbox, newest first (current run and earlier runs),
+    /// without the problems that started while suppressed and were not told.
     pub(in crate::ui) fn recent_alerts(&self) -> impl Iterator<Item = &RecentAlert> {
-        self.tracker.recent()
+        self.tracker.recent().filter(|recent| !recent.never_told())
     }
 
     #[cfg(any(test, feature = "automation"))]
@@ -2546,6 +2662,7 @@ impl AlertCenter {
                     body: r.notification.body.clone(),
                     delivery: r.delivery.state(),
                     acknowledged: r.acknowledged,
+                    suppressed: r.suppressed,
                     snoozed: r.snoozed_until.is_some(),
                     at: r.at.to_string(),
                     earlier_run: r.earlier_run,
@@ -2978,6 +3095,8 @@ pub(super) fn register_leaf_submenu(
     inbox::register_leaf_submenu(menu, parent, cx);
 }
 
+#[path = "alert_hidden.rs"]
+mod hidden;
 #[path = "alert_inbox.rs"]
 pub(super) mod inbox;
 

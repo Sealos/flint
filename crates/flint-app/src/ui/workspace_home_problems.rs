@@ -12,23 +12,25 @@ use std::sync::Arc;
 
 use flint_core::SlotBinding;
 use flint_core::dashboard::ProblemCategory;
-use flint_core::handle::ReadPin;
+use flint_core::handle::{ClusterSummary, ReadPin};
 use flint_core::problem_list::{self, ClusterInput};
-use flint_core::problems::ProblemSeverity;
+use flint_core::problems::{Problem, ProblemSeverity};
+use flint_core::telemetry::{Availability, TelemetrySnapshot};
 use gpui_kit::*;
 
 use super::super::Workspace;
 use super::super::forwards::{Confirmed, SWITCH_QUESTION};
-use crate::ui::clusters::PickedCluster;
+use crate::ui::clusters::{CoverageView as _, PickedCluster};
 use crate::ui::dashboard::cluster_card::counted_problems;
 use crate::ui::dashboard::cross_cluster::problem_target;
 use crate::ui::dashboard::{
     HELM_RELEASES_KIND, ProblemList, counted_list, held, set::category_named,
 };
 use crate::ui::palette::Choice;
+use crate::ui::problem_coverage::{NotChecked, ProblemCoverage, cluster_value, is_cluster};
 use crate::ui::registry::{
     ActionError, OpenCrossClusterProblem, OpenHomeProblemList, OpenObject, OpenSetMember,
-    OpenWriteNotice, SelectProblem, ShowHelmReleases,
+    OpenWriteNotice, SelectCluster, SelectProblem, ShowHelmReleases,
 };
 use crate::ui::write_notices;
 
@@ -79,6 +81,8 @@ pub(in crate::ui) struct Reselect {
 enum ProblemClick {
     Row(OpenCrossClusterProblem),
     Watched(SelectProblem),
+    /// A cluster not checked in full, by its row in Go to Problem and its name.
+    Cluster(SelectProblem, String),
     Count(OpenHomeProblemList),
     /// The card's name on a large set's dashboard.
     Member(OpenSetMember),
@@ -152,55 +156,112 @@ impl ProblemActivation {
     }
 }
 
+/// Its connection is up, and its feed has read nothing yet.
+const STARTING: &str = "starting";
+
+/// Why a feed's `snapshot` says nothing of its cluster's problems, if so.
+fn unread(snapshot: &TelemetrySnapshot, carried: bool) -> Option<&'static str> {
+    if carried || snapshot.availability == Availability::Starting {
+        return Some(STARTING);
+    }
+    // It has answered, and no kind that can hold a problem could be read.
+    snapshot.problem_badge().is_none().then_some("unavailable")
+}
+
+/// The problems read from one watched cluster.
+struct ReadProblems {
+    problems: Arc<[Problem]>,
+    /// Every kind was read.
+    complete: bool,
+    suppressed: usize,
+}
+
 struct WatchedProblem {
     choice: Choice,
     object: OpenObject,
 }
 
 impl Workspace {
-    /// Home stops refreshing its cards while a resource is open. Read only the
-    /// current feeds here, with Home's settling filter and without its display cap.
-    fn watched_problems(&self, cx: &App) -> Vec<WatchedProblem> {
+    /// What is known of the problems of `summary`'s cluster now, whether all its kinds were read,
+    /// and how many suppressions hide. `Err` says why nothing is.
+    ///
+    /// Home stops refreshing its cards while a resource is open, so this reads the current feed.
+    fn read_problems(
+        &self,
+        summary: &ClusterSummary,
+        cx: &App,
+    ) -> Result<ReadProblems, &'static str> {
         let model = self.model.read(cx);
-        let names = model.names();
-        let sources: HashMap<_, _> = model
-            .clusters
-            .iter()
-            .filter_map(|summary| {
-                let cluster = summary.info.name.as_str();
-                if summary.paused || summary.info.server.is_none() {
-                    return None;
-                }
-                #[cfg(test)]
-                if self.home.frozen {
-                    let status = model
-                        .keep_watching(cluster)
-                        .map_or(flint_core::keep_watching::KeepWatching::Off, |view| {
-                            view.status
-                        });
-                    let card = self.home_card(cluster, status, cx)?;
-                    if !model.coverage(summary).watching()
-                        || Some(&card.card.server) != summary.info.server.as_ref()
-                    {
-                        return None;
-                    }
-                    return Some((cluster, (summary, card.card.problems.clone()?)));
-                }
-                let status = model.core().cluster_status(cluster)?;
-                if status.generation != summary.generation || !status.presence.watching() {
-                    return None;
-                }
-                let feed = status.telemetry?;
-                if feed.carried || feed.snapshot.problem_badge().is_none() {
-                    return None;
-                }
-                Some((cluster, (summary, counted_problems(&feed.snapshot))))
-            })
-            .collect();
+        let cluster = summary.info.name.as_str();
+        let coverage = model.coverage(summary);
+        if summary.paused || !coverage.watching() {
+            return Err(coverage.word());
+        }
+        if summary.info.server.is_none() {
+            return Err("no API server");
+        }
+        #[cfg(test)]
+        if self.home.frozen {
+            let status = model
+                .keep_watching(cluster)
+                .map_or(flint_core::keep_watching::KeepWatching::Off, |view| {
+                    view.status
+                });
+            let card = &self.home_card(cluster, status, cx).ok_or(STARTING)?.card;
+            if Some(&card.server) != summary.info.server.as_ref() {
+                return Err(STARTING);
+            }
+            return Ok(ReadProblems {
+                problems: card.problems.clone().ok_or(STARTING)?,
+                complete: card.complete,
+                suppressed: card.suppressed,
+            });
+        }
+        let status = model.core().cluster_status(cluster).ok_or(STARTING)?;
+        if status.generation != summary.generation || !status.presence.watching() {
+            return Err(STARTING);
+        }
+        let feed = status.telemetry.ok_or(STARTING)?;
+        let snapshot = &feed.snapshot;
+        if let Some(why) = unread(snapshot, feed.carried) {
+            return Err(why);
+        }
+        Ok(ReadProblems {
+            problems: counted_problems(snapshot),
+            complete: snapshot.unchecked.is_empty() && snapshot.unverified.is_empty(),
+            suppressed: snapshot.suppressed_count,
+        })
+    }
+
+    /// The problems of every watched cluster, with Home's settling filter and without its display
+    /// cap, and how those clusters were covered.
+    fn watched_problems(&self, cx: &App) -> (Vec<WatchedProblem>, ProblemCoverage) {
+        let names = self.model.read(cx).names();
+        let mut coverage = ProblemCoverage::default();
+        let mut sources = HashMap::new();
+        for (cluster, _) in self.home_plan(cx).watched {
+            let Some(summary) = self.cluster_summary(&cluster, cx) else {
+                continue;
+            };
+            coverage.watched += 1;
+            let read = self.read_problems(summary, cx);
+            if !read.as_ref().is_ok_and(|read| read.complete) {
+                coverage.not_checked.push(NotChecked {
+                    shown: names.exact(&cluster),
+                    why: read.as_ref().err().copied(),
+                    slot: summary.slot_binding(),
+                    cluster,
+                });
+            }
+            if let Ok(read) = read {
+                coverage.suppressed += read.suppressed;
+                sources.insert(summary.info.name.as_str(), (summary, read.problems));
+            }
+        }
         let inputs = sources
             .iter()
             .map(|(&cluster, (_, problems))| ClusterInput::Covered { cluster, problems });
-        problem_list::build_capped(inputs, jiff::Timestamp::now(), usize::MAX)
+        let rows = problem_list::build_capped(inputs, jiff::Timestamp::now(), usize::MAX)
             .rows
             .into_iter()
             .map(|row| {
@@ -235,14 +296,21 @@ impl Workspace {
                 };
                 WatchedProblem { choice, object }
             })
-            .collect()
+            .collect();
+        (rows, coverage)
     }
 
-    pub(in crate::ui::workspace) fn problem_choices(&self, cx: &App) -> Vec<Choice> {
-        self.watched_problems(cx)
-            .into_iter()
-            .map(|row| row.choice)
-            .collect()
+    /// Go to Problem's rows, the problems and then each cluster not checked in full, and what
+    /// it says under them.
+    pub(in crate::ui::workspace) fn problem_choices(&self, cx: &App) -> (Vec<Choice>, String) {
+        let (rows, coverage) = self.watched_problems(cx);
+        let covers = if rows.is_empty() {
+            coverage.without_problems()
+        } else {
+            coverage.line()
+        };
+        let problems = rows.into_iter().map(|row| row.choice);
+        (problems.chain(coverage.choices()).collect(), covers)
     }
 
     pub(in crate::ui::workspace) fn step_problem(
@@ -251,9 +319,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let rows = self.watched_problems(cx);
+        let (rows, coverage) = self.watched_problems(cx);
         if rows.is_empty() {
-            self.refuse("No known problems on watched clusters.".into(), cx);
+            self.refuse(coverage.without_problems(), cx);
             return;
         }
         let current = rows
@@ -515,9 +583,35 @@ impl Workspace {
             ProblemClick::Row(row) => self
                 .check_cross_cluster_problem(row, cx)
                 .map(|(pin, slot)| (pin, slot, Destination::Object(row.object.clone()))),
+            ProblemClick::Watched(pick) if is_cluster(&pick.problem) => {
+                // Its value holds the slot it was listed on, so a replacement is another row.
+                let clusters = &self.model.read(cx).clusters;
+                let listed = |c: &&ClusterSummary| {
+                    cluster_value(&c.info.name, c.slot_binding()) == pick.problem
+                };
+                let Some(summary) = clusters.iter().find(listed) else {
+                    let why = "This cluster changed since it was listed. Try again.";
+                    self.refuse(why.into(), cx);
+                    return;
+                };
+                let (pin, slot) = (summary.read_pin(), summary.slot_binding());
+                let click = ProblemClick::Cluster(pick.clone(), summary.info.name.clone());
+                self.with_confirmed(confirmed, |ws| {
+                    let checked = (pin, slot, Destination::Cluster);
+                    ws.open_problem_checked(&click, checked, confirmed, window, cx)
+                });
+                return;
+            }
+            // Asked again behind a question: checked as it was picked.
+            ProblemClick::Cluster(pick, _) => {
+                let again = ProblemClick::Watched(pick.clone());
+                self.open_problem_confirmed(&again, confirmed, window, cx);
+                return;
+            }
             ProblemClick::Watched(pick) => {
                 let Some(row) = self
                     .watched_problems(cx)
+                    .0
                     .into_iter()
                     .find(|row| row.choice.value == pick.problem)
                 else {
@@ -566,6 +660,7 @@ impl Workspace {
             (Destination::Object(object), _) => object.cluster.clone().expect("checked above"),
             (_, ProblemClick::Count(count)) => count.cluster.clone(),
             (_, ProblemClick::Member(member)) => member.cluster.clone(),
+            (_, ProblemClick::Cluster(_, cluster)) => cluster.clone(),
             _ => unreachable!("problem rows open objects"),
         };
         // Only selecting a cluster leaves what selecting it in the sidebar leaves.
@@ -604,6 +699,11 @@ impl Workspace {
             return;
         }
         self.expect_forward_ends(&mv, cx);
+        if let ProblemClick::Cluster(..) = action {
+            // As a click in the sidebar, which also opens a cluster that is paused.
+            self.pick_cluster(&SelectCluster { cluster }, window, cx);
+            return;
+        }
         let keyboard = if let ProblemClick::Watched(pick) = action {
             self.home.cursor = Some(pick.problem.clone());
             true

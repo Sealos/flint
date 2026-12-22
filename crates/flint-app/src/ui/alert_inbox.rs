@@ -27,6 +27,9 @@ use super::{
 use crate::ui::notice::notice;
 use crate::ui::{menu_fit, registry};
 
+#[path = "alert_suppressions.rs"]
+pub(in crate::ui) mod suppressions;
+
 /// The least of a cluster's name its entry shows.
 const MIN_NAME_CHARS: usize = 8;
 
@@ -39,20 +42,25 @@ pub(super) enum Level {
     Other,
 }
 
-impl Level {
-    pub(super) fn of(event: &AlertEvent) -> Self {
-        let severity = |severity| match severity {
+impl From<ProblemSeverity> for Level {
+    fn from(severity: ProblemSeverity) -> Self {
+        match severity {
             ProblemSeverity::Critical => Self::Critical,
             ProblemSeverity::Warning => Self::Warning,
-        };
+        }
+    }
+}
+
+impl Level {
+    pub(super) fn of(event: &AlertEvent) -> Self {
         match event {
-            AlertEvent::Raised(alert) => severity(alert.severity()),
+            AlertEvent::Raised(alert) => alert.severity().into(),
             AlertEvent::ClusterUnavailable { .. } => Self::Warning,
             AlertEvent::Summary(s) if s.new > 0 || s.untracked > 0 => {
-                s.highest.map_or(Self::Warning, severity)
+                s.highest.map_or(Self::Warning, Self::from)
             }
             AlertEvent::FleetSummary(s) if s.new > 0 || s.untracked > 0 => {
-                s.highest.map_or(Self::Warning, severity)
+                s.highest.map_or(Self::Warning, Self::from)
             }
             AlertEvent::Summary(_)
             | AlertEvent::FleetSummary(_)
@@ -91,6 +99,8 @@ pub(super) struct Row {
     pub text: String,
     pub level: Level,
     pub acknowledged: bool,
+    /// A suppression hides its problem.
+    pub suppressed: bool,
     pub snoozed: bool,
     /// When it was raised.
     pub when: String,
@@ -178,13 +188,18 @@ impl Row {
             },
             level: Level::of(&alert.event),
             acknowledged: alert.acknowledged,
+            suppressed: alert.suppressed,
             snoozed: alert.snoozed_until.is_some(),
             when: if alert.earlier_run {
                 earlier_run_label(alert.at, now, zone)
             } else {
                 raised_label(alert.at, now, zone)
             },
-            unsent: (alert.delivery == super::Delivery::Off).then(|| alert.delivery.text()),
+            unsent: matches!(
+                alert.delivery,
+                super::Delivery::Off | super::Delivery::Suppressed | super::Delivery::Summarised
+            )
+            .then(|| alert.delivery.text()),
             replay: None,
             // A kubeconfig refusal can mask a prompt restriction. Keep only the latter
             // here, since both actions also require the live Open check below.
@@ -202,13 +217,15 @@ impl Row {
 
     /// Counted as new: open, not snoozed, and something to act on.
     fn is_new(&self) -> bool {
-        self.open() && !self.snoozed && self.level.needs_attention()
+        self.open() && !self.suppressed && !self.snoozed && self.level.needs_attention()
     }
 
-    /// The row starts with its state when acknowledged or snoozed.
+    /// The row starts with its state when acknowledged, suppressed or snoozed.
     pub(super) fn label(&self) -> String {
         if self.acknowledged {
             format!("Acknowledged: {}", self.text)
+        } else if self.suppressed {
+            format!("Suppressed: {}", self.text)
         } else if self.snoozed {
             format!("Snoozed: {}", self.text)
         } else {
@@ -589,27 +606,28 @@ pub(in crate::ui) struct CloseAlertHistory;
 
 impl Workspace {
     pub(in crate::ui) fn bind_alert_actions<B: registry::Bind<Self>>(bind: B) -> B {
-        bind.bind::<SetAlertFilter>(|ws, action, _, cx| {
-            ws.change_alert_filters(
-                |f| {
-                    if let Some(value) = &action.value {
-                        f.choices.insert(action.field, value.clone());
-                    } else {
-                        f.choices.remove(&action.field);
-                    }
-                },
-                cx,
-            )
-        })
-        .bind::<ClearAlertFilters>(|ws, _, _, cx| {
-            ws.change_alert_filters(|f| f.choices.clear(), cx)
-        })
-        .bind::<ShowAlertHistory>(|ws, action, _, cx| {
-            ws.change_alert_filters(|f| f.history_tag = Some(action.tag.clone()), cx)
-        })
-        .bind::<CloseAlertHistory>(|ws, _, _, cx| {
-            ws.change_alert_filters(|f| f.history_tag = None, cx)
-        })
+        Self::bind_suppressed_actions(bind)
+            .bind::<SetAlertFilter>(|ws, action, _, cx| {
+                ws.change_alert_filters(
+                    |f| {
+                        if let Some(value) = &action.value {
+                            f.choices.insert(action.field, value.clone());
+                        } else {
+                            f.choices.remove(&action.field);
+                        }
+                    },
+                    cx,
+                )
+            })
+            .bind::<ClearAlertFilters>(|ws, _, _, cx| {
+                ws.change_alert_filters(|f| f.choices.clear(), cx)
+            })
+            .bind::<ShowAlertHistory>(|ws, action, _, cx| {
+                ws.change_alert_filters(|f| f.history_tag = Some(action.tag.clone()), cx)
+            })
+            .bind::<CloseAlertHistory>(|ws, _, _, cx| {
+                ws.change_alert_filters(|f| f.history_tag = None, cx)
+            })
     }
 }
 
@@ -618,6 +636,7 @@ pub(in crate::ui) struct Filters {
     choices: BTreeMap<FilterField, String>,
     /// Follow the recovery tag, even when changed identities are renumbered.
     history_tag: Option<String>,
+    suppressed: suppressions::SuppressedList,
 }
 
 const WINDOWS: [(&str, i64); 3] = [
@@ -669,7 +688,7 @@ impl Filters {
 }
 
 fn acknowledge_label<'a>(rows: impl Iterator<Item = &'a Row>) -> String {
-    match rows.filter(|row| row.snoozed).count() {
+    match rows.filter(|row| row.snoozed && !row.suppressed).count() {
         0 => "Acknowledge All".into(),
         n => format!("Acknowledge All (including {n} snoozed)"),
     }
@@ -687,6 +706,14 @@ pub(in crate::ui) fn render(
     let failing = center
         .failing_text(Timestamp::now(), &jiff::tz::TimeZone::system())
         .map(|text| notice("alerts-failing", text, cx.theme().warning).test_support());
+    let model = center.model.read(cx);
+    let suppressed = suppressions::entries(
+        model.core().problem_suppressions(),
+        &model.names(),
+        sets,
+        Timestamp::now(),
+        &jiff::tz::TimeZone::system(),
+    );
     let rows = || groups.iter().flat_map(|group| group.rows.iter());
     let mut bar = h_flex()
         .flex_wrap()
@@ -710,27 +737,41 @@ pub(in crate::ui) fn render(
         );
     } else {
         bar = bar
-            .child(filters.picker(
-                FilterField::Cluster,
-                groups.iter().map(|g| g.label.clone()).collect(),
-            ))
+            .child(
+                filters.picker(
+                    FilterField::Cluster,
+                    (groups.iter().map(|g| g.label.clone()))
+                        .chain(suppressed.iter().map(|s| s.cluster.clone()))
+                        .collect(),
+                ),
+            )
             .child(filters.picker(
                 FilterField::Set,
                 sets.iter().map(|s| s.name.clone()).collect(),
             ))
-            .child(filters.picker(
-                FilterField::Namespace,
-                rows().filter_map(|r| r.namespace.clone()).collect(),
-            ))
-            .child(filters.picker(
-                FilterField::Workload,
-                rows().filter_map(|r| r.workload.clone()).collect(),
-            ))
+            .child(
+                filters.picker(
+                    FilterField::Namespace,
+                    (rows().filter_map(|r| r.namespace.clone()))
+                        .chain(suppressed.iter().filter_map(|s| s.namespace.clone()))
+                        .collect(),
+                ),
+            )
+            .child(
+                filters.picker(
+                    FilterField::Workload,
+                    (rows().filter_map(|r| r.workload.clone()))
+                        .chain(suppressed.iter().filter_map(|s| s.object.clone()))
+                        .collect(),
+                ),
+            )
             .child(
                 filters.picker(
                     FilterField::Problem,
                     rows()
-                        .filter_map(|r| r.problem.map(str::to_owned))
+                        .filter_map(|r| r.problem)
+                        .chain(suppressed.iter().map(|s| s.problem))
+                        .map(str::to_owned)
                         .collect(),
                 ),
             )
@@ -743,10 +784,15 @@ pub(in crate::ui) fn render(
                         .collect(),
                 ),
             )
-            .child(filters.picker(
-                FilterField::Severity,
-                rows().map(|r| r.level.heading().to_owned()).collect(),
-            ))
+            .child(
+                filters.picker(
+                    FilterField::Severity,
+                    (rows().map(|r| r.level.heading()))
+                        .chain(suppressed.iter().map(|s| s.severity))
+                        .map(str::to_owned)
+                        .collect(),
+                ),
+            )
             .child(
                 Button::new("alerts-clear")
                     .xsmall()
@@ -773,43 +819,8 @@ pub(in crate::ui) fn render(
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
+        .track_scroll(&filters.suppressed.scroll)
         .gap_2();
-    if history.is_none() {
-        let rules = center.model.read(cx).core().problem_suppressions();
-        if !rules.is_empty() {
-            list = list.child(div().pt_2().child("Suppressed"));
-        }
-        for rule in rules {
-            let target = match &rule.scope {
-                flint_core::suppressions::Scope::Object(subject) => {
-                    crate::ui::dashboard::overview::subject_label(subject)
-                }
-                flint_core::suppressions::Scope::Owner { namespace, owner } => {
-                    if namespace.is_empty() {
-                        format!("{} {}", owner.kind, owner.name)
-                    } else {
-                        format!("{} {} in {namespace}", owner.kind, owner.name)
-                    }
-                }
-                flint_core::suppressions::Scope::Namespace(ns) => format!("Namespace {ns}"),
-            };
-            let label = format!(
-                "{} · {} · {} · {} by {} · until {}",
-                rule.cluster,
-                target,
-                rule.summary(),
-                rule.reason,
-                rule.who,
-                rule.expires_at
-            );
-            list = list.child(
-                div()
-                    .flex_none()
-                    .text_sm()
-                    .child(flint_core::display::single_line(&label)),
-            );
-        }
-    }
     let mut visible = BTreeSet::new();
     for (index, mut group) in groups.into_iter().enumerate() {
         if let Some(chosen) = history {
@@ -901,6 +912,10 @@ pub(in crate::ui) fn render(
                     });
                 }),
         );
+    }
+    if history.is_none() {
+        // Below the alerts: they are what needs someone now.
+        list = list.children(suppressions::render(&suppressed, filters, cx.theme()));
     }
     v_flex()
         .id("alerts-view")

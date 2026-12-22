@@ -297,7 +297,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   says whether it is connecting, streaming, reconnecting (and which attempt), waiting for a pod that isn't scheduled
   yet or a container that hasn't started (and why, such as `ImagePullBackOff`), waiting for a crash-looping container
   to restart (back-off) or ended, and why in plain words (no permission, can't reach the API server). Show details
-  reveals the full error with credentials hidden, and Copy Error copies it. A permission refusal offers Copy Error
+  reveals the full error with credentials hidden, and Copy Error copies it under a line naming what was read, the
+  cluster and the time. A permission refusal offers Copy Error
   instead of Reconnect. The tab distinguishes an unreachable node from an unreachable API server. Once a stream has
   ended there is nothing to pause. A previous instance whose log cannot be read says so (the container may have
   been removed), with Reconnect, instead of showing the kubelet's answer as a line. The toolbar
@@ -308,7 +309,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 
 ### UP-41 Shell into a container
 - **When** I open a shell on a pod (Shell in its detail pane or its row's context menu, or Shift-Cmd-E), or on a
-  workload (in its first ready pod; UP-47). When the pod has several containers, the button and the menu let me pick
+  workload (in its first ready pod; UP-47). When a workload has several ready pods, the button and the menu list them
+  all, the default marked. When the pod has several containers, the button and the menu let me pick
   one, the default marked with Shift-Cmd-E beside it; a container that is not running is listed but disabled (and
   Shift-Cmd-E says so when it is the default), and a native sidecar is offered like any app container. Shift-Cmd-E
   opens the default container at once. Shell with Command… (beside Shell in the pane, after it in the menu, Open
@@ -322,14 +324,30 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   Cmd-V (Ctrl-Shift-C and Ctrl-Shift-V on Linux) copy the mouse selection and paste. The wheel scrolls back through
   the output. Images without `bash` fall back to `sh`. The tab says whether the shell is connecting, running, exited
   (with its exit code) or failed (and why, once, in plain words such as "You don't have permission to open a shell
-  in this pod." or "Flint couldn't sign in to the cluster."). Show details reveals the full error with credentials
-  hidden, and Copy Error copies it. The output stays readable and copyable until I close the tab. Restart Shell
+  in this pod." or "Flint couldn't sign in to the cluster."). When the connection to a running shell breaks, it says
+  that anything I started may still be running in the pod. Show details reveals the full error with credentials
+  hidden, and Copy Error copies it under a line naming the pod, container, namespace, cluster and time. The output
+  stays readable and copyable until I close the tab: Page Up and Page Down scroll it, and Tab moves on to the tab's
+  buttons and then to the next pane. Restart Shell
   (Cmd-R on macOS, Ctrl+Shift+R on Linux) starts a new shell in a tab beside it, on the API server the tab was
-  opened on: if the context points at another server since, Restart Shell is refused, naming both. The tab, the tab
+  opened on: if the context points at another server since, Restart Shell is refused, naming both. It is not offered,
+  by button, key or palette, after a failure that would only repeat: no permission, no shell (or not the command I
+  chose) in the image, or a pod or connection that is no longer there. With no shell in the image the tab offers the
+  container's logs instead, on the connection the shell was opened on and of the same pod: if the context's server,
+  user or certificate authority changed since, that is refused, and a pod that took the name is not read. Reconnect in
+  that log tab reads the pod that has the name then, as in every log tab. When a shell ends without a status, the tab
+  says "Ended, no exit status" and that what I started may still be running. The tab, the tab
   list and the toolbar name the cluster and the namespace the shell runs in, and two clusters never read the same.
   Pasting anything with a line break (one line ending in Return too) into a shell that would run it as it arrives
-  asks first, naming the pod, namespace and cluster and showing what runs; Enter cancels. A huge clipboard is
-  refused. If the context is re-pointed at another API server, Flint ends its connection to the shell and says why;
+  asks first. The question shows the whole text, which scrolls and wraps under the context, namespace, pod and
+  container. It says what the shell does with it: each line runs as it arrives, and whether the last one waits for
+  Return; or, in a shell that takes pastes as one text, that no line runs as it arrives. If the shell changes how it
+  takes pastes before I answer, nothing is sent and the tab says so. Of a text over
+  20,000 characters or 1,000 lines it says how much it does not show. Text with a control character (such as Ctrl-C;
+  tabs aside) asks in every shell, with the character drawn as a symbol or code, and a printed symbol of that kind as
+  its code. The text is shown as it arrives: escape characters that are left out are not drawn, and the question says
+  so. Enter cancels, and only the paste
+  button sends it. A huge clipboard is refused. If the context is re-pointed at another API server, Flint ends its connection to the shell and says why;
   what runs in it may go on in the pod. A command I choose runs as
   typed, with no shell around it: spaces separate its arguments, quotes keep words together, and `$`, `*`, `|` and the
   like mean nothing. An empty command or an unclosed quote is refused in the dialog. The tab names the command, Restart
@@ -379,7 +397,10 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   says when the shell is not on the selected row's cluster, or not on a member. Log and shell tabs lead with a kind icon and use the same title pattern, such as `web-1 · app`; a
   shell's title leads with its namespace, such as `demo/web-1 · app`. Previous logs add `(previous)`, and copies are numbered, such as `web-1 · app #2`. With many tabs, the tab I open
   or show stays in view, also when the window is resized, and the tab list (Shift-Cmd-J, or the button at the
-  strip's end) shows every tab with its kind, cluster and status. Accessible tab labels also name the kind.
+  strip's end) shows every tab with its kind, cluster and status. For a shell the status says how it ended: its exit
+  code, "disconnected" after I disconnect its cluster, or in short why it failed ("no permission", "connection
+  broke"). A tab whose session is still starting has a hollow dot. Accessible tab labels also name the kind and the
+  status.
   Opening the same logs or shell again shows its tab while it runs. Once it ended or failed, a fresh tab opens
   beside it, and Reconnect (logs) or Restart Shell starts it again in a new tab beside it, keeping the ended one's
   output. A failed tab shows its plain headline, with the server's own text behind Show details (also in the command
@@ -702,6 +723,9 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
 - **Then** the dashboard shows counts of failing pods, not-ready nodes, recent Warning events, pending PVCs, failed Jobs
   and workloads short of replicas, plus separate counts for HPA, KEDA, Karpenter and External Secrets problems when
   present (UP-133, UP-136, UP-137, UP-141). Clicking a count opens a list filtered to the relevant objects. Counts update live.
+- Under the counts, the problems are listed most severe first, those of one controller as one row with their number.
+  The top 20 rows show, and View all shows the rest. Suppressed problems are in neither, so the list says how many
+  there are and **Show Suppressed** opens them (UP-124).
 - Tests: unit (problem rules), ui, e2e (fake API server).
 
 ### UP-66 See how full the cluster is
@@ -1080,6 +1104,13 @@ Deferred until cluster sets are scheduled (#199).
   When the alert matches a live problem, its menu also offers the problem row's Logs, Previous Logs and Record actions where supported.
   Snoozing removes only that entry from the badge until the snooze ends. New problems still notify.
   **Acknowledge All** applies across clusters, including alerts hidden by filters.
+- Below the alerts, **Suppressed** lists every suppression in force with its cluster, target, reason, author, local
+  expiry time and the time left, and follows the filters, except Time. **End Suppression** ends one at once: its
+  problems are counted again. When I end a suppression and Flint sees that nothing else hid the problem, an alert
+  told before is open again as I left it, snoozed or acknowledged, with no new notification. If the cluster or that
+  kind of problem cannot be read at that moment, it is told again, once, at the next check that can. When one expires and the problem is still there, it is told again as a new
+  alert. A problem that started while suppressed, or that recovered and came back, is told in both cases. All of this
+  holds after a restart too. While suppressed, an alert is marked so and not counted as new.
 - Alert history includes clusters with alerts off and lasts up to 30 days, subject to limits of 4096 events
   and 4 MiB on disk. A problem that returns on the same object after resolution counts as a recurrence.
   Each entry says when it was raised. One from an earlier run says so too, keeps its acknowledgement and
@@ -1196,6 +1227,8 @@ Deferred until cluster sets are scheduled (#199).
 - On Home, View all shows the rows past the top 20, and Show only the top 20 goes back. An empty list says "No
   problems found." only when every watched cluster was fully checked; otherwise it says "No problems in the parts
   that could be checked." and names the clusters without data or read in part.
+- Suppressed problems are in no row or count. Home's health line and the list's status say how many there are, and
+  open the Suppressed list in Alerts (UP-124). A cluster with any is never folded among the healthy ones.
 - I can press Up and Down to reach problem rows and Enter to open the object in its cluster. A group opens its
   owner. A problem disappears when it clears.
 - Each row has a menu, from its button beside the row's text or Shift-F10 (the Menu key) on the focused row: Open,

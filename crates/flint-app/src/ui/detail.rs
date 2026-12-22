@@ -44,6 +44,7 @@ use super::registry::{
     ShowYaml, StopSelectedRecording, ToggleAnnotations, ToggleLabels, ToggleManagedFields,
     ToggleSecretValue, UnlockCluster,
 };
+use super::row_menu::pod_choices;
 use super::shell_command::ShellCommand;
 use super::terminal_model::ShellRequest;
 use super::workspace::recording::RecordButton;
@@ -1279,8 +1280,9 @@ impl DetailView {
         })
     }
 
-    /// For pods and workloads: Shell (in a workload's first ready pod), with a container picker
-    /// when the pod has several app containers. When Shell cannot open (no ready pod, a pod
+    /// For pods and workloads: Shell (in a workload's first ready pod), with a picker of the ready
+    /// pods when a workload has several, as its row's menu has, else a container picker when the
+    /// pod has several app containers. When Shell cannot open (no ready pod, a pod
     /// list that failed, a finished or deleted pod) it shows disabled, saying why.
     fn render_shell_button(&self) -> Option<AnyElement> {
         if self.subject == Subject::Other {
@@ -1310,6 +1312,10 @@ impl DetailView {
         }
         let keys = registry::key_hint("secondary-shift-e");
         let shell = self.shell_pod();
+        let pods = self.shell_pods();
+        if let (Some(shell), true) = (&shell, pods.len() > 1) {
+            return Some(pod_shell_button(button, pods, &shell.pod, &keys));
+        }
         let button = match (&shell, self.subject) {
             (Some(shell), Subject::Workload(_)) => button.tooltip(format!(
                 "Open a shell in {} in the dock ({keys})",
@@ -2350,6 +2356,30 @@ pub(in crate::ui) fn shell_item(
         pod: None,
     };
     (item, action)
+}
+
+/// Shell as a menu of a workload's ready `pods`, the rows its row's Shell submenu has; the key
+/// still opens the `first` at once.
+fn pod_shell_button(button: Button, pods: Vec<ShellPod>, first: &str, keys: &str) -> AnyElement {
+    with_dropdown_chevron(button)
+        .tooltip(format!("Choose a pod ({keys} opens {first}, the default)"))
+        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
+            menu_record::record(cx, "detail-shell", || {
+                pod_choices(&pods)
+                    .into_iter()
+                    .map(|choice| menu_record::Entry::new(choice.label, true))
+                    .collect()
+            });
+            let menu = fit_picker(menu, window, cx).label("Pod");
+            pod_choices(&pods).into_iter().fold(menu, |menu, choice| {
+                let key: Option<Box<dyn Action>> =
+                    choice.key.then(|| Box::new(OpenShell) as Box<dyn Action>);
+                menu.item(
+                    picker_item(choice.label, key).on_click(registry::on_click(choice.action)),
+                )
+            })
+        })
+        .into_any_element()
 }
 
 fn with_dropdown_chevron(button: Button) -> Button {

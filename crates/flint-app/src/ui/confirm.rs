@@ -103,6 +103,19 @@ pub(in crate::ui) fn open_marked(
     marks: impl Fn(&App) -> Vec<ClusterMark> + 'static,
     on_ok: impl Fn(&mut Window, &mut App) + 'static,
 ) {
+    open_marked_pinned(window, cx, dialog, 0, marks, on_ok);
+}
+
+/// [`open_marked`], with the last `pinned` lines of the text always on show, under the marks and
+/// above the rest, which scrolls.
+pub(in crate::ui) fn open_marked_pinned(
+    window: &mut Window,
+    cx: &mut App,
+    dialog: DialogText,
+    pinned: usize,
+    marks: impl Fn(&App) -> Vec<ClusterMark> + 'static,
+    on_ok: impl Fn(&mut Window, &mut App) + 'static,
+) {
     let guards = Guards {
         marks: Some(Rc::new(marks)),
         ..Guards::default()
@@ -111,7 +124,7 @@ pub(in crate::ui) fn open_marked(
         on_ok(window, cx);
         true
     };
-    open_dialog(window, cx, dialog, 0, None, None, guards, on_ok);
+    open_dialog(window, cx, dialog, pinned, None, None, guards, on_ok);
 }
 
 /// [`open`], with the last `pinned` lines of the text always on show above the rest, which

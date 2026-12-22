@@ -342,6 +342,8 @@ pub struct ClusterCard {
     pub feed: Option<FeedId>,
     /// Current problems after settling, from the same snapshot as the counts.
     pub problems: Option<Arc<[Problem]>>,
+    /// How many more current problems suppressions hide from those and from the counts.
+    pub suppressed: usize,
     /// The objects those problems are about, counted once, by worst severity: what the sidebar
     /// badge shows, and what cards are ordered by.
     pub badge: Option<SeverityCounts>,
@@ -378,12 +380,19 @@ impl ClusterCard {
         }
     }
 
-    pub(super) fn note(&self) -> Option<String> {
+    pub(in crate::ui) fn note(&self) -> Option<String> {
         let metrics = self.metrics_notice.as_ref().map(MetricsNotice::text);
         let note = match (self.state.note(), metrics) {
             (Some(state), Some(metrics)) => Some(format!("{state} {metrics}")),
             (None, Some(metrics)) => Some(metrics.to_owned()),
             (state, None) => state,
+        };
+        // Its counts alone would read as an all-clear.
+        let suppressed =
+            (self.suppressed > 0).then(|| super::overview::suppressed_note(self.suppressed));
+        let note = match (note, suppressed) {
+            (Some(note), Some(suppressed)) => Some(format!("{note} {suppressed}")),
+            (note, suppressed) => note.or(suppressed),
         };
         if self.high_warning_rate() {
             let reason = "High warning-event rate.";
@@ -490,6 +499,7 @@ impl ClusterCard {
         self.short_kinds.clear();
         self.feed = None;
         self.problems = None;
+        self.suppressed = 0;
         self.badge = None;
         self.held = Arc::default();
         self.complete = false;
@@ -631,6 +641,7 @@ pub(in crate::ui) fn card_with_lists(
         problems: current
             .filter(|_| badge.is_some())
             .map(|telemetry| counted_problems(&telemetry.snapshot)),
+        suppressed: current.map_or(0, |telemetry| telemetry.snapshot.suppressed_count),
         server: member.server,
         definition: member.definition,
         fingerprint: member.fingerprint,
