@@ -6,6 +6,12 @@
 //! missing required fields, with `$ref`s inside the document, `allOf`, `oneOf` (int-or-string,
 //! quantities) and the Kubernetes extensions that loosen a check. Anything it does not read is
 //! accepted: the server's dry run still decides. Messages name fields and types, never values.
+//!
+//! A document read is kept for the connection it was read on ([`SchemaCache`]) and served again
+//! only while the cluster's index still names that same content.
+
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::Duration;
 
 use serde_json::{Map, Value};
 
@@ -63,6 +69,12 @@ impl ObjectSchemas {
         }
     }
 
+    /// Whether the document has a schema for this `apiVersion` and `kind`. Without one,
+    /// [`Self::check`] finds nothing however wrong the object is.
+    pub fn covers(&self, api_version: &str, kind: &str) -> bool {
+        self.kind_schema(api_version, kind).is_some()
+    }
+
     /// The problems the schema of `object`'s `apiVersion` and `kind` finds. None when the
     /// document has no schema for them.
     pub fn check(&self, object: &Value) -> Vec<Issue> {
@@ -76,7 +88,10 @@ impl ObjectSchemas {
     /// The schema whose `x-kubernetes-group-version-kind` names `object`'s kind.
     fn root(&self, object: &Value) -> Option<&Value> {
         let api_version = object.get("apiVersion")?.as_str()?;
-        let kind = object.get("kind")?.as_str()?;
+        self.kind_schema(api_version, object.get("kind")?.as_str()?)
+    }
+
+    fn kind_schema(&self, api_version: &str, kind: &str) -> Option<&Value> {
         let (group, version) = api_version.split_once('/').unwrap_or(("", api_version));
         self.document
             .pointer("/components/schemas")?
@@ -351,13 +366,101 @@ fn field_name(path: &[Seg]) -> String {
     }
 }
 
+/// The most the kept documents may take together, as the server sent them, over all clusters,
+/// and the most documents kept. Past either, the one unused the longest goes.
+const MAX_CACHED_BYTES: u64 = 2 * MAX_SCHEMA_BYTES;
+const MAX_CACHED_DOCUMENTS: usize = 16;
+
+/// The schema documents read, each for the one connection that read it (#31).
+///
+/// A connection is named by a token its cluster's slot holds and replaces when the connection
+/// ends, which covers a changed definition and a reconnect to an upgraded server. A document is
+/// kept under the URL the index gives it, whose `hash` names its content, and every read asks
+/// for the index again: a server upgraded or a CRD changed while connected names another URL.
+#[derive(Debug, Default)]
+pub(crate) struct SchemaCache {
+    /// The one used last is at the end.
+    kept: Mutex<Vec<Cached>>,
+}
+
+#[derive(Debug)]
+struct Cached {
+    connection: Weak<()>,
+    url: String,
+    bytes: u64,
+    schemas: Arc<ObjectSchemas>,
+}
+
+impl SchemaCache {
+    /// The documents of connections still up; those of ended ones are dropped.
+    fn kept(&self) -> MutexGuard<'_, Vec<Cached>> {
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.retain(|cached| cached.connection.strong_count() > 0);
+        kept
+    }
+
+    fn get(&self, connection: &Weak<()>, url: &str) -> Option<Arc<ObjectSchemas>> {
+        let mut kept = self.kept();
+        let at = kept
+            .iter()
+            .position(|c| c.connection.ptr_eq(connection) && c.url == url)?;
+        let cached = kept.remove(at);
+        let schemas = cached.schemas.clone();
+        kept.push(cached);
+        Some(schemas)
+    }
+
+    /// Keeps `schemas` in place of what `connection` had at the same path.
+    fn keep(&self, connection: Weak<()>, url: String, bytes: u64, schemas: Arc<ObjectSchemas>) {
+        let path = |url: &str| url.split('?').next().unwrap_or_default().to_owned();
+        let mut kept = self.kept();
+        // Ended while the document was read: nothing to keep it for.
+        if connection.strong_count() == 0 {
+            return;
+        }
+        kept.retain(|c| !(c.connection.ptr_eq(&connection) && path(&c.url) == path(&url)));
+        kept.push(Cached {
+            connection,
+            url,
+            bytes,
+            schemas,
+        });
+        while kept.len() > MAX_CACHED_DOCUMENTS
+            || kept.iter().map(|c| c.bytes).sum::<u64>() > MAX_CACHED_BYTES
+        {
+            kept.remove(0);
+        }
+    }
+
+    /// [`fetch`] on `connection`, reading the document itself only if the index names one not
+    /// kept for it.
+    pub(crate) async fn fetch(
+        &self,
+        connection: Weak<()>,
+        client: &kube::Client,
+        api_version: &str,
+        deadline: Duration,
+    ) -> Result<Arc<ObjectSchemas>, crate::cluster::ClusterError> {
+        read(client, api_version, deadline, Some((self, connection))).await
+    }
+}
+
 /// Reads the OpenAPI v3 document of `api_version` from the cluster: the index, then the
 /// document it lists (`GET`s only, which a read-only client allows), within `deadline`.
 pub async fn fetch(
     client: &kube::Client,
     api_version: &str,
-    deadline: std::time::Duration,
-) -> Result<ObjectSchemas, crate::cluster::ClusterError> {
+    deadline: Duration,
+) -> Result<Arc<ObjectSchemas>, crate::cluster::ClusterError> {
+    read(client, api_version, deadline, None).await
+}
+
+async fn read(
+    client: &kube::Client,
+    api_version: &str,
+    deadline: Duration,
+    cache: Option<(&SchemaCache, Weak<()>)>,
+) -> Result<Arc<ObjectSchemas>, crate::cluster::ClusterError> {
     use crate::cluster::ClusterError;
     let Some(path) = ObjectSchemas::document_path(api_version) else {
         return Err(ClusterError::Kube(format!(
@@ -365,14 +468,25 @@ pub async fn fetch(
         )));
     };
     let read = async {
-        let index = get_json(client, "/openapi/v3").await?;
+        let index = parse(&get_bytes(client, "/openapi/v3").await?)?;
         let url = document_url(&index, &path);
-        get_json(client, &url).await
+        // Only a URL with a hash says what it holds; another is read every time.
+        let cache = cache.filter(|_| url.contains("?hash="));
+        if let Some((cache, connection)) = &cache
+            && let Some(schemas) = cache.get(connection, &url)
+        {
+            return Ok(schemas);
+        }
+        let body = get_bytes(client, &url).await?;
+        let schemas = Arc::new(ObjectSchemas::new(parse(&body)?));
+        if let Some((cache, connection)) = cache {
+            cache.keep(connection, url, body.len() as u64, schemas.clone());
+        }
+        Ok(schemas)
     };
-    let document = tokio::time::timeout(deadline, read)
+    tokio::time::timeout(deadline, read)
         .await
-        .map_err(|_| ClusterError::timeout(deadline, None))??;
-    Ok(ObjectSchemas::new(document))
+        .map_err(|_| ClusterError::timeout(deadline, None))?
 }
 
 /// The URL the index gives for `path`, kept only if it stays below `/openapi/v3/`; otherwise
@@ -393,7 +507,15 @@ fn document_url(index: &Value, path: &str) -> String {
 /// to checking the syntax alone.
 pub const MAX_SCHEMA_BYTES: u64 = 16 * 1024 * 1024;
 
-async fn get_json(client: &kube::Client, url: &str) -> Result<Value, crate::cluster::ClusterError> {
+fn parse(bytes: &[u8]) -> Result<Value, crate::cluster::ClusterError> {
+    serde_json::from_slice(bytes)
+        .map_err(|e| crate::cluster::ClusterError::Kube(format!("cannot read the schema: {e}")))
+}
+
+async fn get_bytes(
+    client: &kube::Client,
+    url: &str,
+) -> Result<Vec<u8>, crate::cluster::ClusterError> {
     use crate::cluster::ClusterError;
     let request = http::Request::get(url)
         .header(http::header::ACCEPT, "application/json")
@@ -403,9 +525,7 @@ async fn get_json(client: &kube::Client, url: &str) -> Result<Value, crate::clus
         .request_stream(request)
         .await
         .map_err(ClusterError::kube)?;
-    let bytes = read_capped(body, MAX_SCHEMA_BYTES).await?;
-    serde_json::from_slice(&bytes)
-        .map_err(|e| ClusterError::Kube(format!("cannot read the schema: {e}")))
+    read_capped(body, MAX_SCHEMA_BYTES).await
 }
 
 /// All of `body`, unless it is longer than `cap` bytes: then an error, after reading one byte

@@ -66,6 +66,7 @@ pub(crate) use recordings::{CLOSE_WAIT as RECORDINGS_CLOSE_WAIT, RecordingsShare
 use crate::connection::member::{AttemptOutcome, MemberEvent};
 use crate::connection::policy::{CredentialAccess, CredentialLease, ForegroundOnly, Role};
 use crate::connection::schedule::{AttemptId, Schedule};
+use crate::yaml_schema::SchemaCache;
 use file_watch::{FileWatcher, WatchScope};
 #[cfg(test)]
 use file_watch::{Watched, classify, missing_dirs, watch_names, watch_plan};
@@ -89,6 +90,9 @@ pub(crate) struct Cluster {
     client: Option<ClusterClients>,
     /// The credential `client`'s write client presents: set and cleared with it.
     write_credential: Option<WriteCredential>,
+    /// Names the connection `client` is, for what is kept for it alone ([`SchemaCache`]):
+    /// replaced when it ends and when the next one is up.
+    connection_token: Arc<()>,
     /// Id of the latest connection attempt, from the manager-wide counter, so a late result of an
     /// older attempt (even one made before the context was removed and re-added) is ignored.
     attempt: u64,
@@ -187,6 +191,7 @@ impl Cluster {
             state: ConnectionState::Disconnected,
             client: None,
             write_credential: None,
+            connection_token: Arc::default(),
             attempt: 0,
             connect_task: None,
             access: CredentialAccess::new(Arc::new(ForegroundOnly), Role::Foreground),
@@ -229,6 +234,7 @@ impl Cluster {
         }
         self.client = None;
         self.write_credential = None;
+        self.connection_token = Arc::default();
         self.access.revoke();
     }
 
@@ -571,6 +577,8 @@ pub(crate) struct ClusterManager {
     generation: u64,
     /// Every context's history across kubeconfig loads, which sessions are pinned to.
     contexts: ContextHistory,
+    /// The YAML editor's schema documents, kept for the connection that read each.
+    schemas: Arc<SchemaCache>,
     /// Moves after each load is recorded, so open log sessions recheck their route at once.
     route_changes: watch::Sender<u64>,
     /// The kubeconfig files for the current settings: the base files plus `kubeconfig_paths`.
@@ -722,6 +730,7 @@ impl ClusterManager {
             kubeconfig: Arc::default(),
             generation: 0,
             contexts: ContextHistory::default(),
+            schemas: Arc::default(),
             route_changes: watch::Sender::new(0),
             kubeconfig_paths,
             clusters: Vec::new(),
@@ -1412,22 +1421,23 @@ impl ClusterManager {
                     let _ = reply.send(Err(why));
                     return;
                 }
-                let Some(client) = self.client(&cluster) else {
+                let Some((client, slot)) = self.client(&cluster).zip(self.cluster(&cluster)) else {
                     let _ = reply.send(Err(format!("\"{cluster}\" is not connected")));
                     return;
                 };
+                let connection = Arc::downgrade(&slot.connection_token);
+                let schemas = self.schemas.clone();
                 let target = cluster::Target::of(&self.kubeconfig.merged, &cluster);
                 tokio::spawn(async move {
                     let mut reply = reply;
                     let read =
-                        crate::yaml_schema::fetch(&client, &api_version, read::DETAIL_TIMEOUT);
+                        schemas.fetch(connection, &client, &api_version, read::DETAIL_TIMEOUT);
                     // A closed editor drops the receiver: stop the read.
                     tokio::select! {
                         biased;
                         () = reply.closed() => {}
                         result = read => {
                             let result = result
-                                .map(Arc::new)
                                 .map_err(|e| e.for_target(&target).summary().to_string());
                             let _ = reply.send(result);
                         }
@@ -2148,6 +2158,7 @@ impl ClusterManager {
                         }
                         slot.client = Some(connection.clients);
                         slot.write_credential = Some(connection.credential);
+                        slot.connection_token = Arc::default();
                         slot.state = ConnectionState::Connected(version);
                     }
                     Err(message) => {

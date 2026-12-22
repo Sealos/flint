@@ -3126,6 +3126,20 @@ async fn the_editors_schemas_are_read_by_get_alone() {
         sent.iter().all(|r| r.method == http::Method::GET),
         "{sent:?}"
     );
+    // The same connection keeps the document: only the index, which names its content, is
+    // read again (#31).
+    let before = server.requests().len();
+    core.handle
+        .fetch_schemas(CONTEXT, "apps/v1")
+        .await
+        .expect("the kept apps/v1 schemas");
+    let again = server.requests().split_off(before);
+    let paths: Vec<&str> = again
+        .iter()
+        .map(|r| r.path.as_str())
+        .filter(|path| path.starts_with("/openapi/"))
+        .collect();
+    assert_eq!(paths, ["/openapi/v3"], "{again:?}");
     let yaml = "apiVersion: apps/v1\nkind: Deployment\nspec:\n  replicas: two\n  selector: {}\n  template: {}\n";
     let problems = flint_core::yaml_check::check(yaml, Some(&schemas));
     assert_eq!(problems.len(), 1, "{problems:?}");

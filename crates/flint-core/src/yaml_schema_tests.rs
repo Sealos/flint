@@ -1,6 +1,14 @@
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use http::{Request, Response};
+use kube::client::Body;
 use serde_json::{Value, json};
 
-use super::{Anchor, ObjectSchemas, Seg, document_url, path_text, read_capped};
+use super::{
+    Anchor, MAX_CACHED_BYTES, MAX_CACHED_DOCUMENTS, ObjectSchemas, SchemaCache, Seg, document_url,
+    path_text, read_capped,
+};
 
 /// The apps/v1 document recorded from the kind dev cluster.
 const APPS_V1: &str = include_str!("../../flint-e2e/fixtures/openapi/v3/apis/apps/v1.json");
@@ -241,4 +249,113 @@ async fn a_schema_over_the_cap_is_refused() {
         .await
         .expect_err("over the cap");
     assert!(refused.to_string().contains("larger than"), "{refused}");
+}
+
+/// An API server whose index names one document under `hash`, and the requests it was sent.
+struct Server {
+    client: kube::Client,
+    hash: Arc<Mutex<Option<&'static str>>>,
+    sent: Arc<Mutex<Vec<String>>>,
+}
+
+impl Server {
+    fn new() -> Self {
+        let hash = Arc::new(Mutex::new(Some("A")));
+        let sent: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (named, seen) = (hash.clone(), sent.clone());
+        let service = tower::service_fn(move |request: Request<Body>| {
+            let path = request.uri().path().to_owned();
+            seen.lock().unwrap().push(path.clone());
+            let body = if path == "/openapi/v3" {
+                let url = named
+                    .lock()
+                    .unwrap()
+                    .map(|hash| format!("/openapi/v3/apis/apps/v1?hash={hash}"));
+                json!({"paths": {"apis/apps/v1": {"serverRelativeURL": url}}})
+            } else {
+                json!({"components": {"schemas": {}}})
+            };
+            let body = Body::from(serde_json::to_vec(&body).unwrap());
+            std::future::ready(Ok::<_, std::convert::Infallible>(Response::new(body)))
+        });
+        Server {
+            client: kube::Client::new(service, "default"),
+            hash,
+            sent,
+        }
+    }
+
+    /// Reads apps/v1 on `connection`, and says whether the document itself was asked for.
+    async fn read(&self, cache: &SchemaCache, connection: &Arc<()>) -> bool {
+        let token = Arc::downgrade(connection);
+        let deadline = Duration::from_secs(5);
+        cache
+            .fetch(token, &self.client, "apps/v1", deadline)
+            .await
+            .expect("the schema is read");
+        let sent: Vec<String> = self.sent.lock().unwrap().drain(..).collect();
+        assert_eq!(sent[0], "/openapi/v3", "the index is read every time");
+        sent.len() == 2
+    }
+}
+
+#[tokio::test]
+async fn a_document_is_read_once_per_connection_while_its_hash_holds() {
+    let (server, cache) = (Server::new(), SchemaCache::default());
+    let connection = Arc::new(());
+    assert!(server.read(&cache, &connection).await);
+    assert!(!server.read(&cache, &connection).await, "kept");
+
+    // Another connection, of this or of another cluster, reads its own.
+    let other = Arc::new(());
+    assert!(server.read(&cache, &other).await);
+    assert!(!server.read(&cache, &connection).await);
+
+    // An upgraded server or a changed CRD names another hash.
+    *server.hash.lock().unwrap() = Some("B");
+    assert!(server.read(&cache, &connection).await);
+    assert_eq!(cache.kept().len(), 2, "in place of the one it had");
+
+    // A connection that ended leaves nothing behind.
+    drop(connection);
+    drop(other);
+    assert!(cache.kept().is_empty());
+}
+
+#[tokio::test]
+async fn a_document_without_a_hash_is_read_every_time() {
+    let (server, cache) = (Server::new(), SchemaCache::default());
+    *server.hash.lock().unwrap() = None;
+    let connection = Arc::new(());
+    assert!(server.read(&cache, &connection).await);
+    assert!(server.read(&cache, &connection).await);
+    assert!(cache.kept().is_empty());
+}
+
+#[test]
+fn the_cache_is_bounded_in_documents_and_bytes() {
+    let cache = SchemaCache::default();
+    let connection = Arc::new(());
+    let token = Arc::downgrade(&connection);
+    let schemas = Arc::new(ObjectSchemas::new(json!({})));
+    let url = |at: usize| format!("/openapi/v3/apis/g{at}/v1?hash=A");
+    for at in 0..=MAX_CACHED_DOCUMENTS {
+        cache.keep(token.clone(), url(at), 1, schemas.clone());
+    }
+    assert_eq!(cache.kept().len(), MAX_CACHED_DOCUMENTS);
+    assert!(cache.get(&token, &url(0)).is_none(), "the oldest went");
+
+    // Over the bytes: the ones unused the longest go, not the one just asked for.
+    assert!(cache.get(&token, &url(1)).is_some());
+    cache.keep(token.clone(), url(99), MAX_CACHED_BYTES - 1, schemas);
+    assert_eq!(cache.kept().len(), 2);
+    assert!(cache.get(&token, &url(1)).is_some());
+    assert!(cache.get(&token, &url(99)).is_some());
+}
+
+#[test]
+fn a_kind_is_covered_only_if_the_document_has_it() {
+    assert!(apps_v1().covers("apps/v1", "Deployment"));
+    assert!(!apps_v1().covers("v1", "ConfigMap"));
+    assert!(!apps_v1().covers("apps/v2", "Deployment"));
 }
