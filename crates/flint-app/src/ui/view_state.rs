@@ -1178,9 +1178,12 @@ pub struct CompareTabState {
     pub verdict: String,
     pub show_same: bool,
     pub include_volatile: bool,
+    pub include_status: bool,
     pub sides: Vec<CompareSideState>,
     /// Each row shown, as `path: value, value`.
     pub rows: Vec<String>,
+    /// What the tab says in place of the rows when it lists none.
+    pub empty: Option<String>,
     /// How old the read is, as the tab says it.
     pub read: Option<String>,
     /// The row opened in full, as its path and each cluster's lines.

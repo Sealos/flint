@@ -89,10 +89,10 @@ use super::super::registry::{
     StopHomeSignIns, ToggleHomeHeldFilter,
 };
 use super::super::registry::{
-    CollapseCompareRow, CompareObject, CopyComparePath, CopyCompareValue, OpenCompare,
-    PageDownCompareField, PageUpCompareField, RefreshCompare, ScrollToCompareFieldEnd,
+    CollapseCompareRow, CompareObject, CopyComparePath, CopyCompareValue, CopyComparison,
+    OpenCompare, PageDownCompareField, PageUpCompareField, RefreshCompare, ScrollToCompareFieldEnd,
     ScrollToCompareFieldStart, SelectCompareRow, SelectNextCompareRow, SelectPreviousCompareRow,
-    ToggleCompareRow, ToggleCompareSame, ToggleCompareVolatile,
+    ToggleCompareRow, ToggleCompareSame, ToggleCompareStatus, ToggleCompareVolatile,
 };
 use super::super::registry::{
     CordonNode, DeleteObject, DrainNode, HoldReplicas, NamespacePickerNext,
@@ -871,6 +871,11 @@ impl Workspace {
             .when::<RefreshCompare>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
             .when::<ToggleCompareSame>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
             .when::<ToggleCompareVolatile>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
+            .when::<ToggleCompareStatus>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
+            .when::<CopyComparison>(|ws, cx| {
+                let shown = ws.dock.read(cx).active_compare();
+                shown.is_some_and(|view| view.read(cx).can_copy())
+            })
             .when::<SelectNextCompareRow>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
             .when::<SelectPreviousCompareRow>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
             .when::<ToggleCompareRow>(|ws, cx| ws.dock.read(cx).active_compare().is_some())

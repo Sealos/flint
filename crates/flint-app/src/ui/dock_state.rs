@@ -66,6 +66,7 @@ impl Dock {
                             verdict: model.verdict.clone(),
                             show_same: view.show_same(),
                             include_volatile: view.include_volatile(),
+                            include_status: view.include_status(),
                             sides: model
                                 .headers
                                 .iter()
@@ -79,6 +80,7 @@ impl Dock {
                                 .iter()
                                 .map(|row| format!("{}: {}", row.path, row.cells.join(", ")))
                                 .collect(),
+                            empty: model.empty.as_ref().map(|empty| empty.text.clone()),
                             read: model.read.clone(),
                             expanded: view.detail().map(|detail| detail.spoken()),
                         })

@@ -962,6 +962,24 @@ Deferred until cluster sets are scheduled (#199).
   and clicking a card opens that cluster's `payments` overview.
 - Tests: unit (totals), ui, e2e.
 
+### UP-167 Compare an object across clusters
+- **When** I choose Compare Across Clusters in an object's row menu.
+- **Then** a dock tab has a column per connected cluster and lists the fields that differ. It only reads.
+- The sentence above the fields speaks for the configuration alone, and says so when the status was not compared. An
+  object being deleted, not ready or failing is named there and in its column, also when no field differs. Status and
+  the metadata each cluster assigns have a toggle each.
+- A row that differs has a "≠". With a most common value, only the clusters unlike it are marked; with two clusters or
+  a tie, none is. Text that reads like another cluster's number is quoted, and what stands for no value is in italics.
+- A cluster without the object, or that could not be read, is never counted as equal or different. With no field to
+  list, the tab says why: still reading, nothing to compare with, or how many matching fields are hidden.
+- Refresh keeps the last answers, marked as being read again, until every cluster has answered. It never reads a
+  cluster whose connection changed: that column loses its values and has Reopen, which compares again on the clusters
+  as they are now.
+- Copy Comparison copies the object, the clusters with when each was read, what was covered and the differing fields
+  as Markdown. A Secret's values are hidden in it as on screen, and it never says whether two hidden values are equal.
+- Tests: unit (`crates/flint-core/src/compare_tests.rs`), ui (`crates/flint-app/src/ui/compare_tests.rs`), app e2e
+  (`crates/flint-e2e/tests/app/compare.rs`).
+
 ### UP-122 Show only the rows with problems
 - **When** I turn on Toggle Problems Only in a list of pods, workloads, nodes, HPAs, KEDA ScaledObjects, Karpenter
   NodePools or NodeClaims, ExternalSecrets, ClusterExternalSecrets, SecretStores or ClusterSecretStores, or in a combined list.

@@ -86,7 +86,7 @@ fn only_differences_show_until_asked_for_the_rest() {
     let target = target(KindId::new("", "configmaps"));
     let reads = [present(config("a")), present(config("b"))];
     let shown = model(&target, &reads, false);
-    assert_eq!(shown.verdict, "1 field differs.");
+    assert_eq!(shown.verdict, "1 configuration field differs.");
     assert_eq!(shown.rows.len(), 1);
     assert_eq!(shown.rows[0].path, "data.mode");
     assert_eq!(shown.rows[0].cells, ["a", "b"]);
@@ -108,7 +108,7 @@ fn secret_values_draw_as_the_mask() {
     let shown = model(&target, &reads, false);
     assert_eq!(
         shown.verdict,
-        "No differences found. 1 hidden value was not compared."
+        "No configuration differences found. 1 hidden value was not compared."
     );
     assert_eq!(shown.rows[0].cells, [MASK, MASK]);
     let text = format!("{shown:?}");
@@ -453,12 +453,12 @@ fn an_incomplete_comparison_says_what_it_covers() {
     ]);
     assert_eq!(
         differs.verdict,
-        "1 field differs · 2 of 5 clusters compared · 1 missing · 2 unavailable"
+        "1 configuration field differs · 2 of 5 clusters compared · 1 missing · 2 unavailable"
     );
     let matching = model_of(&[present(config("a")), present(config("a")), gone()]);
     assert_eq!(
         matching.verdict,
-        "The readable objects match · 2 of 3 clusters compared · 1 unavailable"
+        "No configuration differences between those read · 2 of 3 clusters compared · 1 unavailable"
     );
     let alone = model_of(&[present(config("a")), SideRead::Missing]);
     assert_eq!(
@@ -466,7 +466,7 @@ fn an_incomplete_comparison_says_what_it_covers() {
         "Fewer than two clusters have a readable object · 0 of 2 clusters compared · 1 missing"
     );
     let complete = model_of(&[present(config("a")), present(config("a"))]);
-    assert_eq!(complete.verdict, "No differences.");
+    assert_eq!(complete.verdict, "No configuration differences.");
 }
 
 #[test]
@@ -485,8 +485,8 @@ fn a_match_beside_an_unread_cluster_still_says_hidden_values_were_not_compared()
     );
     assert_eq!(
         text::verdict_text(&comparison),
-        "No differences found. 1 hidden value was not compared · 2 of 3 clusters compared · \
-         1 missing"
+        "No configuration differences found between those read. 1 hidden value was not compared \
+         · 2 of 3 clusters compared · 1 missing"
     );
 }
 
@@ -984,7 +984,11 @@ fn a_re_pointed_cluster_loses_its_values_at_once(cx: &mut TestAppContext) {
     let kind = KindId::new("", "configmaps");
     let (_, source, view) = open_view(cx, dir.path(), kind, &[EU, US], &[EU, US]);
     answer(cx, &view, &["here", "there"]);
-    view.update(cx, |view, cx| view.select_row("data.mode", cx));
+    view.update(cx, |view, cx| {
+        // One readable object is left, whose fields are listed only on request.
+        view.set_show_same(true, cx);
+        view.select_row("data.mode", cx);
+    });
     cx.write_to_clipboard(ClipboardItem::new_string("before".into()));
 
     repoint(cx, &source, 1);
@@ -1031,7 +1035,8 @@ fn an_open_field_closes_with_its_row_and_stays_through_a_refresh(cx: &mut TestAp
     view.read_with(cx, |view, _| {
         let opened = view.detail().expect("kept while reading");
         assert_eq!(opened.path, "data.mode");
-        assert_eq!(opened.sides[1].lines[0].text, READING);
+        assert_eq!(opened.sides[1].lines[0].text, "b");
+        assert_eq!(opened.sides[1].status, READING_AGAIN);
     });
     answer(cx, &view, &["a", "c"]);
     view.read_with(cx, |view, _| {
@@ -1220,4 +1225,517 @@ fn a_value_of_many_lines_is_drawn_around_its_difference() {
     let side = &opened.sides[0];
     assert_eq!(side.lines.len(), detail::EXPANDED_LINES);
     assert_eq!(side.after, 20_000 - detail::EXPANDED_LINES);
+}
+
+fn workload(replicas: i64, ready: i64, deleting: bool) -> SideRead {
+    let mut object = json!({
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {"name": "web", "namespace": "demo", "generation": 1},
+        "spec": {"replicas": replicas},
+        "status": {"replicas": replicas, "readyReplicas": ready, "updatedReplicas": replicas,
+                   "observedGeneration": 1},
+    });
+    if deleting {
+        object["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
+    }
+    present(object)
+}
+
+// covers #1460: a match of configurations never reads as all being well.
+#[test]
+fn a_match_says_status_was_skipped_and_what_is_wrong() {
+    let target = target(KindId::new("apps", "deployments"));
+    let well = model(
+        &target,
+        &[workload(3, 3, false), workload(3, 3, false)],
+        false,
+    );
+    assert_eq!(
+        well.verdict,
+        "No configuration differences. Status was not compared."
+    );
+    assert_eq!(well.headers[1].status, "Read");
+    assert!(!well.headers[1].problem);
+
+    let ill = model(
+        &target,
+        &[workload(3, 1, false), workload(3, 3, true)],
+        false,
+    );
+    assert_eq!(
+        ill.verdict,
+        "No configuration differences. Status was not compared. Being deleted on 1 cluster. \
+         Not ready or failing on 1 cluster."
+    );
+    assert_eq!(ill.headers[0].status, "Read · 1 of 3 ready");
+    assert_eq!(ill.headers[1].status, "Read · being deleted");
+    assert!(ill.headers.iter().all(|side| side.problem));
+}
+
+#[test]
+fn a_verdict_names_what_was_asked_for() {
+    let target = target(KindId::new("apps", "deployments"));
+    let said = |include_status: bool, include_volatile: bool, ready: i64| {
+        let options = CompareOptions {
+            include_volatile,
+            include_status,
+        };
+        let reads = [workload(0, ready, false), workload(0, 0, false)];
+        text::verdict_text(&compare(&target, &reads, options))
+    };
+    assert_eq!(
+        said(true, false, 0),
+        "No configuration or status differences."
+    );
+    assert_eq!(
+        said(false, true, 0),
+        "No configuration or cluster-assigned differences. Status was not compared."
+    );
+    assert_eq!(said(true, true, 0), "No differences.");
+    assert_eq!(said(true, false, 1), "1 field differs.");
+}
+
+/// How each cell of the one differing row is marked.
+fn outliers_of(values: &[&str]) -> (RowModel, Vec<bool>) {
+    let reads: Vec<SideRead> = values.iter().map(|v| present(config(v))).collect();
+    let row = model_of(&reads).rows.remove(0);
+    let outliers = row.marks.iter().map(|mark| mark.outlier).collect();
+    (row, outliers)
+}
+
+// covers #1460
+#[test]
+fn only_the_cell_unlike_most_stands_out_and_the_label_says_so() {
+    let (row, outliers) = outliers_of(&["a", "a", "b"]);
+    assert_eq!(outliers, [false, false, true]);
+    assert!(
+        row.label.starts_with("data.mode, differs. "),
+        "{}",
+        row.label
+    );
+    assert!(
+        row.label.ends_with("gamma: b (unlike most clusters)"),
+        "{}",
+        row.label
+    );
+
+    let (row, outliers) = outliers_of(&["a", "b"]);
+    assert_eq!(outliers, [false, false]);
+    assert!(!row.label.contains("unlike"), "{}", row.label);
+    let (_, outliers) = outliers_of(&["a", "a", "b", "b"]);
+    assert_eq!(outliers, [false; 4]);
+}
+
+#[test]
+fn a_label_says_that_a_row_matches() {
+    let target = target(KindId::new("", "configmaps"));
+    let reads = [present(config("a")), present(config("b"))];
+    let shown = model(&target, &reads, true);
+    let same = shown.rows.iter().find(|row| row.path == "data.same");
+    assert!(same.unwrap().label.starts_with("data.same, matches. "));
+}
+
+// covers #1460
+#[test]
+fn text_and_a_number_that_read_alike_draw_differently() {
+    let other = |value: Value| {
+        let mut object = config("unused");
+        object["data"]["mode"] = value;
+        present(object)
+    };
+    let cells = |values: &[Value]| {
+        let reads: Vec<SideRead> = values.iter().cloned().map(other).collect();
+        model_of(&reads).rows[0].cells.clone()
+    };
+    assert_eq!(cells(&[json!("80"), json!(80)]), ["\"80\"", "80"]);
+    assert_eq!(cells(&[json!("null"), json!(null)]), ["\"null\"", "null"]);
+    assert_eq!(cells(&[json!("80"), json!("81")]), ["80", "81"]);
+    assert_eq!(cells(&[json!(""), json!("a")]), ["\"\"", "a"]);
+}
+
+#[test]
+fn what_stands_for_no_value_is_marked_as_none() {
+    let mut without = config("a");
+    without["data"].as_object_mut().unwrap().remove("mode");
+    let shown = model_of(&[
+        present(config(NOT_SET)),
+        present(without),
+        SideRead::Missing,
+        SideRead::Unavailable("timed out".to_owned()),
+    ]);
+    let row = &shown.rows[0];
+    assert_eq!(row.cells, [NOT_SET, NOT_SET, MISSING, UNAVAILABLE]);
+    let absent: Vec<bool> = row.marks.iter().map(|mark| mark.absent).collect();
+    assert_eq!(absent, [false, true, true, true]);
+}
+
+fn empty_text(shown: &CompareModel) -> &str {
+    assert!(shown.rows.is_empty(), "{:?}", shown.rows);
+    &shown.empty.as_ref().expect("the body says why").text
+}
+
+// covers #1460: the body is never blank, and one object's fields never pose as differences.
+#[test]
+fn a_body_without_rows_says_why() {
+    let gone = || SideRead::Unavailable("timed out".to_owned());
+    let reading = model_of(&[present(config("a")), SideRead::Reading, SideRead::Reading]);
+    assert_eq!(empty_text(&reading), "Reading 2 clusters…");
+
+    let one = model_of(&[present(config("a")), SideRead::Missing, gone(), gone()]);
+    let name = &one.headers[0].name;
+    assert_eq!(
+        empty_text(&one),
+        format!(
+            "Nothing to compare: only {name} has a readable object. 1 cluster does not have it. \
+             2 clusters could not be read."
+        )
+    );
+    assert_eq!(one.empty.unwrap().show, Some("Show Its Fields"));
+
+    let none = model_of(&[SideRead::Missing, gone()]);
+    assert_eq!(
+        empty_text(&none),
+        "Nothing to compare: no cluster has a readable object. 1 cluster does not have it. \
+         1 cluster could not be read."
+    );
+    assert_eq!(none.empty.unwrap().show, None);
+
+    let same = model_of(&[present(config("a")), present(config("a")), gone()]);
+    let text = empty_text(&same);
+    assert!(text.contains(" matching fields are hidden."), "{text}");
+    assert!(text.ends_with("1 cluster could not be read."), "{text}");
+    assert_eq!(same.empty.unwrap().show, Some("Show Matching"));
+}
+
+#[test]
+fn one_readable_objects_fields_are_listed_on_request() {
+    let target = target(KindId::new("", "configmaps"));
+    let shown = model(&target, &[present(config("a")), SideRead::Missing], true);
+    assert!(shown.rows.iter().any(|row| row.path == "data.mode"));
+    assert_eq!(shown.empty, None);
+}
+
+// covers #1460: the button in the body lists what it counts.
+#[gpui_kit::test]
+fn the_body_offers_the_matching_fields(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let kind = KindId::new("", "configmaps");
+    let (window, _, view) = open_view(cx, dir.path(), kind, &[EU, US], &[EU, US]);
+    let label = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let body = window.try_find("compare-empty")?;
+            body.label().map(str::to_owned)
+        })
+        .unwrap()
+    };
+    assert_eq!(label(cx).as_deref(), Some("Reading 2 clusters…"));
+    answer(cx, &view, &["a", "a"]);
+    assert!(label(cx).unwrap().contains("matching fields are hidden"));
+    view.update(cx, |view, cx| view.set_show_same(true, cx));
+    assert_eq!(label(cx), None);
+}
+
+// covers #1460
+#[gpui_kit::test]
+fn a_refresh_keeps_the_last_rows_until_every_cluster_answered(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let kind = KindId::new("", "configmaps");
+    let (_, _, view) = open_view(cx, dir.path(), kind, &[EU, US], &[EU, US]);
+    answer(cx, &view, &["a", "b"]);
+    let cells = |view: &CompareView| -> Vec<Vec<String>> {
+        view.model()
+            .rows
+            .iter()
+            .map(|row| row.cells.clone())
+            .collect()
+    };
+    view.update(cx, |view, cx| {
+        view.refresh(cx);
+        drop_reads(view);
+    });
+    let still = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(cells(view), [["a", "b"]]);
+            assert!(view.model().verdict.starts_with(READING_AGAIN));
+            assert_eq!(view.model().headers[0].status, READING_AGAIN);
+            assert_eq!(view.model().read, None);
+            assert_eq!(view.tab_status(), TabStatus::Starting);
+            assert!(!view.can_copy());
+        });
+    };
+    still(cx);
+    view.update(cx, |view, cx| {
+        view.answered(0, Ok(detail_of(config("c"))), cx)
+    });
+    still(cx);
+    // Another option compares the kept answers, not half of the new ones.
+    view.update(cx, |view, cx| view.set_include_volatile(true, cx));
+    still(cx);
+    view.update(cx, |view, cx| {
+        view.answered(1, Err("timed out".to_owned()), cx)
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        assert!(view.model().rows.is_empty());
+        assert!(view.model().headers[1].status.starts_with(UNAVAILABLE));
+        assert!(view.can_copy());
+    });
+}
+
+#[gpui_kit::test]
+fn a_cluster_re_pointed_during_a_refresh_loses_its_kept_values(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let kind = KindId::new("", "configmaps");
+    let (_, source, view) = open_view(cx, dir.path(), kind, &[EU, US], &[EU, US]);
+    answer(cx, &view, &["here", "there"]);
+    view.update(cx, |view, cx| {
+        view.set_show_same(true, cx);
+        view.refresh(cx);
+        drop_reads(view);
+    });
+    repoint(cx, &source, 1);
+    let gone = |cx: &mut TestAppContext| {
+        view.read_with(cx, |view, _| {
+            let shown = format!("{:?}{:?}", view.model(), view.comparison);
+            assert!(!shown.contains("there"), "{shown}");
+            assert!(view.model().headers[1].changed);
+        });
+    };
+    gone(cx);
+    cx.run_until_parked();
+    gone(cx);
+}
+
+// covers #1460: Refresh alone never reads a changed connection.
+#[gpui_kit::test]
+fn a_refresh_does_not_read_a_changed_connection(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let kind = KindId::new("", "configmaps");
+    let (window, source, view) = open_view(cx, dir.path(), kind, &[EU, US], &[EU, US]);
+    answer(cx, &view, &["a", "b"]);
+    repoint(cx, &source, 1);
+    view.update(cx, |view, cx| {
+        view.refresh(cx);
+        drop_reads(view);
+        assert!(matches!(&view.reads[1], SideRead::Unavailable(why) if why == CHANGED));
+        assert!(matches!(&view.reads[0], SideRead::Reading));
+    });
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(("compare-reopen", 1usize)).is_some());
+        assert!(window.try_find(("compare-reopen", 0usize)).is_none());
+    })
+    .unwrap();
+}
+
+// covers #1460: keys reach every row, also a page at a time.
+#[gpui_kit::test]
+fn page_and_end_keys_move_over_the_rows(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let kind = KindId::new("", "configmaps");
+    let (window, _, view) = open_view(cx, dir.path(), kind, &[EU, US], &[EU, US]);
+    for (side, value) in ["a", "b"].into_iter().enumerate() {
+        let mut object = config(value);
+        for ix in 0..100 {
+            object["data"][format!("key{ix:03}")] = json!(value);
+        }
+        view.update(cx, |view, cx| {
+            view.answered(side, Ok(detail_of(object)), cx)
+        });
+    }
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.activate_window();
+        let focus = view.read(cx).focus.clone();
+        focus.focus(window, cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let at = |cx: &mut TestAppContext| {
+        view.read_with(cx, |view, _| {
+            let cursor = view.cursor.clone().unwrap();
+            let rows = &view.model().rows;
+            rows.iter().position(|row| row.path == cursor).unwrap()
+        })
+    };
+    press(cx, window, "end");
+    assert_eq!(at(cx), 100);
+    press(cx, window, "home");
+    assert_eq!(at(cx), 0);
+    press(cx, window, "pagedown");
+    let paged = at(cx);
+    assert!((2..100).contains(&paged), "{paged}");
+    press(cx, window, "pageup");
+    assert_eq!(at(cx), 0);
+}
+
+fn copied(cx: &mut TestAppContext, view: &Entity<CompareView>) -> String {
+    view.update(cx, |view, cx| view.copy_comparison(cx));
+    cx.read_from_clipboard()
+        .and_then(|item| item.text())
+        .unwrap()
+}
+
+// covers #1460
+#[gpui_kit::test]
+fn a_comparison_is_copied_with_its_clusters_time_and_coverage(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let kind = KindId::new("", "configmaps");
+    let all = [EU, US, C, D, E];
+    let (_, source, view) = open_view(cx, dir.path(), kind, &all, &all);
+    cx.write_to_clipboard(ClipboardItem::new_string("before".into()));
+    assert_eq!(copied(cx, &view), "before", "nothing to copy while reading");
+    let long = |end: &str| format!("{}{end}", "x".repeat(MAX_VALUE_CHARS * 2));
+    let of = |mode: &str, end: &str| {
+        let mut object = config(mode);
+        object["data"]["long"] = json!(long(end));
+        Ok(detail_of(object))
+    };
+    view.update(cx, |view, cx| {
+        view.answered(0, of("a", "old"), cx);
+        view.answered(1, of("a", "old"), cx);
+        view.answered(2, of("` @team ![x](https://example.com)", "new"), cx);
+        let missing = "NotFound: configmaps \"…\" not found".to_owned();
+        view.answered(3, Err(missing), cx);
+        view.answered(4, Err("timed out".to_owned()), cx);
+    });
+    source.update(cx, |model, cx| {
+        model.clusters.push(connected("zeta"));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let text = copied(cx, &view);
+    let (eu, us) = view.read_with(cx, |view, _| {
+        let name = |ix: usize| view.model().headers[ix].name.clone();
+        (name(0), name(1))
+    });
+    let has = |part: &str| assert!(text.contains(part), "{part}\n---\n{text}");
+    has("**Comparison of `configmaps demo/web`**\n");
+    has("2 configuration fields differ · 3 of 5 clusters compared · 1 missing · 1 unavailable\n");
+    has("1 connected cluster is not in this comparison.\n");
+    has(&format!("- `{eu}`: Read · 20"));
+    has(" UTC\n");
+    has("- `delta`: Missing · 20");
+    has("- `epsilon`: Unavailable: `timed out`\n");
+    has(&format!(
+        "- `data.mode`\n  - `{eu}`: `a`\n  - `{us}`: `a`\n"
+    ));
+    has("  - `gamma`: `` ` @team ![x](https://example.com) `` (≠ most clusters)\n");
+    // Long values are cut around what tells them apart.
+    has("xold` (characters");
+    has("xnew` (characters");
+    assert!(!text.contains("data.same"), "{text}");
+}
+
+// covers #1460: neither the values nor whether they are equal.
+#[gpui_kit::test]
+fn no_secret_value_or_annotation_is_copied(cx: &mut TestAppContext) {
+    let secret = |value: &str, extra: bool| {
+        let mut object = json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {"name": "web", "namespace": "demo",
+                         "annotations": {"copy": value}},
+            "data": {"password": value},
+        });
+        if extra {
+            object["data"]["extra"] = json!(value);
+        }
+        detail_of(object)
+    };
+    let mut texts = Vec::new();
+    for values in [["b25l", "dHdv"], ["b25l", "b25l"]] {
+        let dir = tempfile::tempdir().unwrap();
+        let kind = KindId::new("", "secrets");
+        let (_, _, view) = open_view(cx, dir.path(), kind, &[EU, US], &[EU, US]);
+        view.update(cx, |view, cx| {
+            view.set_show_same(true, cx);
+            view.set_include_volatile(true, cx);
+            view.set_include_status(true, cx);
+            view.answered(0, Ok(secret(values[0], true)), cx);
+            view.answered(1, Ok(secret(values[1], false)), cx);
+        });
+        cx.run_until_parked();
+        let text = copied(cx, &view);
+        assert!(text.contains("_hidden_") && text.contains("_not set_"));
+        assert!(text.contains("`data.extra`") && !text.contains("data.password"));
+        assert!(text.contains("2 hidden values were not compared"), "{text}");
+        assert!(!text.contains("b25l") && !text.contains("dHdv"), "{text}");
+        // The times may be a second apart.
+        texts.push(
+            text.lines()
+                .map(|line| line.split(" · 20").next().unwrap().to_owned())
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert_eq!(texts[0], texts[1]);
+}
+
+#[test]
+fn a_code_span_cannot_be_closed_from_inside() {
+    assert_eq!(copy::code("plain"), "`plain`");
+    assert_eq!(copy::code("a`b"), "``a`b``");
+    assert_eq!(copy::code("``x"), "``` ``x ```");
+}
+
+// covers #1460: a changed column is read again from the tab, by a click that pins it as it is.
+#[gpui_kit::test]
+async fn reopen_reads_a_changed_column_as_it_is_now(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace_with(cx, dir.path(), |dir, servers| {
+        let path = dir.join("kubeconfig");
+        let contexts = [
+            ("kind-alpha", servers.silent.as_str()),
+            ("kind-beta", servers.silent.as_str()),
+        ];
+        std::fs::write(&path, kubeconfig_yaml(&contexts)).unwrap();
+        vec![path]
+    })
+    .await;
+    t.stop_core_events(cx);
+    t.model.update(cx, |model, cx| {
+        for cluster in &mut model.clusters {
+            cluster.state = connected("any").state;
+        }
+        cx.notify();
+    });
+    let web = json!({
+        "cluster": "kind-alpha",
+        "kind": "configmaps",
+        "namespace": "demo",
+        "name": "web",
+    });
+    t.dispatch(cx, "compare::CompareObject", web).unwrap();
+    let view = t
+        .workspace
+        .read_with(cx, |ws, cx| {
+            ws.dock_view().read(cx).active_compare().cloned()
+        })
+        .unwrap();
+    view.update(cx, |view, cx| {
+        drop_reads(view);
+        for side in 0..2 {
+            view.answered(side, Ok(detail_of(config("a"))), cx);
+        }
+    });
+    repoint(cx, &t.model, 1);
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| assert!(view.model().headers[1].changed));
+
+    cx.update_window(t.window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("compare-reopen", 1usize), cx);
+    })
+    .unwrap();
+    view.update(cx, |view, cx| {
+        assert!(matches!(view.reads[1], SideRead::Reading));
+        let now = view.source.read(cx).clusters[1].read_pin();
+        assert_eq!(view.pins[1], Some(now));
+        assert!(!view.model().headers[1].changed);
+    });
 }

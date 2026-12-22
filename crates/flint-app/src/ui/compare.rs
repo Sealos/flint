@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use flint_core::compare::{
     CompareOptions, CompareRow, CompareTarget, Comparison, FieldValue, ReadThrough, RowState,
-    SideRead, SideState, compare,
+    SideHealth, SideRead, SideState, compare,
 };
 use flint_core::display::{ClusterNames, single_line};
 use flint_core::handle::ReadPin;
@@ -22,7 +22,9 @@ use flint_core::{ClusterSummary, ConnectionState, CoreHandle, ObjectDetail};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
-use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jiff::Timestamp;
@@ -37,6 +39,8 @@ use super::text_size::at_base;
 #[cfg(any(test, feature = "automation"))]
 use super::view_state::TabStatusState;
 
+#[path = "compare_copy.rs"]
+mod copy;
 #[path = "compare_detail.rs"]
 mod detail;
 #[path = "compare_text.rs"]
@@ -56,6 +60,10 @@ actions!(
         ToggleCompareSame,
         /// Include or ignore the fields each cluster assigns for itself.
         ToggleCompareVolatile,
+        /// Compare or ignore the object's status.
+        ToggleCompareStatus,
+        /// Copy the differing fields with their clusters, as Markdown.
+        CopyComparison,
         /// Move to the next field of the comparison.
         SelectNextCompareRow,
         /// Move to the previous field of the comparison.
@@ -66,13 +74,13 @@ actions!(
         CollapseCompareRow,
         /// Copy the selected field's full path.
         CopyComparePath,
-        /// Scroll the field read in full up by a page.
+        /// Scroll the field read in full, or the fields, up by a page.
         PageUpCompareField,
-        /// Scroll the field read in full down by a page.
+        /// Scroll the field read in full, or the fields, down by a page.
         PageDownCompareField,
-        /// Scroll to the start of the field read in full.
+        /// Go to the start of the field read in full, or to the first field.
         ScrollToCompareFieldStart,
-        /// Scroll to the end of the field read in full.
+        /// Go to the end of the field read in full, or to the last field.
         ScrollToCompareFieldEnd
     ]
 );
@@ -161,6 +169,12 @@ pub const MISSING: &str = "Missing";
 pub const UNAVAILABLE: &str = "Unavailable";
 /// What a cell and a header say while a cluster's answer is on its way.
 pub const READING: &str = "Reading…";
+/// What a header and the verdict say while a refresh keeps the last answers on screen.
+pub const READING_AGAIN: &str = "Reading again…";
+/// Marks a row whose values differ, and the values unlike most.
+pub const DIFFERS: &str = "≠";
+/// The width of the marker's column, at the default text size.
+const MARK_WIDTH: f32 = 12.;
 
 /// One cluster's column header.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,6 +183,25 @@ pub struct SideHeader {
     pub name: String,
     pub status: String,
     pub problem: bool,
+    /// The cluster's connection changed, so only opening the comparison again reads it.
+    pub changed: bool,
+}
+
+/// How a cell is told from its neighbours.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CellMark {
+    /// Unlike most clusters ([`CompareRow::outliers`]).
+    pub outlier: bool,
+    /// Stands for no value: not set, missing, or not read.
+    pub absent: bool,
+}
+
+/// What the body says when no row is listed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmptyBody {
+    pub text: String,
+    /// The label of the button that lists the fields held back, if there are any.
+    pub show: Option<&'static str>,
 }
 
 /// One row as drawn.
@@ -178,7 +211,10 @@ pub struct RowModel {
     pub source: usize,
     pub path: String,
     pub cells: Vec<String>,
+    pub marks: Vec<CellMark>,
     pub state: RowState,
+    /// The row in words: its field, how it compares, and each cluster with its value.
+    pub label: String,
 }
 
 /// What the view draws, built without a window.
@@ -192,6 +228,8 @@ pub struct CompareModel {
     pub read: Option<String>,
     /// Says that connected clusters are not among the columns.
     pub left_out: Option<String>,
+    /// Stands in place of the rows when there are none.
+    pub empty: Option<EmptyBody>,
 }
 
 impl CompareModel {
@@ -202,18 +240,26 @@ impl CompareModel {
         comparison: &Comparison,
         show_same: bool,
     ) -> Self {
-        let headers = clusters
+        let headers: Vec<SideHeader> = clusters
             .iter()
             .zip(&comparison.sides)
-            .map(|(cluster, side)| header(names.exact(cluster), side, None))
+            .enumerate()
+            .map(|(ix, (cluster, side))| {
+                header(names.exact(cluster), side, comparison.health.get(ix), None)
+            })
             .collect();
-        let rows = comparison
+        let rows: Vec<RowModel> = comparison
             .rows
             .iter()
             .enumerate()
-            .filter(|(_, row)| show_same || row.state != RowState::Same)
-            .map(|(source, row)| row_model(source, row, &comparison.sides))
+            .filter(|(_, row)| {
+                show_same || !matches!(row.state, RowState::Same | RowState::NotCompared)
+            })
+            .map(|(source, row)| row_model(source, row, &comparison.sides, &headers))
             .collect();
+        let empty = rows
+            .is_empty()
+            .then(|| text::empty_body(comparison, &headers));
         Self {
             title: title(target),
             verdict: verdict_text(comparison),
@@ -221,13 +267,33 @@ impl CompareModel {
             rows,
             read: None,
             left_out: None,
+            empty,
         }
     }
 
     /// Says on each column whose cluster is held back that what it shows was read before.
-    fn mark_old(&mut self, held: &[Option<&'static str>], sides: &[SideState]) {
-        for ((header, side), why) in self.headers.iter_mut().zip(sides).zip(held) {
-            *header = self::header(std::mem::take(&mut header.name), side, *why);
+    fn mark_old(&mut self, held: &[Option<&'static str>], comparison: &Comparison) {
+        for (ix, (header, why)) in self.headers.iter_mut().zip(held).enumerate() {
+            let Some(side) = comparison.sides.get(ix) else {
+                continue;
+            };
+            let name = std::mem::take(&mut header.name);
+            *header = self::header(name, side, comparison.health.get(ix), *why);
+        }
+    }
+
+    /// Says that the clusters are being read again and that what is shown is their last answer.
+    /// One that is `held` back is not read again, and keeps saying why.
+    fn mark_reading_again(&mut self, held: &[Option<&'static str>]) {
+        self.verdict = format!("{READING_AGAIN} What is shown is from the last read.");
+        for (header, held) in self.headers.iter_mut().zip(held) {
+            if held.is_some() {
+                continue;
+            }
+            header.status = match header.status.as_str() {
+                "Read" => READING_AGAIN.to_owned(),
+                last => format!("{READING_AGAIN} Last answer: {last}"),
+            };
         }
     }
 }
@@ -242,14 +308,19 @@ fn title(target: &CompareTarget) -> String {
 }
 
 /// `held`: why the column's cluster is not read now ([`column_held`]).
-fn header(name: String, side: &SideState, held: Option<&str>) -> SideHeader {
+fn header(
+    name: String,
+    side: &SideState,
+    health: Option<&SideHealth>,
+    held: Option<&str>,
+) -> SideHeader {
     let old = match held {
         Some(PAUSED) => Some("before its cluster was paused"),
         Some(REMOVED) => Some("before its cluster left kubeconfig"),
         Some(DISCONNECTED) => Some("before its cluster disconnected"),
         _ => None,
     };
-    let (status, problem) = match (side, old) {
+    let (mut status, mut problem) = match (side, old) {
         (SideState::Reading, _) => (READING.to_owned(), false),
         (SideState::Present, None) => ("Read".to_owned(), false),
         (SideState::Present, Some(old)) => (format!("Read {old}"), true),
@@ -257,32 +328,92 @@ fn header(name: String, side: &SideState, held: Option<&str>) -> SideHeader {
         (SideState::Missing, Some(old)) => (format!("{MISSING}, read {old}"), true),
         (SideState::Unavailable(why), _) => (format!("{UNAVAILABLE}: {}", shown(why)), true),
     };
+    if let Some(health) = health.and_then(text::health_text) {
+        status = format!("{status} · {health}");
+        problem = true;
+    }
     SideHeader {
         name,
         status,
         problem,
+        changed: matches!(side, SideState::Unavailable(why) if why == CHANGED),
     }
 }
 
-fn row_model(source: usize, row: &CompareRow, sides: &[SideState]) -> RowModel {
+fn row_model(
+    source: usize,
+    row: &CompareRow,
+    sides: &[SideState],
+    headers: &[SideHeader],
+) -> RowModel {
+    let path = single_line(&row.path);
+    let cells: Vec<String> = row
+        .values
+        .iter()
+        .zip(sides)
+        .map(|(value, side)| cell_text(value, side, &row.values))
+        .collect();
+    let marks: Vec<CellMark> = row
+        .outliers(sides)
+        .into_iter()
+        .zip(&row.values)
+        .map(|(outlier, value)| CellMark {
+            outlier,
+            absent: !matches!(value, FieldValue::Value(_) | FieldValue::Hidden),
+        })
+        .collect();
+    let state = match row.state {
+        RowState::Differs => "differs",
+        RowState::Same => "matches",
+        RowState::Hidden => "hidden, not compared",
+        RowState::NotCompared => "not compared",
+    };
+    let spoken: Vec<String> = headers
+        .iter()
+        .zip(&cells)
+        .zip(&marks)
+        .map(|((header, cell), mark)| {
+            let unlike = if mark.outlier {
+                " (unlike most clusters)"
+            } else {
+                ""
+            };
+            format!("{}: {cell}{unlike}", header.name)
+        })
+        .collect();
     RowModel {
         source,
-        path: single_line(&row.path),
-        cells: row
-            .values
-            .iter()
-            .zip(sides)
-            .map(|(value, side)| cell_text(value, side))
-            .collect(),
+        label: format!("{path}, {state}. {}", spoken.join("; ")),
+        path,
+        cells,
+        marks,
         state: row.state,
     }
 }
 
-fn cell_text(value: &FieldValue, side: &SideState) -> String {
+/// A set value as text, whole, told apart from the others of its `row`: text that reads like
+/// another cluster's number, boolean or null is quoted, and so is empty text.
+fn value_shown<'a>(value: &'a FieldValue, row: &[FieldValue]) -> Option<Cow<'a, str>> {
+    let text = detail::value_text(value)?;
+    let is_text =
+        |value: &FieldValue| matches!(value, FieldValue::Value(serde_json::Value::String(_)));
+    let ambiguous = is_text(value)
+        && (text.is_empty()
+            || row.iter().any(|other| {
+                !is_text(other) && detail::value_text(other).is_some_and(|other| other == text)
+            }));
+    Some(if ambiguous {
+        Cow::Owned(format!("\"{text}\""))
+    } else {
+        text
+    })
+}
+
+/// What the cell of `value`, one of `row`'s, says.
+fn cell_text(value: &FieldValue, side: &SideState, row: &[FieldValue]) -> String {
     match value {
         FieldValue::Unknown if *side == SideState::Reading => READING.to_owned(),
-        FieldValue::Value(serde_json::Value::String(text)) => shown(text),
-        FieldValue::Value(other) => shown(&other.to_string()),
+        FieldValue::Value(_) => shown(&value_shown(value, row).unwrap_or_default()),
         FieldValue::Hidden => MASK.to_owned(),
         FieldValue::NotSet => NOT_SET.to_owned(),
         FieldValue::NoObject => MISSING.to_owned(),
@@ -489,6 +620,9 @@ pub struct CompareView {
     problem_pair: bool,
     names: ClusterNames,
     reads: Vec<SideRead>,
+    /// The last answers, still compared and shown while a refresh reads every cluster again,
+    /// until the new comparison is ready.
+    kept: Option<Vec<SideRead>>,
     options: CompareOptions,
     show_same: bool,
     comparison: Arc<Comparison>,
@@ -536,6 +670,14 @@ impl ReadAt {
     }
 }
 
+/// A comparison of `clusters` clusters before any has answered.
+fn all_reading(clusters: usize) -> Comparison {
+    Comparison {
+        sides: vec![SideState::Reading; clusters],
+        ..Comparison::default()
+    }
+}
+
 impl CompareView {
     /// Reads `target` on `origin` and each of `clusters` and compares them, naming each column
     /// with `source`'s [`ClusterNames`] and following its renames and pauses.
@@ -564,6 +706,8 @@ impl CompareView {
             _source: observed,
             target,
             reads: vec![SideRead::Reading; clusters.len()],
+            kept: None,
+            comparison: Arc::new(all_reading(clusters.len())),
             clusters,
             pins,
             scope: None,
@@ -572,7 +716,6 @@ impl CompareView {
             names,
             options: CompareOptions::default(),
             show_same: false,
-            comparison: Arc::default(),
             model: CompareModel::default(),
             focus: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
@@ -634,6 +777,11 @@ impl CompareView {
                 let include = !view.options.include_volatile;
                 view.set_include_volatile(include, cx);
             })
+            .bind::<ToggleCompareStatus>(|view, _, _, cx| {
+                let include = !view.options.include_status;
+                view.set_include_status(include, cx);
+            })
+            .bind::<CopyComparison>(|view, _, _, cx| view.copy_comparison(cx))
             .bind::<SelectCompareRow>(|view, action, _, cx| view.select_row(&action.path, cx))
             .bind::<SelectNextCompareRow>(|view, _, _, cx| view.step(1, cx))
             .bind::<SelectPreviousCompareRow>(|view, _, _, cx| view.step(-1, cx))
@@ -664,16 +812,25 @@ impl CompareView {
             .bind::<CopyCompareValue>(|view, action, _, cx| view.copy_value(&action.cluster, cx))
     }
 
-    /// Scrolls the opened field; with none open the key is not the tab's.
+    /// Scrolls the opened field, or moves over the rows when none is open.
     fn page(&mut self, pages: f32, cx: &mut Context<Self>) {
         if self.detail.is_some() {
             self.scroll_detail(pages, cx);
         } else {
-            cx.propagate();
+            let height = self.scroll.0.borrow().base_handle.bounds().size.height;
+            let rows = (height / at_base(ROW_HEIGHT).to_pixels(cx.theme().font_size)).max(1.);
+            // Saturates at either end.
+            self.step((rows * pages) as isize, cx);
         }
     }
 
-    /// Reads every cluster again, except those held back ([`held_back`]).
+    /// Whether a cluster is still being read, or what is shown is still from the read before.
+    fn is_reading(&self) -> bool {
+        self.kept.is_some() || self.reads.iter().any(|r| matches!(r, SideRead::Reading))
+    }
+
+    /// Reads every cluster again, except those held back ([`held_back`]). The rows stay until
+    /// every cluster has answered, apart from those of a cluster whose connection changed.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let held: Vec<Option<&'static str>> = {
             let known = &self.source.read(cx).clusters;
@@ -683,11 +840,15 @@ impl CompareView {
                 .map(|(cluster, pin)| column_held(cluster, pin.as_ref(), known))
                 .collect()
         };
+        if !self.reads.iter().any(|r| matches!(r, SideRead::Reading)) {
+            let readable = |read: &SideRead| matches!(read, SideRead::Present(_));
+            self.kept = (self.reads.iter().any(readable)).then(|| self.reads.clone());
+        }
         self.read_at = vec![None; self.clusters.len()];
         self.marked = held.clone();
         for (side, why) in held.iter().enumerate() {
             if *why == Some(CHANGED) {
-                Arc::make_mut(&mut self.comparison).withdraw(side, CHANGED);
+                self.withdraw(side, CHANGED);
             }
         }
         self.reads = held
@@ -728,7 +889,17 @@ impl CompareView {
             })
             .collect();
         self.fetches = fetches;
+        self.rebuild_model(cx);
         self.recompare(cx);
+    }
+
+    /// Drops what cluster `side` answered from everything shown or kept, at once: comparing
+    /// again takes a moment, and none of it must be drawn or copied meanwhile.
+    fn withdraw(&mut self, side: usize, why: &str) {
+        Arc::make_mut(&mut self.comparison).withdraw(side, why);
+        if let Some(kept) = &mut self.kept {
+            kept[side] = SideRead::Unavailable(why.to_owned());
+        }
     }
 
     /// Which of its clients `cluster` is read through.
@@ -793,13 +964,13 @@ impl CompareView {
         self.clusters = clusters;
         self.pins = column_pins(&self.clusters, &self.source.read(cx).clusters);
         // The old columns' answers must not be drawn under the new ones.
-        self.comparison = Arc::new(Comparison {
-            sides: vec![SideState::Reading; self.clusters.len()],
-            rows: Vec::new(),
-        });
+        self.comparison = Arc::new(all_reading(self.clusters.len()));
+        self.reads = vec![SideRead::Reading; self.clusters.len()];
+        self.kept = None;
+        self.marked.clear();
+        self.read_at.clear();
         self.follow_names(cx);
         self.refresh(cx);
-        self.rebuild_model(cx);
     }
 
     fn follow_names(&mut self, cx: &mut Context<Self>) {
@@ -830,6 +1001,32 @@ impl CompareView {
         }
     }
 
+    /// Compares or ignores the status.
+    pub fn set_include_status(&mut self, include_status: bool, cx: &mut Context<Self>) {
+        if self.options.include_status != include_status {
+            self.options.include_status = include_status;
+            self.recompare(cx);
+        }
+    }
+
+    /// Whether [`Self::copy_comparison`] has a finished comparison to copy.
+    pub(in crate::ui) fn can_copy(&self) -> bool {
+        !self.is_reading() && !self.comparison.sides.contains(&SideState::Reading)
+    }
+
+    /// Puts the comparison on the clipboard as Markdown ([`copy::markdown`]).
+    fn copy_comparison(&self, cx: &mut Context<Self>) {
+        if !self.can_copy() {
+            return;
+        }
+        let read_at: Vec<_> = (self.read_at.iter())
+            .map(|at| Some(at.as_ref()?.wall))
+            .collect();
+        let left_out = text::not_included_text(self.left_out(cx));
+        let text = copy::markdown(&self.model, &self.comparison, &read_at, left_out);
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+    }
+
     /// The cluster names changed (a rename, a reload).
     pub fn set_names(&mut self, names: ClusterNames, cx: &mut Context<Self>) {
         if self.names != names {
@@ -851,7 +1048,7 @@ impl CompareView {
     /// The tab's status and its words: "reading" until every cluster answered or could not,
     /// then how much of it was read. Never "live": nothing follows the object.
     fn read_state(&self) -> (TabStatus, &'static str) {
-        if self.reads.iter().any(|r| matches!(r, SideRead::Reading)) {
+        if self.is_reading() {
             return (TabStatus::Starting, "reading");
         }
         let unread = self
@@ -888,6 +1085,11 @@ impl CompareView {
         self.options.include_volatile
     }
 
+    #[cfg(any(test, feature = "automation"))]
+    pub fn include_status(&self) -> bool {
+        self.options.include_status
+    }
+
     /// The cluster list changed: follows renames, stops a read still running on a cluster that
     /// was paused or removed, and drops whatever a re-pointed cluster's column holds.
     fn clusters_changed(&mut self, cx: &mut Context<Self>) {
@@ -912,9 +1114,7 @@ impl CompareView {
                 self.fetches[side] = Task::ready(());
                 self.reads[side] = SideRead::Unavailable(why.to_owned());
                 self.read_at[side] = None;
-                // At once: comparing again takes a moment, and what that cluster sent must not
-                // be drawn or copied meanwhile.
-                Arc::make_mut(&mut self.comparison).withdraw(side, why);
+                self.withdraw(side, why);
                 stopped = true;
             }
         }
@@ -948,15 +1148,24 @@ impl CompareView {
             .collect()
     }
 
-    /// Compares off the UI thread: objects can be large. A newer run replaces this one.
+    /// Compares off the UI thread: objects can be large. A newer run replaces this one. During a
+    /// refresh the last answers are compared until every new one is in.
     fn recompare(&mut self, cx: &mut Context<Self>) {
-        let (target, reads, options) = (self.target.clone(), self.reads.clone(), self.options);
+        let answered = !self.reads.iter().any(|r| matches!(r, SideRead::Reading));
+        let reads = match &self.kept {
+            Some(kept) if !answered => kept.clone(),
+            _ => self.reads.clone(),
+        };
+        let (target, options) = (self.target.clone(), self.options);
         self.rebuild = Some(cx.spawn(async move |this, cx| {
             let comparison = cx
                 .background_spawn(async move { compare(&target, &reads, options) })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.comparison = Arc::new(comparison);
+                if answered {
+                    view.kept = None;
+                }
                 view.rebuild_model(cx);
             });
         }));
@@ -970,7 +1179,10 @@ impl CompareView {
             &self.comparison,
             self.show_same,
         );
-        self.model.mark_old(&self.marked, &self.comparison.sides);
+        self.model.mark_old(&self.marked, &self.comparison);
+        if self.kept.is_some() {
+            self.model.mark_reading_again(&self.marked);
+        }
         self.model.read = self.age_line(cx);
         self.model.left_out = self.left_out_text(cx);
         self.rebuild_detail(cx);
@@ -979,7 +1191,7 @@ impl CompareView {
     /// The age of the oldest answer shown, unless a cluster is still being read. It also says
     /// how many columns are from before their cluster was paused or removed.
     fn age_line(&self, cx: &App) -> Option<String> {
-        if self.comparison.sides.contains(&SideState::Reading) {
+        if self.is_reading() || self.comparison.sides.contains(&SideState::Reading) {
             return None;
         }
         let now = cx.background_executor().now();
@@ -1001,14 +1213,17 @@ impl CompareView {
         }
     }
 
-    /// Says how many connected clusters are not among the columns. A problem's pair is two on
-    /// purpose.
     fn left_out_text(&self, cx: &App) -> Option<String> {
+        text::left_out_text(self.left_out(cx))
+    }
+
+    /// How many connected clusters are not among the columns. A problem's pair is two on
+    /// purpose.
+    fn left_out(&self, cx: &App) -> usize {
         if self.problem_pair {
-            return None;
+            return 0;
         }
-        let left_out = self
-            .source
+        self.source
             .read(cx)
             .clusters
             .iter()
@@ -1019,8 +1234,40 @@ impl CompareView {
                     .as_ref()
                     .is_none_or(|members| members.contains(&c.info.name))
             })
-            .count();
-        text::left_out_text(left_out)
+            .count()
+    }
+
+    /// Opens the comparison again on the clusters as they are now, as its row's menu does. A
+    /// problem's pair has none: only its problem can say which cluster is the healthy one.
+    fn reopen_action(&self) -> Option<CompareObject> {
+        (!self.problem_pair).then(|| CompareObject {
+            problem: None,
+            cluster: self.origin.clone(),
+            kind: self.target.kind.as_str().to_owned(),
+            namespace: self.target.namespace.clone(),
+            name: self.target.name.clone(),
+        })
+    }
+
+    /// What the body says while no row is listed.
+    fn render_empty(&self, empty: &EmptyBody, muted: Hsla) -> impl IntoElement + use<> {
+        v_flex()
+            .id("compare-empty")
+            .aria_label(empty.text.clone())
+            .size_full()
+            .items_start()
+            .gap_2()
+            .p_3()
+            .text_xs()
+            .text_color(muted)
+            .child(div().w_full().whitespace_normal().child(empty.text.clone()))
+            .children(empty.show.filter(|_| !self.show_same).map(|label| {
+                Button::new("compare-empty-show")
+                    .xsmall()
+                    .label(label)
+                    .on_click(registry::on_click(ToggleCompareSame))
+            }))
+            .test_support()
     }
 
     fn render_rows(
@@ -1034,33 +1281,43 @@ impl CompareView {
         range
             .filter_map(|ix| {
                 let row = self.model.rows.get(ix)?;
+                let differs = row.state == RowState::Differs;
                 let color = match row.state {
-                    RowState::Differs => theme.warning,
-                    RowState::Same => theme.foreground,
+                    RowState::Differs | RowState::Same => theme.foreground,
                     RowState::Hidden | RowState::NotCompared => theme.muted_foreground,
                 };
-                let label = format!("{}: {}", row.path, row.cells.join(", "));
                 let selected = self.cursor.as_ref() == Some(&row.path);
                 let path = row.path.clone();
-                let cells = row.cells.iter().enumerate().map(|(side, cell)| {
+                let cells = row.cells.iter().zip(&row.marks).enumerate();
+                let cells = cells.map(|(side, (cell, mark))| {
                     let (view, path) = (view.clone(), path.clone());
+                    let color = match mark {
+                        CellMark { outlier: true, .. } => theme.warning,
+                        CellMark { absent: true, .. } => theme.muted_foreground,
+                        _ => color,
+                    };
+                    let text = match mark.outlier {
+                        true => format!("{DIFFERS} {cell}"),
+                        false => cell.clone(),
+                    };
                     div()
                         .id(("compare-cell", side))
                         .flex_1()
                         .min_w(at_base(CELL_WIDTH))
                         .truncate()
                         .text_color(color)
+                        .when(mark.absent, |el| el.italic())
                         .tooltip(move |window, cx| {
                             detail::cell_tooltip(view.clone(), path.clone(), side, window, cx)
                         })
-                        .child(cell.clone())
+                        .child(text)
                         .test_support()
                 });
                 Some(
                     h_flex()
                         .id(("compare-row", ix))
                         .role(gpui_kit::accesskit::Role::Button)
-                        .aria_label(label)
+                        .aria_label(row.label.clone())
                         .h(at_base(ROW_HEIGHT))
                         .w_full()
                         .px_3()
@@ -1073,17 +1330,31 @@ impl CompareView {
                         .when(!selected, |el| el.hover(|el| el.bg(theme.list_hover)))
                         .on_click(registry::on_click(SelectCompareRow { path: path.clone() }))
                         .child(
-                            div()
-                                .id("compare-field")
+                            h_flex()
                                 .w(at_base(PATH_WIDTH))
                                 .flex_none()
-                                .truncate()
-                                .text_color(color)
-                                .tooltip({
-                                    let path = path.clone();
-                                    move |window, cx| detail::tooltip(path.clone(), window, cx)
-                                })
-                                .child(path.clone()),
+                                .child(
+                                    div()
+                                        .w(at_base(MARK_WIDTH))
+                                        .flex_none()
+                                        .text_color(theme.warning)
+                                        .when(differs, |el| el.child(DIFFERS)),
+                                )
+                                .child(
+                                    div()
+                                        .id("compare-field")
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(if differs { theme.warning } else { color })
+                                        .tooltip({
+                                            let path = path.clone();
+                                            move |window, cx| {
+                                                detail::tooltip(path.clone(), window, cx)
+                                            }
+                                        })
+                                        .child(path.clone()),
+                                ),
                         )
                         .child(self.columns(("compare-row-cells", ix), cells))
                         .test_support()
@@ -1166,6 +1437,7 @@ impl Render for CompareView {
         let detail = self.render_detail(cx);
         let theme = cx.theme();
         let rows = self.model.rows.len();
+        let reopen = self.reopen_action();
         let headers = self.model.headers.iter().enumerate().map(|(ix, side)| {
             let color = if side.problem {
                 theme.danger
@@ -1188,6 +1460,15 @@ impl Render for CompareView {
                         .tooltip(move |window, cx| detail::tooltip(status.clone(), window, cx))
                         .child(side.status.clone()),
                 )
+                .children(reopen.clone().filter(|_| side.changed).map(|reopen| {
+                    h_flex().child(
+                        Button::new(("compare-reopen", ix))
+                            .xsmall()
+                            .label("Reopen")
+                            .tooltip("Compare again on the clusters as they are now")
+                            .on_click(registry::on_click(reopen)),
+                    )
+                }))
                 .test_support()
         });
         let note = |id: &'static str, text: String, color: Hsla| {
@@ -1246,7 +1527,11 @@ impl Render for CompareView {
                                     .xsmall()
                                     .ghost()
                                     .label("Refresh")
-                                    .tooltip("Read the object again on every cluster")
+                                    .tooltip_with_action(
+                                        "Read the object again on every cluster",
+                                        &RefreshCompare,
+                                        Some(COMPARE_VIEW),
+                                    )
                                     .on_click(registry::on_click(RefreshCompare)),
                             )
                             .child(
@@ -1255,7 +1540,7 @@ impl Render for CompareView {
                                     .ghost()
                                     .label("Show Matching")
                                     .selected(self.show_same)
-                                    .tooltip("Show the fields that match too")
+                                    .tooltip("Show the fields that match or were not compared too")
                                     .on_click(registry::on_click(ToggleCompareSame)),
                             )
                             .child(
@@ -1264,8 +1549,32 @@ impl Render for CompareView {
                                     .ghost()
                                     .label("Cluster-Assigned")
                                     .selected(self.options.include_volatile)
-                                    .tooltip("Include the fields each cluster assigns for itself")
+                                    .tooltip(
+                                        "Include the metadata each cluster assigns for itself, \
+                                         such as uid and managedFields",
+                                    )
                                     .on_click(registry::on_click(ToggleCompareVolatile)),
+                            )
+                            .child(
+                                Button::new("compare-include-status")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Status")
+                                    .selected(self.options.include_status)
+                                    .tooltip("Compare what each cluster reports in status too")
+                                    .on_click(registry::on_click(ToggleCompareStatus)),
+                            )
+                            .child(
+                                Button::new("compare-copy")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Copy Comparison")
+                                    .disabled(!self.can_copy())
+                                    .tooltip(
+                                        "Copy the differing fields as Markdown, with their \
+                                         values. A Secret's values stay hidden.",
+                                    )
+                                    .on_click(registry::on_click(CopyComparison)),
                             ),
                     ),
             );
@@ -1294,13 +1603,16 @@ impl Render for CompareView {
                         )
                         .child(self.columns("compare-headers", headers)),
                 )
-                .child(
-                    div().flex_1().min_h_0().child(
-                        uniform_list("compare-rows", rows, cx.processor(Self::render_rows))
-                            .track_scroll(&self.scroll)
-                            .size_full(),
-                    ),
-                )
+                .child(div().flex_1().min_h_0().map(|el| {
+                    match &self.model.empty {
+                        Some(empty) => el.child(self.render_empty(empty, muted)),
+                        None => el.child(
+                            uniform_list("compare-rows", rows, cx.processor(Self::render_rows))
+                                .track_scroll(&self.scroll)
+                                .size_full(),
+                        ),
+                    }
+                }))
                 // The sideways scrollbar has its own room, so it covers no row.
                 .child(
                     div()

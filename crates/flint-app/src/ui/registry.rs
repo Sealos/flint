@@ -48,10 +48,10 @@ pub use super::alert_center::{
 };
 use super::compare::COMPARE_VIEW;
 pub use super::compare::{
-    CollapseCompareRow, CompareObject, CopyComparePath, CopyCompareValue, OpenCompare,
-    PageDownCompareField, PageUpCompareField, RefreshCompare, ScrollToCompareFieldEnd,
+    CollapseCompareRow, CompareObject, CopyComparePath, CopyCompareValue, CopyComparison,
+    OpenCompare, PageDownCompareField, PageUpCompareField, RefreshCompare, ScrollToCompareFieldEnd,
     ScrollToCompareFieldStart, SelectCompareRow, SelectNextCompareRow, SelectPreviousCompareRow,
-    ToggleCompareRow, ToggleCompareSame, ToggleCompareVolatile,
+    ToggleCompareRow, ToggleCompareSame, ToggleCompareStatus, ToggleCompareVolatile,
 };
 pub use super::confirm::ConfirmAlternative;
 pub use super::dashboard::set::helm::OpenSetHelmRelease;
@@ -5572,7 +5572,18 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             .of(C::Detail, S::Compare),
         Spec::unit::<ToggleCompareVolatile>(
             "Toggle Cluster-Assigned Fields",
-            "Include the fields each cluster assigns for itself.",
+            "Include the metadata each cluster assigns for itself.",
+        )
+        .of(C::Detail, S::Compare),
+        Spec::unit::<ToggleCompareStatus>(
+            "Toggle Compared Status",
+            "Compare the object's status on each cluster too.",
+        )
+        .of(C::Detail, S::Compare),
+        Spec::unit::<CopyComparison>(
+            "Copy Comparison",
+            "Copy the differing fields with their clusters and values as Markdown. A Secret's \
+             values stay hidden.",
         )
         .of(C::Detail, S::Compare),
         Spec::with_args::<SelectCompareRow>(
@@ -5608,25 +5619,25 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .keys(&["escape"], Some(COMPARE_PLAIN)),
         Spec::unit::<PageUpCompareField>(
             "Page Up in Full Field Values",
-            "Scroll the field read in full up by a page.",
+            "Scroll the field read in full, or the list of fields, up by a page.",
         )
         .of(C::Detail, S::Compare)
         .keys(&["pageup"], Some(COMPARE_PLAIN)),
         Spec::unit::<PageDownCompareField>(
             "Page Down in Full Field Values",
-            "Scroll the field read in full down by a page.",
+            "Scroll the field read in full, or the list of fields, down by a page.",
         )
         .of(C::Detail, S::Compare)
         .keys(&["pagedown"], Some(COMPARE_PLAIN)),
         Spec::unit::<ScrollToCompareFieldStart>(
             "Scroll to Start of Field Values",
-            "Scroll to the start of the field read in full.",
+            "Go to the start of the field read in full, or to the first field.",
         )
         .of(C::Detail, S::Compare)
         .keys(&["home"], Some(COMPARE_PLAIN)),
         Spec::unit::<ScrollToCompareFieldEnd>(
             "Scroll to End of Field Values",
-            "Scroll to the end of the field read in full.",
+            "Go to the end of the field read in full, or to the last field.",
         )
         .of(C::Detail, S::Compare)
         .keys(&["end"], Some(COMPARE_PLAIN)),

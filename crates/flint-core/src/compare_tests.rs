@@ -133,8 +133,10 @@ fn volatile_fields_are_ignored_by_default_and_kept_on_request() {
         &reads,
         CompareOptions {
             include_volatile: true,
+            ..Default::default()
         },
     );
+    assert!(all.rows.iter().all(|row| !row.path.starts_with("status")));
     assert_eq!(row(&all, "metadata.uid").state, RowState::Differs);
     assert_eq!(
         row(&all, "metadata.managedFields[0].manager").state,
@@ -199,6 +201,7 @@ fn a_deletion_timestamp_is_volatile() {
         &reads,
         CompareOptions {
             include_volatile: true,
+            ..Default::default()
         },
     );
     assert_eq!(
@@ -305,6 +308,7 @@ fn secret_values_are_never_kept_or_compared() {
         CompareOptions::default(),
         CompareOptions {
             include_volatile: true,
+            include_status: true,
         },
     ] {
         let different = [
@@ -487,4 +491,168 @@ fn a_withdrawn_cluster_leaves_nothing_behind() {
     assert_eq!(result.verdict(), Verdict::NotComparable);
     assert!(!format!("{result:?}").contains("web:old"));
     assert_eq!(row(&result, IMAGE).values[1], FieldValue::Unknown);
+}
+
+// covers #1460: status is a choice of its own, without the fields that always differ.
+#[test]
+fn status_is_compared_on_its_own() {
+    let mut behind = deployment("web:1", "b");
+    behind["status"]["readyReplicas"] = json!(0);
+    let reads = [detail(deployment("web:1", "a")), detail(behind)];
+    let plain = compare(&deployments(), &reads, CompareOptions::default());
+    assert_eq!(plain.verdict(), Verdict::Same);
+    assert!(plain.status_skipped);
+
+    let status = CompareOptions {
+        include_status: true,
+        ..Default::default()
+    };
+    let result = compare(&deployments(), &reads, status);
+    assert!(!result.status_skipped);
+    assert_eq!(result.verdict(), Verdict::Differs { fields: 1 });
+    assert_eq!(
+        row(&result, "status.readyReplicas").state,
+        RowState::Differs
+    );
+    for gone in ["uid", "resourceVersion", "managedFields"] {
+        assert!(result.rows.iter().all(|row| !row.path.contains(gone)));
+    }
+}
+
+#[test]
+fn only_an_object_with_a_status_has_it_skipped() {
+    let config = json!({"apiVersion": "v1", "kind": "ConfigMap", "status": {}});
+    let reads = [detail(config.clone()), detail(config)];
+    let configmaps = target(KindId::new("", "configmaps"));
+    assert!(!compare(&configmaps, &reads, CompareOptions::default()).status_skipped);
+}
+
+fn trouble(kind: KindId, object: Value) -> Option<String> {
+    health_of(&kind, &object).trouble
+}
+
+// covers #1460: a match says nothing of an object that is going away or not ready.
+#[test]
+fn an_object_deleted_or_not_ready_is_told_beside_a_match() {
+    let mut leaving = deployment("web:1", "b");
+    leaving["metadata"]["deletionTimestamp"] = json!("2026-02-01T00:00:00Z");
+    leaving["spec"]["replicas"] = json!(3);
+    let mut ready = deployment("web:1", "a");
+    ready["spec"]["replicas"] = json!(3);
+    ready["status"] = json!({"replicas": 3, "readyReplicas": 3, "updatedReplicas": 3,
+                             "observedGeneration": 3});
+    let reads = [detail(ready), detail(leaving), SideRead::Missing];
+    let mut result = compare(&deployments(), &reads, CompareOptions::default());
+    assert_eq!(result.verdict(), Verdict::MatchOnSome);
+    let expected = SideHealth {
+        deleting: true,
+        trouble: Some("1 of 3 ready".to_owned()),
+    };
+    assert_eq!(
+        result.health,
+        [SideHealth::default(), expected, SideHealth::default()]
+    );
+    result.withdraw(1, "gone");
+    assert_eq!(result.health[1], SideHealth::default());
+}
+
+#[test]
+fn trouble_is_read_from_conditions_and_phases() {
+    let object = |status: Value| json!({"kind": "Thing", "apiVersion": "v1", "status": status});
+    let condition = |type_: &str, status: &str| json!({"type": type_, "status": status});
+    let things = || KindId::new("example.com", "things");
+    let said = |status: Value| trouble(things(), object(status));
+    let failing = json!({"conditions": [condition("MemoryPressure", "True"),
+                                         condition("Ready", "False")]});
+    assert_eq!(said(failing).as_deref(), Some("Ready is False"));
+    let silent = json!({"conditions": [condition("Ready", "Unknown")]});
+    assert_eq!(said(silent).as_deref(), Some("Ready is Unknown"));
+    let pending = json!({"phase": "Pending"});
+    assert_eq!(said(pending).as_deref(), Some("phase is Pending"));
+    // A type Flint does not know is not repeated, and a finished pod is not in trouble.
+    assert_eq!(
+        said(json!({"conditions": [condition("b25l", "False")]})),
+        None
+    );
+    let done = json!({"phase": "Succeeded", "conditions": [condition("Ready", "False")]});
+    assert_eq!(said(done), None);
+
+    let paused = json!({"kind": "Deployment", "apiVersion": "apps/v1",
+                        "spec": {"replicas": 0}, "status": {}});
+    assert_eq!(trouble(deployments().kind, paused), None);
+}
+
+#[test]
+fn a_secrets_status_is_never_kept_or_read() {
+    let mut odd = secret("b25l", "x");
+    odd["status"] = json!({"phase": "Failed", "copy": "b25l"});
+    let options = CompareOptions {
+        include_volatile: true,
+        include_status: true,
+    };
+    let result = compare(&secrets(), &[detail(odd.clone()), detail(odd)], options);
+    assert!(
+        result
+            .rows
+            .iter()
+            .all(|row| !row.path.starts_with("status"))
+    );
+    assert_eq!(result.health[0], SideHealth::default());
+}
+
+fn outliers(values: &[Value]) -> Vec<bool> {
+    let reads: Vec<SideRead> = values
+        .iter()
+        .map(|value| match value {
+            Value::Null => SideRead::Unavailable("timed out".into()),
+            value => {
+                detail(json!({"kind": "Thing", "apiVersion": "v1", "spec": {"a": value, "b": 1}}))
+            }
+        })
+        .collect();
+    let result = compare(&deployments(), &reads, CompareOptions::default());
+    row(&result, "spec.a").outliers(&result.sides)
+}
+
+// covers #1460
+#[test]
+fn only_a_value_unlike_most_is_an_outlier() {
+    let (a, b, c) = (json!("a"), json!("b"), json!("c"));
+    assert_eq!(
+        outliers(&[a.clone(), a.clone(), b.clone()]),
+        [false, false, true]
+    );
+    assert_eq!(
+        outliers(&[b.clone(), a.clone(), a.clone(), c.clone()]),
+        [true, false, false, true]
+    );
+    // A tie, two clusters, and a match name none.
+    for even in [
+        vec![a.clone(), b.clone()],
+        vec![a.clone(), a.clone(), b.clone(), b.clone()],
+        vec![a.clone(), b.clone(), c],
+        vec![a.clone(), a.clone()],
+    ] {
+        assert!(!outliers(&even).contains(&true), "{even:?}");
+    }
+    // An unread cluster neither votes nor stands out.
+    assert_eq!(
+        outliers(&[a.clone(), Value::Null, a, b]),
+        [false, false, false, true]
+    );
+}
+
+// Unlike hidden values must not show through who stands out.
+#[test]
+fn hidden_values_count_as_one_when_one_cluster_lacks_the_key() {
+    let mut lacking = secret("dHdv", "x");
+    lacking["data"] = json!({});
+    let reads = [
+        detail(secret("b25l", "x")),
+        detail(secret("dHdv", "x")),
+        detail(lacking),
+    ];
+    let result = compare(&secrets(), &reads, CompareOptions::default());
+    let key = row(&result, "data.password");
+    assert_eq!(key.outliers(&result.sides), [false, false, true]);
 }

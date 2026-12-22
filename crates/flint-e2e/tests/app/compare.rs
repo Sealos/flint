@@ -65,7 +65,7 @@ fn compare_an_object_from_its_row_menu() -> Result<()> {
     app.press_key("down")?;
     app.press_key("enter")?;
 
-    let state = wait_compare(&app, json!({"verdict": "1 field differs."}))?;
+    let state = wait_compare(&app, json!({"verdict": "1 configuration field differs."}))?;
     let compare = state["dock"]["tabs"]
         .as_array()
         .and_then(|tabs| tabs.iter().find(|t| t["kind"] == "compare"))
@@ -76,6 +76,7 @@ fn compare_an_object_from_its_row_menu() -> Result<()> {
     assert_eq!(compare["rows"], json!(["data.mode: blue, green"]));
 
     assert_eq!(compare["read"], "Read just now");
+    app.screenshot("compare_table")?;
 
     app.press_key("down")?;
     app.press_key("enter")?;
@@ -97,6 +98,8 @@ fn compare_an_object_from_its_row_menu() -> Result<()> {
     wait_compare(&app, json!({"show_same": true}))?;
     app.dispatch("compare::ToggleCompareVolatile", Value::Null)?;
     wait_compare(&app, json!({"include_volatile": true}))?;
+    app.dispatch("compare::ToggleCompareStatus", Value::Null)?;
+    wait_compare(&app, json!({"include_status": true}))?;
 
     let before = reads(&two.b);
     seed(&two.b, "red");
@@ -106,6 +109,17 @@ fn compare_an_object_from_its_row_menu() -> Result<()> {
         Contains(json!("data.mode: blue, red")),
     )?;
     assert!(reads(&two.b) > before, "Refresh read the cluster again");
+
+    for toggle in ["ToggleCompareSame", "ToggleCompareVolatile"] {
+        app.dispatch(&format!("compare::{toggle}"), Value::Null)?;
+    }
+    seed(&two.b, "blue");
+    app.dispatch("compare::RefreshCompare", Value::Null)?;
+    wait_compare(
+        &app,
+        json!({"verdict": "No configuration or status differences.", "rows": []}),
+    )?;
+    app.screenshot("compare_match")?;
 
     assert!(two.a.writes().is_empty(), "{:?}", two.a.writes());
     assert!(two.b.writes().is_empty(), "{:?}", two.b.writes());
@@ -185,7 +199,7 @@ fn compare_from_a_cluster_set_shows_only_its_members() -> Result<()> {
     app.press_key("down")?;
     app.press_key("enter")?;
 
-    let state = wait_compare(&app, json!({"verdict": "1 field differs."}))?;
+    let state = wait_compare(&app, json!({"verdict": "1 configuration field differs."}))?;
     let compare = state["dock"]["tabs"]
         .as_array()
         .and_then(|tabs| tabs.iter().find(|t| t["kind"] == "compare"))

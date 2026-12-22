@@ -20,7 +20,7 @@ use super::super::registry;
 use super::super::tooltip_text::cap_width;
 use super::{
     CollapseCompareRow, CompareView, CopyComparePath, CopyCompareValue, READING, SideHeader,
-    cell_text, side_name,
+    cell_text, side_name, value_shown,
 };
 
 /// The most characters of one value drawn. A longer one, or one of more than
@@ -81,7 +81,7 @@ impl DetailModel {
 }
 
 /// A set value as text, whole.
-fn value_text(value: &FieldValue) -> Option<Cow<'_, str>> {
+pub(super) fn value_text(value: &FieldValue) -> Option<Cow<'_, str>> {
     match value {
         FieldValue::Value(Value::String(text)) => Some(Cow::Borrowed(text)),
         FieldValue::Value(other) => Some(Cow::Owned(other.to_string())),
@@ -107,7 +107,7 @@ fn first_difference(values: &[FieldValue]) -> Option<usize> {
 
 /// Where each value parts from the first set one: its own place, so a long value is drawn
 /// around the difference it has. The first value, and any like it, take the earliest.
-fn differences(values: &[FieldValue]) -> Vec<Option<usize>> {
+pub(super) fn differences(values: &[FieldValue]) -> Vec<Option<usize>> {
     let earliest = first_difference(values);
     let reference = values.iter().find_map(value_text);
     values
@@ -212,7 +212,7 @@ pub(super) fn detail(row: &CompareRow, headers: &[SideHeader], sides: &[SideStat
                     Some(text) if !text.is_empty() => lines(text, at),
                     // An empty value draws as one empty line, told apart from an unset one.
                     Some(_) => lines_of("\"\""),
-                    None => lines_of(&cell_text(value, side)),
+                    None => lines_of(&cell_text(value, side, &row.values)),
                 };
                 DetailSide {
                     name: header.name.clone(),
@@ -268,7 +268,7 @@ pub(super) fn tooltip_text(
     let Some(value) = row.values.get(side) else {
         return String::new();
     };
-    let value = match value_text(value) {
+    let value = match value_shown(value, &row.values) {
         Some(text) => {
             let start: String = text.chars().take(TOOLTIP_CHARS).collect();
             let mut shown: Vec<String> = start.split('\n').map(single_line).collect();
@@ -279,7 +279,7 @@ pub(super) fn tooltip_text(
             }
             shown.join("\n")
         }
-        None => cell_text(value, state),
+        None => cell_text(value, state, &row.values),
     };
     format!("{}\n{cluster}\n{value}", single_line(&row.path))
 }
@@ -366,9 +366,11 @@ impl CompareView {
         let Some(last) = self.model.rows.len().checked_sub(1) else {
             return;
         };
-        let next = self
-            .cursor_at()
-            .map_or(0, |at| at.saturating_add_signed(by).min(last));
+        let next = match self.cursor_at() {
+            // The first move only shows where the cursor is.
+            None if by.unsigned_abs() <= 1 => 0,
+            at => at.unwrap_or(0).saturating_add_signed(by).min(last),
+        };
         self.cursor = Some(self.model.rows[next].path.clone());
         self.scroll.scroll_to_item(next, ScrollStrategy::Nearest);
         self.rebuild_detail(cx);
