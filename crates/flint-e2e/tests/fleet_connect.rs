@@ -20,7 +20,9 @@ use flint_core::port_forward::{ForwardRequest, ForwardState, ForwardTarget, Port
 use flint_core::settings::ClusterPin;
 use flint_core::sign_in_click::SignInClick;
 use flint_core::{ConnectionIdentity, ConnectionState, KindId, LogSession, Settings};
-use flint_e2e::fake_api::{ContainerLog, FakeApiServer, FakePod, Fault, Gvr, Options, Rollouts};
+use flint_e2e::fake_api::{
+    ContainerLog, FakeApiServer, FakePod, Fault, Gvr, Options, Rollouts, Verb,
+};
 use serde_json::{Value, json};
 
 #[allow(dead_code)]
@@ -1203,6 +1205,43 @@ async fn a_connection_lost_during_the_run_stops_it_before_the_next_write() {
     assert_eq!(statuses, [FleetStatus::RolledOut, connection_ended("b")]);
     assert_eq!(replicas(kept.server("a")), 5);
     assert_eq!(replicas(kept.server("b")), 2);
+}
+
+// covers UP-103: a write on its way when the action's connection is dropped still ends, sent once,
+// though nothing asked after that gets the connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_under_way_outlives_the_end_of_the_connection() {
+    let kept = Kept::start(&[("b", Static), ("c", Static)]).await;
+    let connection = kept.connect(&["a", "b"]).await.unwrap();
+    until_connected(&connection, &["a", "b"]).await;
+    let review = kept.review(&["a", "b"]).await.unwrap();
+    assert!(review.is_ready());
+    let (hold, held) = Fault::hold();
+    let server = kept.server("b");
+    server.inject(hold.on(&deployments()).verb(Verb::Other).named("web"));
+    let run = kept.handle().run_fleet(
+        review.on(connection.hold()),
+        FleetCancel::new(),
+        |_: &FleetResult| {},
+    );
+    let run = tokio::spawn(run);
+    tokio::time::timeout(WAIT, held.reached())
+        .await
+        .expect("in time");
+    let sent = || server.writes().iter().filter(|w| !w.is_dry_run()).count();
+    assert_eq!((sent(), replicas(server)), (1, 2), "on its way");
+
+    drop(connection);
+    assert!(!kept.writable("b").await);
+    held.release();
+    let report = tokio::time::timeout(WAIT, run).await.expect("in time");
+    let ended = &report.unwrap().results[1];
+    // Written; its rollout can't be read on a connection that is gone.
+    assert!(
+        matches!(ended.status, FleetStatus::RolloutFailed(_)),
+        "{ended:?}"
+    );
+    assert_eq!((sent(), replicas(server)), (1, 5));
 }
 
 // covers UP-103: a run writes only on the connection of its own action: not on a cluster that

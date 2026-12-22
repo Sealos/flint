@@ -2,6 +2,7 @@
 //! one starts, and what is left once the connection is let go. flint-e2e's fleet_connect.rs has
 //! the same against the fake API.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::oneshot;
@@ -10,9 +11,14 @@ use super::super::keep_watching::tests::{land, land_kept, land_kept_through, man
 use super::super::{ClusterManager, Internal};
 use crate::auth_plugin::tests::FakePlugin;
 use crate::cluster_sets::MAX_OPEN_TOGETHER_MEMBERS;
+use crate::credential::CredentialId;
+use crate::discovery::ClusterDiscovery;
 use crate::fleet_connect::{FleetConnectTarget, FleetOpened, FleetSignIn, FleetSlotState};
-use crate::handle::ConnectionState;
+use crate::handle::{Command, ConnectionState, Request, ServerExpectation};
 use crate::keep_watching::{KeepWatching, SignInTarget};
+use crate::logs::LogError;
+use crate::recheck::ContextPin;
+use crate::settings::ClusterPin;
 use crate::sign_in_click::SignInClick;
 
 const SERVER: &str = "http://127.0.0.1:1";
@@ -377,6 +383,223 @@ async fn a_log_lookup_right_after_a_forward_ends_gets_no_client() {
         "{refused:?}"
     );
     running.abort();
+}
+
+/// The running manager's queues, as the core's handle and its sessions fill them.
+struct Running {
+    commands: async_channel::Sender<Command>,
+    requests: async_channel::Sender<Request>,
+    internal: tokio::sync::mpsc::UnboundedSender<Internal>,
+    pin: ContextPin,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn answer<T>(answer: oneshot::Receiver<T>) -> T {
+    let answer = tokio::time::timeout(Duration::from_secs(10), answer).await;
+    answer.expect("in time").expect("an answer")
+}
+
+impl Running {
+    /// Runs `manager` until it has read everything it had to.
+    async fn start(manager: ClusterManager) -> Self {
+        let (commands, commands_rx) = async_channel::unbounded();
+        let (requests, requests_rx) = async_channel::unbounded();
+        let (internal, pin) = (manager.internal_tx.clone(), manager.session_pin("plain"));
+        let task = tokio::spawn(manager.run(commands_rx, requests_rx));
+        let running = Self {
+            commands,
+            requests,
+            internal,
+            pin,
+            task,
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        running
+    }
+
+    async fn ask<T>(&self, request: impl FnOnce(oneshot::Sender<T>) -> Request) -> T {
+        let (reply, asked) = oneshot::channel();
+        self.requests.try_send(request(reply)).unwrap();
+        answer(asked).await
+    }
+
+    async fn shell(&self) -> Result<(), String> {
+        let client = self.ask(|reply| Request::WriteClient {
+            cluster: "plain".to_owned(),
+            server: ServerExpectation::Current,
+            on: None,
+            reply,
+        });
+        client.await.map(drop).map_err(|e| e.to_string())
+    }
+
+    /// The connection a reviewed write would go on.
+    async fn write(&self) -> Result<CredentialId, String> {
+        let client = self.ask(|reply| Request::BoundWriteClient {
+            cluster: "plain".to_owned(),
+            server: ServerExpectation::Current,
+            on: None,
+            reply,
+        });
+        let client = client.await.map_err(|e| e.to_string())?;
+        Ok(client.2.id())
+    }
+
+    async fn forward(&self) -> Result<(), String> {
+        let grant = self.ask(|reply| Request::AdmitForward {
+            cluster: "plain".to_owned(),
+            server: ServerExpectation::Current,
+            on: None,
+            target: "pod web".to_owned(),
+            admitted: None,
+            reply,
+        });
+        grant.await.map(drop).map_err(|e| e.to_string())
+    }
+
+    fn ask_logs(&self) -> oneshot::Receiver<Result<kube::Client, LogError>> {
+        let (reply, asked) = oneshot::channel();
+        let _ = self.internal.send(Internal::LogClient {
+            cluster: "plain".to_owned(),
+            pin: self.pin.clone(),
+            read_on: None,
+            reply,
+        });
+        asked
+    }
+}
+
+/// `plain`, disconnected before, connected and unlocked for a fleet action.
+async fn connected_for_an_action(
+    plugin: &FakePlugin,
+    config: &tempfile::TempDir,
+) -> (ClusterManager, FleetOpened) {
+    let mut manager = watched(plugin, config).await;
+    let route = manager.cluster("plain").unwrap().info.grant_server();
+    manager.unlocks.unlock("plain", &route.unwrap());
+    manager.disconnects.mark("plain");
+    let opened = open(&mut manager, &["plain"]).unwrap();
+    land(&mut manager, "plain").await;
+    // Its kinds are read: nothing answers at its address, which would end the slot.
+    let slot = manager.cluster_mut("plain").unwrap();
+    if let Some(task) = slot.discovery_task.take() {
+        task.abort();
+    }
+    slot.discovering = false;
+    slot.discovery = Some(Arc::new(ClusterDiscovery::new(Vec::new())));
+    sync(&mut manager);
+    (manager, opened)
+}
+
+// The action is over, and the manager has not read of that yet: what it handles before that gets
+// nothing of the action's connection.
+#[tokio::test]
+async fn nothing_asked_once_the_action_ended_gets_its_connection() {
+    let mut given = Vec::new();
+    for asked in ["shell", "write", "forward", "logs"] {
+        let (plugin, config) = (FakePlugin::hanging(), tempfile::tempdir().unwrap());
+        let (manager, opened) = connected_for_an_action(&plugin, &config).await;
+        let running = Running::start(manager).await;
+        let ask = async || match asked {
+            "shell" => running.shell().await,
+            "write" => running.write().await.map(drop),
+            "forward" => running.forward().await,
+            _ => {
+                let client = answer(running.ask_logs()).await;
+                client.map(drop).map_err(|e| format!("{e:?}"))
+            }
+        };
+        assert_eq!(ask().await, Ok(()), "{asked}, while the action holds it");
+        assert_eq!(running.write().await.map(drop), Ok(()), "{asked} took none");
+
+        // What dropping it does first; its message to the manager comes after.
+        opened.end.end();
+        match ask().await {
+            Ok(()) => given.push(asked),
+            Err(refused) => assert!(refused.contains("connected"), "{asked}: {refused}"),
+        }
+        drop(opened);
+    }
+    assert_eq!(given, [""; 0], "given the ended action's connection");
+}
+
+// The same through the drop itself: the lookup is in the queue already, before the message.
+#[tokio::test]
+async fn a_log_lookup_queued_before_the_action_ends_gets_no_client() {
+    let (plugin, config) = (FakePlugin::hanging(), tempfile::tempdir().unwrap());
+    let (manager, opened) = connected_for_an_action(&plugin, &config).await;
+    let running = Running::start(manager).await;
+    assert!(answer(running.ask_logs()).await.is_ok());
+    // Both at once: nothing else runs on this thread in between.
+    let lookup = running.ask_logs();
+    drop(opened);
+    let refused = answer(lookup).await.err().expect("no client");
+    assert!(
+        format!("{refused:?}").contains("disconnected"),
+        "{refused:?}"
+    );
+}
+
+// The action's end takes no connection from what needs it: a port-forward started meanwhile, or
+// the cluster selected or opened in a set right before.
+#[tokio::test]
+async fn the_end_of_an_action_leaves_a_connection_that_is_needed() {
+    for needs in ["forward", "selected", "selected as shown", "set"] {
+        let (plugin, config) = (FakePlugin::hanging(), tempfile::tempdir().unwrap());
+        let (mut manager, opened) = connected_for_an_action(&plugin, &config).await;
+        let forward = (needs == "forward").then(|| manager.bound_forward_for_tests("plain", 8080));
+        let summaries = manager.summaries();
+        let shown = summaries.iter().find(|c| c.info.name == "plain").unwrap();
+        let (pin, generation) = (shown.read_pin(), shown.generation);
+        let asked = manager.disconnects.count.of("plain");
+        let running = Running::start(manager).await;
+        let Ok(before) = running.write().await else {
+            panic!("{needs}: not connected");
+        };
+
+        opened.end.end();
+        match needs {
+            "selected" => {
+                let select = Command::Activate("plain".to_owned());
+                running.commands.try_send(select).unwrap();
+                // The queues have no order between them: it is taken before the next request.
+                while !running.commands.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+            "selected as shown" => {
+                let selected = running.ask(|reply| Request::ActivatePinned {
+                    cluster: "plain".to_owned(),
+                    pin,
+                    generation,
+                    asked,
+                    reply,
+                });
+                assert!(selected.await.is_ok());
+            }
+            "set" => {
+                let pins = ["other", "plain"].map(|name| ClusterPin::new(name, SERVER));
+                let opened = running.ask(|reply| Request::OpenRunningSet {
+                    pins: pins.into(),
+                    reply,
+                });
+                assert_eq!(opened.await.unwrap().members.len(), 2);
+            }
+            _ => {}
+        }
+        let same = async || running.write().await.map(|now| now.is(&before));
+        assert_eq!(same().await, Ok(true), "{needs}");
+        drop(opened);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(same().await, Ok(true), "{needs}, once told");
+        assert!(forward.is_none_or(|forward| forward.ended.borrow().is_none()));
+    }
 }
 
 // A click whose turn comes too late runs nothing, and the cluster's line says why.
