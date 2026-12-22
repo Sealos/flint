@@ -1591,11 +1591,11 @@ async fn views_of_one_cluster_follow_only_its_telemetry(cx: &mut TestAppContext)
     let first = dashboard(cx, &t).expect("the overview opened on connect");
     assert_eq!(followers(cx), (1, 0, all), "the overview");
 
-    // Opened again, it replaces the one before, which follows nothing any more.
+    // Asked for again, it stays the same view, following once.
     t.dispatch(cx, OPEN, Value::Null).unwrap();
-    let second = dashboard(cx, &t).expect("the overview");
-    assert_ne!(first.entity_id(), second.entity_id());
-    drop((first, second));
+    let again = dashboard(cx, &t).expect("the overview");
+    assert_eq!(first.entity_id(), again.entity_id());
+    drop((first, again));
     assert_eq!(followers(cx), (1, 0, all), "one overview");
 
     // The pod list takes the overview's place, and follows for its usage column.
