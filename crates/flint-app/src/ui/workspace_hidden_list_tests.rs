@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use flint_core::{KindSnapshot, SyncState};
+use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use serde_json::{Value, json};
 
