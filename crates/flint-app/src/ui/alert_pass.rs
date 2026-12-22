@@ -37,7 +37,7 @@ use flint_core::alerts::{
     CoverageLoss, HiddenChange, OutageChange, Recovery,
 };
 use flint_core::discovery::ClusterDiscovery;
-use flint_core::problems::Problem;
+use flint_core::problems::{Problem, ProblemKind};
 use flint_core::suppressions::{Suppression, hides};
 use flint_core::telemetry::{Availability, KeptCoverage, TelemetrySnapshot};
 use flint_core::thresholds::Thresholds;
@@ -145,9 +145,8 @@ impl Held {
         let (Self::Feed { snapshot, .. } | Self::Kept { snapshot, .. }) = self else {
             return None;
         };
-        let vouched = snapshot_is_read(snapshot)
-            && !snapshot.unchecked.contains(&kind)
-            && !out_of_scope(self.reading()).contains(&kind);
+        let vouched =
+            snapshot_is_read(snapshot) && !self.reading().unjudged().unchecked.contains(&kind);
         let all = snapshot.problems.iter().chain(&*snapshot.hidden);
         vouched.then(|| all.cloned().collect())
     }

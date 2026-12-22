@@ -538,7 +538,7 @@ fn an_alert_only_a_summary_told_stays_listed_once_acknowledged() {
         0,
         "it says why"
     );
-    let all = run.tracker.bulk_action();
+    let all = run.tracker.bulk_action_on_all();
     run.tracker.acknowledge_all(&all);
     assert_eq!(run.raised_and_listed(), pods.len());
 }
@@ -673,7 +673,7 @@ fn an_alert_that_waited_for_permission_is_told_once_nothing_hides_it() {
 fn acknowledging_every_alert_leaves_out_the_suppressed_ones() {
     let mut run = Run::told(false);
     run.check(N1::Hidden, 620);
-    let all = run.tracker.bulk_action();
+    let all = run.tracker.bulk_action_on_all();
     run.tracker.acknowledge_all(&all);
     run.end(true);
     run.check(N1::Shown, 700);
