@@ -10,22 +10,24 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::cluster_card::{level_color, sparkline_color};
-use super::cross_cluster::{showing, view_all_label};
+use super::cross_cluster::{CrossClusterProblems, showing, view_all_label};
 use super::overview::{
-    CAPACITY_UNKNOWN, CapacityCard, CapacityPanel, InventoryCount, InventoryPanel, MAX_NODE_ROWS,
+    CAPACITY_UNKNOWN, CapacityCard, CapacityPanel, InventoryCount, InventoryPanel,
     MAX_PROBLEM_ROWS, NO_PROBLEMS, NO_PROBLEMS_SO_FAR, NodeRow, PROBLEMS_UNKNOWN, ProblemRow,
     ProblemsPanel, suppressed_note, with_suppressed,
 };
+use super::row_focus::{RowFocus, Section};
 use super::sparkline::sparkline_keyboard;
 use super::unready::{UnreadyNodes, WHAT_IS_LEFT_OUT};
 use super::{
-    DashboardModel, DashboardStatus, DrawnLinks, HistoryRange, INSTALL_HINT, INSTALL_NEEDS_RENAME,
-    MAX_WARNING_ROWS, METRICS_WAITING, MetricTile, MetricsPanel, NO_WARNINGS, OpenProblemList,
-    OpenShortWorkloads, ProblemList, ProblemLists, ProblemTile, SetHistoryRange,
-    ToggleOverviewProblems, WarningRow, WarningsPanel, history_note,
+    CopyInstallCommand, DashboardModel, DashboardStatus, DrawnLinks, HistoryRange, INSTALL_HINT,
+    INSTALL_NEEDS_RENAME, MAX_WARNING_ROWS, METRICS_WAITING, MetricTile, MetricsPanel, NO_WARNINGS,
+    OpenProblemList, OpenShortWorkloads, ProblemList, ProblemLists, ProblemTile, SetHistoryRange,
+    ToggleOverviewNodes, ToggleOverviewProblems, WarningRow, WarningsPanel, history_note,
 };
 use crate::ui::alert_center::inbox::suppressions::show_button;
 use crate::ui::focus::Reveals;
+use crate::ui::list_model::fit_name;
 use crate::ui::list_usage_bar::BarLevel;
 use crate::ui::registry;
 use flint_core::dashboard::ProblemCategory;
@@ -226,7 +228,7 @@ fn problem_tile(
 pub fn metrics_section(
     panel: &MetricsPanel,
     range: HistoryRange,
-    focus: FocusHandle,
+    (focus, install_focus): (FocusHandle, &FocusHandle),
     theme: &Theme,
     reveals: &mut Reveals<'_>,
     cx: &App,
@@ -245,16 +247,35 @@ pub fn metrics_section(
             .text_sm()
             .child(div().text_color(theme.muted_foreground).child(INSTALL_HINT))
             .child(match install_command {
-                Some(command) => div()
-                    .id("dashboard-install-command")
-                    .aria_label(command.clone())
-                    .p_2()
-                    .rounded(theme.radius)
-                    .bg(theme.muted)
-                    .text_xs()
-                    .font_family(theme.mono_font_family.clone())
-                    .child(command.clone())
-                    .test_support()
+                Some(command) => h_flex()
+                    .gap_2()
+                    .items_start()
+                    .child(
+                        div()
+                            .id("dashboard-install-command")
+                            .aria_label(command.clone())
+                            .flex_1()
+                            .min_w_0()
+                            .p_2()
+                            .rounded(theme.radius)
+                            .bg(theme.muted)
+                            .text_xs()
+                            .font_family(theme.mono_font_family.clone())
+                            .child(command.clone())
+                            .test_support(),
+                    )
+                    .child(
+                        reveals.block(
+                            "install-copy",
+                            Button::new("dashboard-install-copy")
+                                .track_focus(install_focus)
+                                .outline()
+                                .small()
+                                .label("Copy")
+                                .on_click(registry::on_click_in(focus.clone(), CopyInstallCommand)),
+                            cx,
+                        ),
+                    )
                     .into_any_element(),
                 None => div()
                     .id("dashboard-install-rename")
@@ -407,7 +428,7 @@ fn metric_tile(
 
 /// The individual problems, each opening its object on this cluster.
 pub fn problems_section(
-    panel: &ProblemsPanel,
+    model: &DashboardModel,
     expanded: bool,
     links: &DrawnLinks,
     starting: bool,
@@ -415,6 +436,7 @@ pub fn problems_section(
     reveals: &mut Reveals<'_>,
     cx: &App,
 ) -> impl IntoElement {
+    let (panel, actions) = (&model.problems, &model.actions);
     let muted = theme.muted_foreground;
     let body = match panel {
         ProblemsPanel::Unknown => note(
@@ -447,9 +469,10 @@ pub fn problems_section(
                     el.child(note("dashboard-problems-empty", empty, muted))
                 })
                 .children(rows[..shown].iter().enumerate().map(|(index, row)| {
+                    let button = problem_row(index, row, actions, links, theme);
                     reveals.block(
-                        format!("problem-{index}"),
-                        problem_row(index, row, links, theme),
+                        row.id.clone(),
+                        actions.with_row_actions(&row.id, button, &links.focus),
                         cx,
                     )
                 }))
@@ -516,16 +539,22 @@ const fn incomplete_or_clear(incomplete: bool) -> &'static str {
 fn problem_row(
     index: usize,
     row: &ProblemRow,
+    actions: &CrossClusterProblems,
     links: &DrawnLinks,
     theme: &Theme,
-) -> impl IntoElement {
+) -> Button {
     let color = crate::ui::theme::severity_color(Some(row.severity), theme);
     let severity = match row.severity {
         ProblemSeverity::Critical => "Critical",
         ProblemSeverity::Warning => "Warning",
     };
     let description = row.description().into_owned();
-    Button::new(("dashboard-problem", index))
+    let mut button = Button::new(("dashboard-problem", index));
+    // The focus is the problem's, so it stays on that one as others rank above it.
+    if let Some(handle) = actions.focus_of(&row.id) {
+        button = button.track_focus(&handle);
+    }
+    button
         .accessibility_label(format!("Open {}", row.label()))
         .tooltip(description.clone())
         .ghost()
@@ -559,7 +588,15 @@ fn problem_row(
                         .truncate()
                         .text_color(theme.muted_foreground)
                         .child(description),
-                ),
+                )
+                .when_some(row.since.clone(), |el, since| {
+                    el.child(
+                        div()
+                            .flex_none()
+                            .text_color(theme.muted_foreground)
+                            .child(since),
+                    )
+                }),
         )
         .on_click(links.on_click(
             row.open.clone(),
@@ -568,7 +605,7 @@ fn problem_row(
         ))
 }
 
-/// What is left of each resource, then the nodes, most allocated first.
+/// What is left of each resource.
 pub fn capacity_section(
     panel: &CapacityPanel,
     unready: &UnreadyNodes,
@@ -589,10 +626,7 @@ pub fn capacity_section(
             )
             .into_any_element(),
             CapacityPanel::Known {
-                cards,
-                rows,
-                total_nodes,
-                usage_note,
+                cards, usage_note, ..
             } => v_flex()
                 .gap_2()
                 .w_full()
@@ -613,18 +647,6 @@ pub fn capacity_section(
                 })
                 .when_some(usage_note.clone(), |el, text| {
                     el.child(note("dashboard-usage-note", text, theme.warning))
-                })
-                .when(!rows.is_empty(), |el| {
-                    el.child(allocation_table(rows, unready, theme))
-                })
-                .when(*total_nodes > MAX_NODE_ROWS, |el| {
-                    el.child(note(
-                        "dashboard-nodes-more",
-                        format!(
-                            "Showing the {MAX_NODE_ROWS} most allocated of {total_nodes} nodes."
-                        ),
-                        theme.muted_foreground,
-                    ))
                 })
                 .into_any_element(),
         };
@@ -680,11 +702,13 @@ fn capacity_card(
                     div()
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(format!("{} left", card.left)),
+                        .child(format!("{} {}", card.left, card.word)),
                 ),
         )
         .child(
             div()
+                .relative()
+                .my(px(2.))
                 .h(px(4.))
                 .w_full()
                 .rounded(theme.radius)
@@ -700,7 +724,20 @@ fn capacity_card(
                             BarLevel::Normal
                         }
                         .color(theme)),
-                ),
+                )
+                // Live usage as a tick across the bar, apart from the requested fill by its
+                // shape as well as its colour.
+                .when_some(card.used_percent, |el, used| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .left(relative(used.min(100) as f32 / 100.))
+                            .top(px(-2.))
+                            .h(px(8.))
+                            .w(px(2.))
+                            .bg(level_color(card.used_level, theme)),
+                    )
+                }),
         )
         .child(capacity_line(
             "Allocatable",
@@ -721,62 +758,165 @@ fn table_cell(text: impl Into<SharedString>) -> Div {
     div().flex_1().min_w_0().truncate().child(text.into())
 }
 
+/// The longest node name drawn whole. A longer one is cut in the middle, since cloud node names
+/// share their start.
+const NODE_NAME_CHARS: usize = 34;
+/// The node rows shown until asked for all.
+const NODES_SHOWN: usize = 5;
+
 /// The node's name, after why it takes no new pods.
 fn node_cell(name: &str, mark: Option<&'static str>, theme: &Theme) -> Div {
-    let Some(mark) = mark else {
-        return table_cell(name.to_owned());
-    };
+    let name = fit_name(name, NODE_NAME_CHARS).unwrap_or_else(|| name.to_owned());
     h_flex()
-        .flex_1()
+        .w(relative(0.28))
+        .flex_none()
         .min_w_0()
         .gap_1()
-        .child(div().flex_none().text_color(theme.warning).child(mark))
-        .child(table_cell(name.to_owned()))
+        .when_some(mark, |el, mark| {
+            el.child(div().flex_none().text_color(theme.warning).child(mark))
+        })
+        .child(div().min_w_0().truncate().child(name))
 }
 
-fn allocation_table(rows: &[NodeRow], unready: &UnreadyNodes, theme: &Theme) -> impl IntoElement {
+/// The nodes, most allocated first: the top few and those that take no new pods, until asked
+/// for all. `None` without nodes to show.
+pub fn nodes_section(
+    model: &DashboardModel,
+    focus: &RowFocus,
+    expanded: bool,
+    links: &DrawnLinks,
+    theme: &Theme,
+    reveals: &mut Reveals<'_>,
+    cx: &App,
+) -> Option<Div> {
+    let unready = &model.unready;
+    let CapacityPanel::Known {
+        rows, total_nodes, ..
+    } = &model.capacity
+    else {
+        return None;
+    };
+    if rows.is_empty() {
+        return None;
+    }
+    let shown: Vec<(usize, &NodeRow)> = rows
+        .iter()
+        .enumerate()
+        .filter(|(index, row)| {
+            expanded || *index < NODES_SHOWN || unready.marks.contains_key(&row.name)
+        })
+        .collect();
+    let drawn = shown.len();
+    let more = rows.len() > NODES_SHOWN && (expanded || drawn < rows.len());
     let header = h_flex()
         .w_full()
         .min_w_0()
         .gap_3()
+        .px_2()
         .h(crate::ui::text_size::at_base(24.))
         .text_xs()
         .text_color(theme.muted_foreground)
-        .child(table_cell("Node"))
+        .child(node_cell("Node", None, theme))
         .child(table_cell("CPU requested"))
         .child(table_cell("Memory requested"))
         .child(table_cell("Pods"))
         .child(table_cell("CPU used"))
         .child(table_cell("Memory used"));
-    v_flex()
+    let mut table = v_flex()
         .id("dashboard-allocation")
         .aria_label("Allocation by node, most allocated first")
         .w_full()
         .min_w_0()
-        .child(header)
-        .children(rows.iter().enumerate().map(|(index, row)| {
-            let mark = unready.marks.get(&row.name).copied();
-            let label = match mark {
-                Some(mark) => format!("{}, {mark}", row.label()),
-                None => row.label(),
-            };
-            h_flex()
-                .id(("dashboard-node", index))
-                .aria_label(label)
-                .w_full()
-                .min_w_0()
-                .gap_3()
-                .h(crate::ui::text_size::at_base(24.))
-                .text_xs()
-                .child(node_cell(&row.name, mark, theme))
-                .child(table_cell(row.cpu_requested.clone()))
-                .child(table_cell(row.memory_requested.clone()))
-                .child(table_cell(row.pods.clone()))
-                .child(table_cell(row.cpu_used.clone()))
-                .child(table_cell(row.memory_used.clone()))
-                .test_support()
-        }))
-        .test_support()
+        .child(header);
+    for (_, row) in shown {
+        table = table.child(reveals.block(
+            format!("node-{}", row.node),
+            node_row(row, unready, focus, links, theme),
+            cx,
+        ));
+    }
+    Some(
+        section("Nodes", theme)
+            .child(table.test_support())
+            .when(more, |el| {
+                let text = if expanded {
+                    format!("Show Top {NODES_SHOWN}")
+                } else {
+                    if *total_nodes > rows.len() {
+                        format!("Show {} Most Allocated", rows.len())
+                    } else {
+                        format!("Show All {} Nodes", rows.len())
+                    }
+                };
+                let button = Button::new("dashboard-nodes-view-all")
+                    .xsmall()
+                    .ghost()
+                    .label(text)
+                    .on_click(registry::on_click_in(
+                        links.focus.clone(),
+                        ToggleOverviewNodes,
+                    ));
+                el.child(reveals.block("nodes-view-all", h_flex().child(button), cx))
+            })
+            .when(drawn < *total_nodes, |el| {
+                el.child(note(
+                    "dashboard-nodes-more",
+                    format!("Showing {drawn} of {total_nodes} nodes."),
+                    theme.muted_foreground,
+                ))
+            }),
+    )
+}
+
+fn node_row(
+    row: &NodeRow,
+    unready: &UnreadyNodes,
+    focus: &RowFocus,
+    links: &DrawnLinks,
+    theme: &Theme,
+) -> AnyElement {
+    let mark = unready.marks.get(&row.name).copied();
+    let label = match mark {
+        Some(mark) => format!("{}, {mark}", row.label()),
+        None => row.label(),
+    };
+    let cells = h_flex()
+        .w_full()
+        .min_w_0()
+        .gap_3()
+        .h(crate::ui::text_size::at_base(24.))
+        .text_xs()
+        .child(node_cell(&row.name, mark, theme))
+        .child(table_cell(row.cpu_requested.clone()))
+        .child(table_cell(row.memory_requested.clone()))
+        .child(table_cell(row.pods.clone()))
+        .child(table_cell(row.cpu_used.clone()))
+        .child(table_cell(row.memory_used.clone()));
+    let id = ElementId::Name(format!("dashboard-node-{}", row.node).into());
+    let Some(open) = row.open.clone() else {
+        return cells
+            .id(id)
+            .aria_label(label)
+            .test_support()
+            .into_any_element();
+    };
+    let mut button = Button::new(id);
+    if let Some(handle) = focus.of(Section::Nodes, &row.node) {
+        button = button.track_focus(&handle);
+    }
+    button
+        .accessibility_label(label)
+        .tooltip(format!("{}\n{}", row.name, row.limits))
+        .ghost()
+        .small()
+        .w_full()
+        .child(cells)
+        .on_click(links.on_click(
+            open.clone(),
+            DashboardModel::links_object,
+            registry::on_click_in(links.focus.clone(), open),
+        ))
+        .into_any_element()
 }
 
 /// The version, and a count per kind that opens its list.
@@ -839,6 +979,7 @@ fn inventory_count(
 
 pub fn warnings_section(
     panel: &WarningsPanel,
+    focus: &RowFocus,
     links: &DrawnLinks,
     theme: &Theme,
     reveals: &mut Reveals<'_>,
@@ -878,14 +1019,14 @@ pub fn warnings_section(
             .children(rows.iter().map(|row| {
                 reveals.block(
                     format!("warning-{}", row.key),
-                    warning_row(row, links, theme),
+                    warning_row(row, focus, links, theme),
                     cx,
                 )
             }))
             .when(*total > MAX_WARNING_ROWS, |el| {
                 el.child(note(
                     "dashboard-warnings-more",
-                    format!("Showing the newest {MAX_WARNING_ROWS} of {total}."),
+                    format!("Showing {} of {total}, newest first.", rows.len()),
                     theme.muted_foreground,
                 ))
             })
@@ -896,17 +1037,29 @@ pub fn warnings_section(
 
 /// A row that opens its object, or plain text when the event names none exactly. Its id follows
 /// the event, so keyboard focus stays on it as rows above come and go.
-fn warning_row(row: &WarningRow, links: &DrawnLinks, theme: &Theme) -> AnyElement {
+fn warning_row(
+    row: &WarningRow,
+    focus: &RowFocus,
+    links: &DrawnLinks,
+    theme: &Theme,
+) -> AnyElement {
     let id = ElementId::Name(format!("dashboard-warning-{}", row.key).into());
     let Some(open) = row.open.clone() else {
+        let full = row.label();
         return warning_cells(row, theme)
             .id(id)
             .aria_label(row.label())
+            .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
             .test_support()
             .into_any_element();
     };
-    Button::new(id)
+    let mut button = Button::new(id);
+    if let Some(handle) = focus.of(Section::Warnings, &row.key) {
+        button = button.track_focus(&handle);
+    }
+    button
         .accessibility_label(format!("Open {}", row.label()))
+        .tooltip(row.label())
         .ghost()
         .small()
         .w_full()
@@ -924,14 +1077,15 @@ fn warning_cells(row: &WarningRow, theme: &Theme) -> Div {
         .text_xs()
         .child(
             div()
-                .w(px(36.))
+                .w(crate::ui::text_size::at_base(36.))
                 .flex_none()
                 .text_color(theme.muted_foreground)
                 .child(row.age.clone()),
         )
         .child(
             div()
-                .w(px(128.))
+                // Wide enough for Flint's own rollout labels at any text size.
+                .w(crate::ui::text_size::at_base(160.))
                 .flex_none()
                 .truncate()
                 .text_color(match row.rollout {

@@ -49,10 +49,11 @@ pub use super::alert_center::{
 };
 use super::compare::COMPARE_VIEW;
 pub use super::compare::{
-    CollapseCompareRow, CompareObject, CopyComparePath, CopyCompareValue, OpenCompare,
-    PageDownCompareField, PageUpCompareField, RefreshCompare, ScrollToCompareFieldEnd,
-    ScrollToCompareFieldStart, SelectCompareRow, SelectNextCompareRow, SelectPreviousCompareRow,
-    ToggleCompareRow, ToggleCompareSame, ToggleCompareVolatile,
+    CollapseCompareRow, CompareObject, CopyComparePath, CopyCompareValue, CopyComparison,
+    OpenCompare, PageDownCompareField, PageUpCompareField, RefreshCompare, ReopenCompareColumn,
+    ScrollToCompareFieldEnd, ScrollToCompareFieldStart, SelectCompareRow, SelectNextCompareRow,
+    SelectPreviousCompareRow, ToggleCompareRow, ToggleCompareSame, ToggleCompareStatus,
+    ToggleCompareVolatile,
 };
 pub use super::confirm::ConfirmAlternative;
 pub use super::dashboard::set::helm::OpenSetHelmRelease;
@@ -128,6 +129,7 @@ actions!(
         DismissRemovedCluster,
         /// Open the active cluster's overview.
         OpenClusterOverview,
+        ShowMetricsInstall,
         /// Open the active cluster's External Secrets screen.
         OpenExternalSecrets,
         /// Show the fleet home screen. The active cluster stays connected.
@@ -362,6 +364,8 @@ actions!(
     [
         /// Show the window's port forwards, on every cluster.
         ShowPortForwards,
+        /// Take the rows of ended port forwards out of the panel; running ones stay.
+        ClearEndedForwards,
         /// Show the row of the port forward that failed last, while its notice shows.
         ShowForwardFailure,
         /// Take the notices of failed port forwards away; their rows stay in the panel.
@@ -395,6 +399,30 @@ pub struct ShowPortForward {
 #[serde(deny_unknown_fields)]
 pub struct RestartPortForward {
     pub id: u64,
+}
+
+/// Copy a running port-forward's local address.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = port_forward, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct CopyForwardAddress {
+    pub id: u64,
+}
+
+/// Copy the URL of a running port-forward to an HTTP port.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = port_forward, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct CopyForwardUrl {
+    pub id: u64,
+}
+
+/// Show the dock on what is open on one cluster: a shell, a log tab or its port forwards.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = dock, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct ShowClusterSessions {
+    pub cluster: String,
 }
 
 /// Open a running port-forward's local address in the browser.
@@ -478,6 +506,8 @@ actions!(
         ToggleDock,
         /// Close the dock's active tab, ending its session.
         CloseActiveTab,
+        /// Close every log and shell tab whose session ended or failed.
+        CloseEndedTabs,
         /// List every dock tab, with its cluster and status, to show one.
         ShowTabList,
         /// Scroll the dock's tab strip one tab to the left without changing the active tab.
@@ -490,6 +520,9 @@ actions!(
         PrevTab,
         /// Open the active log tab's stream again once it ended or failed, in a new tab beside it.
         ReconnectLogs,
+        /// Read the active log tab's logs on the connection its context has now, in a tab of their
+        /// own, once Reconnect is refused for that change.
+        OpenNewLogs,
         /// Start a new shell once the active shell tab's exited or failed, in a new tab beside it.
         RestartShell,
         /// Open the logs of the container the active shell tab found no shell in.
@@ -663,6 +696,27 @@ pub struct ToggleKeepWatching {
     pub cluster: String,
 }
 
+/// Save keeping a cluster watched, as [`ToggleKeepWatching`] does, and never turn it off.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct KeepWatchingCluster {
+    pub cluster: String,
+    /// Where the cluster was listed as leading ([`flint_core::ContextInfo::grant_server`], what
+    /// is saved): refused if it leads elsewhere by now, or no load confirmed it.
+    #[serde(default)]
+    pub server: Option<String>,
+}
+
+/// Save no longer keeping a cluster watched, as [`ToggleKeepWatching`] does, and never turn it
+/// on.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct StopWatchingCluster {
+    pub cluster: String,
+}
+
 /// Keep watching a cluster until Flint quits, without saving it. Lets no sign-in command run, as
 /// [`ToggleKeepWatching`].
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
@@ -744,6 +798,8 @@ actions!(
     [
         /// Read the releases in the Helm releases tab again.
         RefreshHelmReleases,
+        /// Select the cluster of the Helm releases tab and connect to it, to read its releases.
+        ConnectHelmCluster,
         /// Show only the failed and stuck releases in the Helm releases tab, or all again.
         ToggleHelmProblemsOnly,
         /// Move focus to the filter over the Helm releases.
@@ -829,6 +885,34 @@ pub struct StopRecordingById {
     pub id: i64,
 }
 
+/// Star one recording, so retention keeps it, or unstar it: the button of that recording, which
+/// stays its own while the list moves.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Action)]
+#[action(namespace = recordings, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct StarRecordingById {
+    pub id: i64,
+    pub starred: bool,
+}
+
+/// Delete one ended recording and everything it holds, after asking.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Action)]
+#[action(namespace = recordings, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteRecordingById {
+    pub id: i64,
+}
+
+/// Narrow the list of recordings by state (Running, Paused, Starred), by cluster (a kubeconfig
+/// context) or by cluster set (its id); no value shows them all again.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Action)]
+#[action(namespace = recordings, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct SetRecordingFilter {
+    pub field: super::recordings_list::ListField,
+    pub value: Option<String>,
+}
+
 /// Move the open timeline's logs to the moment of one of its events, as clicking it does.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
 #[action(namespace = recordings, no_json)]
@@ -862,6 +946,12 @@ actions!(
         ShowEarlierInRecording,
         /// Move the open timeline's stretch later.
         ShowLaterInRecording,
+        /// Show a running recording's newest lines again, and follow them.
+        JumpToNewestInRecording,
+        /// Move focus to the search over the list of recordings.
+        FocusRecordingFilter,
+        /// Show every recording again: no search and no filters.
+        ClearRecordingFilters,
         /// Start recording the workload or pod the detail pane shows.
         RecordSelected,
         /// End the selected recording, or the recording of the workload or pod the detail pane
@@ -3518,6 +3608,30 @@ const ROW: &[Arg] = &[
     arg("name", "object name", ArgKind::Text),
 ];
 const RECORDING: &[Arg] = &[arg("id", "the recording's number", ArgKind::Number)];
+const STAR_RECORDING: &[Arg] = &[
+    arg("id", "the recording's number", ArgKind::Number),
+    arg("starred", "whether to keep it", ArgKind::Bool),
+];
+const RECORDING_FILTER: &[Arg] = &[
+    arg(
+        "field",
+        "what to narrow by",
+        ArgKind::Choice(&["State", "Cluster", "Set"]),
+    ),
+    arg(
+        "value",
+        "a state's word, a kubeconfig context or a cluster set's id; none shows all",
+        ArgKind::Text,
+    ),
+];
+const REOPEN_COMPARE: &[Arg] = &[
+    arg("cluster", "kubeconfig context name", ArgKind::Cluster),
+    arg(
+        "definition",
+        "the connection definition its column shows",
+        ArgKind::Number,
+    ),
+];
 const COMPARE_ROW: &[Arg] = &[arg("path", "the field's path", ArgKind::Text)];
 const ACTION_LOG_ENTRY: &[Arg] = &[arg("id", "the entry's id", ArgKind::Text)];
 const RECORD_OBJECT: &[Arg] = &[
@@ -4467,9 +4581,25 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Hide the notice that the selected cluster was removed from kubeconfig.",
         )
         .of(C::Cluster, S::Workspace),
+        // The buttons' and row menu's toggle. The palette and the menu name the direction.
         Spec::with_args::<ToggleKeepWatching>(
+            "Toggle Keep Watching Cluster…",
+            "Turn keeping a cluster watched in the background on or off.",
+            CLUSTER,
+        )
+        .of(C::Cluster, S::Workspace)
+        .hidden(),
+        Spec::with_args::<KeepWatchingCluster>(
             "Keep Watching Cluster…",
-            "Gather overview data and alerts for a cluster while it is not selected, or stop.",
+            "Save a cluster as kept watching: overview data and alerts while it is not selected. A \
+             choice for this session still applies until Flint quits.",
+            CLUSTER,
+        )
+        .of(C::Cluster, S::Workspace),
+        Spec::with_args::<StopWatchingCluster>(
+            "Stop Watching Cluster…",
+            "Turn off a cluster's saved Keep Watching, after restarts too. A choice for this session \
+             still applies until Flint quits.",
             CLUSTER,
         )
         .of(C::Cluster, S::Workspace),
@@ -4499,7 +4629,8 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .of(C::Cluster, S::Workspace),
         Spec::with_args::<DisconnectCluster>(
             "Disconnect Cluster…",
-            "Stop a cluster's watches, log streams and background watching until it is selected.",
+            "End what is open on a cluster: views, shells, log follows, port forwards and edits. \
+             A saved Keep Watching stays on.",
             CLUSTER,
         )
         .of(C::Cluster, S::Workspace),
@@ -4524,6 +4655,11 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<RefreshHelmReleases>(
             "Refresh Helm Releases",
             "Read the releases in the Helm releases tab again.",
+        )
+        .of(C::Cluster, S::Workspace),
+        Spec::unit::<ConnectHelmCluster>(
+            "Connect to Helm Releases' Cluster",
+            "Select the cluster of the Helm releases tab, connect to it and read its releases.",
         )
         .of(C::Cluster, S::Workspace),
         Spec::unit::<FocusHelmFilter>(
@@ -4687,6 +4823,44 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::View, S::Recordings)
         .keys(&["right"], Some(RECORDINGS_PLAIN)),
+        Spec::unit::<JumpToNewestInRecording>(
+            "Jump to Newest in Recording",
+            "Show a running recording's newest lines again, and follow them.",
+        )
+        .of(C::View, S::Recordings)
+        .keys(&["end"], Some(RECORDINGS_PLAIN)),
+        Spec::unit::<FocusRecordingFilter>(
+            "Filter Recordings",
+            "Move focus to the search over the list of recordings.",
+        )
+        .of(C::View, S::Recordings)
+        .keys(&["/"], Some(RECORDINGS_PLAIN)),
+        Spec::unit::<ClearRecordingFilters>(
+            "Clear Recording Filters",
+            "Show every recording again: no search and no filters.",
+        )
+        .of(C::View, S::Recordings),
+        Spec::with_args::<SetRecordingFilter>(
+            "Set Recording Filter…",
+            "Narrow the list of recordings by state, cluster or cluster set.",
+            RECORDING_FILTER,
+        )
+        .of(C::View, S::Recordings)
+        .hidden(),
+        Spec::with_args::<StarRecordingById>(
+            "Star Recording…",
+            "Star one recording, so retention keeps it until it is deleted, or unstar it.",
+            STAR_RECORDING,
+        )
+        .of(C::View, S::Recordings)
+        .hidden(),
+        Spec::with_args::<DeleteRecordingById>(
+            "Delete Recording…",
+            "Delete one ended recording and everything it holds from this computer, after asking.",
+            RECORDING,
+        )
+        .of(C::View, S::Recordings)
+        .hidden(),
         Spec::unit::<ShowActionLog>(
             "Show Action Log",
             "See what Flint changed on clusters from this computer, and how each change ended.",
@@ -4813,6 +4987,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             KIND,
         )
         .of(C::View, S::Workspace),
+        Spec::unit::<ShowMetricsInstall>(
+            "Show Metrics Server Install Command",
+            "Open the Overview at the command that installs metrics-server.",
+        )
+        .of(C::View, S::Workspace)
+        .hidden(),
         Spec::unit::<OpenClusterOverview>(
             "Open Cluster Overview",
             "Show what needs attention on the active cluster.",
@@ -4881,6 +5061,16 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::View, S::Dashboard)
         .hidden(),
+        Spec::unit::<super::dashboard::ToggleOverviewNodes>(
+            "Toggle All Overview Nodes",
+            "Show every node row of the cluster overview, or only the most allocated.",
+        )
+        .of(C::View, S::Dashboard),
+        Spec::unit::<super::dashboard::CopyInstallCommand>(
+            "Copy Install Command",
+            "Copy the command that installs metrics-server on this cluster.",
+        )
+        .of(C::View, S::Dashboard),
         Spec::unit::<super::dashboard::ToggleOverviewProblems>(
             "Toggle All Overview Problems",
             "Show every problem row of the cluster overview, or only its top rows.",
@@ -4997,7 +5187,7 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .hidden(),
         Spec::with_args::<ShowProblemRowMenu>(
             "Show Problem Row Menu…",
-            "Open the menu of a problem row on Home or the set dashboard.",
+            "Open the menu of a problem row on Home, the set dashboard or the Overview.",
             PROBLEM_ROW_ARG,
         )
         .of(C::View, S::Workspace)
@@ -5615,6 +5805,32 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::View, S::Workspace)
         .hidden(),
+        Spec::with_args::<CopyForwardAddress>(
+            "Copy Forward Address…",
+            "Copy a running port forward's local address.",
+            FORWARD_ID,
+        )
+        .of(C::View, S::Workspace)
+        .hidden(),
+        Spec::with_args::<CopyForwardUrl>(
+            "Copy Forward URL…",
+            "Copy the URL of a running port forward to an HTTP port.",
+            FORWARD_ID,
+        )
+        .of(C::View, S::Workspace)
+        .hidden(),
+        Spec::with_args::<ShowClusterSessions>(
+            "Show Cluster Sessions…",
+            "Show the dock on what is open on one cluster. The selected cluster stays.",
+            CLUSTER,
+        )
+        .of(C::View, S::Workspace)
+        .hidden(),
+        Spec::unit::<ClearEndedForwards>(
+            "Clear Ended Port Forwards",
+            "Take the rows of ended port forwards out of the panel. Running ones stay.",
+        )
+        .of(C::View, S::Workspace),
         Spec::unit::<ShowForwardFailure>(
             "Show Failed Port Forward",
             "Show the row of the port forward that failed last, while its notice shows.",
@@ -5799,11 +6015,29 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<RefreshCompare>("Refresh Comparison", "Read the compared object again.")
             .of(C::Detail, S::Compare)
             .keys(&["secondary-r"], Some(COMPARE_VIEW)),
+        Spec::with_args::<ReopenCompareColumn>(
+            "Reopen Compared Cluster…",
+            "Read a compared cluster whose connection changed, as it is now.",
+            REOPEN_COMPARE,
+        )
+        .of(C::Detail, S::Compare)
+        .hidden(),
         Spec::unit::<ToggleCompareSame>("Toggle Matching Fields", "Show the fields that match.")
             .of(C::Detail, S::Compare),
         Spec::unit::<ToggleCompareVolatile>(
             "Toggle Cluster-Assigned Fields",
-            "Include the fields each cluster assigns for itself.",
+            "Include the metadata each cluster assigns for itself.",
+        )
+        .of(C::Detail, S::Compare),
+        Spec::unit::<ToggleCompareStatus>(
+            "Toggle Compared Status",
+            "Compare the object's status on each cluster too.",
+        )
+        .of(C::Detail, S::Compare),
+        Spec::unit::<CopyComparison>(
+            "Copy Comparison",
+            "Copy the differing fields with their clusters and values as Markdown. A Secret's \
+             values stay hidden.",
         )
         .of(C::Detail, S::Compare),
         Spec::with_args::<SelectCompareRow>(
@@ -5838,26 +6072,26 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .of(C::Detail, S::Compare)
         .keys(&["escape"], Some(COMPARE_PLAIN)),
         Spec::unit::<PageUpCompareField>(
-            "Page Up in Full Field Values",
-            "Scroll the field read in full up by a page.",
+            "Page Up in Comparison",
+            "Scroll the field read in full, or the list of fields, up by a page.",
         )
         .of(C::Detail, S::Compare)
         .keys(&["pageup"], Some(COMPARE_PLAIN)),
         Spec::unit::<PageDownCompareField>(
-            "Page Down in Full Field Values",
-            "Scroll the field read in full down by a page.",
+            "Page Down in Comparison",
+            "Scroll the field read in full, or the list of fields, down by a page.",
         )
         .of(C::Detail, S::Compare)
         .keys(&["pagedown"], Some(COMPARE_PLAIN)),
         Spec::unit::<ScrollToCompareFieldStart>(
-            "Scroll to Start of Field Values",
-            "Scroll to the start of the field read in full.",
+            "Go to Start of Comparison",
+            "Go to the start of the field read in full, or to the first field.",
         )
         .of(C::Detail, S::Compare)
         .keys(&["home"], Some(COMPARE_PLAIN)),
         Spec::unit::<ScrollToCompareFieldEnd>(
-            "Scroll to End of Field Values",
-            "Scroll to the end of the field read in full.",
+            "Go to End of Comparison",
+            "Go to the end of the field read in full, or to the last field.",
         )
         .of(C::Detail, S::Compare)
         .keys(&["end"], Some(COMPARE_PLAIN)),
@@ -5938,6 +6172,11 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .of(C::View, S::Dock)
         // Wherever focus is in the window, not only in the dock (#177).
         .keys(&["secondary-w"], Some(WORKSPACE)),
+        Spec::unit::<CloseEndedTabs>(
+            "Close Ended Dock Tabs",
+            "Close every log and shell tab whose session ended or failed. Running ones stay.",
+        )
+        .of(C::View, S::Dock),
         Spec::unit::<NextTab>("Next Dock Tab", "Show the dock's next tab.")
             .of(C::View, S::Dock)
             .keys(&["ctrl-tab"], Some(DOCK)),
@@ -5963,10 +6202,18 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<ReconnectLogs>(
             "Reconnect Logs",
             "Open the active log tab's stream again once it ended or failed, in a new tab beside \
-             it (the ended tab keeps its lines), on the API server its context points at now.",
+             it (the ended tab keeps its lines) with the same search, filters, range and view. Only \
+             on the connection the tab was opened on.",
         )
         .of(C::Logs, S::Dock)
         .keys(&["secondary-r"], Some(DOCK)),
+        Spec::unit::<OpenNewLogs>(
+            "Open New Logs",
+            "Read the ended log tab's logs on the connection its context has now, in a tab of their \
+             own. For a context whose definition in kubeconfig changed in any part, which Reconnect \
+             and another range refuse.",
+        )
+        .of(C::Logs, S::Workspace),
         Spec::unit::<RestartShell>(
             "Restart Shell",
             "Start a new shell once the active shell tab's exited or failed, in a new tab beside \

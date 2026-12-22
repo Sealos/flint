@@ -72,11 +72,10 @@ async fn answering(response: impl Into<Arc<str>>) -> String {
     .await
 }
 
-/// A local port nothing listens on: one the OS just handed out, released again.
-fn closed_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
-}
+/// A local port nothing listens on. The system never hands out one this low, so unlike one looked
+/// up and given back it can't go to another test's server. (Holding a port without listening is no
+/// way out: macOS then answers nothing at all.)
+const CLOSED_PORT: u16 = 1;
 
 /// A server that answers every request with `status` and a JSON `body`.
 async fn answering_json(status: &str, body: &str) -> String {
@@ -90,7 +89,7 @@ async fn answering_json(status: &str, body: &str) -> String {
 // covers UP-04
 #[tokio::test]
 async fn refused_connections_name_the_server_without_credentials() {
-    let port = closed_port();
+    let port = CLOSED_PORT;
     assert_eq!(
         connect_error(&format!("https://127.0.0.1:{port}"), None).await,
         format!(

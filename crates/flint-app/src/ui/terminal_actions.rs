@@ -154,7 +154,7 @@ impl TerminalView {
                 .and_then(|view| view.read(cx).chip.mark.mark.clone());
             mark.into_iter().collect()
         };
-        confirm::open_marked_pinned(window, cx, dialog, question.pinned, marks, move |_, cx| {
+        confirm::open_session_input(window, cx, dialog, question.pinned, marks, move |_, cx| {
             let text = text.clone();
             let _ = view.update(cx, |view, cx| {
                 view.paste_confirmed(text, attempt, cx);

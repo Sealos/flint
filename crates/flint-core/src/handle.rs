@@ -777,6 +777,13 @@ pub(crate) enum Request {
         cluster: ClusterId,
         reply: oneshot::Sender<HelmPin>,
     },
+    /// A new pin for the Helm view on `cluster` whose pin `old` a disconnect ended.
+    HelmPinAgain {
+        cluster: ClusterId,
+        old: HelmPin,
+        member: Option<AdmittedMember>,
+        reply: oneshot::Sender<Result<HelmPin, HelmError>>,
+    },
     /// The read client a Helm read on `cluster` at `pin` uses, if it may go on.
     HelmClient {
         cluster: ClusterId,
@@ -1138,7 +1145,10 @@ pub struct ClustersSnapshot {
     /// Kubeconfig files that could not be read or parsed. The error text may quote the file;
     /// show it through [`crate::redact::safe_error_summary`].
     pub errors: Vec<(PathBuf, String)>,
-    /// Every kubeconfig path considered, and whether it existed when it was loaded.
+    /// The files in configured folders that are no kubeconfig. They hold nothing back.
+    pub skipped: Vec<PathBuf>,
+    /// Every kubeconfig path configured, and whether it existed when it was loaded. A file in a
+    /// configured folder is named only if it is a link without its target.
     pub paths: Vec<(PathBuf, bool)>,
 }
 
@@ -1146,8 +1156,8 @@ pub struct ClustersSnapshot {
 #[derive(Debug, Clone)]
 pub enum Event {
     ClustersChanged(Arc<ClustersSnapshot>),
-    /// A recording started by itself on a cluster in trouble (ADR-0018): announced once, through
-    /// the alert center.
+    /// A recording started by itself on a cluster in trouble, or one waits for a sign-in
+    /// (ADR-0018): announced once, through the alert center.
     RecordingStarted(Arc<AutoRecording>),
     /// Each cluster's keep-watching toggle, when any of them changed.
     KeepWatchingChanged(
@@ -1203,13 +1213,23 @@ pub enum Event {
     Error(String),
 }
 
-/// A recording automatic recording started ([`Event::RecordingStarted`]).
+/// What is told of a recording ([`AutoRecording`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RecordingNews {
+    /// Automatic recording started it.
+    Started,
+    /// It pauses until its cluster is signed in to. Told once for each pause.
+    SignInNeeded,
+}
+
+/// What happened by itself to a recording ([`Event::RecordingStarted`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutoRecording {
     pub cluster: ClusterId,
     pub namespace: String,
     pub target: crate::recordings::RecordingTarget,
     pub id: crate::recordings::RecordingId,
+    pub news: RecordingNews,
 }
 
 /// What [`CoreHandle::store_for_tests`] returns: keep it while the test reads the stores.
@@ -2604,12 +2624,18 @@ impl CoreHandle {
     }
 
     /// Reopens the same log tab at a new range, retaining its server, the definition it was
-    /// bound to and its pod identity.
-    pub fn reopen_log_range(&self, session: &LogSession, range: crate::LogRange) -> LogSession {
+    /// bound to and its pod identity. A session bound to none is bound to `opened_on`, what its
+    /// tab was opened on: the lines read again replace the tab's, so they must be the same user's.
+    pub fn reopen_log_range(
+        &self,
+        session: &LogSession,
+        range: crate::LogRange,
+        opened_on: Option<ReadOn>,
+    ) -> LogSession {
         self.open_logs_on(
             session.cluster(),
             session.server.clone(),
-            session.read_on.clone(),
+            session.read_on.clone().or(opened_on),
             session.subject.clone(),
             session.read.with_range(range),
         )
@@ -3008,6 +3034,30 @@ impl CoreHandle {
                 return Err(HelmError::Stopped);
             }
             rx.await.map_err(|_| HelmError::Stopped)
+        }
+    }
+
+    /// A new pin for a Helm view on `cluster` whose reads at `old` say [`HelmError::Ended`], for
+    /// when a person asks to go on after a disconnect. Refused, saying why, unless the cluster
+    /// still has the very definition `old` was taken on, with no change or fallback since. Reads
+    /// nothing; every read at the new pin is checked as any other.
+    pub fn helm_pin_again(
+        &self,
+        cluster: &str,
+        old: &HelmPin,
+    ) -> impl Future<Output = Result<HelmPin, HelmError>> + Send + 'static {
+        let (reply, rx) = oneshot::channel();
+        let sent = self.requests.push(Request::HelmPinAgain {
+            cluster: cluster.to_owned(),
+            old: old.clone(),
+            member: self.bound.as_deref().cloned(),
+            reply,
+        });
+        async move {
+            if sent.is_err() {
+                return Err(HelmError::Stopped);
+            }
+            rx.await.unwrap_or(Err(HelmError::Stopped))
         }
     }
 
@@ -3651,6 +3701,19 @@ impl LogSession {
 
     pub fn options(&self) -> &LogOptions {
         &self.read.options
+    }
+
+    /// The whole definition the session is bound to, if it was opened on one
+    /// ([`CoreHandle::open_logs_read`]).
+    pub fn read_on(&self) -> Option<&ReadOn> {
+        self.read_on.as_ref()
+    }
+
+    /// The uid of the pod a pod session reads, once it was looked up: `Some(None)` when it could
+    /// not be, so the pod goes by its name alone. `None` before that, and for a workload session.
+    pub fn pod_uid(&self) -> Option<Option<&str>> {
+        self.target()?;
+        self.read.pod_pin.get().map(Option::as_deref)
     }
 
     /// Waits until a snapshot newer than the last one read with [`LogSession::latest`] is

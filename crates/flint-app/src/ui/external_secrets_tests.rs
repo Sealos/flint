@@ -23,6 +23,7 @@ use jiff::Timestamp;
 use serde_json::{Value, json};
 
 use super::*;
+use crate::ui::external_secrets_rows::MAX_ROWS;
 use crate::ui::nav::{NavEvent, NavPanel, NavRow};
 use crate::ui::support_tests::{discovery, entry, section};
 use crate::ui::view_state::ExternalSecretsStatus;
@@ -1810,6 +1811,12 @@ async fn the_header_names_the_screen_and_no_namespace(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = crate::ui::support_tests::open_workspace(cx, dir.path()).await;
     t.connect_alpha(cx, sections_with_operator()).await;
+    t.open_kind(
+        cx,
+        "pods",
+        crate::ui::support_tests::pods(&[("demo", "web-1", 0)]),
+    )
+    .await;
     t.dispatch(
         cx,
         "workspace::SetNamespaces",
@@ -1940,4 +1947,96 @@ async fn old_target_checks_stay_old_until_asked_again(cx: &mut TestAppContext) {
         view.take_targets(Ok(mixed().secrets), cx);
     });
     assert_eq!(old(cx), (false, Vec::new()));
+}
+
+// covers UP-129: at the narrowest window the name and the reason of a failure can be read without
+// opening its row, and nothing of the row is outside the window.
+#[gpui_kit::test]
+async fn a_narrow_window_shows_the_name_and_the_reason(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = crate::ui::support_tests::open_workspace(cx, dir.path()).await;
+    t.connect_alpha(cx, sections_with_operator()).await;
+    t.dispatch(cx, OPEN, Value::Null).unwrap();
+    let view = t
+        .workspace
+        .read_with(cx, |ws, _| ws.external_secrets_view())
+        .unwrap();
+    view.update(cx, |view, cx| view.apply(Ok(mixed()), now(), cx));
+    gpui_kit::VisualTestContext::from_window(t.window, cx)
+        .simulate_resize(size(px(760.), px(900.)));
+    draw(cx, &t);
+    draw(cx, &t);
+    let row = "external-secrets-attention-externalsecrets/shop/db";
+    let bounds = |cx: &mut TestAppContext, id: String| {
+        cx.update_window(t.window, |_, window, _| {
+            window.find(ElementId::Name(id.into())).bounds()
+        })
+        .unwrap()
+    };
+    let at = bounds(cx, row.to_owned());
+    let message = bounds(cx, format!("{row}/message"));
+    let name = bounds(cx, format!("{row}/name"));
+    assert!(at.right() <= px(760.), "{at:?}");
+    assert!(name.size.width >= px(90.), "{name:?}");
+    assert!(message.origin.y >= name.bottom(), "{message:?} {name:?}");
+    // More than a line high: the message wraps and is not cut after the first words.
+    assert!(message.size.height > name.size.height, "{message:?}");
+    assert!(message.bottom() <= at.bottom() && message.right() <= at.right());
+}
+
+// covers UP-131: while the operator's answer to a refresh is waited for, the lists are read every
+// 10 s; each target Secret is not asked for again each time.
+#[gpui_kit::test]
+async fn a_followed_refresh_reads_the_lists_more_often(cx: &mut TestAppContext) {
+    use crate::ui::external_secrets_follow::{Asked, FOLLOW_EVERY, Subject};
+    use flint_core::external_secrets::refresh::RefreshTarget;
+
+    let failing = || {
+        inventory(
+            vec![es("db", json!({}), failed("SecretSyncedError"))],
+            Vec::new(),
+        )
+    };
+    let reads = FakeReads::answering((0..4).map(|_| Ok(failing())).collect());
+    let (_, view) = reading(cx, &reads);
+    let answer = |cx: &mut TestAppContext| {
+        let waiting = reads.waiting_targets.borrow_mut().take();
+        if let Some(waiting) = waiting {
+            waiting.give(Ok(SecretPresence::default()));
+        }
+        cx.run_until_parked();
+    };
+    answer(cx);
+    let (lists, checks) = (reads.list_calls.get(), reads.target_calls.get());
+    view.update(cx, |view, cx| {
+        let target = RefreshTarget {
+            namespace: "shop".into(),
+            name: "db".into(),
+            uid: view
+                .loaded
+                .as_ref()
+                .unwrap()
+                .inventory
+                .external_secrets
+                .items()[0]
+                .uid
+                .clone(),
+        };
+        let asked = Asked {
+            target,
+            at: Timestamp::now(),
+            before: Some(Timestamp::now()),
+        };
+        view.follow(Subject::One, vec![asked], Timestamp::now());
+        view.read_again(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(reads.list_calls.get(), lists + 1, "at once");
+    advance(cx, FOLLOW_EVERY);
+    assert_eq!(reads.list_calls.get(), lists + 2);
+    assert_eq!(reads.target_calls.get(), checks, "checked a moment ago");
+    let row = view.read_with(cx, |view, _| {
+        view.model_at(Timestamp::now()).attention.remove(0)
+    });
+    assert!(row.message.contains("Refresh asked for"), "{}", row.message);
 }

@@ -391,6 +391,8 @@ impl Workspace {
                     cancel: false,
                     unreachable: Some(note),
                     missing: Some(missing.word()),
+                    kept: true,
+                    moved: None,
                 }
             })
             .collect()

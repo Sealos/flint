@@ -117,6 +117,11 @@ pub(crate) enum MemberEvent {
     Canceled {
         reason: SafeErrorText,
     },
+    /// The context's definition moved to another file: whatever the member is doing, it waits,
+    /// with no retry, until it is activated.
+    Moved {
+        reason: SafeErrorText,
+    },
     /// Time passed: checks the reconnect timeout and the retry time.
     Tick,
 }
@@ -252,6 +257,7 @@ impl Member {
             MemberEvent::Resumed(pause) => self.resume(pause),
             MemberEvent::ConnectionLost => self.connection_lost(),
             MemberEvent::Canceled { reason } => self.canceled(reason, now),
+            MemberEvent::Moved { reason } => self.moved(reason, now),
             MemberEvent::Tick => self.tick(now, jitter),
         }
     }
@@ -273,6 +279,18 @@ impl Member {
             }
             _ => MemberAction::None,
         }
+    }
+
+    fn moved(&mut self, reason: SafeErrorText, now: Instant) -> MemberAction {
+        self.attempt = None;
+        self.failures = 0;
+        self.activation_pending = false;
+        self.retries_stopped = true;
+        self.state = MemberState::Failed {
+            error: reason,
+            retry_at: now,
+        };
+        MemberAction::Dequeue
     }
 
     fn connection_lost(&mut self) -> MemberAction {

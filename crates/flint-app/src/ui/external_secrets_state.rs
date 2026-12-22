@@ -24,6 +24,12 @@ impl ScreenModel {
                 Status::Ready => ExternalSecretsStatus::Ready,
             },
             stale: self.stale.clone(),
+            refreshes: self
+                .under_way
+                .iter()
+                .cloned()
+                .chain(self.outcomes.iter().map(|outcome| outcome.text.clone()))
+                .collect(),
             counts: self
                 .counts
                 .iter()

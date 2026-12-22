@@ -258,6 +258,8 @@ pub struct Losses {
     pub live: LiveSessions,
     /// Port forwards running.
     pub forwards: usize,
+    /// Connections open through them.
+    pub connections: usize,
     /// Unapplied YAML edits.
     pub edits: usize,
     /// Clusters kept watching in the background, which only quitting stops: closing the last
@@ -275,6 +277,7 @@ impl Losses {
             Self {
                 live: ws.live_sessions(cx),
                 forwards: ws.running_forwards(cx),
+                connections: ws.forward_connections(cx),
                 edits: usize::from(ws.unapplied_edit(cx).is_some()),
                 watching: 0,
                 fleet_runs: super::fleet_view::running(ws, cx),
@@ -301,6 +304,7 @@ impl std::ops::AddAssign for Losses {
     fn add_assign(&mut self, other: Self) {
         self.live += other.live;
         self.forwards += other.forwards;
+        self.connections += other.connections;
         self.edits += other.edits;
         self.watching += other.watching;
         self.fleet_runs += other.fleet_runs;
@@ -321,6 +325,7 @@ pub fn dialog(ending: Ending, losses: Losses) -> DialogText {
     let Losses {
         live,
         forwards,
+        connections,
         edits,
         watching,
         fleet_runs,
@@ -342,10 +347,12 @@ pub fn dialog(ending: Ending, losses: Losses) -> DialogText {
         note = format!("{}{kept}", live.shells_leave());
     }
     if forwards > 0 {
-        ends.push(match forwards {
+        let stops = match forwards {
             1 => "stops 1 running port forward".to_owned(),
             n => format!("stops {n} running port forwards"),
-        });
+        };
+        let used = super::port_forward_row::connections_open(connections);
+        ends.push(used.map_or(stops.clone(), |used| format!("{stops} ({used})")));
     }
     if fleet_runs > 0 {
         ends.push(match fleet_runs {

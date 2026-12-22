@@ -15,7 +15,8 @@ use flint_core::keep_watching::{
     BackgroundSignIn, KeepWatchView, KeepWatching, MAX_WATCHED_CLUSTERS, SetWatchOutcome,
 };
 
-use super::clusters::Coverage;
+use super::clusters::{Coverage, state_words};
+use super::set_members::MemberCause;
 
 /// What "Watch Set" asks for each member.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -216,25 +217,63 @@ fn kept(standing: &BTreeMap<ClusterId, Standing>) -> BTreeSet<ClusterId> {
 /// The set bar's words for a member no longer the context the set admitted.
 pub(super) const MEMBER_CHANGED: &str = "changed since the set opened";
 
-/// The set bar's words for a member: its state as the core's store says it, as the sidebar and
-/// Home say it, then, while it is followed, its background sign-in when that is on and whether it
-/// posts alerts. `session` is its choice for this session, if one is set; `alerts` is whether it
-/// posts desktop alerts now.
+/// The set bar's words for a member: its state as every other view says it ([`state_words`]),
+/// then, while it is followed, its background sign-in when that is on and whether it posts
+/// alerts. `alerts` is whether it posts desktop alerts now.
 pub(super) fn member_state(
     coverage: &Coverage,
     session: Option<bool>,
+    kept: bool,
+    unread: Option<&str>,
     sign_in_on: bool,
     alerts: bool,
 ) -> String {
-    if matches!(coverage, Coverage::NotWatched | Coverage::Idle) {
+    if matches!(coverage, Coverage::NotWatched | Coverage::Idle) && unread.is_none() {
         return "not watched".to_owned();
     }
-    let mut parts = vec![super::home::state_word(coverage, session)];
+    let mut parts = vec![state_words(coverage, kept, session, unread)];
     if sign_in_on {
         parts.push("background sign-in on".to_owned());
     }
     parts.push(if alerts { "alerts on" } else { "alerts off" }.to_owned());
     parts.join(" · ")
+}
+
+/// What a member whose rows the set can't show says instead of being live, if `cause` keeps
+/// them off the screen. A member kept watching is still read in the background.
+pub(super) fn unread_word(cause: Option<MemberCause>) -> Option<&'static str> {
+    Some(match cause? {
+        MemberCause::SignIn => super::keep_watching::SIGN_IN_NEEDED,
+        MemberCause::Paused | MemberCause::Provisional => "paused",
+        MemberCause::Removed
+        | MemberCause::Moved
+        | MemberCause::Failed(_)
+        | MemberCause::Disconnected
+        | MemberCause::Changed => "unavailable",
+    })
+}
+
+/// Whether closing the set ends the checks of a member: it is read now, only by the open set.
+/// The `selected` cluster stays selected, a `kept` one is read in the background, and nothing
+/// checks one that has a `cause` to show no rows.
+pub(super) fn stops_with_set(
+    coverage: &Coverage,
+    kept: bool,
+    selected: bool,
+    cause: Option<MemberCause>,
+) -> bool {
+    !selected && !kept && cause.is_none() && coverage.watching()
+}
+
+/// What the set bar says beside "Watch Set" about the members, by shown name, that
+/// [`stops_with_set`]. `None` with none.
+pub(super) fn close_note(only_while_open: &[String]) -> Option<String> {
+    let who = match only_while_open {
+        [] => return None,
+        [one] => one.clone(),
+        many => format!("{} members", many.len()),
+    };
+    Some(format!("Closing the set stops checking {who}"))
 }
 
 #[cfg(test)]

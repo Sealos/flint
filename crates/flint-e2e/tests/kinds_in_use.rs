@@ -8,7 +8,7 @@ use flint_core::handle::Command;
 use flint_core::{
     ClusterDiscovery, KindId, KindUse, NavEntry, Settings, SyncState, UseTracker, WatchMode,
 };
-use flint_e2e::fake_api::{CONTEXT, FakeApiServer, Fault, Gvr, Verb, WatchStep};
+use flint_e2e::fake_api::{CONTEXT, FakeApiServer, Fault, Gvr, RequestRecord, Verb, WatchStep};
 
 #[allow(dead_code)]
 mod core_support;
@@ -81,13 +81,23 @@ fn lists_and_watches(server: &FakeApiServer) -> usize {
 async fn a_slow_first_list_leaves_the_kind_unknown_until_it_finishes() {
     let server = FakeApiServer::start().await.unwrap();
     let (fault, hold) = Fault::hold();
-    server.inject(fault.on(&pods()).verb(Verb::List));
+    // The kind's first list streams as a watch; the core's own reads of pods are lists.
+    let either = fault.on(&pods()).verb(Verb::List).verb(Verb::Watch);
+    server.inject(either);
     let (core, entries) = all_mode_core(&server).await;
     let mut tracker = UseTracker::default();
 
-    tokio::time::timeout(WAIT, hold.reached())
-        .await
-        .expect("the pods list starts");
+    tokio::time::timeout(WAIT, async {
+        let streams = |r: &RequestRecord| {
+            r.is_about(&pods()) && r.verb == Verb::Watch && r.parsed_query().send_initial_events
+        };
+        while !server.arrivals().iter().any(streams) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        hold.reached().await;
+    })
+    .await
+    .expect("the pods list starts");
     // The other kinds settle meanwhile; pods does not, and so is not folded.
     until(
         &core,

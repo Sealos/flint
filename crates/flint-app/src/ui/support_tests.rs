@@ -164,15 +164,10 @@ pub async fn open_workspace_with(
         "https://127.0.0.1:{}",
         listener.local_addr().unwrap().port()
     );
-    // A port the OS just handed out, released again: nothing listens there.
-    let refused_port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
     let servers = Servers {
         silent: server.clone(),
-        refused: format!("https://127.0.0.1:{refused_port}"),
+        // The system never hands out a port this low, so no other test's server gets it.
+        refused: "https://127.0.0.1:2".into(),
     };
     let kubeconfig_base = kubeconfigs(dir, &servers);
     test_workspace(cx, dir, kubeconfig_base, servers, Some(listener)).await
@@ -356,6 +351,15 @@ pub fn open_fake_shell_for(
         let alpha = clusters.find(|c| c.info.name == "kind-alpha");
         alpha.map_or(0, |c| c.definition)
     });
+    // What it was opened on too: the pod the lists of the tests show, as `uid-<name>`.
+    let origin = t.model.read_with(cx, |model, _| {
+        let mut clusters = model.clusters.iter();
+        let read_on = clusters.find(|c| c.info.name == "kind-alpha")?.read_on()?;
+        Some(crate::ui::terminal_model::ShellOrigin {
+            read_on,
+            pod: Some(format!("uid-{}", request.pod)),
+        })
+    });
     let cluster = TabCluster::new("kind-alpha", Some(&t.server)).defined_by(definition);
     let id = cx
         .update_window(t.window, |_, window, cx| {
@@ -365,9 +369,11 @@ pub fn open_fake_shell_for(
                     crate::ui::dock::TabKey::Shell(request.clone()),
                     cluster,
                     |window, cx| {
-                        crate::ui::dock::DockTab::Shell(
-                            cx.new(|cx| TerminalView::new(session, request, window, cx)),
-                        )
+                        crate::ui::dock::DockTab::Shell(cx.new(|cx| {
+                            let mut view = TerminalView::new(session, request, window, cx);
+                            view.set_opened_on(origin);
+                            view
+                        }))
                     },
                     window,
                     cx,

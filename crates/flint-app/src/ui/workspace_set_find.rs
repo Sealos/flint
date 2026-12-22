@@ -110,6 +110,7 @@ impl Workspace {
             .map(|entry| {
                 let badge = set.coverage(&entry.id).and_then(|c| c.badge());
                 Choice {
+                    bound: None,
                     value: entry.id.to_string(),
                     label: entry.label.clone(),
                     aliases: entry.aliases().map(str::to_owned).collect(),
