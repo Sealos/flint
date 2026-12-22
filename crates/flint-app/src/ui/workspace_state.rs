@@ -16,7 +16,9 @@ use super::super::view_state::{
     KubeconfigPath, KubeconfigState, Level, Main, MenuEntryState, MenuState, PanesState,
     connection_error_text, error_text,
 };
-use super::{Workspace, header_controls, namespace_button_text, watch_mode_label};
+use super::{
+    EXTERNAL_SECRETS, Workspace, header_controls, namespace_button_text, watch_mode_label,
+};
 
 impl Workspace {
     /// What the window shows now, as data.
@@ -82,6 +84,20 @@ impl Workspace {
                 format!("{}: {}", display::file_name(path), error_text(error)),
             ));
         }
+        for (id, notice) in [
+            (
+                "kubeconfig-notice",
+                super::watch_gaps::kubeconfig_notice(model).map(|(headline, _)| headline),
+            ),
+            (
+                "cluster-removed",
+                super::watch_gaps::removed_notice(model).map(|(headline, _)| headline),
+            ),
+        ] {
+            if let Some(text) = notice {
+                banners.push(Banner::new(id, Level::Warning, text));
+            }
+        }
         if let Some(error) = &model.last_error {
             banners.push(Banner::new("last-error", Level::Danger, error_text(error)));
         }
@@ -115,7 +131,7 @@ impl Workspace {
         // The main area's state, as the store names it: the same as the sidebar's and Home's.
         let coverage = model.active_coverage();
         let main = match (active_cluster, &coverage) {
-            (None, _) if model.loaded && model.clusters.is_empty() => Main::NoContexts,
+            (None, _) if model.nothing_listed() => Main::NoContexts,
             (None, _) | (_, None) => self.home_state(cx),
             (Some(_), Some(Coverage::Failed(e))) => Main::Failed {
                 error: connection_error_text(e),
@@ -141,10 +157,13 @@ impl Workspace {
         let header = active_cluster.filter(|_| !covered).map(|cluster| {
             let name = &cluster.info.name;
             let filter = self.ui_state.namespace_filter(name).to_vec();
-            let controls = header_controls(&model.coverage(cluster), list);
+            let controls =
+                header_controls(&model.coverage(cluster), list, self.external_secrets_open());
             let mut breadcrumb = vec![names.of(name)];
             if let Some(list) = list {
                 breadcrumb.push(list.label().to_owned());
+            } else if self.external_secrets_open() {
+                breadcrumb.push(EXTERNAL_SECRETS.to_owned());
             }
             if let Some(detail) = detail {
                 breadcrumb.push(detail.object().name.clone());

@@ -16,6 +16,7 @@ use crate::keep_watching::{
     SessionKeepWatching, WatchedCluster, too_many_watched,
 };
 use crate::manager::ClusterManager;
+use crate::port_forward::ForwardState;
 use crate::settings::{Settings, SettingsWrite};
 
 /// Turns `id` on for the session, over the definition and route it has now.
@@ -1306,6 +1307,49 @@ async fn forwarded_other(manager: &mut ClusterManager) -> crate::port_forward::F
     manager.unlocks.unlock("other", &route);
     save(manager, "other", true).await;
     manager.bound_forward_for_tests("other", 8080)
+}
+
+// covers UP-70: a forward whose cluster Flint itself stops watching fails, saying why; one whose
+// keep watching a person turned off is stopped, also when its connection goes right after.
+#[tokio::test]
+async fn a_forward_fails_when_flint_stops_watching_and_stops_when_a_person_does() {
+    for person in [false, true] {
+        let plugin = FakePlugin::new("exit 1\n");
+        let config = tempfile::tempdir().unwrap();
+        let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
+        let grant = forwarded_other(&mut manager).await;
+        manager.sync_forwards();
+        assert!(grant.ended.borrow().is_none(), "watched, it goes on");
+        if person {
+            manager.keep.turned_off.insert("other".to_owned());
+        } else {
+            manager.keep.voided.insert("other".to_owned());
+        }
+        manager.sync_forwards();
+        let ended = grant.ended.borrow().clone();
+        match ended.expect("no longer watched, it ends") {
+            ForwardState::Stopped => assert!(person, "Flint ended it: it says why"),
+            ForwardState::Failed(why) => {
+                assert!(!person, "asked for: {why}");
+                assert_eq!(
+                    why.to_string(),
+                    "Flint stopped watching other in the background: keep watching must be \
+                     confirmed again"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    // A disconnect ends it at once; the connection it takes away is not a failure of its own.
+    let plugin = FakePlugin::new("exit 1\n");
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
+    let grant = forwarded_other(&mut manager).await;
+    manager.forward_signals().end_cluster("other");
+    manager.unlocks.lock("other");
+    manager.sync_forwards();
+    assert_eq!(*grant.ended.borrow(), Some(ForwardState::Stopped));
 }
 
 // A saved Off is decided by the choices for the session sent before it alone: a refused On

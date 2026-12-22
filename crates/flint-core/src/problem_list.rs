@@ -9,6 +9,7 @@ use std::collections::HashMap;
 
 use k8s_openapi::jiff::{SignedDuration, Timestamp};
 
+use crate::alerts::{AlertKey, key_of};
 use crate::cluster::ClusterId;
 use crate::problems::{
     Problem, ProblemDetail, ProblemKind, ProblemOwner, ProblemReason, ProblemSeverity,
@@ -38,6 +39,8 @@ pub struct ProblemRow {
     pub severity: ProblemSeverity,
     /// The affected object from the group's newest problem.
     pub subject: ProblemSubject,
+    /// The alert its problems raise. It can name an owner the row does not group under.
+    pub alert: AlertKey,
     /// The controller the row groups under, when known. Its namespace comes from `subject`.
     pub owner: Option<ProblemOwner>,
     /// Flint's wording for the problem represented by `subject`.
@@ -207,7 +210,7 @@ pub fn build_capped<'a>(
         total_problems += problems.len();
         for problem in problems {
             let subject = ObjectKey::from(&problem.id.subject);
-            let target = known_owner(problem).map_or(subject, |owner| ObjectKey {
+            let target = grouping_owner(problem).map_or(subject, |owner| ObjectKey {
                 name: &owner.name,
                 namespace: subject.namespace,
                 identity: ObjectIdentity::Owner(&owner.group, &owner.kind),
@@ -239,7 +242,8 @@ pub fn build_capped<'a>(
                 kind,
                 severity: problem.severity(),
                 subject: problem.id.subject.clone(),
-                owner: known_owner(problem).cloned(),
+                alert: key_of(problem),
+                owner: grouping_owner(problem).cloned(),
                 summary: problem.summary(),
                 reason: problem.reason,
                 detail: problem.detail.clone(),
@@ -258,6 +262,12 @@ pub fn build_capped<'a>(
 
 pub(crate) fn known_owner(problem: &Problem) -> Option<&ProblemOwner> {
     problem.owner.as_ref().filter(|_| problem.owner_known)
+}
+
+/// The controller a problem is grouped under. A node owns its static pods and is no controller
+/// of theirs: two of them are two applications, each a row of its own.
+fn grouping_owner(problem: &Problem) -> Option<&ProblemOwner> {
+    known_owner(problem).filter(|owner| !(owner.group.is_empty() && owner.kind == "Node"))
 }
 
 fn representative_key(
@@ -407,6 +417,29 @@ mod tests {
             reason: Some(ProblemReason::CrashLoopBackOff),
             since: since.map(at),
             detail: None,
+        }
+    }
+
+    #[test]
+    fn static_pods_of_one_node_are_rows_of_their_own() {
+        let mut pods = ["etcd-n1", "scheduler-n1"].map(|pod| crashing_pod("dev", "sys", pod, None));
+        for pod in &mut pods {
+            pod.owner = Some(ProblemOwner {
+                group: String::new(),
+                kind: "Node".into(),
+                name: "n1".into(),
+            });
+        }
+        let input = ClusterInput::Covered {
+            cluster: "dev",
+            problems: &pods,
+        };
+        let list = build([input], at(0));
+        assert_eq!(list.rows.len(), 2);
+        assert!(list.rows.iter().all(|row| row.owner.is_none()));
+        // The alert is still the one the engine raises for them.
+        for row in &list.rows {
+            assert_eq!(row.alert, key_of(&pods[0]));
         }
     }
 

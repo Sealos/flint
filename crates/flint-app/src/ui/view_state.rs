@@ -396,9 +396,11 @@ pub struct ExternalSecretsSetMemberState {
     pub id: String,
     pub cluster: String,
     pub shown: String,
-    /// `counted`, `empty`, `loading`, `forbidden`, `unreadable`, `no_operator`, `not_confirmed`,
-    /// `waiting` or `blocked`.
+    /// `counted`, `partly_read`, `out_of_date`, `empty`, `loading`, `forbidden`, `unreadable`,
+    /// `no_operator`, `not_confirmed`, `waiting` or `blocked`.
     pub state: &'static str,
+    /// What fails on it, of what was read (`1 store not ready, 2 External Secrets failing`).
+    pub failures: Option<String>,
     pub detail: String,
 }
 
@@ -743,6 +745,8 @@ pub enum Main {
         /// The line on top: how many watched clusters were fully checked, need sign-in or are
         /// unavailable.
         coverage: String,
+        /// Why saved watches and alerts are stopped, if `settings.toml` is not in force.
+        paused: Option<String>,
         /// The cards are ordered worst first, and not in the sidebar's order.
         worst_first: bool,
         /// Whether Home is showing the compact table instead of cards.
@@ -972,7 +976,8 @@ pub struct ListState {
     /// The Problems toggle is on.
     pub problems_only: bool,
     /// What replaces the rows, if anything: `loading`, `unavailable`, `failed`,
-    /// `reconnecting`, `empty` or `no_match`.
+    /// `reconnecting`, `empty`, `no_match`, or `no_match_in_part` when a cluster of a set was
+    /// not read in full.
     pub placeholder: Option<&'static str>,
     pub banners: Vec<Banner>,
 }

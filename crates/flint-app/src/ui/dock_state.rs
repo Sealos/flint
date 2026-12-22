@@ -9,7 +9,7 @@ use super::super::view_state::{
     CompareSideState, CompareTabState, DockState, Focus, ListingTabState, TabClusterState,
     TabState, TabStatusState,
 };
-use super::{Dock, DockTab, TabKey};
+use super::{Dock, DockTab, TabKey, TabStatus};
 
 impl Dock {
     /// The dock as data; `height` is its height in points.
@@ -43,7 +43,21 @@ impl Dock {
                         (status, text, None, None)
                     }
                     DockTab::Forwards(_) => {
-                        (TabStatusState::Watching, "Live".to_owned(), None, None)
+                        let text = item.tab_status_text();
+                        let status = match item.tab_status() {
+                            TabStatus::Failed => TabStatusState::Failed {
+                                reason: text.clone(),
+                            },
+                            TabStatus::Ended => TabStatusState::Ended {
+                                reason: None,
+                                pod_deleted: false,
+                            },
+                            TabStatus::Starting => TabStatusState::Connecting,
+                            TabStatus::Live | TabStatus::Read | TabStatus::Retrying => {
+                                TabStatusState::Watching
+                            }
+                        };
+                        (status, text, None, None)
                     }
                 };
                 let listing = match &tab.tab {
@@ -110,7 +124,7 @@ impl Dock {
                             .map(flint_core::redact::server_url),
                         chip: self.label(&tab.cluster.context),
                         repointed: tab.repointed,
-                        removed: self.is_removed(&tab.cluster.context),
+                        removed: tab.names_a_cluster() && self.is_removed(&tab.cluster.context),
                     },
                     status,
                     status_text,
@@ -159,7 +173,7 @@ pub fn tab_kind(key: &TabKey) -> &'static str {
         },
         TabKey::Shell(_) => "shell",
         TabKey::Compare(..) => "compare",
-        TabKey::Forwards(_) => "port_forwards",
+        TabKey::Forwards => "port_forwards",
         TabKey::Helm(_) => "helm_releases",
         TabKey::SetLogs(_) => "set_logs",
     }

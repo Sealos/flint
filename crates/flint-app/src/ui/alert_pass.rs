@@ -21,6 +21,7 @@
 //!   ever kept.
 //! - **A panic is a failed pass.** It is shown in the Alerts view until a pass works. What it read is
 //!   let go of, as reading it again could fail again.
+//! - **An outage lives in the inbox.** Each pass is handed the ones open there ([`super::outage`]).
 //! - **Timed by its start.** Hold-downs, cooldowns and an incident's time count from when the pass
 //!   read the feeds, however late its answer is.
 
@@ -33,18 +34,19 @@ use std::sync::Arc;
 
 use flint_core::alerts::{
     AlertConfig, AlertEngine, AlertEvent, AlertKey, ClusterLimitReached, ClusterSnapshot,
-    CoverageLoss,
+    CoverageLoss, HiddenChange, OutageChange,
 };
 use flint_core::discovery::ClusterDiscovery;
 use flint_core::problems::{Problem, ProblemKind};
-use flint_core::suppressions::Suppression;
+use flint_core::suppressions::{Suppression, hides};
 use flint_core::telemetry::{Availability, KeptCoverage, TelemetrySnapshot};
 use flint_core::thresholds::Thresholds;
 use gpui_kit::Task;
 use jiff::{SignedDuration, Timestamp};
 
+use super::outage::OpenOutages;
 use super::{
-    ALL_KINDS, AlertOrigin, AlertTracker, Delivery, Reading, UNWATCHED_GRACE, coverage_loss,
+    ALL_KINDS, AlertOrigin, AlertTracker, Reading, UNWATCHED_GRACE, coverage_loss,
     out_of_scope_kinds,
 };
 use crate::notifications::Notification;
@@ -56,6 +58,14 @@ pub(super) struct Standing {
     pub(super) origin: AlertOrigin,
     /// What a notification calls it ([`flint_core::display::ClusterNames::with_real`]).
     pub(super) label: String,
+    /// It is not known now whether it is kept watching or where it is: a file that says so can't be
+    /// read, or the core has not said it yet. An outage told of it stays as it is.
+    pub(super) unsure: bool,
+    /// Whether to notify about it is not known: `settings.toml` can't be read. An outage is told
+    /// once it reads again, if it still lasts.
+    pub(super) untold: bool,
+    /// The server it shows may not be its own: a kubeconfig file can't be read.
+    pub(super) provisional: bool,
     /// It was paused or disconnected, and nothing of it is told until it is back. A feed that only
     /// restarts does not count.
     pub(super) left: bool,
@@ -99,6 +109,8 @@ pub(super) enum Held {
         coverage: KeptCoverage,
     },
     SignIn,
+    Moved,
+    Missing,
     Lost,
     NotWatched,
 }
@@ -120,6 +132,8 @@ impl Held {
                 coverage,
             },
             (Reading::SignIn, _) => Self::SignIn,
+            (Reading::Missing, _) => Self::Missing,
+            (Reading::Moved, _) => Self::Moved,
             (Reading::Lost, _) => Self::Lost,
             // A feed always comes with its snapshot.
             (Reading::NotWatched | Reading::Feed { .. } | Reading::Kept { .. }, _) => {
@@ -128,10 +142,17 @@ impl Held {
         }
     }
 
-    /// Whether its feed hides a problem under a suppression.
-    fn suppresses(&self) -> bool {
-        matches!(self, Self::Feed { snapshot, .. } | Self::Kept { snapshot, .. }
-            if !snapshot.suppressed.is_empty())
+    /// The current problems of its cluster, shown and hidden. `None` where those of `kind` cannot
+    /// all be read.
+    pub(super) fn problems_of(&self, kind: ProblemKind) -> Option<Vec<Problem>> {
+        let (Self::Feed { snapshot, .. } | Self::Kept { snapshot, .. }) = self else {
+            return None;
+        };
+        let vouched = snapshot_is_read(snapshot)
+            && !snapshot.unchecked.contains(&kind)
+            && !out_of_scope(self.reading()).contains(&kind);
+        let all = snapshot.problems.iter().chain(&*snapshot.hidden);
+        vouched.then(|| all.cloned().collect())
     }
 
     fn reading(&self) -> Reading<'_> {
@@ -148,20 +169,25 @@ impl Held {
                 coverage: *coverage,
             },
             Self::SignIn => Reading::SignIn,
+            Self::Missing => Reading::Missing,
+            Self::Moved => Reading::Moved,
             Self::Lost => Reading::Lost,
             Self::NotWatched => Reading::NotWatched,
         }
     }
 }
 
-/// An alert of the inbox that a suppression would close.
+/// An entry of the inbox whose problem a suppression hid when it was last checked.
 #[derive(Clone, Debug)]
-pub(super) struct Unacknowledged {
-    tag: String,
-    cluster: Arc<str>,
-    server: String,
-    key: AlertKey,
+pub(super) struct Suppressed {
+    pub(super) server: Option<String>,
+    pub(super) key: AlertKey,
+    /// It had an alert of its own, and that was not held back.
+    pub(super) told: bool,
 }
+
+/// [`Suppressed`] entries by cluster.
+pub(super) type SuppressedEntries = HashMap<Arc<str>, Vec<Suppressed>>;
 
 /// What was known of every cluster at one time.
 pub(super) struct Seen {
@@ -176,7 +202,8 @@ pub(super) struct PassInput {
     /// What the passes dropped since the last one taken read, oldest first.
     earlier: Vec<Seen>,
     seen: Seen,
-    unacknowledged: Vec<Unacknowledged>,
+    suppressed: SuppressedEntries,
+    outages: OpenOutages,
 }
 
 impl PassInput {
@@ -189,19 +216,13 @@ impl PassInput {
         held: Vec<Held>,
         now: Timestamp,
     ) -> Self {
-        let suppressing = held
-            .iter()
-            .chain(earlier.iter().flat_map(|seen| &seen.held))
-            .any(Held::suppresses)
-            || view
-                .clusters
-                .iter()
-                .any(|cluster| !cluster.rules.is_empty());
-        let unacknowledged = inbox.begin(&view, suppressing, now);
+        let suppressed = inbox.begin(&view, now);
+        let outages = inbox.begin_outages(&view, now);
         Self {
             earlier,
             seen: Seen { view, held, now },
-            unacknowledged,
+            suppressed,
+            outages,
         }
     }
 
@@ -215,7 +236,7 @@ impl PassInput {
             judge.set_coverage_loss_after(view.grace);
             let mut found = Found::default();
             for seen in self.earlier.iter().chain([&self.seen]) {
-                judge.observe(view, seen, &self.unacknowledged, &mut found);
+                judge.observe(view, seen, &self.suppressed, &self.outages, &mut found);
             }
             Judged {
                 judge: Arc::new(judge),
@@ -258,16 +279,30 @@ impl Judged {
     }
 }
 
+/// What a pass has to say about one cluster.
+#[derive(Clone, Debug)]
+enum Change {
+    /// To enter and send.
+    Tell(AlertEvent),
+    /// Of an outage already told: the inbox follows it, and nothing is sent.
+    Outage(OutageChange),
+    /// Of a group a suppression hides or hid: the inbox follows it, and nothing is raised for it.
+    Hidden(HiddenChange),
+}
+
 /// What a pass found.
 #[derive(Default)]
 struct Found {
     /// What to report of each cluster and when it was read, in the order to report it. A message
     /// about several clusters is with the first of them.
-    events: Vec<(Arc<str>, AlertEvent, Timestamp)>,
+    changes: Vec<(Arc<str>, Change, Timestamp)>,
     /// Clusters the last reading could check for every kind of problem.
     checked: BTreeSet<Arc<str>>,
-    /// The tag of each alert in the inbox whose problem is suppressed.
-    suppressed: Vec<String>,
+    /// The clusters whose engine was handed what the inbox lists as suppressed. Once for each
+    /// pass: from then on the engine is ahead of the inbox.
+    recalled: HashSet<Arc<str>>,
+    /// The same for the outage the inbox holds open, or not.
+    recalled_outages: HashSet<Arc<str>>,
 }
 
 /// A pass under way.
@@ -310,6 +345,18 @@ impl AlertJudge {
         }
     }
 
+    /// Whether the alert `key` of `cluster` is followed as hidden.
+    pub(super) fn hides(&self, cluster: &str, key: &AlertKey) -> bool {
+        self.engine.hides(cluster, key) || self.quiet_engine.hides(cluster, key)
+    }
+
+    /// Goes on with the alerts `keys` of `cluster` that a person just stopped hiding.
+    pub(super) fn open_again(&mut self, cluster: &str, keys: &[AlertKey]) {
+        for key in keys {
+            self.engine_of(cluster).open_again(cluster, key);
+        }
+    }
+
     fn set_coverage_loss_after(&mut self, grace: SignedDuration) {
         self.engine.set_coverage_loss_after(grace);
         self.quiet_engine.set_coverage_loss_after(grace);
@@ -343,13 +390,14 @@ impl AlertJudge {
     ///
     /// - nothing of a cluster that now has another origin, or was left since;
     /// - an outage only counts if the cluster was kept watching then too;
-    /// - what a rule hid that has gone since is neither closed nor counted as recovered;
+    /// - a suppression hides what it matches now, whatever it hid when that was read;
     /// - problems found under other thresholds are not told. They leave the cluster unknown.
     fn observe(
         &mut self,
         view: &View,
         seen: &Seen,
-        unacknowledged: &[Unacknowledged],
+        suppressed: &SuppressedEntries,
+        outages: &OpenOutages,
         found: &mut Found,
     ) {
         let (clusters, now) = (&view.clusters, seen.now);
@@ -380,17 +428,33 @@ impl AlertJudge {
             let reading = held.reading();
             let mut input = Cow::Borrowed(input);
             if input.watching && !then.watching {
-                input.to_mut().watching = false;
+                // Not stopped since: only what was seen then says nothing of its watch.
+                let input = input.to_mut();
+                (input.watching, input.unsure) = (false, true);
             }
             let input = &*input;
-            // A context that now means another cluster shares no history with the old one.
-            if self
-                .origins
-                .get(&input.cluster)
-                .is_some_and(|origin| *origin != input.origin)
+            // A context that now means another cluster shares no history with the old one. On the
+            // same server only its outage goes on: it was not checked meanwhile.
+            if let Some(origin) = self.origins.get(&input.cluster)
+                && *origin != input.origin
             {
-                self.forget(&input.cluster);
+                let same = origin.same_server(input.origin.pin.server.as_deref());
+                if !same && input.provisional {
+                    // Another server behind a file that can't be read is no move: what is known of
+                    // its own stays as it was.
+                    self.note_unwatched(&input.cluster, true, now);
+                    continue;
+                }
+                if same {
+                    self.engine_of(&input.cluster).restart(&input.cluster, now);
+                    self.unwatched_since.remove(&input.cluster);
+                    let origin = input.origin.clone();
+                    self.origins.insert(Arc::clone(&input.cluster), origin);
+                } else {
+                    self.forget(&input.cluster);
+                }
             }
+            self.recall_outage(input, outages, found);
             // Turning notifications on or off for a cluster carries its state to the engine of
             // its new kind. Its alerts stay listed. Off and on again since the last pass, it goes
             // through the same step, which drops what was counted for a summary.
@@ -402,21 +466,44 @@ impl AlertJudge {
             }
             let events = match reading {
                 Reading::NotWatched if !input.watching => {
-                    self.note_unwatched(&input.cluster, now);
+                    if !input.unsure {
+                        self.engine_of(&input.cluster).end_outage(&input.cluster);
+                        self.take_outage_changes(&input.cluster, now, found);
+                    }
+                    self.note_unwatched(&input.cluster, input.unsure, now);
                     continue;
                 }
-                Reading::Lost | Reading::NotWatched | Reading::SignIn => {
+                Reading::Lost
+                | Reading::NotWatched
+                | Reading::SignIn
+                | Reading::Missing
+                | Reading::Moved => {
                     self.unwatched_since.remove(&input.cluster);
                     self.unavailable(input, reading, now)
                 }
                 Reading::Feed { snapshot, .. } | Reading::Kept { snapshot, .. } => {
                     self.unwatched_since.remove(&input.cluster);
-                    if input.thresholds != then.thresholds && !snapshot.problems.is_empty() {
+                    let found_any = !snapshot.problems.is_empty() || !snapshot.hidden.is_empty();
+                    if input.thresholds != then.thresholds && found_any {
                         self.engine_of(&input.cluster).mark_unknown(&input.cluster);
                         continue;
                     }
-                    let shown = Shown::of(input, snapshot, input.rules != then.rules, now);
-                    found.note_suppressed(input, &shown.suppressed, unacknowledged);
+                    if snapshot_is_read(snapshot)
+                        && found.recalled.insert(Arc::clone(&input.cluster))
+                    {
+                        let server = input.origin.pin.server.as_deref();
+                        let listed = suppressed.get(&input.cluster);
+                        let listed = listed
+                            .into_iter()
+                            .flatten()
+                            .filter(|s| s.server.as_deref() == server);
+                        self.engine_of(&input.cluster).recall(
+                            &input.cluster,
+                            now,
+                            listed.map(|s| (&s.key, s.told)),
+                        );
+                    }
+                    let shown = Shown::of(input, snapshot, now);
                     self.read(input, reading, snapshot, &shown, &mut found.checked, now)
                 }
             };
@@ -436,10 +523,19 @@ impl AlertJudge {
                 // Its expected outage ended unreported, or it was never admitted.
                 self.origins.remove(&input.cluster);
             }
-            let events = events.into_iter();
-            found
-                .events
-                .extend(events.map(|event| (Arc::clone(&input.cluster), event, now)));
+            self.take_outage_changes(&input.cluster, now, found);
+            let hidden = self
+                .engine_of(&input.cluster)
+                .take_hidden_changes(&input.cluster);
+            let hidden = hidden.into_iter().map(Change::Hidden);
+            // What is left of a group can be hidden once the part that showed has recovered.
+            let (over, events): (Vec<_>, Vec<_>) =
+                (events.into_iter()).partition(|event| matches!(event, AlertEvent::Resolved(_)));
+            let over = over.into_iter().map(Change::Tell);
+            let changes = over
+                .chain(hidden)
+                .chain(events.into_iter().map(Change::Tell));
+            (found.changes).extend(changes.map(|change| (Arc::clone(&input.cluster), change, now)));
         }
         #[cfg(test)]
         assert!(!self.panics, "a pass made to fail");
@@ -451,7 +547,7 @@ impl AlertJudge {
                 _ => continue,
             };
             let cluster = Arc::clone(cluster);
-            (found.events).extend(event.map(|event| (cluster, event, now)));
+            (found.changes).extend(event.map(|event| (cluster, Change::Tell(event), now)));
         }
     }
 
@@ -465,11 +561,7 @@ impl AlertJudge {
         checked: &mut BTreeSet<Arc<str>>,
         now: Timestamp,
     ) -> Result<Vec<AlertEvent>, ClusterLimitReached> {
-        let out_of_scope = match reading {
-            Reading::Kept { coverage, .. } => coverage.unchecked(),
-            Reading::Feed { discovery, .. } => out_of_scope_kinds(discovery),
-            _ => ALL_KINDS.to_vec(),
-        };
+        let out_of_scope = out_of_scope(reading);
         let mut unchecked = snapshot.unchecked.clone();
         // A kind out of scope is not vouched for at all, even in part.
         let partial: Vec<ProblemKind> = snapshot
@@ -485,28 +577,61 @@ impl AlertJudge {
         }
         let full = snapshot.availability == Availability::Checked
             && unchecked.is_empty()
-            && shown.unverified.is_empty();
+            && snapshot.unverified.is_empty();
         if full {
             checked.insert(Arc::clone(&input.cluster));
         }
         let engine = self.engine_of(&input.cluster);
-        engine.suppress(&input.cluster, &shown.suppressed);
         if matches!(snapshot.alert_snapshot(), ClusterSnapshot::Unavailable) {
             return self.unavailable(input, reading, now);
         }
         let pass = ClusterSnapshot::Available {
             problems: &shown.problems,
             unchecked: &unchecked,
-            unverified: &shown.unverified,
+            unverified: &snapshot.unverified,
             partial: &partial,
+            hidden: &shown.hidden,
         };
-        if !input.watching {
+        if input.unsure {
+            engine.observe_unsure(&input.cluster, now, pass)
+        } else if !input.watching {
             engine.observe(&input.cluster, now, pass)
         } else if full {
             engine.observe_full_check(&input.cluster, now, pass)
+        } else if input.untold {
+            engine.observe_untold_loss(&input.cluster, now, pass, coverage_loss(snapshot))
         } else {
             engine.observe_coverage_loss(&input.cluster, now, pass, coverage_loss(snapshot))
         }
+    }
+
+    /// Brings the engine in line with the inbox about the outage of `input`'s cluster, once for each
+    /// pass: from then on the engine is ahead of the inbox. One that the inbox holds open goes on,
+    /// and one it does not is over, whatever the engine still knows from a pass that was dropped.
+    fn recall_outage(&mut self, input: &Standing, outages: &OpenOutages, found: &mut Found) {
+        let cluster = &input.cluster;
+        if !found.recalled_outages.insert(Arc::clone(cluster)) {
+            return;
+        }
+        let open = outages.get(cluster);
+        let Some(open) = open.filter(|open| input.origin.same_server(open.server.as_deref()))
+        else {
+            self.engine_of(cluster).let_go_of_outage(cluster);
+            return;
+        };
+        // The engine it goes to is the one that follows the cluster from here on.
+        self.engine_of(cluster)
+            .recall_outage(cluster, open.since, open.reason);
+        if self.engine_of(cluster).tracks(cluster) {
+            let origin = self.origins.entry(Arc::clone(cluster));
+            origin.or_insert_with(|| input.origin.clone());
+        }
+    }
+
+    fn take_outage_changes(&mut self, cluster: &Arc<str>, now: Timestamp, found: &mut Found) {
+        let changes = self.engine_of(cluster).take_outage_changes(cluster);
+        let changes = changes.into_iter().map(Change::Outage);
+        (found.changes).extend(changes.map(|change| (Arc::clone(cluster), change, now)));
     }
 
     /// The engine that follows `cluster`: the quiet one while its notifications are off.
@@ -529,30 +654,43 @@ impl AlertJudge {
         if input.watching {
             let reason = match reading {
                 Reading::SignIn => CoverageLoss::SignIn,
+                Reading::Missing => CoverageLoss::NotInKubeconfig,
+                Reading::Moved => CoverageLoss::Moved,
                 Reading::Feed { snapshot, .. } | Reading::Kept { snapshot, .. } => {
                     coverage_loss(snapshot)
                 }
                 _ => CoverageLoss::Unreachable,
             };
-            self.engine_of(&input.cluster).observe_coverage_loss(
-                &input.cluster,
-                now,
-                ClusterSnapshot::Unavailable,
-                reason,
-            )
+            let (engine, unread) = (self.engine_of(&input.cluster), ClusterSnapshot::Unavailable);
+            if input.untold {
+                engine.observe_untold_loss(&input.cluster, now, unread, reason)
+            } else {
+                engine.observe_coverage_loss(&input.cluster, now, unread, reason)
+            }
         } else {
-            self.engine_of(&input.cluster).observe(
-                &input.cluster,
-                now,
-                ClusterSnapshot::Unavailable,
-            )
+            let (engine, unread) = (self.engine_of(&input.cluster), ClusterSnapshot::Unavailable);
+            if input.unsure {
+                engine.observe_unsure(&input.cluster, now, unread)
+            } else {
+                engine.observe(&input.cluster, now, unread)
+            }
         }
     }
 
     /// A cluster with no feed is unreadable at once, so its groups are unknown and no cooldown
-    /// runs. Its history is dropped once that has lasted [`UNWATCHED_GRACE`].
-    fn note_unwatched(&mut self, cluster: &Arc<str>, now: Timestamp) {
+    /// runs. Its history is dropped once that has lasted [`UNWATCHED_GRACE`]. While it is `unsure`
+    /// whether it is watched, an outage is no part of that: it stays, told or not.
+    fn note_unwatched(&mut self, cluster: &Arc<str>, unsure: bool, now: Timestamp) {
         if !self.origins.contains_key(cluster) {
+            return;
+        }
+        let stays = unsure && self.engine_of(cluster).has_outage(cluster);
+        if stays {
+            self.engine_of(cluster).pause(cluster, now);
+            let since = *(self.unwatched_since.entry(Arc::clone(cluster))).or_insert(now);
+            if now.duration_since(since) >= UNWATCHED_GRACE {
+                self.engine_of(cluster).restart(cluster, now);
+            }
             return;
         }
         // An outage only expected has no history to keep: a later one starts its own timer.
@@ -571,89 +709,53 @@ impl AlertJudge {
     }
 }
 
-/// What a reading shows under the suppressions that hold now.
-struct Shown<'a> {
-    problems: Cow<'a, [Problem]>,
-    suppressed: Cow<'a, [AlertKey]>,
-    unverified: Cow<'a, [AlertKey]>,
-}
-
-impl<'a> Shown<'a> {
-    /// What `snapshot` shows. The problems `input`'s suppressions hide are left out if it still
-    /// shows any: a feed follows a new rule a moment later, and until then would have them told. With
-    /// `rules_changed` since it was read, what it hid is unknown, as the rule may have gone.
-    fn of(
-        input: &Standing,
-        snapshot: &'a TelemetrySnapshot,
-        rules_changed: bool,
-        now: Timestamp,
-    ) -> Self {
-        let mut shown = Self {
-            problems: Cow::Borrowed(&snapshot.problems),
-            suppressed: Cow::Borrowed(&snapshot.suppressed),
-            unverified: Cow::Borrowed(&snapshot.unverified),
-        };
-        if rules_changed && !snapshot.suppressed.is_empty() {
-            let hidden = std::mem::take(&mut shown.suppressed);
-            shown.unverified.to_mut().extend_from_slice(&hidden);
-        }
-        let server = input.origin.pin.server.as_deref();
-        let hides = |problem: &Problem| {
-            server.is_some_and(|server| {
-                (input.rules.iter()).any(|rule| rule.matches(server, problem, now))
-            })
-        };
-        if input.rules.is_empty() || !snapshot.problems.iter().any(hides) {
-            return shown;
-        }
-        let (hidden, open): (Vec<_>, Vec<_>) = snapshot.problems.iter().cloned().partition(hides);
-        let key = |problem: &Problem| {
-            AlertKey::of(problem.kind(), &problem.id.subject, problem.owner.as_ref())
-        };
-        // Several problems can share one alert. It stays open while any of them shows.
-        let keys: HashSet<AlertKey> = open.iter().map(key).collect();
-        let hidden = hidden.iter().map(key).filter(|key| !keys.contains(key));
-        shown.suppressed.to_mut().extend(hidden);
-        shown.problems = Cow::Owned(open);
-        shown
+/// The kinds a check with `reading` does not vouch for.
+fn out_of_scope(reading: Reading<'_>) -> Vec<ProblemKind> {
+    match reading {
+        Reading::Kept { coverage, .. } => coverage.unchecked(),
+        Reading::Feed { discovery, .. } => out_of_scope_kinds(discovery),
+        _ => ALL_KINDS.to_vec(),
     }
 }
 
-impl Found {
-    /// Notes which of `unacknowledged` are about a `suppressed` problem.
-    fn note_suppressed(
-        &mut self,
-        input: &Standing,
-        suppressed: &[AlertKey],
-        unacknowledged: &[Unacknowledged],
-    ) {
-        if suppressed.is_empty() {
-            return;
-        }
-        let keys: HashSet<&AlertKey> = suppressed.iter().collect();
+/// Whether `snapshot` read anything of its cluster.
+fn snapshot_is_read(snapshot: &TelemetrySnapshot) -> bool {
+    !matches!(snapshot.alert_snapshot(), ClusterSnapshot::Unavailable)
+}
+
+/// What a reading shows and hides under the suppressions that hold now. Its feed follows a rule
+/// set or ended a moment later, so what it hid itself is judged again.
+struct Shown<'a> {
+    problems: Cow<'a, [Problem]>,
+    hidden: Cow<'a, [Problem]>,
+}
+
+impl<'a> Shown<'a> {
+    fn of(input: &Standing, snapshot: &'a TelemetrySnapshot, now: Timestamp) -> Self {
         let server = input.origin.pin.server.as_deref();
-        self.suppressed.extend(
-            unacknowledged
-                .iter()
-                .filter(|alert| {
-                    alert.cluster == input.cluster
-                        && server == Some(alert.server.as_str())
-                        && keys.contains(&alert.key)
-                })
-                .map(|alert| alert.tag.clone()),
-        );
+        let hidden = |problem: &Problem| {
+            server.is_some_and(|server| hides(&input.rules, server, problem, now))
+        };
+        let (problems, held) = (&*snapshot.problems, &*snapshot.hidden);
+        if !problems.iter().any(hidden) && held.iter().all(hidden) {
+            return Self {
+                problems: Cow::Borrowed(problems),
+                hidden: Cow::Borrowed(held),
+            };
+        }
+        let all = problems.iter().chain(held).cloned();
+        let (hidden, problems): (Vec<_>, Vec<_>) = all.partition(hidden);
+        Self {
+            problems: Cow::Owned(problems),
+            hidden: Cow::Owned(hidden),
+        }
     }
 }
 
 impl AlertTracker {
-    /// Brings the inbox in line with the clusters of a pass about to start, and returns the
-    /// alerts a suppression may close when `suppressing`, as any feed says it has some.
-    pub(super) fn begin(
-        &mut self,
-        view: &View,
-        suppressing: bool,
-        now: Timestamp,
-    ) -> Vec<Unacknowledged> {
+    /// Brings the inbox in line with the clusters of a pass about to start, and returns what it
+    /// lists as suppressed.
+    pub(super) fn begin(&mut self, view: &View, now: Timestamp) -> SuppressedEntries {
         let clusters = view.by_cluster();
         self.purge_removed(|cluster| {
             let standing = clusters.get(cluster)?;
@@ -661,33 +763,7 @@ impl AlertTracker {
         });
         self.resume(now, |cluster| Some(clusters.get(cluster)?.origin.clone()));
         self.cancel_pending(|cluster| clusters.get(cluster).is_some_and(|c| !c.deliver));
-        if suppressing {
-            self.unacknowledged()
-        } else {
-            Vec::new()
-        }
-    }
-
-    /// The newest raise of each alert, where that is not acknowledged: what
-    /// [`Self::problem_alert`] finds for its key.
-    fn unacknowledged(&self) -> Vec<Unacknowledged> {
-        let mut newest = HashSet::new();
-        self.recent()
-            .filter_map(|recent| {
-                let AlertEvent::Raised(alert) = &recent.event else {
-                    return None;
-                };
-                let (cluster, server) = (&recent.notification.cluster, recent.server()?);
-                (newest.insert((cluster, server, &alert.key)) && !recent.acknowledged).then(|| {
-                    Unacknowledged {
-                        tag: recent.notification.tag.clone(),
-                        cluster: Arc::clone(cluster),
-                        server: server.to_owned(),
-                        key: alert.key.clone(),
-                    }
-                })
-            })
-            .collect()
+        self.suppressed_entries()
     }
 
     /// Enters the answer of a pass that still [holds](Judged::holds), and returns what to send.
@@ -695,23 +771,23 @@ impl AlertTracker {
     pub(super) fn apply(&mut self, judged: &mut Judged) -> Vec<Notification> {
         let found = std::mem::take(&mut judged.found);
         self.checked = found.checked;
-        for tag in found.suppressed {
-            self.acknowledge(&tag);
-            if self
-                .find(&tag)
-                .is_some_and(|entry| entry.delivery == Delivery::AwaitingPermission)
-            {
-                self.delivered(&tag, Delivery::Cancelled);
-            }
-        }
         let clusters = judged.seen.view.by_cluster();
         let mut sent = Vec::new();
-        for (cluster, event, now) in found.events {
+        for (cluster, change, now) in found.changes {
             let Some(of) = clusters.get(&*cluster) else {
                 continue;
             };
-            let notification = self.enter(event, &of.origin, &of.label, of.deliver, now);
-            sent.extend(of.deliver.then_some(notification));
+            match change {
+                Change::Tell(event) => {
+                    self.close_recovered(&event, &of.origin, now);
+                    let notification = self.enter(event, &of.origin, &of.label, of.deliver, now);
+                    sent.extend(of.deliver.then_some(notification));
+                }
+                Change::Outage(change) => self.follow_outage(change, &cluster, of, now),
+                Change::Hidden(change) => {
+                    self.follow_hidden(change, &cluster, of, now);
+                }
+            }
         }
         sent
     }

@@ -8,7 +8,9 @@ use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
 use flint_core::problems::{Problem, ProblemId, ProblemKind, ProblemSubject};
 use flint_core::settings::ClusterPin;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, ElementId, TestAppContext, VisualTestContext, point, px, size};
+use gpui_kit::{
+    AppContext as _, ElementId, SharedString, TestAppContext, VisualTestContext, point, px, size,
+};
 use jiff::Timestamp;
 use serde_json::{Value, json};
 
@@ -216,6 +218,46 @@ fn untouched(cx: &mut TestAppContext, t: &TestWorkspace) {
         assert_eq!(ws.cluster, None, "a cluster was selected");
         assert_eq!(ws.home.sign_in_error, None, "a sign-in was asked for");
     });
+}
+
+// covers UP-128
+#[gpui_kit::test]
+async fn the_suppressed_count_opens_the_suppressed_list(cx: &mut TestAppContext) {
+    const SUPPRESSED: &str = "home-health-suppressed";
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_home(cx, dir.path(), 1).await;
+    cx.update(|cx| crate::ui::alert_center::install(&t.model, cx));
+    assert!(t.find(cx, SUPPRESSED).is_none());
+    let rule = t.workspace.update(cx, |ws, cx| {
+        let mut cards = ws.home.cards.clone();
+        cards[0].card.suppressed = 2;
+        ws.show_home_cards_for_test(cards, cx);
+        let rule = flint_core::suppressions::Suppression {
+            cluster: "new".into(),
+            server: "https://new".into(),
+            kind: ProblemKind::CrashLoop,
+            scope: flint_core::suppressions::Scope::Namespace("apps".into()),
+            reason: "maintenance".into(),
+            who: "operator".into(),
+            expires_at: Timestamp::now() + jiff::SignedDuration::from_hours(1),
+        };
+        let core = ws.model.read(cx).core();
+        core.suppress_problem(rule.clone()).unwrap();
+        rule
+    });
+    settle(cx, &t);
+    assert_eq!(
+        t.label(cx, "home-health").as_deref(),
+        Some("1 critical · 1 warning · 2 suppressed · 2 not checked")
+    );
+    click(cx, &t, SUPPRESSED);
+    assert_eq!(
+        t.label(cx, "alerts-suppressed").as_deref(),
+        Some("1 suppression in force")
+    );
+    let end = format!("end-suppression-{}", rule.id());
+    assert!(focused(cx, &t, SharedString::from(end)));
+    untouched(cx, &t);
 }
 
 #[gpui_kit::test]

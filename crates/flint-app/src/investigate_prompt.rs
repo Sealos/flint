@@ -213,6 +213,16 @@ fn render_unavailable(cluster: &str, open: u32, reason: Option<CoverageLoss>) ->
              still run.\n\
              Alerts now unknown: {open}"
         ),
+        Some(CoverageLoss::Moved) => format!(
+            "This cluster's kubeconfig context points at another API server or proxy than the one \
+             Flint watched, so Flint does not check it until someone confirms it.\n\
+             Alerts now unknown: {open}"
+        ),
+        Some(CoverageLoss::NotInKubeconfig) => format!(
+            "This cluster's context is no longer in the kubeconfig files Flint reads, so Flint \
+             does not check it.\n\
+             Alerts now unknown: {open}"
+        ),
         Some(CoverageLoss::Incomplete) => format!(
             "Some of Flint's checks on this cluster are incomplete: some resource kinds failed to \
              load or could not be verified. Only the checks of those kinds are affected; the \

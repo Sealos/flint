@@ -626,6 +626,15 @@ pub fn grant_endpoint<'a>(server: &'a str, proxy: Option<&str>) -> Cow<'a, str> 
     }
 }
 
+/// The API server of a grant ([`grant_endpoint`]), without its proxy. A URL holds no space, so the
+/// first one ends the server. One pinned with a proxy lost its trailing slash, so compare it as
+/// [`crate::settings::server_identity`] does.
+pub(crate) fn server_of_grant(grant: &str) -> &str {
+    grant
+        .split_once(" via ")
+        .map_or(grant, |(server, _)| server)
+}
+
 /// Why a connection was not made through its proxy. Its text holds no credentials.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum ProxyRefused {

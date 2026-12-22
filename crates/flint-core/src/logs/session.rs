@@ -125,6 +125,14 @@ impl From<LogOptions> for SessionRead {
 }
 
 impl SessionRead {
+    /// A read of the pod with `uid`, whatever has its name.
+    pub fn of_pod(options: LogOptions, uid: String) -> Self {
+        Self {
+            options,
+            pod_pin: Arc::new(Some(uid).into()),
+        }
+    }
+
     pub fn with_range(&self, range: super::LogRange) -> Self {
         Self {
             options: range.apply(self.options.clone()),
@@ -1311,6 +1319,26 @@ mod tests {
         assert_eq!(last.state, LogState::PodReplaced { pod: "p".into() });
         assert_eq!(texts(&last), owned(["original"]));
         assert_eq!(run.requests().len(), 1);
+    }
+
+    // covers UP-41: a read of one exact pod reads nothing of another that has its name by then.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_of_one_pod_ignores_its_replacement() {
+        for (uid, reads) in [("0", true), ("gone", false)] {
+            let source = Arc::new(Fake::default());
+            let script = Script::Lines(owned(["line"]), None);
+            source.scripts.lock().unwrap().push_back(script);
+            let read = SessionRead::of_pod(LogOptions::default(), uid.into());
+            let config = config(100);
+            let mut feed = PodFeed::new(source.clone(), target(), read, &config);
+            let mut out = Output::new(&config);
+            while !out.has_ended() {
+                std::future::poll_fn(|cx| feed.poll(cx, &mut out)).await;
+            }
+            let replaced = LogState::PodReplaced { pod: "p".into() };
+            assert_eq!(out.state != replaced, reads);
+            assert_eq!(!out.buffer.is_empty(), reads);
+        }
     }
 
     #[tokio::test(start_paused = true)]
