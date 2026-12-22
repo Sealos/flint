@@ -750,7 +750,7 @@ impl Workspace {
         .then(|| held::list(&view.read(cx).model.card(cluster)?.held, kind))
         .flatten();
         let Some((list, (id, kind_label))) =
-            list.and_then(|list| Some((kind_entry(list.kind)?, list)).map(|(entry, l)| (l, entry)))
+            list.and_then(|list| kind_entry(list.kind).map(|entry| (list, entry)))
         else {
             self.rebuild_set_dashboard(cx);
             return;

@@ -6,7 +6,7 @@ use gpui_kit::component::Theme;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::*;
 
-use super::list_model::{CHAR_WIDTH, MARKER_CHARS, shows_marker};
+use super::list_model::{CHAR_WIDTH, MARKER_CHARS};
 
 /// The space between a name and its marker.
 const MARKER_GAP: f32 = 4.;
@@ -25,9 +25,7 @@ fn short_name(manager: &str) -> &'static str {
 /// The row's marker, with the full manager in its tooltip. A Secret list shows none: what it would
 /// read comes from annotations that are masked there.
 pub(super) fn marker(row: &Row, secret_list: bool, theme: &Theme) -> Option<AnyElement> {
-    let manager = row
-        .managed_by()
-        .filter(|_| shows_marker(row, secret_list))?;
+    let manager = row.managed_by().filter(|_| !secret_list)?;
     let tip = SharedString::from(format!("Managed by {manager}"));
     Some(
         div()

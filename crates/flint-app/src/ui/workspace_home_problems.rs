@@ -22,7 +22,9 @@ use super::super::forwards::{Confirmed, SWITCH_QUESTION};
 use crate::ui::clusters::PickedCluster;
 use crate::ui::dashboard::cluster_card::counted_problems;
 use crate::ui::dashboard::cross_cluster::problem_target;
-use crate::ui::dashboard::{HELM_RELEASES_KIND, ProblemList, counted_list, set::category_named};
+use crate::ui::dashboard::{
+    HELM_RELEASES_KIND, ProblemList, counted_list, held, set::category_named,
+};
 use crate::ui::palette::Choice;
 use crate::ui::registry::{
     ActionError, OpenCrossClusterProblem, OpenHomeProblemList, OpenObject, OpenSetMember,
@@ -345,9 +347,9 @@ impl Workspace {
     ) -> Result<(ReadPin, SlotBinding, Destination), ActionError> {
         let refused =
             || ActionError::rejected::<OpenHomeProblemList>("this count is no longer on Home");
-        let held = action.category == held::HELD;
+        let of_held = action.category == held::HELD;
         let category = category_named(&action.category);
-        if !held && category.is_none() {
+        if !of_held && category.is_none() {
             return Err(refused());
         }
         let summary = self
