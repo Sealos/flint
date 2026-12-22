@@ -64,13 +64,13 @@ use super::super::registry::{
     SelectPrevLine, SelectRow, SelectText, SetDockHeight, SetLogContext, SetLogRange, SetLogSince,
     SetNamespaces, SetPaneWidth, ShowAll, ShowAllNamespaces, ShowOverview, ShowRowMenu,
     ShowTabList, ShowYaml, SortBy, SortByAscending, SortByDescending, ToggleAnnotations,
-    ToggleClusterSidebar, ToggleClusterSwitcher, ToggleCommandPalette, ToggleGrouped,
-    ToggleHomeHealthy, ToggleHomeLayout, ToggleHomeOrder, ToggleHomeProblems, ToggleLabels,
-    ToggleLogRegex, ToggleManagedFields, ToggleMatchingOnly, ToggleNamespace, ToggleNavSection,
-    ToggleNavigation, ToggleOldRevisions, TogglePause, ToggleProblemGroup, ToggleProblemsOnly,
-    ToggleResourceSwitcher, ToggleSecretValue, ToggleSinceLastLookedCluster, ToggleSources,
-    ToggleTabErrorDetails, ToggleTimestamps, ToggleWide, ToggleWrap, UseDefaultWatchMode,
-    WatchAllKinds, WatchOpenViewsOnly,
+    ToggleClusterSidebar, ToggleClusterSwitcher, ToggleCommandPalette, ToggleExclude,
+    ToggleGrouped, ToggleHomeHealthy, ToggleHomeLayout, ToggleHomeOrder, ToggleHomeProblems,
+    ToggleLabels, ToggleLogRegex, ToggleManagedFields, ToggleMatchingOnly, ToggleNamespace,
+    ToggleNavSection, ToggleNavigation, ToggleOldRevisions, TogglePause, ToggleProblemGroup,
+    ToggleProblemsOnly, ToggleResourceSwitcher, ToggleSecretValue, ToggleSinceLastLookedCluster,
+    ToggleSources, ToggleTabErrorDetails, ToggleTimestamps, ToggleWide, ToggleWrap,
+    UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
 };
 use super::super::registry::{
     ApplyAcrossSet, ContinueFleetRun, DeleteAcrossSet, DismissFleetRun, FleetFromHomeProblem,
@@ -1058,6 +1058,7 @@ impl Workspace {
             .when::<ToggleSources>(view_open!(log, LogView::is_workload))
             .when::<ToggleGrouped>(view_open!(log, LogView::is_workload))
             .when::<ToggleMatchingOnly>(view_open!(log))
+            .when::<ToggleExclude>(view_open!(log))
             .when::<CycleLogLevels>(view_open!(log))
             .add::<ChooseLogLevels>(view_open!(log), |_, a, _| {
                 LogView::check_levels(a).map(|_| ())

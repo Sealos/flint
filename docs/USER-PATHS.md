@@ -313,7 +313,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   yet or a container that hasn't started (and why, such as `ImagePullBackOff`), waiting for a crash-looping container
   to restart (back-off) or ended, and why in plain words (no permission, can't reach the API server). Show details
   reveals the full error with credentials hidden, and Copy Error copies it under a line naming what was read, the
-  cluster and the time. A permission refusal offers Copy Error
+  cluster and the time. For a permission refusal in the usual form that is who was refused which resource in which
+  namespace, as the API server says it. A permission refusal offers Copy Error
   instead of Reconnect. The tab distinguishes an unreachable node from an unreachable API server. Once a stream has
   ended there is nothing to pause. A previous instance whose log cannot be read says so (the container may have
   been removed), with Reconnect, instead of showing the kubelet's answer as a line. The toolbar
@@ -438,7 +439,9 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   `crit`, `alert`, `emerg`, `EMERGENCY`, `DPANIC`, `SEVERE` and logrus' `ERRO` count where they stand as a level
   (`[crit]`, `CRITICAL:root:`), not in running text, and so do `INFO`, `DEBUG`, `TRACE` and `NOTICE`, which anywhere
   else say nothing about the line. An error field whose whole value is null, empty, false or 0, and "no error
-  found", are not errors. A level field Flint does not understand never makes a line harmless. When in doubt a line
+  found", are not errors. One word in brackets may stand between a time and the level, as logback writes its thread
+  (`12:00:00 [main] INFO`); without a time before them, brackets are ordinary text. A level word
+  in the thread's name does not count when the level follows it. A level field Flint does not understand never makes a line harmless. When in doubt a line
   is an error, or has no level and is counted (UP-48). Timestamps appear and disappear without reloading the
   stream; they show muted, in local time to the millisecond (the toggle's tooltip names the zone), all one width,
   with the full timestamp on hover and in copies and saves, and a dated separator where a day begins. Wrapped lines hang past the timestamp. Searching keeps the highlighting, and the current match
@@ -463,13 +466,23 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   has several, in a colour of its own. The
   full pod and container are on hover and in copies, and the prefix can be hidden. Pods that start, restart or replace deleted ones are followed without
   reopening the tab. A pod whose stream fails does not stop the others, and the tab shows how many streams are
-  live, failed or over the limit. Search, severity, timestamps and selection work as for one pod.
+  live, failed or not read. A stream is read when its log was opened and it streams, or when it ended cleanly;
+  everything else is not read, and counts once. The tab's dot is green only while everything is read. It shows
+  connecting while the rest only opens for the first time, and amber as soon as a stream failed, was refused,
+  reconnects after an error or waits for a free stream, until that stream is read: Retry alone does not clear it. A
+  container that restarts without an error stays as it was. The tooltip and the tab list say how many ("Streaming,
+  1 stream failed, 2 not read"), also while another tab is shown. The merged tab of a cluster set says the same for all
+  its clusters, and a cluster that has not answered, was refused or reconnects after an error is not read as a whole. In a dock too narrow for the counts, a warning sign with the number of streams not read
+  stays on the toolbar and opens the list of streams with Retry, which the "⋯" menu has too. Search, severity, timestamps and selection work as for one pod.
 - Tests: unit, cluster, ui.
 
 ### UP-46 Save logs to a file
 - **When** I save a log tab's lines: all of them (Cmd-S), the search matches (Shift-Cmd-S), or the selection
   (Option-Cmd-S), also from the Save menu (inside the "⋯" menu in a narrow dock) or the palette.
-- **Then** a confirmation says how many lines will be written and that the file is not redacted; after it, the native
+- **Then** a confirmation says which lines will be written and how many ("All 12,345 lines shown", "17 matching
+  lines", "3 selected lines") and that the file is not redacted. When the range was changed and the new one has
+  delivered nothing, it also says that the lines are from an earlier read, and the range button is marked as not
+  applied. While lines are selected, the notice names the key that saves the selection alone. After the confirmation, the native
   save dialog writes them as shown, with timestamps only if they are shown (in full), and the tab says how many lines
   went where.
 - Tests: unit, ui.
@@ -506,7 +519,11 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   among them. Turning the toggles off shows every line again; so does "Matching" while the search is empty. A full
   buffer (100,000 lines) is filtered without the tab stalling: what was shown stays until the filter is ready, and
   the toolbar says it is filtering. In a narrow tab the toggles move to the More menu, which scrolls in a short
-  window. With ".*" (Alt-Cmd-R) the search is a regular expression for highlights, Next and Previous Match, Save
+  window. Exclude (X, the crossed-out eye beside "Matching", or the More menu) opens a field under the toolbar: lines
+  containing its text are hidden as they arrive, together with "Matching" and the levels, and are left out of the
+  context around other lines, of copies and of saves. Lines are hidden only while the field is open; closing it shows
+  them again and keeps the text for the next time in that tab. With ".*" the text is a regular expression, so
+  `healthz|readyz` hides both; a pattern that cannot be used says why and hides nothing. With ".*" (Alt-Cmd-R) the search is a regular expression for highlights, Next and Previous Match, Save
   Matching Lines and "Matching"; an invalid or oversized pattern matches nothing and says why beside the search.
 - Tests: unit, ui.
 

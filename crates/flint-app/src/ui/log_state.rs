@@ -41,6 +41,7 @@ impl LogView {
             filter: FilterState {
                 matching_only: self.matching_only,
                 levels: self.levels.label(),
+                exclude: self.exclude_query().map(|query| query.text),
                 without_level: self.hidden_without_level(),
                 context: self.context,
                 rows: self.is_filtered().then(|| self.row_count()),
@@ -89,6 +90,8 @@ impl LogView {
     pub fn focus_in(&self, window: &Window, cx: &App) -> Option<Focus> {
         if self.search_input.focus_handle(cx).is_focused(window) {
             Some(Focus::LogSearch)
+        } else if self.exclude.is_focused(window, cx) {
+            Some(Focus::LogExclude)
         } else if self.focus.contains_focused(window, cx) {
             Some(Focus::Log)
         } else {
@@ -398,11 +401,12 @@ mod tests {
 
     #[test]
     fn streams_are_counted_as_the_toolbar_counts_them() {
-        let stream = |pod: &str, state| StreamStatus {
-            source: Arc::new(LineSource::new(pod, "app")),
-            uid: format!("uid-{pod}"),
-            state,
-            queued: false,
+        let stream = |pod: &str, state| {
+            StreamStatus::new(
+                Arc::new(LineSource::new(pod, "app")),
+                format!("uid-{pod}"),
+                state,
+            )
         };
         let counts = stream_counts(&PodSetStatus {
             selector: Some("app=web".into()),
