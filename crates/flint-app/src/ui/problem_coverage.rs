@@ -102,6 +102,7 @@ impl ProblemCoverage {
                     None => "Open the cluster".to_owned(),
                 }),
                 aliases: vec![format!("{} {state}", c.cluster)],
+                bound: None,
             }
         })
     }
