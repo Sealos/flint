@@ -1,6 +1,6 @@
 //! When a Sign in was clicked. The click is consent for one start of a cluster's sign-in program,
-//! good for [`SIGN_IN_WINDOW`], time the computer sleeps included ([`sleep_clock`]): a click made
-//! before the lid was closed starts nothing on wake.
+//! good for a minute, time the computer sleeps included: a click made before the lid was closed
+//! starts nothing on wake.
 
 use std::time::{Duration, Instant};
 
