@@ -49,10 +49,11 @@ pub use super::alert_center::{
 };
 use super::compare::COMPARE_VIEW;
 pub use super::compare::{
-    CollapseCompareRow, CompareObject, CopyComparePath, CopyCompareValue, OpenCompare,
-    PageDownCompareField, PageUpCompareField, RefreshCompare, ScrollToCompareFieldEnd,
-    ScrollToCompareFieldStart, SelectCompareRow, SelectNextCompareRow, SelectPreviousCompareRow,
-    ToggleCompareRow, ToggleCompareSame, ToggleCompareVolatile,
+    CollapseCompareRow, CompareObject, CopyComparePath, CopyCompareValue, CopyComparison,
+    OpenCompare, PageDownCompareField, PageUpCompareField, RefreshCompare, ReopenCompareColumn,
+    ScrollToCompareFieldEnd, ScrollToCompareFieldStart, SelectCompareRow, SelectNextCompareRow,
+    SelectPreviousCompareRow, ToggleCompareRow, ToggleCompareSame, ToggleCompareStatus,
+    ToggleCompareVolatile,
 };
 pub use super::confirm::ConfirmAlternative;
 pub use super::dashboard::set::helm::OpenSetHelmRelease;
@@ -361,6 +362,8 @@ actions!(
     [
         /// Show the window's port forwards, on every cluster.
         ShowPortForwards,
+        /// Take the rows of ended port forwards out of the panel; running ones stay.
+        ClearEndedForwards,
         /// Show the row of the port forward that failed last, while its notice shows.
         ShowForwardFailure,
         /// Take the notices of failed port forwards away; their rows stay in the panel.
@@ -396,6 +399,30 @@ pub struct RestartPortForward {
     pub id: u64,
 }
 
+/// Copy a running port-forward's local address.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = port_forward, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct CopyForwardAddress {
+    pub id: u64,
+}
+
+/// Copy the URL of a running port-forward to an HTTP port.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = port_forward, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct CopyForwardUrl {
+    pub id: u64,
+}
+
+/// Show the dock on what is open on one cluster: a shell, a log tab or its port forwards.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = dock, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct ShowClusterSessions {
+    pub cluster: String,
+}
+
 /// Open a running port-forward's local address in the browser.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
 #[action(namespace = port_forward, no_json)]
@@ -422,6 +449,10 @@ actions!(
         ShowDrainReport,
         /// Stop following every rollout this window follows. Nothing is sent to the cluster.
         StopFollowingRollouts,
+        /// Take down every notice of a write that did not end well.
+        DismissWriteNotices,
+        /// Show every notice of a write that did not end well, or only the newest.
+        ToggleWriteNotices,
         /// Stop the selected autoscaler scaling, after a review and a confirmation.
         PauseAutoscaler,
         /// Ask for a replica count to hold the selected autoscaler's workload at, then review
@@ -473,6 +504,8 @@ actions!(
         ToggleDock,
         /// Close the dock's active tab, ending its session.
         CloseActiveTab,
+        /// Close every log and shell tab whose session ended or failed.
+        CloseEndedTabs,
         /// List every dock tab, with its cluster and status, to show one.
         ShowTabList,
         /// Scroll the dock's tab strip one tab to the left without changing the active tab.
@@ -514,6 +547,8 @@ actions!(
         ToggleGrouped,
         /// Show only the lines matching the search (with context), or every line.
         ToggleMatchingOnly,
+        /// Hide the lines matching the text to exclude, or show them again.
+        ToggleExclude,
         /// Step through all levels, Warn+ (warnings and errors) and errors only.
         CycleLogLevels,
         /// Read the log search as a regular expression, or as plain text.
@@ -555,6 +590,22 @@ actions!(
 #[action(namespace = workspace, no_json)]
 #[serde(deny_unknown_fields)]
 pub struct StopFollowingRollout {
+    pub id: u64,
+}
+
+/// Open the object of a write that did not end well on its cluster, by its notice.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct OpenWriteNotice {
+    pub id: u64,
+}
+
+/// Take down the notice of a write that did not end well.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct DismissWriteNotice {
     pub id: u64,
 }
 
@@ -2525,7 +2576,7 @@ pub fn init(cx: &mut App) {
         push(&mut bindings, keys, Box::new(NoAction), &field, cx);
     }
     // In a confirmation whose OK ends sessions, Enter cancels, as Escape does: that dialog's own
-    // keys are off, and these answer for it.
+    // keys are off, and these answer for it. So it does on any confirmation's focused Cancel.
     for keys in ["enter", "escape"] {
         bindings.push(KeyBinding::new(
             keys,
@@ -2533,6 +2584,12 @@ pub fn init(cx: &mut App) {
             Some(super::confirm::DEFAULT_CANCEL),
         ));
     }
+    // A confirmation's third button takes its own Enter, which the dialog would confirm with.
+    bindings.push(KeyBinding::new(
+        "enter",
+        NoAction,
+        Some(super::confirm::OWN_ENTER),
+    ));
     // On a focused background sign-in switch Enter is the switch's own: the Settings dialog binds
     // it to Confirm, which would take it before the switch sees it. The deeper context wins, and
     // no binding there lets the key through. Consent still comes from the switch's handler alone.
@@ -3028,6 +3085,7 @@ const SIDEBAR_PIN: &[Arg] = &[
     arg("pinned", "true or false", ArgKind::Bool),
 ];
 const FOLLOW_ID: &[Arg] = &[arg("id", "the followed rollout's line", ArgKind::Number)];
+const WRITE_NOTICE_ID: &[Arg] = &[arg("id", "the write's notice", ArgKind::Number)];
 const ALERT_FILTER: &[Arg] = &[
     arg(
         "field",
@@ -3444,6 +3502,14 @@ const ROW: &[Arg] = &[
     arg("name", "object name", ArgKind::Text),
 ];
 const RECORDING: &[Arg] = &[arg("id", "the recording's number", ArgKind::Number)];
+const REOPEN_COMPARE: &[Arg] = &[
+    arg("cluster", "kubeconfig context name", ArgKind::Cluster),
+    arg(
+        "definition",
+        "the connection definition its column shows",
+        ArgKind::Number,
+    ),
+];
 const COMPARE_ROW: &[Arg] = &[arg("path", "the field's path", ArgKind::Text)];
 const ACTION_LOG_ENTRY: &[Arg] = &[arg("id", "the entry's id", ArgKind::Text)];
 const RECORD_OBJECT: &[Arg] = &[
@@ -5549,6 +5615,32 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::View, S::Workspace)
         .hidden(),
+        Spec::with_args::<CopyForwardAddress>(
+            "Copy Forward Address…",
+            "Copy a running port forward's local address.",
+            FORWARD_ID,
+        )
+        .of(C::View, S::Workspace)
+        .hidden(),
+        Spec::with_args::<CopyForwardUrl>(
+            "Copy Forward URL…",
+            "Copy the URL of a running port forward to an HTTP port.",
+            FORWARD_ID,
+        )
+        .of(C::View, S::Workspace)
+        .hidden(),
+        Spec::with_args::<ShowClusterSessions>(
+            "Show Cluster Sessions…",
+            "Show the dock on what is open on one cluster. The selected cluster stays.",
+            CLUSTER,
+        )
+        .of(C::View, S::Workspace)
+        .hidden(),
+        Spec::unit::<ClearEndedForwards>(
+            "Clear Ended Port Forwards",
+            "Take the rows of ended port forwards out of the panel. Running ones stay.",
+        )
+        .of(C::View, S::Workspace),
         Spec::unit::<ShowForwardFailure>(
             "Show Failed Port Forward",
             "Show the row of the port forward that failed last, while its notice shows.",
@@ -5645,6 +5737,32 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::Detail, S::Workspace)
         .hidden(),
+        Spec::unit::<DismissWriteNotices>(
+            "Dismiss All Write Notices",
+            "Take down every notice of a write that did not end well. Nothing is sent to the \
+             cluster.",
+        )
+        .of(C::Detail, S::Workspace),
+        Spec::unit::<ToggleWriteNotices>(
+            "Show All Write Notices",
+            "Show every notice of a write that did not end well, or only the newest five.",
+        )
+        .of(C::Detail, S::Workspace),
+        Spec::with_args::<OpenWriteNotice>(
+            "Open Written Object…",
+            "Open the object of a write that did not end well on its cluster, by its notice.",
+            WRITE_NOTICE_ID,
+        )
+        .of(C::Detail, S::Workspace)
+        .hidden(),
+        Spec::with_args::<DismissWriteNotice>(
+            "Dismiss Write Notice…",
+            "Take down the notice of a write that did not end well. Nothing is sent to the \
+             cluster.",
+            WRITE_NOTICE_ID,
+        )
+        .of(C::Detail, S::Workspace)
+        .hidden(),
         Spec::unit::<PauseAutoscaler>(
             "Pause Selected Autoscaler",
             "Stop the selected KEDA ScaledObject scaling, at its current replicas, after a \
@@ -5707,11 +5825,29 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<RefreshCompare>("Refresh Comparison", "Read the compared object again.")
             .of(C::Detail, S::Compare)
             .keys(&["secondary-r"], Some(COMPARE_VIEW)),
+        Spec::with_args::<ReopenCompareColumn>(
+            "Reopen Compared Cluster…",
+            "Read a compared cluster whose connection changed, as it is now.",
+            REOPEN_COMPARE,
+        )
+        .of(C::Detail, S::Compare)
+        .hidden(),
         Spec::unit::<ToggleCompareSame>("Toggle Matching Fields", "Show the fields that match.")
             .of(C::Detail, S::Compare),
         Spec::unit::<ToggleCompareVolatile>(
             "Toggle Cluster-Assigned Fields",
-            "Include the fields each cluster assigns for itself.",
+            "Include the metadata each cluster assigns for itself.",
+        )
+        .of(C::Detail, S::Compare),
+        Spec::unit::<ToggleCompareStatus>(
+            "Toggle Compared Status",
+            "Compare the object's status on each cluster too.",
+        )
+        .of(C::Detail, S::Compare),
+        Spec::unit::<CopyComparison>(
+            "Copy Comparison",
+            "Copy the differing fields with their clusters and values as Markdown. A Secret's \
+             values stay hidden.",
         )
         .of(C::Detail, S::Compare),
         Spec::with_args::<SelectCompareRow>(
@@ -5746,26 +5882,26 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .of(C::Detail, S::Compare)
         .keys(&["escape"], Some(COMPARE_PLAIN)),
         Spec::unit::<PageUpCompareField>(
-            "Page Up in Full Field Values",
-            "Scroll the field read in full up by a page.",
+            "Page Up in Comparison",
+            "Scroll the field read in full, or the list of fields, up by a page.",
         )
         .of(C::Detail, S::Compare)
         .keys(&["pageup"], Some(COMPARE_PLAIN)),
         Spec::unit::<PageDownCompareField>(
-            "Page Down in Full Field Values",
-            "Scroll the field read in full down by a page.",
+            "Page Down in Comparison",
+            "Scroll the field read in full, or the list of fields, down by a page.",
         )
         .of(C::Detail, S::Compare)
         .keys(&["pagedown"], Some(COMPARE_PLAIN)),
         Spec::unit::<ScrollToCompareFieldStart>(
-            "Scroll to Start of Field Values",
-            "Scroll to the start of the field read in full.",
+            "Go to Start of Comparison",
+            "Go to the start of the field read in full, or to the first field.",
         )
         .of(C::Detail, S::Compare)
         .keys(&["home"], Some(COMPARE_PLAIN)),
         Spec::unit::<ScrollToCompareFieldEnd>(
-            "Scroll to End of Field Values",
-            "Scroll to the end of the field read in full.",
+            "Go to End of Comparison",
+            "Go to the end of the field read in full, or to the last field.",
         )
         .of(C::Detail, S::Compare)
         .keys(&["end"], Some(COMPARE_PLAIN)),
@@ -5846,6 +5982,11 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .of(C::View, S::Dock)
         // Wherever focus is in the window, not only in the dock (#177).
         .keys(&["secondary-w"], Some(WORKSPACE)),
+        Spec::unit::<CloseEndedTabs>(
+            "Close Ended Dock Tabs",
+            "Close every log and shell tab whose session ended or failed. Running ones stay.",
+        )
+        .of(C::View, S::Dock),
         Spec::unit::<NextTab>("Next Dock Tab", "Show the dock's next tab.")
             .of(C::View, S::Dock)
             .keys(&["ctrl-tab"], Some(DOCK)),
@@ -5958,6 +6099,13 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::Logs, S::Logs)
         .keys(&["m"], Some(LOG_PLAIN)),
+        Spec::unit::<ToggleExclude>(
+            "Toggle Exclude Lines",
+            "Open the field for a text to exclude and hide the lines containing it, or show them \
+             again.",
+        )
+        .of(C::Logs, S::Logs)
+        .keys(&["x"], Some(LOG_PLAIN)),
         Spec::unit::<CycleLogLevels>(
             "Cycle Log Levels",
             "Step through All Levels, Warn+ (warnings and errors) and Errors Only.",
@@ -5972,7 +6120,7 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .of(C::Logs, S::Logs),
         Spec::unit::<ToggleLogRegex>(
             "Toggle Regex Search",
-            "Read the log search as a regular expression, or as plain text.",
+            "Read the log search and the text to exclude as regular expressions, or as plain text.",
         )
         .of(C::Logs, S::Logs)
         .keys(&["secondary-alt-r"], Some(LOG_VIEW)),
@@ -6061,7 +6209,8 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .keys(&["escape"], Some(LOG_PLAIN)),
         Spec::unit::<LeaveSearch>(
             "Leave Log Search",
-            "Clear the log search; when it is empty, move focus back to the lines.",
+            "Clear the log search, or the text to exclude; when it is empty, move focus back to \
+             the lines.",
         )
         .of(C::Logs, S::Logs)
         .keys(&["escape"], Some(LOG_SEARCH))

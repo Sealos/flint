@@ -35,6 +35,7 @@ mod cluster_tag;
 mod clusters;
 mod compare;
 mod confirm;
+mod confirm_keys;
 mod connection_progress;
 mod dashboard;
 #[cfg(test)]
@@ -88,6 +89,7 @@ mod object;
 mod palette;
 mod palette_model;
 mod pending_threshold;
+mod port_forward_row;
 mod port_forward_view;
 mod problem_coverage;
 mod quit_flush;
@@ -156,6 +158,7 @@ mod workspace;
 mod write_binding;
 mod write_confirm;
 mod write_follow;
+mod write_notices;
 mod yaml_diff;
 
 use std::cell::Cell;

@@ -139,7 +139,7 @@ fn up_70_74_port_forward_panel_on_kind() -> Result<()> {
     app.screenshot_themes("up70-service-forward")?;
 
     // A pod declares no port: type the one to reach and a local port to take.
-    let chosen = closed_port();
+    let chosen = free_port();
     forward_from(&app, "pods", &first_web_pod(&app)?)?;
     app.type_text("80")?;
     app.press_key("tab")?;

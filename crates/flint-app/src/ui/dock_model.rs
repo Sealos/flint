@@ -21,6 +21,9 @@ const CHIP_EXTRA_CHARS: usize = 12;
 pub enum TabStatus {
     Starting,
     Live,
+    /// At work, but part of what it should read is missing: some of a workload's log streams
+    /// failed or are not read ([`super::dock::DockItem::tab_gap`] says which).
+    Partial,
     /// Read once and not watched since: what the tab shows may have changed on the cluster.
     Read,
     Retrying,
@@ -34,6 +37,7 @@ impl TabStatus {
         match self {
             TabStatus::Starting => "starting",
             TabStatus::Live => "live",
+            TabStatus::Partial => "live in part",
             TabStatus::Read => "read",
             TabStatus::Retrying => "reconnecting",
             TabStatus::Ended => "ended",
@@ -48,7 +52,11 @@ impl TabStatus {
 /// opening the request again opens a fresh tab beside it.
 pub fn reopens(status: TabStatus, reads_to_end: bool) -> bool {
     match status {
-        TabStatus::Starting | TabStatus::Live | TabStatus::Read | TabStatus::Retrying => true,
+        TabStatus::Starting
+        | TabStatus::Live
+        | TabStatus::Partial
+        | TabStatus::Read
+        | TabStatus::Retrying => true,
         TabStatus::Ended => reads_to_end,
         TabStatus::Failed => false,
     }
@@ -61,7 +69,7 @@ pub fn ends_a_session(status: TabStatus, reads_to_end: bool) -> bool {
     !reads_to_end
         && matches!(
             status,
-            TabStatus::Starting | TabStatus::Live | TabStatus::Retrying
+            TabStatus::Starting | TabStatus::Live | TabStatus::Partial | TabStatus::Retrying
         )
 }
 
@@ -71,8 +79,8 @@ pub const STRIP_CONTROLS: f32 = 2. * STRIP_EDGE + STRIP_COUNT;
 pub const STRIP_EDGE: f32 = 16.;
 /// The width of the hidden-tabs button.
 pub const STRIP_COUNT: f32 = 52.;
-/// The width of the buttons that end the tab bar (the tab list and hide), until it is measured.
-pub const BAR_BUTTONS: f32 = 64.;
+/// The width of the buttons that end the tab bar (the tab list, maximize and hide), until it is measured.
+pub const BAR_BUTTONS: f32 = 88.;
 /// Pixels of wheel or trackpad travel that move the strip by one tab.
 pub const STRIP_STEP: f32 = 24.;
 
@@ -220,10 +228,28 @@ impl LiveSessions {
     }
 }
 
+/// What keeps a cluster's port forwards running (`sync_forwards` in flint-core), the first that
+/// holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForwardsStay {
+    /// They survive a change of cluster.
+    KeptWatching,
+    /// It is a member of the open set.
+    InSet,
+    Selected,
+    /// Nothing: the next change of cluster ends them.
+    Unneeded,
+}
+
 /// What a sidebar cluster's badge says of the sessions open on it: the count, and the tooltip
 /// that names them ("1 shell and 2 log streams, 1 port forward"). `forwards` are those running
 /// and those that failed and are still listed, which it counts apart. `None` with neither.
-pub fn live_badge(live: LiveSessions, (forwards, failed): (usize, usize)) -> Option<LiveBadge> {
+/// `stay` is what keeps the running ones going.
+pub fn live_badge(
+    live: LiveSessions,
+    (forwards, failed): (usize, usize),
+    stay: ForwardsStay,
+) -> Option<LiveBadge> {
     let total = live.total() + forwards;
     let failure = match failed {
         0 => None,
@@ -237,13 +263,28 @@ pub fn live_badge(live: LiveSessions, (forwards, failed): (usize, usize)) -> Opt
             failed: true,
         });
     }
-    let ends = match (live.is_empty(), forwards) {
+    let disconnecting = match (live.is_empty(), forwards) {
         (_, 0) => "Disconnecting ends Flint's connections to them.",
-        (true, _) => "They stay only while the cluster is kept watching.",
+        (true, _) => "Disconnecting stops them.",
         (false, _) => {
-            "Disconnecting ends Flint's connections to the shells and log streams; port forwards \
-             stay only while the cluster is kept watching."
+            "Disconnecting ends Flint's connections to the shells and log streams, and stops the \
+             port forwards."
         }
+    };
+    let ends = match (forwards, stay) {
+        (0, _) => disconnecting.to_owned(),
+        (_, ForwardsStay::KeptWatching) => format!(
+            "{disconnecting} Port forwards go on when another cluster is selected, as this one \
+             is kept watching."
+        ),
+        (_, ForwardsStay::InSet) => format!(
+            "{disconnecting} Leaving the set or selecting another cluster stops the port \
+             forwards, unless this one is kept watching."
+        ),
+        (_, ForwardsStay::Selected | ForwardsStay::Unneeded) => format!(
+            "{disconnecting} Selecting another cluster stops the port forwards, unless this one \
+             is kept watching."
+        ),
     };
     let leaves = live.shells_leave();
     let forwards = match forwards {
@@ -685,7 +726,7 @@ mod tests {
     #[test]
     fn only_live_tabs_answer_for_their_request() {
         use TabStatus::*;
-        for status in [Starting, Live, Retrying] {
+        for status in [Starting, Live, Partial, Retrying] {
             assert!(reopens(status, false), "{status:?}");
         }
         assert!(!reopens(Ended, false));
@@ -699,7 +740,7 @@ mod tests {
     #[test]
     fn only_working_sessions_count_as_live() {
         use TabStatus::*;
-        for status in [Starting, Live, Retrying] {
+        for status in [Starting, Live, Partial, Retrying] {
             assert!(ends_a_session(status, false), "{status:?}");
             assert!(!ends_a_session(status, true), "{status:?} previous logs");
         }
@@ -955,23 +996,34 @@ mod tests {
     // covers #270: a cluster's badge counts the sessions open on it and names them.
     #[test]
     fn a_cluster_badge_counts_its_sessions() {
-        use super::{LiveBadge, live_badge};
-        assert_eq!(live_badge(LiveSessions::default(), (0, 0)), None);
-        let LiveBadge { label, tip, failed } =
-            live_badge(LiveSessions { shells: 1, logs: 2 }, (1, 0)).unwrap();
+        use super::{ForwardsStay, LiveBadge, live_badge};
+        assert_eq!(
+            live_badge(LiveSessions::default(), (0, 0), ForwardsStay::Selected),
+            None
+        );
+        let LiveBadge { label, tip, failed } = live_badge(
+            LiveSessions { shells: 1, logs: 2 },
+            (1, 0),
+            ForwardsStay::Selected,
+        )
+        .unwrap();
         assert!(!failed);
         assert_eq!(label, "4 live");
         assert!(
             tip.starts_with("1 shell and 2 log streams, 1 port forward open"),
             "{tip}"
         );
-        assert!(tip.contains("port forwards stay only while"), "{tip}");
-        let LiveBadge { label, tip, .. } = live_badge(LiveSessions::default(), (3, 0)).unwrap();
+        assert!(tip.contains("and stops the port forwards"), "{tip}");
+        let LiveBadge { label, tip, .. } =
+            live_badge(LiveSessions::default(), (3, 0), ForwardsStay::KeptWatching).unwrap();
         assert_eq!(label, "3 live");
         assert!(tip.starts_with("3 port forwards open"), "{tip}");
-        assert!(!tip.contains("Disconnecting ends"), "{tip}");
-        let LiveBadge { tip, .. } =
-            live_badge(LiveSessions { shells: 1, logs: 0 }, (0, 0)).unwrap();
+        let LiveBadge { tip, .. } = live_badge(
+            LiveSessions { shells: 1, logs: 0 },
+            (0, 0),
+            ForwardsStay::Selected,
+        )
+        .unwrap();
         assert!(
             tip.ends_with(
                 "Disconnecting ends Flint's connections to them. A command still running in the \
@@ -981,17 +1033,44 @@ mod tests {
         );
     }
 
+    // covers UP-24, UP-70: the tooltip says what ends the forwards where they are now, and always
+    // that disconnecting does.
+    #[test]
+    fn the_badge_says_what_ends_a_clusters_forwards() {
+        use super::{ForwardsStay, live_badge};
+        for (stay, says) in [
+            (
+                ForwardsStay::KeptWatching,
+                "Port forwards go on when another cluster is selected",
+            ),
+            (
+                ForwardsStay::InSet,
+                "Leaving the set or selecting another cluster stops the port forwards, unless",
+            ),
+            (
+                ForwardsStay::Selected,
+                "Selecting another cluster stops the port forwards, unless",
+            ),
+        ] {
+            let tip = live_badge(LiveSessions::default(), (1, 0), stay)
+                .unwrap()
+                .tip;
+            assert!(tip.contains("Disconnecting stops them."), "{tip}");
+            assert!(tip.contains(says), "{stay:?}: {tip}");
+        }
+    }
+
     // covers UP-70: the badge counts a failed forward, which is not live, also when it is all
     // there is.
     #[test]
     fn a_cluster_badge_counts_failed_forwards_apart() {
-        use super::live_badge;
-        let badge = live_badge(LiveSessions::default(), (2, 1)).unwrap();
+        use super::{ForwardsStay, live_badge};
+        let badge = live_badge(LiveSessions::default(), (2, 1), ForwardsStay::Selected).unwrap();
         assert_eq!(badge.label, "2 live, 1 failed");
         assert!(badge.failed);
         assert!(badge.tip.starts_with("2 port forwards open"), "{badge:?}");
         assert!(badge.tip.contains("1 port forward failed"), "{badge:?}");
-        let badge = live_badge(LiveSessions::default(), (0, 2)).unwrap();
+        let badge = live_badge(LiveSessions::default(), (0, 2), ForwardsStay::Selected).unwrap();
         assert_eq!(badge.label, "2 failed");
         assert_eq!(badge.tip, "2 port forwards failed: see Port Forwards.");
     }

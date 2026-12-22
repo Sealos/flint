@@ -2,16 +2,21 @@
 //!
 //! Only reads what a front end already fetched: nothing here connects, runs a credential command
 //! or writes. A Secret's hidden values are dropped before fields are compared, so a result cannot
-//! say whether two of them are equal. Fields that differ on every cluster by nature (`uid`,
-//! `resourceVersion`, `status`, ...) are left out unless asked for.
+//! say whether two of them are equal. The status, and the fields that differ on every cluster by
+//! nature (`uid`, `resourceVersion`, ...), are left out unless asked for. What each object is going
+//! through ([`SideHealth`]) is told whatever is asked for, so a match never hides it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use serde::Deserialize as _;
 use serde_json::Value;
 
+use crate::conditions::{ConditionHealth, condition_health};
 use crate::read::{KindId, ObjectDetail, with_managed_fields};
 use crate::redact;
+use crate::replicas::{Health, ReplicaFacts, ReplicaKind, Rollout};
+use crate::table::WireItem;
 
 /// `metadata` fields each cluster assigns for itself.
 const VOLATILE_METADATA: &[&str] = &[
@@ -108,8 +113,18 @@ fn says_not_found(kind: &KindId, error: &str) -> bool {
 /// What a comparison includes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CompareOptions {
-    /// Keep the fields each cluster assigns for itself.
+    /// Keep the metadata each cluster assigns for itself.
     pub include_volatile: bool,
+    /// Keep the status. A Secret's is never kept.
+    pub include_status: bool,
+}
+
+/// What an object is going through on one cluster, whatever fields are compared.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SideHealth {
+    pub deleting: bool,
+    /// What its status says is wrong, in Flint's own words. `None` is not a claim that it is well.
+    pub trouble: Option<String>,
 }
 
 /// A cluster's state in a comparison.
@@ -189,6 +204,48 @@ pub struct Coverage {
 pub struct Comparison {
     pub sides: Vec<SideState>,
     pub rows: Vec<CompareRow>,
+    /// One per cluster, empty where no object was read.
+    pub health: Vec<SideHealth>,
+    /// What it was asked to include.
+    pub options: CompareOptions,
+    /// An object has a status, which was not compared.
+    pub status_skipped: bool,
+    /// The object is a Secret, whose status is never compared, whatever was asked for.
+    pub secret: bool,
+}
+
+impl CompareRow {
+    /// Which clusters hold another value than the most common one, which need not be a majority,
+    /// among those that have the object. None when two
+    /// values are equally common, so with two clusters neither is called the odd one out, and
+    /// none for a list's order. Hidden values count as one, so this says nothing about them.
+    pub fn outliers(&self, sides: &[SideState]) -> Vec<bool> {
+        let none = vec![false; self.values.len()];
+        if self.state != RowState::Differs || self.path.ends_with(ORDER) {
+            return none;
+        }
+        let compared = |side: usize| sides.get(side) == Some(&SideState::Present);
+        let votes = |value: &FieldValue| {
+            (self.values.iter().enumerate())
+                .filter(|(side, other)| compared(*side) && *other == value)
+                .count()
+        };
+        let counted: Vec<(&FieldValue, usize)> = (self.values.iter().enumerate())
+            .filter(|(side, _)| compared(*side))
+            .map(|(_, value)| (value, votes(value)))
+            .collect();
+        let most = counted.iter().map(|(_, n)| *n).max().unwrap_or_default();
+        let mut leading = counted.iter().filter(|(_, n)| *n == most);
+        let Some((common, _)) = leading.next() else {
+            return none;
+        };
+        if leading.any(|(value, _)| value != common) {
+            return none;
+        }
+        (self.values.iter().enumerate())
+            .map(|(side, value)| compared(side) && value != *common)
+            .collect()
+    }
 }
 
 impl Comparison {
@@ -199,6 +256,9 @@ impl Comparison {
             return;
         };
         *state = SideState::Unavailable(why.to_owned());
+        if let Some(health) = self.health.get_mut(side) {
+            *health = SideHealth::default();
+        }
         for row in &mut self.rows {
             if let Some(value) = row.values.get_mut(side) {
                 *value = FieldValue::Unknown;
@@ -281,7 +341,119 @@ pub fn compare(target: &CompareTarget, reads: &[SideRead], options: CompareOptio
         })
         .filter(is_row)
         .collect();
-    Comparison { sides, rows }
+    let present = || {
+        reads.iter().map(|read| match read {
+            SideRead::Present(detail) => Some(&detail.object),
+            _ => None,
+        })
+    };
+    let secret = redact::is_secret_list(target.kind.as_str())
+        || present()
+            .flatten()
+            .any(|object| is_secret(&target.kind, object));
+    Comparison {
+        sides,
+        rows,
+        health: present()
+            .map(|object| object.map_or_else(SideHealth::default, |o| health_of(&target.kind, o)))
+            .collect(),
+        options,
+        status_skipped: !secret && !options.include_status && present().flatten().any(has_status),
+        secret,
+    }
+}
+
+fn has_status(object: &Value) -> bool {
+    match object.get("status") {
+        None | Some(Value::Null) => false,
+        Some(Value::Object(fields)) => !fields.is_empty(),
+        Some(_) => true,
+    }
+}
+
+fn is_secret(kind: &KindId, object: &Value) -> bool {
+    redact::is_secret_list(kind.as_str()) || redact::is_secret_object(object)
+}
+
+fn health_of(kind: &KindId, object: &Value) -> SideHealth {
+    let deleting = object.pointer("/metadata/deletionTimestamp");
+    SideHealth {
+        deleting: deleting.is_some_and(|at| !at.is_null()),
+        trouble: (!is_secret(kind, object))
+            .then(|| replicas_trouble(kind, object).or_else(|| status_trouble(kind, object)))
+            .flatten(),
+    }
+}
+
+/// A workload short of its replicas, by the rule its list's Ready column follows.
+fn replicas_trouble(kind: &KindId, object: &Value) -> Option<String> {
+    let name = object.get("kind").and_then(Value::as_str)?;
+    let kind = ReplicaKind::detect(Some(kind.group()), name)?;
+    let item = WireItem::deserialize(object).ok()?;
+    let facts = ReplicaFacts::from_object(kind, &item, item.metadata.generation);
+    if !matches!(facts.health(), Health::Red | Health::Amber) {
+        return None;
+    }
+    if facts.rollout() == Rollout::Stuck {
+        return Some("rollout stuck".to_owned());
+    }
+    Some(format!("{} of {} ready", facts.ready, facts.desired))
+}
+
+/// Kinds whose conditions Flint knows one by one ([`condition_health`]).
+const KNOWN_CONDITIONS: &[&str] = &[
+    "pods",
+    "nodes",
+    "deployments.apps",
+    "jobs.batch",
+    "horizontalpodautoscalers.autoscaling",
+    "customresourcedefinitions.apiextensions.k8s.io",
+];
+/// Conditions whose `False` means trouble whatever the kind. Any other can be an idle state of a
+/// healthy object: an operator's `Progressing` is `False` once it has nothing to do.
+const TROUBLE_WHEN_FALSE: &[&str] = &["Ready", "Available", "Healthy"];
+/// Kinds whose phase says that they are not there yet, or failed.
+const KNOWN_PHASES: &[&str] = &["pods", "persistentvolumes", "persistentvolumeclaims"];
+
+/// Whether a condition says that something is wrong with an object of `kind`; in doubt, no.
+fn is_failing(kind: &KindId, type_: &str, status: &str, reason: Option<&str>) -> bool {
+    let kind = kind.as_str();
+    if TROUBLE_WHEN_FALSE.contains(&type_) && status == "False" {
+        return true;
+    }
+    // One that stopped reporting is `Unknown`, which is not ready either.
+    if type_ == "Ready" && status == "Unknown" && ["pods", "nodes"].contains(&kind) {
+        return true;
+    }
+    KNOWN_CONDITIONS.contains(&kind)
+        && condition_health(type_, status, reason) == ConditionHealth::Failing
+}
+
+/// The first condition known to be failing, `Ready` before the others, or a phase that is not
+/// there yet. Only words from Flint's own lists are repeated, never the server's text.
+fn status_trouble(kind: &KindId, object: &Value) -> Option<String> {
+    let status = object.get("status")?;
+    let phase = status.get("phase").and_then(Value::as_str);
+    if phase == Some("Succeeded") {
+        // A finished pod is not ready, and nothing is wrong with it.
+        return None;
+    }
+    let conditions = status.get("conditions").and_then(Value::as_array);
+    let mut failing: Vec<(&str, &str)> = (conditions.into_iter().flatten())
+        .filter_map(|condition| {
+            let text = |field: &str| condition.get(field).and_then(Value::as_str);
+            let (type_, status) = (text("type")?, text("status")?);
+            is_failing(kind, type_, status, text("reason")).then_some((type_, status))
+        })
+        .collect();
+    failing.sort_by_key(|(type_, _)| *type_ != "Ready");
+    if let Some((type_, status)) = failing.first() {
+        return Some(format!("{type_} is {status}"));
+    }
+    phase
+        .filter(|_| KNOWN_PHASES.contains(&kind.as_str()))
+        .filter(|phase| ["Pending", "Failed", "Lost"].contains(phase))
+        .map(|phase| format!("phase is {phase}"))
 }
 
 /// An order row only exists to report a reorder.
@@ -384,8 +556,7 @@ fn fields_of(
     detail: &ObjectDetail,
     options: CompareOptions,
 ) -> BTreeMap<String, Field> {
-    let is_secret =
-        redact::is_secret_list(kind.as_str()) || redact::is_secret_object(&detail.object);
+    let is_secret = is_secret(kind, &detail.object);
     let mut object = if options.include_volatile && !is_secret {
         with_managed_fields(&detail.object, detail.managed_fields.as_ref())
     } else {
@@ -393,6 +564,11 @@ fn fields_of(
     };
     if !options.include_volatile {
         strip_volatile(&mut object);
+    }
+    if (!options.include_status || is_secret)
+        && let Some(root) = object.as_object_mut()
+    {
+        root.remove("status");
     }
     let mut out = BTreeMap::new();
     if is_secret {
@@ -406,7 +582,6 @@ fn strip_volatile(object: &mut Value) {
     let Some(root) = object.as_object_mut() else {
         return;
     };
-    root.remove("status");
     let Some(meta) = root.get_mut("metadata").and_then(Value::as_object_mut) else {
         return;
     };

@@ -177,6 +177,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - **Then** the old cluster's watches stop. Switching back loads fresh data; a cluster kept watching keeps its recent
   lists (UP-78). Log and exec sessions keep running across the switch; a port-forward keeps running only if its
   cluster has keep watching on. One never starts on a connection a click signed in for a fleet action alone (UP-103).
+- A switch or a closed set that would end a port-forward says in its question how Keep Watching would keep it: turned
+  on, or signed in or confirmed again where it is on and waits for that. Where it could not, the question says nothing.
 - A move that would end a running port-forward asks first, naming each one by its quoted cluster and its target, local
   address and remote port; Enter cancels and nothing moves. It asks before a switch (also the first pick, and a pick
   of the selected cluster that leaves a set), Disconnect (which on the selected cluster ends the forwards of every
@@ -313,7 +315,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   yet or a container that hasn't started (and why, such as `ImagePullBackOff`), waiting for a crash-looping container
   to restart (back-off) or ended, and why in plain words (no permission, can't reach the API server). Show details
   reveals the full error with credentials hidden, and Copy Error copies it under a line naming what was read, the
-  cluster and the time. A permission refusal offers Copy Error
+  cluster and the time. For a permission refusal in the usual form that is who was refused which resource in which
+  namespace, as the API server says it. A permission refusal offers Copy Error
   instead of Reconnect. The tab distinguishes an unreachable node from an unreachable API server. Once a stream has
   ended there is nothing to pause. A previous instance whose log cannot be read says so (the container may have
   been removed), with Reconnect, instead of showing the kubelet's answer as a line. The toolbar
@@ -361,7 +364,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   20,000 characters or 1,000 lines it says how much it does not show. Text with a control character (such as Ctrl-C;
   tabs aside) asks in every shell, with the character drawn as a symbol or code, and a printed symbol of that kind as
   its code. The text is shown as it arrives: escape characters that are left out are not drawn, and the question says
-  so. Enter cancels, and only the paste
+  so. The question opens by itself, so a key held or pressed before it could be read does not send the paste, as for a
+  write (UP-53). Enter cancels, and only the paste
   button sends it. A huge clipboard is refused. If the context is re-pointed at another API server, Flint ends its connection to the shell and says why;
   what runs in it may go on in the pod. A command I choose runs as
   typed, with no shell around it: spaces separate its arguments, quotes keep words together, and `$`, `*`, `|` and the
@@ -401,7 +405,10 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   With something else to end, or started between the two presses, the question opens instead and names them. Quit from
   the app menu, the palette or the tray asks even when only watching stops, and
   closing the last window leaves Flint running with no window (UP-159). Cmd-J shows and hides the
-  dock, and its height is remembered. Every tab names its cluster beside its title, except Port Forwards, which holds
+  dock, and its height is remembered. A button beside Hide maximizes the dock and restores it. A cluster's "2 live"
+  in the sidebar shows the dock on what is open on that cluster, also when hidden, without selecting it; again goes to
+  the next one. Its tooltip says what ends its port forwards. **Close Ended Dock Tabs** closes every log and shell tab
+  that ended or failed, and none that runs. Every tab names its cluster beside its title, except Port Forwards, which holds
   every cluster's and names each over its forwards (UP-70), and two clusters never read the
   same. The cluster's name leads with its colour tag, if it has one, also in the tab list, a shell's toolbar and the
   port-forward form; an open shell has the tag's strip along its top. The questions before a paste, closing a running
@@ -438,7 +445,9 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   `crit`, `alert`, `emerg`, `EMERGENCY`, `DPANIC`, `SEVERE` and logrus' `ERRO` count where they stand as a level
   (`[crit]`, `CRITICAL:root:`), not in running text, and so do `INFO`, `DEBUG`, `TRACE` and `NOTICE`, which anywhere
   else say nothing about the line. An error field whose whole value is null, empty, false or 0, and "no error
-  found", are not errors. A level field Flint does not understand never makes a line harmless. When in doubt a line
+  found", are not errors. One word in brackets may stand between a time and the level, as logback writes its thread
+  (`12:00:00 [main] INFO`); without a time before them, brackets are ordinary text. A level word
+  in the thread's name does not count when the level follows it. A level field Flint does not understand never makes a line harmless. When in doubt a line
   is an error, or has no level and is counted (UP-48). Timestamps appear and disappear without reloading the
   stream; they show muted, in local time to the millisecond (the toggle's tooltip names the zone), all one width,
   with the full timestamp on hover and in copies and saves, and a dated separator where a day begins. Wrapped lines hang past the timestamp. Searching keeps the highlighting, and the current match
@@ -463,13 +472,23 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   has several, in a colour of its own. The
   full pod and container are on hover and in copies, and the prefix can be hidden. Pods that start, restart or replace deleted ones are followed without
   reopening the tab. A pod whose stream fails does not stop the others, and the tab shows how many streams are
-  live, failed or over the limit. Search, severity, timestamps and selection work as for one pod.
+  live, failed or not read. A stream is read when its log was opened and it streams, or when it ended cleanly;
+  everything else is not read, and counts once. The tab's dot is green only while everything is read. It shows
+  connecting while the rest only opens for the first time, and amber as soon as a stream failed, was refused,
+  reconnects after an error or waits for a free stream, until that stream is read: Retry alone does not clear it. A
+  container that restarts without an error stays as it was. The tooltip and the tab list say how many ("Streaming,
+  1 stream failed, 2 not read"), also while another tab is shown. The merged tab of a cluster set says the same for all
+  its clusters, and a cluster that has not answered, was refused or reconnects after an error is not read as a whole. In a dock too narrow for the counts, a warning sign with the number of streams not read
+  stays on the toolbar and opens the list of streams with Retry, which the "⋯" menu has too. Search, severity, timestamps and selection work as for one pod.
 - Tests: unit, cluster, ui.
 
 ### UP-46 Save logs to a file
 - **When** I save a log tab's lines: all of them (Cmd-S), the search matches (Shift-Cmd-S), or the selection
   (Option-Cmd-S), also from the Save menu (inside the "⋯" menu in a narrow dock) or the palette.
-- **Then** a confirmation says how many lines will be written and that the file is not redacted; after it, the native
+- **Then** a confirmation says which lines will be written and how many ("All 12,345 lines shown", "17 matching
+  lines", "3 selected lines") and that the file is not redacted. When the range was changed and the new one has
+  delivered nothing, it also says that the lines are from an earlier read, and the range button is marked as not
+  applied. While lines are selected, the notice names the key that saves the selection alone. After the confirmation, the native
   save dialog writes them as shown, with timestamps only if they are shown (in full), and the tab says how many lines
   went where.
 - Tests: unit, ui.
@@ -506,7 +525,11 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   among them. Turning the toggles off shows every line again; so does "Matching" while the search is empty. A full
   buffer (100,000 lines) is filtered without the tab stalling: what was shown stays until the filter is ready, and
   the toolbar says it is filtering. In a narrow tab the toggles move to the More menu, which scrolls in a short
-  window. With ".*" (Alt-Cmd-R) the search is a regular expression for highlights, Next and Previous Match, Save
+  window. Exclude (X, the crossed-out eye beside "Matching", or the More menu) opens a field under the toolbar: lines
+  containing its text are hidden as they arrive, together with "Matching" and the levels, and are left out of the
+  context around other lines, of copies and of saves. Lines are hidden only while the field is open; closing it shows
+  them again and keeps the text for the next time in that tab. With ".*" the text is a regular expression, so
+  `healthz|readyz` hides both; a pattern that cannot be used says why and hides nothing. With ".*" (Alt-Cmd-R) the search is a regular expression for highlights, Next and Previous Match, Save
   Matching Lines and "Matching"; an invalid or oversized pattern matches nothing and says why beside the search.
 - Tests: unit, ui.
 
@@ -541,8 +564,10 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   before anything is applied.
 - A Secret opens with its values masked. A value I leave masked keeps what the cluster has; only the keys I add,
   change or remove are sent, and the diff names those keys without showing any value. A changed `data` value must
-  be base64; plain text goes under `stringData`. A mask under a key the cluster does not have is refused, and so is
-  an Apply after someone else changed the Secret since my review.
+  be base64; plain text goes under `stringData`, and the notice above the edit says so. Plain text can be valid base64
+  too, so the review and the confirmation say of each `data` key I changed that it was read as base64 and how many
+  bytes it decodes to, and warn when those are not text, never showing the value. A mask under a key the cluster does
+  not have is refused, and so is an Apply after someone else changed the Secret since my review.
 - An edit I have not applied is kept only while Flint runs. Cancel, leaving the view or closing the window asks
   first (Cancel on an unchanged edit closes at once), but quitting from the Dock menu or logging out does not, and
   the edit is lost; Flint does not save drafts.
@@ -556,10 +581,21 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 
 ### UP-53 Destructive actions are deliberate
 - **When** I delete, scale, rollout-restart, cordon, uncordon or drain from a row's context menu.
-- **Then** a confirmation names the cluster, server, namespace and object, after any GitOps warning. Delete, Drain and
-  every change to 0 replicas (a scale to 0, a KEDA hold at 0, an apply whose reviewed object sets a workload's
-  replicas to 0 from another count or holds a KEDA target at 0, an apply to a kind whose replica count can't be
-  located, and the same on a cluster set) take the button: Enter cancels them. Scale asks for
+- **Then** a confirmation names the cluster, server, namespace and object, after any GitOps warning. Where the
+  answer can't be taken back, or the question can open by itself for several clusters, its button must be used and
+  Enter cancels, as for Delete, Drain, every change to 0 replicas (a scale to 0, a KEDA hold at 0, an apply whose
+  reviewed object sets a workload's replicas to 0 from another count or holds a KEDA target at 0, an apply to a kind
+  whose replica count can't be located) and every fleet plan (UP-100). Where Enter confirms, the confirmation opens
+  with the focus ring on that button, on its text where the button can be disabled, or in its field; with the ring on
+  Cancel or a third button, Enter presses that one. The footer of each confirmation with a choice says what Enter
+  does, except while its button is disabled or an editor has focus. A confirmation opens once its review is in, so a
+  key meant for something else can reach it. Such a key confirms no write: one that was down already when the dialog
+  was drawn, repeated or let go, one pressed with a modifier, or one pressed before the dialog has been fully visible in
+  front for half a second. When I switch to Flint with a confirmation open and press Enter or Space within two seconds,
+  the first press may do nothing, as it could be a key still held from the other application; the next one works once
+  the dialog has been in front for half a second. A key held on from before the dialog
+  does not cancel it either. Escape, a newly pressed Enter where Enter cancels, Cancel and the mouse answer at once, and
+  later Space presses the focused button, as everywhere. Scale asks for
   the count first and shows from and to; it applies to Deployments, StatefulSets, ReplicaSets, ReplicationControllers,
   and custom resources whose definition declares a `scale` subresource with replica paths Flint can read (the field
   its definition names at review is patched on the object itself, so the review's field is the one written). A
@@ -576,14 +612,20 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   an applied YAML edit that changes the spec of a Deployment, StatefulSet or DaemonSet, a strip follows the rollout by
   reading the object only (never writing again), through the connection the change was confirmed on: it says how far the
   rollout has got, in the window the change was confirmed in, with Stop Following for that rollout alone (and Stop all
-  (N) for that window's rollouts once it follows more than one; other windows' rollouts go on). The done notice then
+  (N) for that window's rollouts once it follows more than one; other windows' rollouts go on). A notice then
   says it finished, failed (in the controller's words), is stuck after 10 minutes, or was not rolled out: a new pod
   template on a paused Deployment, or on a StatefulSet or DaemonSet updated OnDelete, keeps the old pods until it is
   resumed or they are deleted. An edit of metadata only, or a scale to the same count, is not followed. Following stops,
   saying why, if the object is changed again, replaced or deleted, or the cluster is locked, disconnected or its
-  connection changes; it stops silently on Stop Following or Stop all, when the same object is written again, or when
-  the window closes.
-- Tests: cluster, ui, e2e (`rollout_follow.rs`: a rollout that finishes, fails or stalls; a template held by a paused
+  connection changes; it stops silently on Stop Following or Stop all, when a newer write of the object goes through, or when
+  the window closes. A write that went through says so for a few seconds. One that did not end well (its rollout failed,
+  got stuck, was not rolled out or could not be followed to its end, or the cluster stored something else than I
+  confirmed) keeps a row of its own in every window, above the rollouts followed, until I dismiss it or the same object
+  is written again on the same server, alone or by a fleet run: another write neither replaces nor covers it, and
+  starting a Job from a CronJob does not write the CronJob. Past five the rest are counted, with Show All and Dismiss
+  All. Its Open shows the object on its cluster, while that
+  is at the server the change was made on, and Tab reaches both.
+- Tests: cluster, ui (`write_confirm_tests.rs`), e2e (`rollout_follow.rs`: a rollout that finishes, fails or stalls; a template held by a paused
   Deployment or an OnDelete StatefulSet; metadata-only edits and same-count scales not followed; a disconnect, a new
   connection, a read answered after a disconnect and a dropped follow stop it).
 
@@ -797,6 +839,10 @@ M4 used every number in the 6x block, so its later paths continue at UP-120.
   and Forward are checked against the forward's own cluster, whichever one is selected. Forward and Restart are refused
   for a cluster that is neither selected, nor in the open set, nor kept watching, as the forward would end at the next
   change of cluster: the refusal says to select it or keep watching it.
+- Every listening row has **Copy Address** (`127.0.0.1:8080`), also in its menu, and **Copy URL** in the menu for a
+  port that says it speaks HTTP. A forward in use says so ("2 connections open") on its row, and as counted when asked
+  in the questions that would end it, Quit and Close Window among them. **Stop** ends a forward at once and keeps its row as `Stopped`, with Restart (the same target and
+  local port, under the same checks) and Dismiss. **Clear Ended** takes every ended row away and touches none that runs.
 - The tab's dot shows its worst forward: red once one failed, amber while one drops connections, green only when all
   is well. The tab list counts them ("2 listening, 1 failed").
 - A forward that fails by itself is announced over the dock, also with the dock hidden and another cluster selected.
@@ -1030,6 +1076,25 @@ Deferred until cluster sets are scheduled (#199).
 - **Then** an overview shows a card per cluster for `payments` (problems, usage, sparklines) under a totals strip,
   and clicking a card opens that cluster's `payments` overview.
 - Tests: unit (totals), ui, e2e.
+
+### UP-167 Compare an object across clusters
+- **When** I choose Compare Across Clusters in an object's row menu.
+- **Then** a dock tab has a column per connected cluster and lists the fields that differ. It only reads.
+- The sentence above the fields speaks for the configuration alone, and says so when the status was not compared. An
+  object being deleted, not ready or failing is named there and in its column, also when no field differs. Status and
+  the metadata each cluster assigns have a toggle each.
+- A row that differs has a "≠". With a most common value, only the clusters unlike it are marked; with two clusters or
+  a tie, none is. Text that reads like another cluster's number is quoted, and what stands for no value is in italics.
+- A cluster without the object, or that could not be read, is never counted as equal or different. With no field to
+  list, the tab says why: still reading, nothing to compare with, or how many matching fields are hidden.
+- Refresh keeps the last answers, marked as being read again, until every cluster has answered. It never reads a
+  cluster whose connection changed: that column loses its values, says when its context points at another server, and
+  has Reopen, which reads that cluster as it is now. Reopen waits until the cluster is connected, adds and drops no
+  cluster, and the column then keeps naming its new server.
+- Copy Comparison copies the object, the clusters with when each was read, what was covered and the differing fields
+  as Markdown. A Secret's values are hidden in it as on screen, and it never says whether two hidden values are equal.
+- Tests: unit (`crates/flint-core/src/compare_tests.rs`), ui (`crates/flint-app/src/ui/compare_tests.rs`), app e2e
+  (`crates/flint-e2e/tests/app/compare.rs`).
 
 ### UP-122 Show only the rows with problems
 - **When** I turn on Toggle Problems Only in a list of pods, workloads, nodes, HPAs, KEDA ScaledObjects, Karpenter
@@ -1382,7 +1447,9 @@ Deferred until cluster sets are scheduled (#199).
 ### UP-134 Pause, hold or resume a KEDA scaler
 - **When** I select a KEDA ScaledObject and choose Pause…, Hold Replicas… or Resume… from its row menu.
 - **Then** Hold Replicas… asks for a count first. A confirmation names the cluster, server, namespace and object, after
-  any GitOps warning, and says how the scaler is paused now. Pause sets `autoscaling.keda.sh/paused: "true"`, which
+  any GitOps warning, and says which workload the scaler scales, by kind and name, and how it is paused now. KEDA does
+  not report that workload's replicas, so both dialogs say they are not reported, and the count starts from the one
+  held, if any. Pause sets `autoscaling.keda.sh/paused: "true"`, which
   stops scaling at the current count; Hold sets `autoscaling.keda.sh/paused-replicas` to the count, which scales the
   workload to it and stops there; each removes the other annotation. Resume removes both and keeps anything else that
   changed during the hold. The server dry-runs the change at review, so RBAC or a webhook
@@ -1407,7 +1474,10 @@ Deferred until cluster sets are scheduled (#199).
 ### UP-135 Hold an HPA's replicas and resume it
 - **When** I select a HorizontalPodAutoscaler and choose Hold Replicas… or Resume… from its row menu.
 - **Then** Hold Replicas… asks for a count of 1 or more first. A confirmation names the cluster, server, namespace and
-  object, after any GitOps warning, and says its range now. Hold sets `minReplicas` and `maxReplicas` to the count and
+  object, after any GitOps warning, and says which workload the HPA scales, by kind and name, that workload's replicas
+  now as the HPA's status reports them, or that it does not, and its range now. The count starts from those replicas, or from the count held if they are not
+  reported.
+  Hold sets `minReplicas` and `maxReplicas` to the count and
   saves the range it had in the `flint.dev/held-replicas` annotation, in the same write; holding a held HPA again keeps
   the range saved first. Resume's confirmation shows both the saved range and the current one. While the range is the
   one the hold set, Resume restores the saved range and removes the annotation; if `minReplicas` or `maxReplicas`
@@ -1796,7 +1866,11 @@ Deferred until cluster sets are scheduled (#199).
   ones. When no member can run, it says why at once, with nothing to choose or confirm. Protected, paused and
   disconnected members are left out with that reason, and nothing here unlocks a cluster. The run goes one member at a
   time, waits for each member's rollout to finish before the next, and stops at the first failure or rollout that
-  fails or times out, reporting which members were done and which were not.
+  fails or times out, reporting which members were done and which were not. A scale says, under each member, the HPA or
+  KEDA ScaledObject that may set another count there, or that they could not be read or KEDA could not be looked for,
+  and once for all the members
+  that have none. The confirmation opens by itself after the dry runs, so Enter cancels it, whatever the action: only
+  its button starts the run.
 - Tests: unit (sequencing, stop on failure, partial result), e2e (`flint-e2e/tests/fleet_actions.rs`), ui
   (`workspace_sets_tests.rs`).
 

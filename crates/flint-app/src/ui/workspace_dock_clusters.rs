@@ -4,14 +4,49 @@
 
 use std::collections::BTreeSet;
 
-use gpui_kit::{App, Context};
+use gpui_kit::{App, Context, Window};
 
 use super::super::cluster_chip::{Elsewhere, TabMark};
 use super::super::cluster_tag::ClusterMark;
+use super::super::dock::DockTab;
 use super::super::dock_model::TabCluster;
+use super::super::registry::ShowClusterSessions;
 use super::Workspace;
 
 impl Workspace {
+    /// The tab to show for what is open on `cluster`: the next one after the tab shown.
+    pub(super) fn next_session_tab(&self, cluster: &str, cx: &App) -> Option<u64> {
+        let now = TabCluster::new(cluster, self.shown_server(cluster, cx).as_deref());
+        self.dock.read(cx).next_session_tab(&now, cx)
+    }
+
+    /// The sidebar's `N live`: shows the dock on what is open on the action's cluster, a tab at
+    /// a time, without selecting that cluster.
+    pub(super) fn show_cluster_sessions(
+        &mut self,
+        action: &ShowClusterSessions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.next_session_tab(&action.cluster, cx) else {
+            return;
+        };
+        let forwards = match self.dock.read(cx).tab(id) {
+            Some(DockTab::Forwards(view)) => Some(view.clone()),
+            _ => None,
+        };
+        self.dock.update(cx, |dock, cx| dock.show(id, window, cx));
+        if let Some(view) = forwards {
+            let server = self.shown_server(&action.cluster, cx);
+            let now = TabCluster::new(action.cluster.as_str(), server.as_deref());
+            view.update(cx, |view, cx| {
+                if let Some(row) = view.first_on(&now) {
+                    view.show_row(row, window, cx);
+                }
+            });
+        }
+    }
+
     /// Tells the dock what each tab's cluster shows now, as the workspace draws, so a changed tag
     /// or selection shows in the same frame.
     pub(super) fn follow_dock_clusters(&mut self, cx: &mut Context<Self>) {
@@ -170,12 +205,14 @@ mod tests {
             ),
         }
         .unwrap();
-        let (model, wanted) = (t.model.clone(), tag.is_some());
+        // The very tag: the one before it is a tag too.
+        let wanted = tag.map(|tag| serde_json::from_value::<ClusterTag>(json!(tag)).unwrap());
+        let model = t.model.clone();
         cx.wait_for(t.window, WAIT, move |_, cx| {
             let model = model.read(cx);
             let mut clusters = model.clusters.iter();
             let alpha = clusters.find(|c| c.info.name == "kind-alpha").unwrap();
-            model.cluster_tag(alpha).is_some() == wanted
+            model.cluster_tag(alpha) == wanted
         })
         .await;
         draw(cx, t);
