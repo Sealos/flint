@@ -870,6 +870,12 @@ impl RecentAlert {
         Some((&self.notification.cluster, self.server(), self.key(), at))
     }
 
+    /// It is needed until its suppression ends or its outage is over: without it, that would be told
+    /// again.
+    fn must_stay(&self) -> bool {
+        self.suppressed || self.is_kept_outage()
+    }
+
     pub(super) fn is_outage(&self) -> bool {
         matches!(self.event, AlertEvent::ClusterUnavailable { .. })
     }
@@ -1146,17 +1152,20 @@ impl AlertTracker {
         format!("flint-alert-{}-{}", self.run, self.next)
     }
 
+    /// Whether another entry can be listed with none that must stay going for it.
+    fn has_room(&self) -> bool {
+        self.recent.len() < MAX_INCIDENTS || self.recent.iter().any(|r| !r.must_stay())
+    }
+
     /// Keep actionable entries longest when the inbox hits its safety ceiling.
     fn trim(&mut self) {
         while self.recent.len() > MAX_INCIDENTS {
             // Replay needs each resolution until the raises it closes have aged out,
             // even when the resolution itself was acknowledged.
-            // One still marked is needed once its suppression ends, and an open outage until it is
-            // over, or it would be told again. The newest has only just arrived. One whose
+            // The newest has only just arrived: with nothing else to go, the oldest does. One whose
             // acknowledgement can still be undone goes only if nothing else can.
             let newest = self.recent.len() - 1;
-            let may_go =
-                |at: usize, r: &RecentAlert| at != newest && !r.suppressed && !r.is_kept_outage();
+            let may_go = |at: usize, r: &RecentAlert| at != newest && !r.must_stay();
             let first = |wanted: fn(&RecentAlert) -> bool, undoable: bool| {
                 (self.recent.iter().enumerate()).position(|(at, r)| {
                     may_go(at, r) && wanted(r) && self.undoable.contains(&r.id) == undoable

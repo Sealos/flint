@@ -112,6 +112,10 @@ impl AlertTracker {
                     }
                     entry.changed();
                 } else {
+                    // It is not told, so it takes no other's place: it is told once it shows.
+                    if !self.has_room() {
+                        return;
+                    }
                     // An older one no longer needs anyone: the new one stands for what goes on.
                     if let Some(at) = self.open_entry(cluster, server, &alert.key) {
                         self.recent[at].set_acknowledged(true);

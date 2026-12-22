@@ -369,7 +369,7 @@ fn an_older_entry_does_not_stand_for_a_new_failure() {
         let mut run = Run::told(repeated);
         run.restart();
         run.check(N1::Fine, 700);
-        assert_eq!(run.check(N1::Hidden, 2000), 0);
+        assert_eq!(run.check(N1::Hidden, 2000), 1, "the older one recovered");
         assert_eq!(run.open(), 0);
         run.end(true);
         assert_eq!((run.check(N1::Shown, 2020), run.open()), (1, 1));
@@ -495,6 +495,12 @@ fn an_inbox_full_of_suppressed_entries_changes_none_of_them_for_a_new_one() {
         .recent()
         .filter(|r| r.delivery == Delivery::Accepted);
     assert_eq!(told.count(), MAX_INCIDENTS);
+
+    // One that is told is listed all the same.
+    let db = pod("db-1", "db");
+    assert_eq!(run.pods(&[&db], &[&web], 640), 1);
+    let newest = run.tracker.recent().next().unwrap();
+    assert_eq!((newest.at, newest.suppressed), (at(640), false));
 }
 
 /// The inbox drops an entry of that age with its mark, so the problem gets a new one.

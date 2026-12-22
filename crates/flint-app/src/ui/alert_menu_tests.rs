@@ -65,6 +65,14 @@ pub(in crate::ui) fn discover(model: &mut ClustersModel, cluster: &str, error: O
     model.discovery.insert(cluster.to_owned(), found);
 }
 
+/// Has a feed check every kind of problem of `cluster`.
+pub(in crate::ui) fn read(model: &mut ClustersModel, cluster: &str) {
+    let source = FeedSource::Kept;
+    model.set_presence_for_test(cluster, Presence::Watching { source });
+    model.publish_first_read_for_test(cluster);
+    discover(model, cluster, None);
+}
+
 /// Sets the global alert setting, the clusters' own ones and which clusters are watched.
 pub(in crate::ui) fn configure(
     cx: &mut TestAppContext,
@@ -96,19 +104,10 @@ pub(in crate::ui) fn configure(
         // Each watched one is read, and the selected one too.
         let active = model.active.clone();
         for cluster in servers.keys() {
-            let read = watched.contains(&cluster.as_str()) || active.as_ref() == Some(cluster);
-            let source = FeedSource::Kept;
-            model.set_presence_for_test(
-                cluster,
-                if read {
-                    Presence::Watching { source }
-                } else {
-                    Presence::NotWatched
-                },
-            );
-            if read {
-                model.publish_first_read_for_test(cluster);
-                discover(model, cluster, None);
+            if watched.contains(&cluster.as_str()) || active.as_ref() == Some(cluster) {
+                read(model, cluster);
+            } else {
+                model.set_presence_for_test(cluster, Presence::NotWatched);
             }
         }
         cx.notify();

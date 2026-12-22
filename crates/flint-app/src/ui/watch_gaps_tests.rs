@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use flint_core::cluster_status::Presence;
 use flint_core::handle::ClusterSummary;
 use flint_core::keep_watching::{KeepWatching, MAX_WATCHED_CLUSTERS, WatchedCluster};
 use flint_core::settings::Settings;
@@ -11,6 +12,7 @@ use flint_core::{ClustersSnapshot, Command, Event};
 use gpui_kit::{AppContext as _, TestAppContext};
 use serde_json::{Value, json};
 
+use super::super::alert_center::menu::tests::{Answering, read};
 use super::super::background_tests::views;
 use super::super::support_tests::{
     TestWorkspace, kubeconfig_yaml, open_workspace, open_workspace_with,
@@ -108,10 +110,12 @@ const BROKEN: &str = "invalid TOML at line 3, column 7 in /config/settings.toml"
 async fn a_settings_file_that_breaks_says_watching_is_paused(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = fed(cx, dir.path()).await;
-    cx.update(|cx| super::super::alert_center::install(&t.model, cx));
+    let sender = Arc::new(Answering);
+    cx.update(|cx| super::super::alert_center::install_with(&t.model, sender, cx));
     settings(cx, &t, &["kind-alpha"], None);
     t.model.update(cx, |model, cx| {
         model.set_keep_watching_for_test(views(&[("kind-alpha", KeepWatching::Watching)]));
+        read(model, "kind-alpha");
         cx.notify();
     });
     assert_eq!(label(cx, &t, "home-settings-paused"), None);
@@ -123,6 +127,7 @@ async fn a_settings_file_that_breaks_says_watching_is_paused(cx: &mut TestAppCon
     off.get_mut("kind-alpha").unwrap().saved = false;
     t.model.update(cx, |model, cx| {
         model.set_keep_watching_for_test(off);
+        model.set_presence_for_test("kind-alpha", Presence::NotWatched);
         cx.notify();
     });
     assert_eq!(
