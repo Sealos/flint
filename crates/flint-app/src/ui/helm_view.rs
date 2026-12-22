@@ -3507,7 +3507,6 @@ mod tests {
                     })
                 };
                 let (mut top, shown, max) = place(cx);
-                eprintln!("{pane:?} in a dock of {height}: {shown} px shown");
                 assert!(max > 0., "{pane:?} at {height}: nothing to scroll");
                 let line = super::LINE_HEIGHT;
                 while top < max {
