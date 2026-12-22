@@ -819,8 +819,12 @@ async fn the_active_tab_stays_in_view(cx: &mut TestAppContext) {
         .update_window(window, |_, window, _| {
             let menu = window.within("popup-menu");
             (0usize..)
-                .map_while(|ix| menu.try_find(ix))
-                .map(|item| item.label().unwrap_or_default().to_owned())
+                .take_while(|ix| menu.try_find(*ix).is_some())
+                .map(|ix| {
+                    // Its text names the entry: an entry with a tag's swatch has no label.
+                    let text = menu.within(ix).find(super::menu_fit::MENU_NOTE);
+                    text.value().unwrap_or_default().to_owned()
+                })
                 .collect::<Vec<_>>()
         })
         .unwrap();
