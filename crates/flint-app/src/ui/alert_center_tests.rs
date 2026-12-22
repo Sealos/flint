@@ -1513,10 +1513,10 @@ fn a_paused_status_keeps_a_live_feed_but_drops_a_lost_one() {
     ));
 }
 
-// Paused behind a kubeconfig file that can't be read, nothing is told, and an outage that ran before
-// runs on. A disconnected foreground read in the background is checked.
+// Paused behind a kubeconfig file that can't be read, nothing is told, and the grace of an outage
+// that ran before stands still. A disconnected foreground read in the background is checked.
 #[test]
-fn a_pause_tells_nothing_and_leaves_an_outage_running() {
+fn a_pause_tells_nothing_and_holds_the_grace() {
     let prod = connected(PROD);
     let mut tracker = tracker();
     feed(&mut tracker, &prod, Vec::new(), at(0));
@@ -1532,12 +1532,15 @@ fn a_pause_tells_nothing_and_leaves_an_outage_running() {
         assert!(tracker.observe(&[input], at(second)).is_empty());
     }
     let disconnected = summary(PROD, ConnectionState::Disconnected);
-    let sent = tracker.observe(&[kept(&disconnected, Reading::Lost)], at(701));
-    assert_eq!(sent.len(), 1, "{sent:?}");
+    // The 201 seconds of the pause do not count.
+    for (second, told) in [(701, 0), (801, 0), (802, 1)] {
+        let sent = tracker.observe(&[kept(&disconnected, Reading::Lost)], at(second));
+        assert_eq!(sent.len(), told, "{second}: {sent:?}");
+    }
     let discovery = complete();
-    let healthy = snapshot(PROD, Vec::new(), at(702));
+    let healthy = snapshot(PROD, Vec::new(), at(803));
     let background = reading(&disconnected, Some(&healthy), Some(&discovery));
-    let back = tracker.observe(&[kept(&disconnected, background)], at(702));
+    let back = tracker.observe(&[kept(&disconnected, background)], at(803));
     assert_eq!(back.len(), 1, "{back:?}");
     assert_eq!(tracker.incidents().len(), 2);
 }
@@ -1966,6 +1969,82 @@ async fn an_outage_while_settings_are_broken_is_told_after_the_repair(cx: &mut T
         assert_ne!(told[0], super::Delivery::Off, "it notifies");
     });
     assert_eq!(while_broken, 0, "it waited");
+}
+
+/// `kind-beta` saved as watched on its server, with `view` as the core says it.
+fn watch_beta(
+    cx: &mut TestAppContext,
+    t: &crate::ui::support_tests::TestWorkspace,
+    view: KeepWatchView,
+) {
+    let views = [("kind-beta".to_owned(), view)].into();
+    t.feed(cx, flint_core::Event::KeepWatchingChanged(Arc::new(views)));
+}
+
+// covers UP-124: Stop Watching takes effect in the core before it is saved. A save that fails leaves
+// the entry in settings.toml, and the outage is over all the same.
+#[gpui_kit::test]
+async fn a_stop_that_could_not_be_saved_ends_the_outage(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, center) = told_by_hand(cx, dir.path()).await;
+    t.feed(cx, saved_watches(&[("kind-beta", t.server.as_str())]));
+    let view = |status| KeepWatchView {
+        saved: true,
+        ..keep_view(status)
+    };
+    watch_beta(cx, &t, view(KeepWatching::Watching));
+    pass_until(cx, &center, "it is told", |center| {
+        !open_outages(center, "kind-beta").is_empty()
+    });
+    watch_beta(cx, &t, view(KeepWatching::Off));
+    passes(cx, &center);
+    let open = center.read_with(cx, |center, _| open_outages(center, "kind-beta"));
+    assert!(open.is_empty(), "{open:?}");
+}
+
+// covers UP-124: a watched context that points at another server is not watched until that is
+// confirmed, and nobody chose that: it is told, also if that server was never checked.
+#[gpui_kit::test]
+async fn a_moved_watch_that_waits_to_be_confirmed_is_told(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, center) = told_by_hand(cx, dir.path()).await;
+    t.feed(
+        cx,
+        saved_watches(&[("kind-beta", "https://before.example")]),
+    );
+    let view = KeepWatchView {
+        saved: true,
+        route: Some("https://before.example".into()),
+        grant_route: Some(t.server.clone()),
+        ..keep_view(KeepWatching::NeedsConfirming)
+    };
+    watch_beta(cx, &t, view);
+    passes(cx, &center);
+    let told: Vec<String> = center.read_with(cx, |center, _| {
+        (center.tracker.recent())
+            .filter(|r| r.is_open_outage())
+            .map(|r| r.notification.body.clone())
+            .collect()
+    });
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("server or proxy changed"), "{told:?}");
+
+    // One an unreadable file only seems to have moved is not.
+    let (dir, mut fallback) = (
+        tempfile::tempdir().unwrap(),
+        t.model.read_with(cx, |model, _| model.clusters.clone()),
+    );
+    for cluster in &mut fallback {
+        (cluster.confirmed, cluster.paused) = (false, true);
+    }
+    let snapshot = flint_core::ClustersSnapshot {
+        clusters: fallback,
+        ..Default::default()
+    };
+    t.feed(cx, flint_core::Event::ClustersChanged(Arc::new(snapshot)));
+    let center = center_with_history(cx, &t, dir.path());
+    passes(cx, &center);
+    assert!(center.read_with(cx, |center, _| outages(center, "kind-beta").is_empty()));
 }
 
 // covers UP-124: while an unrelated file can't be read, what was told of a missing cluster stays,
