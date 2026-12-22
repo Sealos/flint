@@ -445,3 +445,32 @@ fn an_answer_still_on_its_way_gives_no_verdict() {
     assert_eq!(result.verdict(), Verdict::Reading);
     assert_eq!(row(&result, IMAGE).values[2], FieldValue::Unknown);
 }
+
+#[test]
+fn coverage_counts_what_an_incomplete_comparison_left_out() {
+    let reads = [
+        detail(deployment("web:1", "a")),
+        detail(deployment("web:2", "b")),
+        SideRead::Missing,
+        SideRead::Unavailable("timed out".into()),
+    ];
+    let result = compare(&deployments(), &reads, CompareOptions::default());
+    assert_eq!(result.verdict(), Verdict::Differs { fields: 1 });
+    assert_eq!(
+        result.coverage(),
+        Some(Coverage {
+            compared: 2,
+            total: 4,
+            missing: 1,
+            unavailable: 1,
+        })
+    );
+    let complete = compare(&deployments(), &reads[..2], CompareOptions::default());
+    assert_eq!(complete.coverage(), None);
+    let reading = compare(
+        &deployments(),
+        &[SideRead::Reading, SideRead::Missing],
+        CompareOptions::default(),
+    );
+    assert_eq!(reading.coverage(), None);
+}

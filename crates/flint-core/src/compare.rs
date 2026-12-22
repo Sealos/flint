@@ -172,6 +172,18 @@ pub enum Verdict {
     Same,
 }
 
+/// How much of an incomplete comparison was compared. Counts clusters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Coverage {
+    /// Clusters whose objects were compared: none when fewer than two have a readable one.
+    pub compared: usize,
+    pub total: usize,
+    /// Clusters that answered that they have no such object.
+    pub missing: usize,
+    /// Clusters that could not be read.
+    pub unavailable: usize,
+}
+
 /// A whole comparison, `sides` in the order of the clusters.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Comparison {
@@ -180,6 +192,26 @@ pub struct Comparison {
 }
 
 impl Comparison {
+    /// What the verdict leaves out: `None` while a cluster is still being read, and when every
+    /// cluster was compared.
+    pub fn coverage(&self) -> Option<Coverage> {
+        if self.sides.contains(&SideState::Reading) {
+            return None;
+        }
+        let count = |matching: fn(&SideState) -> bool| {
+            self.sides.iter().filter(|side| matching(side)).count()
+        };
+        let present = count(|side| *side == SideState::Present);
+        let total = self.sides.len();
+        let compared = if present < 2 { 0 } else { present };
+        (compared != total).then(|| Coverage {
+            compared,
+            total,
+            missing: count(|side| *side == SideState::Missing),
+            unavailable: count(|side| matches!(side, SideState::Unavailable(_))),
+        })
+    }
+
     pub fn verdict(&self) -> Verdict {
         if self.sides.contains(&SideState::Reading) {
             return Verdict::Reading;
