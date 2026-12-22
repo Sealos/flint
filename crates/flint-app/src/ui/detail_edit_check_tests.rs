@@ -495,15 +495,9 @@ async fn a_problem_in_a_folded_block_is_reached(cx: &mut TestAppContext) {
     let t = open_workspace(cx, dir.path()).await;
     let view = edit_secret(cx, &t).await;
     give_schema(cx, &t, &view, secret_schemas()).await;
-    // A value under `data` that is no string, with a line on each side of it.
-    replace(
-        cx,
-        &t,
-        &view,
-        "  key: dmFsdWU=",
-        "  key: dmFsdWU=\n  bad: 7\n  last: eA==",
-    )
-    .await;
+    // A value under `data` that is no string, with a line on each side of it. A Secret's own
+    // values are masked in the editor, so the lines go in under `data` itself.
+    replace(cx, &t, &view, "data:", "data:\n  first: eA==\n  bad: 7").await;
     let (problems, _) = checked(cx, &view);
     assert_eq!(problems.len(), 1, "{problems:?}");
     let line = problems[0].line as usize;
