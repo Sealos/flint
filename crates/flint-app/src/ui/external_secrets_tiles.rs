@@ -45,23 +45,14 @@ pub struct Tile {
 }
 
 /// The tiles, each with the element id (`prefix`, kind).
-pub fn tiles(
-    prefix: &'static str,
-    tiles: impl IntoIterator<Item = Tile>,
-    theme: &Theme,
-) -> impl IntoElement + use<> {
+pub fn tiles(prefix: &'static str, tiles: Vec<Tile>, theme: &Theme) -> impl IntoElement + use<> {
     h_flex()
         .id(SharedString::from(format!("{prefix}s")))
         .items_start()
         .flex_wrap()
         .gap_2()
         .w_full()
-        .children(
-            tiles
-                .into_iter()
-                .map(|tile| draw(prefix, tile, theme))
-                .collect::<Vec<_>>(),
-        )
+        .children(tiles.into_iter().map(|tile| draw(prefix, tile, theme)))
 }
 
 fn draw(prefix: &'static str, tile: Tile, theme: &Theme) -> AnyElement {

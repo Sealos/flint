@@ -1968,7 +1968,7 @@ impl Render for ExternalSecretsView {
             (
                 tiles(
                     "external-secrets-count",
-                    model.counts.iter().map(CountRow::tile),
+                    model.counts.iter().map(CountRow::tile).collect(),
                     theme,
                 ),
                 attention_section(&model, &mut on),

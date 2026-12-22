@@ -576,7 +576,7 @@ async fn a_protected_cluster_turns_each_refresh_off_until_it_is_unlocked(cx: &mu
 // and Enter opens a row. Focus lost on the screen comes back to it.
 #[gpui_kit::test]
 async fn the_screen_is_walked_from_the_keyboard(cx: &mut TestAppContext) {
-    use gpui_kit::px;
+    use gpui_kit::{AppContext as _, px};
 
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;

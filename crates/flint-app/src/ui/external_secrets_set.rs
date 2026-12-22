@@ -1298,7 +1298,7 @@ impl Render for ExternalSecretsSetView {
             (
                 tiles(
                     "external-secrets-set-count",
-                    model.counts.iter().map(SetCount::tile),
+                    model.counts.iter().map(SetCount::tile).collect(),
                     theme,
                 ),
                 attention_section(&model, theme, &mut reveals, cx),
