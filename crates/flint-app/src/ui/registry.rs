@@ -4196,7 +4196,7 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .keys(&["space"], Some(SIDEBAR_ROW_KEYS)),
         // The buttons' and row menu's toggle. The palette and the menu name the direction.
         Spec::with_args::<ToggleKeepWatching>(
-            "Keep Watching or Stop Watching Cluster…",
+            "Toggle Keep Watching Cluster…",
             "Turn keeping a cluster watched in the background on or off.",
             CLUSTER,
         )

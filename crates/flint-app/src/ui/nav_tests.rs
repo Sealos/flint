@@ -1324,23 +1324,6 @@ fn store_down(name: &str) -> flint_core::problems::Problem {
     )
 }
 
-/// The accessible name of `section`'s header, as it is drawn closed or open.
-fn header_label(
-    cx: &mut TestAppContext,
-    nav: &Entity<NavPanel>,
-    section: &flint_core::NavSection,
-    collapsed: bool,
-) -> String {
-    nav.read_with(cx, |nav, cx| {
-        let header = nav
-            .render_section(section, 0, collapsed, 1, cx.theme(), false)
-            .into_element();
-        let mut node = Node::new(Role::Button);
-        header.write_a11y_info(&mut node);
-        node.label().unwrap_or_default().to_owned()
-    })
-}
-
 #[gpui_kit::test]
 async fn a_collapsed_section_says_the_problems_of_the_kinds_inside_it(cx: &mut TestAppContext) {
     use crate::ui::list::problems::nav_badges;
@@ -1350,8 +1333,8 @@ async fn a_collapsed_section_says_the_problems_of_the_kinds_inside_it(cx: &mut T
     t.connect_alpha(cx, sections.clone()).await;
     let nav = nav(cx, &t);
     assert_eq!(collapsed(cx, &t, "Cluster"), Some(true));
-    let cluster = &sections[3];
-    assert_eq!(header_label(cx, &nav, cluster, true), "Cluster");
+    let header = ("nav-section", 3_usize);
+    t.wait_for_label(cx, header, "Cluster").await;
 
     nav.update(cx, |nav, cx| {
         let one = problems_on(vec![node_down("a")], None);
@@ -1359,12 +1342,22 @@ async fn a_collapsed_section_says_the_problems_of_the_kinds_inside_it(cx: &mut T
     });
     t.wait_for_label(cx, "nav-section-problems-3", "1 problem: 1 Nodes")
         .await;
-    assert_eq!(
-        header_label(cx, &nav, cluster, true),
-        "Cluster, 1 problem: 1 Nodes"
-    );
+    t.wait_for_label(cx, header, "Cluster, 1 problem: 1 Nodes")
+        .await;
     // Open, its entries say it, not the header.
-    assert_eq!(header_label(cx, &nav, cluster, false), "Cluster");
+    nav.update(cx, |nav, cx| {
+        nav.collapsed
+            .entry("kind-alpha".into())
+            .or_default()
+            .open_titled("Cluster");
+        cx.notify();
+    });
+    t.wait_for_label(cx, header, "Cluster").await;
+    assert!(t.label(cx, "nav-section-problems-3").is_none());
+    nav.update(cx, |nav, cx| {
+        nav.collapsed.clear();
+        cx.notify();
+    });
 
     // A set: the members' objects are summed, and an unread member is said.
     nav.update(cx, |nav, cx| {
@@ -1419,6 +1412,7 @@ async fn the_external_secrets_entry_counts_its_four_kinds_once(cx: &mut TestAppC
             }
             let read = [problems_on(problems, blind)];
             nav.set_problem_badges(nav_badges(&read, &[]), cx);
+            cx.notify();
         });
     };
 
