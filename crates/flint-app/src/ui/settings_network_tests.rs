@@ -95,6 +95,10 @@ fn the_confirmation_says_what_reconnects_and_what_ends() {
         "{text}"
     );
     assert!(text.contains("1 shell and 3 log streams open"), "{text}");
+    assert!(
+        text.contains("A command still running in the shell may go on in the pod."),
+        "{text}"
+    );
     assert!(!text.contains(SECRET), "{text}");
 
     let none = impact_text(&ProxySetting::default(), 0, LiveSessions::default());

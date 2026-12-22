@@ -54,8 +54,9 @@ pub(in crate::ui) const NOT_INSTALLED_HINT: &str = "CPU and memory columns need 
 pub(in crate::ui) const NO_FEED_HINT: &str = "CPU and memory columns appear while the cluster \
      overview is open or the cluster is watched in the background.";
 
-/// Room for the widest usual value, such as `1048576Mi`.
-pub(in crate::ui) const USAGE_CHARS: usize = 9;
+/// The least room for a value, in characters, so that ordinary readings such as `250m` move no
+/// column as they come and go.
+const USAGE_MIN_CHARS: usize = 4;
 
 /// Room, in characters, for the bar before the value.
 pub(in crate::ui) const BAR_CHARS: usize = 7;
@@ -64,8 +65,74 @@ pub(in crate::ui) const BAR_CHARS: usize = 7;
 /// bar.
 pub(in crate::ui) const MARKER_CHARS: usize = 1;
 
-/// What a usage column with bars takes beyond its widest value: the bar, and the marker's room.
-pub(in crate::ui) const BAR_ROOM_CHARS: usize = BAR_CHARS + MARKER_CHARS;
+/// What the CPU and Memory columns have to hold, over every row they show.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::ui) struct UsageWidths {
+    /// The characters of the widest known value.
+    widest: [usize; 2],
+    /// Whether some row has a bar: `None` when no reading could say. Without one no room is kept
+    /// for bars and their marker.
+    bars: [Option<bool>; 2],
+}
+
+impl UsageWidths {
+    fn at(role: ColumnRole) -> usize {
+        usize::from(role == ColumnRole::MemoryUsage)
+    }
+
+    #[cfg(test)]
+    pub(in crate::ui) fn for_tests(widest: [usize; 2], bars: bool) -> Self {
+        Self {
+            widest,
+            bars: [Some(bars); 2],
+        }
+    }
+
+    pub(in crate::ui) fn has_bars(&self, role: ColumnRole) -> bool {
+        self.bars[Self::at(role)] == Some(true)
+    }
+
+    /// The width, in characters, of a usage column's values: its widest value and, beside bars,
+    /// the marker's room. The bar sits directly before it.
+    pub(in crate::ui) fn slot_chars(&self, role: ColumnRole) -> usize {
+        let marker = if self.has_bars(role) { MARKER_CHARS } else { 0 };
+        self.widest[Self::at(role)].max(USAGE_MIN_CHARS) + marker
+    }
+
+    /// The width, in characters, of the usage column `column`: its header, or its values with
+    /// their bars.
+    pub(in crate::ui) fn column_chars(&self, column: &Column) -> usize {
+        let bar = if self.has_bars(column.role) {
+            BAR_CHARS
+        } else {
+            0
+        };
+        (self.slot_chars(column.role) + bar).max(column.name.chars().count() + 2)
+    }
+
+    /// These widths, read after `before`: what this reading could not say stays as it was, so a
+    /// failed read moves no column.
+    pub(in crate::ui) fn after(mut self, before: Self) -> Self {
+        for i in 0..2 {
+            self.bars[i] = self.bars[i].or(before.bars[i]);
+            if self.widest[i] == 0 {
+                self.widest[i] = before.widest[i];
+            }
+        }
+        self
+    }
+
+    /// Room for both, for a list over several clusters.
+    pub(in crate::ui) fn merge(&mut self, other: Self) {
+        for i in 0..2 {
+            self.widest[i] = self.widest[i].max(other.widest[i]);
+            self.bars[i] = match (self.bars[i], other.bars[i]) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (one, other) => one.or(other),
+            };
+        }
+    }
+}
 
 const MIB: u64 = 1024 * 1024;
 
@@ -480,9 +547,9 @@ pub(in crate::ui) struct UsageValues {
     memory_scale: Box<[Scale]>,
     /// The rows are nodes: the bar's wording differs.
     nodes: bool,
-    /// The characters of the widest known CPU and memory value, worked out once with the values
-    /// so that drawing a cell does not scan the rows.
-    widest: [usize; 2],
+    /// What the columns have to hold, worked out once with the values so that drawing a cell
+    /// does not scan the rows.
+    widths: UsageWidths,
 }
 
 impl UsageValues {
@@ -508,15 +575,28 @@ impl UsageValues {
             cpu_scale: cpu_scale.into(),
             memory_scale: memory_scale.into(),
             nodes,
-            widest: [0; 2],
+            widths: UsageWidths::default(),
         };
-        values.widest = [ColumnRole::CpuUsage, ColumnRole::MemoryUsage].map(|role| {
+        let roles = [ColumnRole::CpuUsage, ColumnRole::MemoryUsage];
+        values.widths.widest = roles.map(|role| {
             values.of_role(role).map_or(0, |(amounts, _)| {
                 (0..amounts.len())
                     .filter_map(|row| values.known_value(amounts, row))
                     .max()
                     .map_or(0, |value| display(role, value).len())
             })
+        });
+        values.widths.bars = roles.map(|role| {
+            // Whether a row has a bar does not depend on when it turns to a warning.
+            let thresholds = Thresholds::default();
+            let has = (0..len).any(|row| values.bar(role, row, &thresholds).is_some());
+            // Only a reading of every row that has one, each compared with its budget, says
+            // there is no bar: one that lacks some may lack the ones with bars.
+            let unread =
+                |reading: &Reading| matches!(reading, Reading::Unknown | Reading::BudgetUnknown);
+            let judged =
+                values.known.contains(&Reading::Measured) && !values.known.iter().any(unread);
+            (has || judged).then_some(has)
         });
         values
     }
@@ -593,14 +673,8 @@ impl UsageValues {
         ))
     }
 
-    /// The characters the widest value of the usage column `role` needs, without the bar.
-    pub(in crate::ui) fn chars(&self, role: ColumnRole) -> usize {
-        let widest = match role {
-            ColumnRole::CpuUsage => self.widest[0],
-            ColumnRole::MemoryUsage => self.widest[1],
-            _ => 0,
-        };
-        widest.max(USAGE_CHARS)
+    pub(in crate::ui) fn widths(&self) -> UsageWidths {
+        self.widths
     }
 
     /// Sort by the displayed raw quantity. Ties are stable and missing readings stay last in
@@ -645,11 +719,11 @@ fn display(role: ColumnRole, value: u64) -> String {
 
 /// Extends the server columns' measured `widths` to `columns`, with the usage columns' widths,
 /// whose text rows do not hold.
-pub(in crate::ui) fn fit_widths(widths: &mut Vec<usize>, columns: &[Column], usage: &UsageValues) {
+pub(in crate::ui) fn fit_widths(widths: &mut Vec<usize>, columns: &[Column], usage: UsageWidths) {
     widths.resize(columns.len(), 0);
     for (width, column) in widths.iter_mut().zip(columns) {
         if is_usage(column.role) {
-            *width = usage.chars(column.role) + BAR_ROOM_CHARS;
+            *width = usage.column_chars(column);
         }
     }
 }
@@ -673,6 +747,10 @@ pub(in crate::ui) struct ListUsage {
     /// The columns were open before, so they show blank until the first poll answers rather
     /// than popping in (see [`ListUsage::reserving`]).
     reserved: bool,
+    /// What the columns have to hold, by the last readings that could say.
+    widths: UsageWidths,
+    /// See [`ListUsage::note_drawn`].
+    last_drawn: [usize; 2],
 }
 
 /// A kind's server columns, and the same with the usage columns.
@@ -711,6 +789,9 @@ impl ListUsage {
             self.generation += 1;
             self.values = Arc::default();
         }
+        if source == UsageSource::NotInstalled {
+            self.widths = UsageWidths::default();
+        }
         self.source_revision += 1;
         self.source = source;
         true
@@ -734,10 +815,23 @@ impl ListUsage {
         self.values.bar(role, row, &self.thresholds)
     }
 
-    /// The width, in characters, reserved for a usage column's values: its
-    /// widest value and the marker's room. The bar sits directly before it.
-    pub(in crate::ui) fn slot_chars(&self, role: ColumnRole) -> usize {
-        self.values.chars(role) + MARKER_CHARS
+    /// What the columns of the snapshot drawn have to hold.
+    pub(in crate::ui) fn widths(&self) -> UsageWidths {
+        self.widths
+    }
+
+    /// Notes how wide, in characters, the list drew the usage column `role`.
+    pub(in crate::ui) fn note_drawn(&mut self, role: ColumnRole, chars: usize) {
+        self.last_drawn[UsageWidths::at(role)] = chars;
+    }
+
+    /// How wide the usage column `column` is likely to be once its readings are back: as wide
+    /// as it was last drawn. A guess below that would ask for readings whose columns then do
+    /// not fit, again and again.
+    pub(in crate::ui) fn expected_chars(&self, column: &Column) -> usize {
+        self.widths()
+            .column_chars(column)
+            .max(self.last_drawn[UsageWidths::at(column.role)])
     }
 
     /// What hovering a usage column's cell says for the row at `row` of the snapshot drawn.
@@ -786,6 +880,7 @@ impl ListUsage {
 
     pub(in crate::ui) fn set_values(&mut self, revision: u64, values: Arc<UsageValues>) {
         self.values_revision = Some(revision);
+        self.widths = values.widths.after(self.widths);
         self.values = values;
     }
 
@@ -1610,55 +1705,123 @@ mod tests {
         assert_eq!(values.text(ColumnRole::CpuUsage, 0).unwrap(), "2000m");
     }
 
+    fn columns() -> [Column; 3] {
+        [
+            Column::synthetic("Name", ColumnType::String, ColumnRole::Name),
+            Column::synthetic("CPU", ColumnType::Number, ColumnRole::CpuUsage),
+            Column::synthetic("Memory", ColumnType::Number, ColumnRole::MemoryUsage),
+        ]
+    }
+
+    fn widths_of(values: &UsageValues) -> Vec<usize> {
+        let mut widths = vec![20];
+        fit_widths(&mut widths, &columns(), values.widths());
+        widths
+    }
+
+    // #1422: a column is as wide as its values and header, with room for a bar only when some
+    // row has one.
     #[test]
-    fn the_widest_value_follows_the_values() {
+    fn usage_columns_are_as_wide_as_their_values_and_bars() {
+        let headers = ["CPU".len() + 2, "Memory".len() + 2];
         assert_eq!(
-            UsageValues::default().chars(ColumnRole::CpuUsage),
-            USAGE_CHARS
+            widths_of(&UsageValues::default()),
+            [20, headers[0], headers[1]]
         );
-        let small = collect(&[Some(usage(3, 1))]);
-        assert_eq!(small.chars(ColumnRole::MemoryUsage), USAGE_CHARS);
+        let short = collect(&[Some(usage(6, 15)), None]);
+        assert_eq!(widths_of(&short), [20, headers[0], headers[1]]);
+        assert_eq!(
+            short.widths().slot_chars(ColumnRole::CpuUsage),
+            USAGE_MIN_CHARS
+        );
+
         let huge = Usage {
             cpu: Cpu::from_nanos(1),
             memory: "5Pi".parse().unwrap(),
         };
         let big = collect(&[Some(usage(3, 1)), Some(huge)]);
-        assert_eq!(big.chars(ColumnRole::MemoryUsage), "5368709120Mi".len());
-        assert_eq!(big.chars(ColumnRole::CpuUsage), USAGE_CHARS);
+        assert_eq!(widths_of(&big), [20, headers[0], "5368709120Mi".len()]);
+
+        // One row with a CPU limit: its column has bars, the Memory column has none.
+        let limit = Scale::new(None, Some(100_000_000));
+        let values = UsageValues::collect(
+            [
+                RowUsage::measured(usage(6, 15), limit, Scale::default()),
+                RowUsage::measured(usage(250, 15), Scale::default(), Scale::default()),
+            ]
+            .into_iter(),
+            false,
+        );
+        let cpu = "250m".len() + MARKER_CHARS + BAR_CHARS;
+        assert_eq!(widths_of(&values), [20, cpu, headers[1]]);
+        assert!(values.widths().has_bars(ColumnRole::CpuUsage));
+        assert!(!values.widths().has_bars(ColumnRole::MemoryUsage));
+    }
+
+    // A read that fails, or comes back without budgets, takes no bar's room away.
+    #[test]
+    fn a_failed_read_keeps_the_room_for_bars() {
+        let rows = [row(None, "n1")];
+        let limited = |limit| {
+            UsageValues::collect(
+                [RowUsage::measured(usage(250, 15), limit, Scale::default())].into_iter(),
+                false,
+            )
+        };
+        let bars = |list: &ListUsage| list.widths().has_bars(ColumnRole::CpuUsage);
+        let mut list = ListUsage::default();
+        list.set_source(nodes(&[("n1", 250, 15)]));
+        list.set_values(1, Arc::new(limited(Scale::new(None, Some(1_000_000_000)))));
+        assert!(bars(&list));
+        let before = list.widths();
+        list.set_source(UsageSource::Unknown);
+        assert_eq!(list.widths(), before, "before the rows are read again");
+        list.set_values(2, Arc::new(UsageSource::Unknown.values(&rows)));
+        assert_eq!(list.widths(), before);
+        // A read that compares the row and finds no limit says there is no bar.
+        list.set_values(3, Arc::new(limited(Scale::default())));
+        assert!(!bars(&list));
+    }
+
+    // A read that covers only some rows says nothing of the others' bars.
+    #[test]
+    fn a_partial_read_keeps_the_room_for_bars() {
+        let limit = Scale::new(None, Some(1_000_000_000));
+        let measured = |scale| RowUsage::measured(usage(250, 15), scale, Scale::default());
+        let read = |rows: Vec<RowUsage>| UsageValues::collect(rows.into_iter(), false).widths();
+        let bars = |widths: UsageWidths| widths.has_bars(ColumnRole::CpuUsage);
+        let before = read(vec![measured(limit), measured(Scale::default())]);
+        assert!(bars(before));
+        for missing in [
+            RowUsage::unknown(),
+            RowUsage::budget_unknown(usage(250, 15)),
+        ] {
+            let partial = read(vec![missing, measured(Scale::default())]);
+            assert!(bars(partial.after(before)));
+            assert!(!bars(partial), "nothing kept, nothing reserved");
+        }
+        let full = read(vec![RowUsage::idle(), measured(Scale::default())]);
+        assert!(
+            !bars(full.after(before)),
+            "every row read, and none has one"
+        );
     }
 
     #[test]
-    fn usage_columns_are_wide_enough_for_their_values() {
-        let columns = [
-            Column::synthetic("Name", ColumnType::String, ColumnRole::Name),
-            Column::synthetic("CPU", ColumnType::Number, ColumnRole::CpuUsage),
-            Column::synthetic("Memory", ColumnType::Number, ColumnRole::MemoryUsage),
-        ];
-        let mut widths = vec![20];
-        fit_widths(&mut widths, &columns, &UsageValues::default());
-        assert_eq!(
-            widths,
-            [
-                20,
-                USAGE_CHARS + BAR_ROOM_CHARS,
-                USAGE_CHARS + BAR_ROOM_CHARS
-            ]
-        );
+    fn widths_over_several_clusters_hold_the_widest_of_each() {
+        let mut widths = collect(&[Some(usage(12_345, 1))]).widths();
+        widths.merge(UsageWidths::for_tests([4, 9], true));
+        assert_eq!(widths, UsageWidths::for_tests([6, 9], true));
+    }
 
-        let huge = Usage {
-            cpu: Cpu::from_nanos(1),
-            memory: "5Pi".parse().unwrap(),
-        };
-        let values = collect(&[Some(huge)]);
-        let mut widths = vec![20];
-        fit_widths(&mut widths, &columns, &values);
-        assert_eq!(
-            widths,
-            [
-                20,
-                USAGE_CHARS + BAR_ROOM_CHARS,
-                "5368709120Mi".len() + BAR_ROOM_CHARS
-            ]
-        );
+    // Readings that come back after a pause must fit where the columns were judged to fit.
+    #[test]
+    fn a_column_without_readings_is_expected_as_wide_as_it_was_drawn() {
+        let mut usage = ListUsage::default();
+        let memory = &columns()[2];
+        assert_eq!(usage.expected_chars(memory), "Memory".len() + 2);
+        usage.note_drawn(ColumnRole::MemoryUsage, 17);
+        assert_eq!(usage.expected_chars(memory), 17);
+        assert_eq!(usage.expected_chars(&columns()[1]), "CPU".len() + 2);
     }
 }

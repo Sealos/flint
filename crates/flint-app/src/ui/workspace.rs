@@ -477,6 +477,8 @@ impl Workspace {
     ) -> Self {
         // Flint Light or Flint Dark, per the `appearance` setting, following macOS live when it
         // is `system`, and re-applied whenever the settings change.
+        // A set's members can change while a comparison of it is open.
+        cx.observe_self(Self::sync_compare_members).detach();
         let appearance = cx.observe_window_appearance(window, |this, window, cx| {
             this.show_appearance(window, cx);
         });
@@ -1957,8 +1959,13 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let problems = match event {
-            DashboardEvent::OpenFilteredList(category) => view.read(cx).problem_list(*category),
-            DashboardEvent::OpenShortWorkloads(kind) => view.read(cx).short_workloads(kind),
+            DashboardEvent::OpenFilteredList(category) => {
+                view.read(cx).problem_list(*category).cloned()
+            }
+            DashboardEvent::OpenShortWorkloads(kind) => {
+                view.read(cx).short_workloads(kind).cloned()
+            }
+            DashboardEvent::OpenHeldObjects(kind) => view.read(cx).held_list(kind),
             DashboardEvent::CannotOpen(why) => {
                 self.refuse(why.clone(), cx);
                 return;
@@ -1968,7 +1975,7 @@ impl Workspace {
                 return;
             }
         };
-        let Some(problems) = problems.cloned() else {
+        let Some(problems) = problems else {
             return;
         };
         self.open_problem_list(problems, window, cx);
@@ -2003,7 +2010,9 @@ impl Workspace {
         self.navigated(cx);
         self.open_kind(&entry, window, cx);
         if let Some(list) = &self.list {
-            list.update(cx, |list, cx| list.show_only(Some(problems.filter), cx));
+            list.update(cx, |list, cx| {
+                list.show_counted(problems.filter, window, cx);
+            });
         }
     }
 
@@ -2998,7 +3007,7 @@ impl Workspace {
         let detail = self.detail.as_ref()?.read(cx);
         let summary = self.cluster_summary(&detail.object().cluster, cx)?;
         let tag = self.model.read(cx).cluster_tag(summary)?;
-        Some(cluster_tag::tag_strip(tag, theme))
+        Some(cluster_tag::tag_strip("detail-cluster-tag", tag, theme))
     }
 
     fn render_nav_column(
@@ -5191,6 +5200,7 @@ impl Render for Workspace {
         self.sync_narrow_layout(window_width, window, cx);
         self.sync_usage_visibility(cx);
         self.follow_set_list(cx);
+        self.follow_dock_clusters(cx);
         self.two_row_header = self.header_has_two_rows(window_width, cx);
         let names = self.cluster_names(cx);
         self.sync_menus(&names, cx);
@@ -5475,6 +5485,8 @@ mod actions;
 
 #[path = "workspace_disconnect.rs"]
 mod disconnect;
+#[path = "workspace_dock_clusters.rs"]
+mod dock_clusters;
 
 #[path = "workspace_external_secrets.rs"]
 mod external_secrets_entry;

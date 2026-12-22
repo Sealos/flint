@@ -11,6 +11,7 @@ use super::store::{
     DATABASE_FILE, EventKind, GapReason, OWNERS_DIR, Probe, RecordingError, RecordingId,
     RecordingTarget, SampleRow, Store, abandoned,
 };
+use super::uncaptured::{ReadWhole, Uncaptured, read_whole, uncaptured};
 
 /// A stored log line. Its text is stored redacted, or is a gap marker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +87,8 @@ pub struct RecordingSummary {
     /// stored and keeps it marked. Nothing records it any more, and it may be deleted. False
     /// whenever that can't be told, as on a store an older build wrote.
     pub abandoned: bool,
+    /// What it did not capture.
+    pub uncaptured: Uncaptured,
 }
 
 impl RecordingSummary {
@@ -93,12 +96,19 @@ impl RecordingSummary {
     pub fn running(&self) -> bool {
         self.ended_ms.is_none() && !self.abandoned
     }
+
+    /// Whether it still runs but stores nothing more: starred, and at its size limit.
+    pub fn full(&self) -> bool {
+        self.running() && self.uncaptured.full_ms.is_some()
+    }
 }
 
 impl Store {
     /// Every recording, newest first, at most [`MAX_LISTED`]. Reads only.
     pub fn recordings(&self) -> Result<Vec<RecordingSummary>, RecordingError> {
-        recordings(&self.conn, Some(&self.owners_dir), true)
+        let mut listed = recordings(&self.conn, Some(&self.owners_dir), schema::VERSION)?;
+        self.add_deferred_drops(&mut listed);
+        Ok(listed)
     }
 
     /// At most `limit` rows (and never more than [`MAX_READ_ROWS`]) of each kind of `id`, from
@@ -115,7 +125,16 @@ impl Store {
 
     /// Answers a [`Query`]. Reads only.
     pub fn query(&self, query: Query) -> Result<Answer, RecordingError> {
-        answer(&self.conn, query, Some(&self.owners_dir), true)
+        let live = match query {
+            Query::ReadWhole { id, .. } => self.knows_checks(id)?,
+            _ => false,
+        };
+        let owners = Some(self.owners_dir.as_path());
+        let mut found = answer(&self.conn, query, owners, schema::VERSION, live)?;
+        if let Answer::List(listed) = &mut found {
+            self.add_deferred_drops(listed);
+        }
+        Ok(found)
     }
 
     /// Names, in `answer`'s list, the server of every recording made on one of `connections`.
@@ -135,8 +154,8 @@ pub struct Reader {
     /// The writers' lock files, when the store names its recordings' writers: a list tells
     /// which a gone Flint left open, looking only.
     owners: Option<PathBuf>,
-    /// The store marks recordings ended for a gone writer ([`RecordingSummary::abandoned`]).
-    interrupted: bool,
+    /// The store's schema version: an older one says less of its recordings.
+    version: i64,
 }
 
 impl Reader {
@@ -170,7 +189,7 @@ impl Reader {
             v if (1..=schema::VERSION).contains(&v) => Ok(Some(Reader {
                 conn,
                 owners: (v >= schema::OWNERS_VERSION).then(|| dir.join(OWNERS_DIR)),
-                interrupted: v >= schema::INTERRUPTED_VERSION,
+                version: v,
             })),
             v => Err(RecordingError::UnknownSchema(v)),
         }
@@ -178,7 +197,14 @@ impl Reader {
 
     /// Answers a [`Query`].
     pub fn query(&self, query: Query) -> Result<Answer, RecordingError> {
-        answer(&self.conn, query, self.owners.as_deref(), self.interrupted)
+        // Of a recording another process runs, how its last checks went is not known here.
+        answer(
+            &self.conn,
+            query,
+            self.owners.as_deref(),
+            self.version,
+            false,
+        )
     }
 
     /// [`Store::name_servers`].
@@ -236,6 +262,13 @@ pub enum Query {
     /// The first and last time anything of the recording was stored, a pause's ends included:
     /// what an interrupted recording's timeline spans.
     Bounds { id: RecordingId },
+    /// Whether events and usage were read over the whole time from `from_ms` to `to_ms`: only
+    /// then does finding none mean there were none.
+    ReadWhole {
+        id: RecordingId,
+        from_ms: i64,
+        to_ms: i64,
+    },
 }
 
 /// What a [`Query`] found.
@@ -250,6 +283,7 @@ pub enum Answer {
     },
     Usage(Vec<UsageSlot>),
     Bounds(Option<(i64, i64)>),
+    ReadWhole(ReadWhole),
 }
 
 impl Answer {
@@ -276,15 +310,17 @@ pub const MAX_USAGE_SLOTS: usize = 10_000;
 const READ_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// `owners` is the writers' lock files, to tell which open recordings a gone Flint left; `None`
-/// where they can't be told.
+/// where they can't be told. `version` is the store's schema version, and `live` whether the asker
+/// knows how the last checks of the running recording asked about went.
 fn answer(
     conn: &Connection,
     query: Query,
     owners: Option<&Path>,
-    interrupted: bool,
+    version: i64,
+    live: bool,
 ) -> Result<Answer, RecordingError> {
     Ok(match query {
-        Query::List => Answer::List(recordings(conn, owners, interrupted)?),
+        Query::List => Answer::List(recordings(conn, owners, version)?),
         Query::Contents {
             id,
             from_ms,
@@ -323,6 +359,14 @@ fn answer(
             slot_ms,
         } => Answer::Usage(usage(conn, id, from_ms, to_ms, slot_ms)?),
         Query::Bounds { id } => Answer::Bounds(bounds(conn, id)?),
+        Query::ReadWhole { id, .. } if version < schema::UNCAPTURED_VERSION => {
+            known(conn, id)?;
+            Answer::ReadWhole(ReadWhole::default())
+        }
+        Query::ReadWhole { id, from_ms, to_ms } => {
+            known(conn, id)?;
+            Answer::ReadWhole(read_whole(conn, id, (from_ms, to_ms), live)?)
+        }
     })
 }
 
@@ -501,9 +545,13 @@ fn name_servers(
 fn recordings(
     conn: &Connection,
     owners: Option<&Path>,
-    interrupted: bool,
+    version: i64,
 ) -> Result<Vec<RecordingSummary>, RecordingError> {
-    let interrupted = if interrupted { "r.interrupted" } else { "0" };
+    let interrupted = if version >= schema::INTERRUPTED_VERSION {
+        "r.interrupted"
+    } else {
+        "0"
+    };
     let mut listed: Vec<RecordingSummary> = conn
         .prepare_cached(&format!(
             "SELECT r.id, c.context, r.namespace, r.target_kind, r.workload_kind, r.target,
@@ -539,9 +587,13 @@ fn recordings(
                 server: None,
                 object: None,
                 abandoned: row.get(12)?,
+                uncaptured: Uncaptured::default(),
             })
         })?
         .collect::<Result<_, _>>()?;
+    for summary in &mut listed {
+        summary.uncaptured = uncaptured(conn, summary.id, version >= schema::UNCAPTURED_VERSION)?;
+    }
     // Looking only: a list never removes a gone writer's file. One that can't be read leaves
     // every recording as it is listed, never deletable.
     let abandoned = match owners {

@@ -11,7 +11,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::sync::{oneshot, watch};
 
@@ -32,6 +32,7 @@ use crate::protection::{GatedClient, SessionUnlocks, WriteRefusal};
 use crate::read::{KindId, ObjectDetail};
 use crate::recheck::{ContextPin, RECHECK_EVERY};
 use crate::settings::{Appearance, ClusterPin, Settings, WatchMode};
+use crate::sign_in_click::SignInClick;
 use crate::store::{Feed, KindSnapshot, SyncState};
 use crate::view::{self, ViewQuery};
 use crate::watch::HubRegistry;
@@ -222,10 +223,22 @@ pub enum MemberStatus {
     SignInNeeded {
         reason: crate::SafeErrorText,
     },
-    /// Retried after a backoff.
+    /// Retried after a backoff, unless `next` asks for the person.
     Failed {
         error: crate::SafeErrorText,
+        next: FailedNext,
     },
+}
+
+/// What brings back a member of the running set whose connection failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailedNext {
+    /// Trying again, which the backoff does by itself ([`CoreHandle::retry_member`]).
+    Retry,
+    /// Its sign-in runs a program that nothing the person agreed to lets run now.
+    SignIn,
+    /// Selecting it: its connection was ended until then.
+    Select,
 }
 
 /// One member of the running set.
@@ -419,6 +432,12 @@ pub(crate) enum Request {
         revoked: std::collections::HashMap<ClusterId, u64>,
         reply: oneshot::Sender<crate::keep_watching::SetWatchOutcome>,
     },
+    /// Connects `member` again now if its connection failed ([`CoreHandle::retry_member`]).
+    RetryMember {
+        member: AdmittedMember,
+        definition: Option<u64>,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     /// Signs `member` in once, now, if it is still on the definitions the view showed
     /// ([`CoreHandle::sign_in_member`]).
     SignInMember {
@@ -426,7 +445,7 @@ pub(crate) enum Request {
         definition: Option<u64>,
         shown: Option<u64>,
         /// When the person clicked: the sign-in window runs from here.
-        clicked: Instant,
+        clicked: SignInClick,
         reply: oneshot::Sender<Result<(), String>>,
     },
     /// Signs `cluster`, kept watching, in once, now, if it is still at `server` on the
@@ -439,21 +458,21 @@ pub(crate) enum Request {
         /// How many times its grant had been ended when clicked.
         revoked: u64,
         /// When the person clicked: the sign-in window runs from here.
-        clicked: Instant,
+        clicked: SignInClick,
         reply: oneshot::Sender<Result<(), String>>,
     },
     /// Signs watched clusters in one after another ([`CoreHandle::start_sign_ins`]), each with
     /// how many times its grant had been ended when clicked.
     StartSignIns {
         targets: Vec<(crate::keep_watching::SignInTarget, u64)>,
-        clicked: Instant,
+        clicked: SignInClick,
         reply: oneshot::Sender<Result<(), String>>,
     },
     /// Agrees to the next runs a sign-in queue asks for ([`CoreHandle::allow_sign_ins`]).
     AllowSignIns {
         queue: u64,
         targets: Vec<crate::keep_watching::SignInTarget>,
-        clicked: Instant,
+        clicked: SignInClick,
         reply: oneshot::Sender<Result<(), String>>,
     },
     /// Connects the slots of `targets` for a fleet action, without selecting any
@@ -488,7 +507,7 @@ pub(crate) enum Request {
     SignInFleet {
         connection: u64,
         targets: Vec<(crate::keep_watching::SignInTarget, u64)>,
-        clicked: Instant,
+        clicked: SignInClick,
         reply: oneshot::Sender<Result<(), String>>,
     },
     /// The read client of `member`, checked in the same step.
@@ -635,6 +654,15 @@ pub(crate) enum Request {
         cluster: ClusterId,
         /// What the caller read `target` on: anything else refuses the start.
         read: RecordingRead,
+        namespace: String,
+        target: crate::recordings::RecordingTarget,
+        reply: oneshot::Sender<Result<crate::recordings::RecordingId, String>>,
+    },
+    /// Record what automatic recording did not ([`crate::CoreHandle::record_unrecorded`]).
+    RecordUnrecorded {
+        cluster: ClusterId,
+        /// The whole definition it was found failing on: anything else refuses the start.
+        definition: u64,
         namespace: String,
         target: crate::recordings::RecordingTarget,
         reply: oneshot::Sender<Result<crate::recordings::RecordingId, String>>,
@@ -1461,6 +1489,16 @@ impl CoreHandle {
         self.telemetry.get_on(member.context(), &member.at)
     }
 
+    /// [`Self::telemetry`] for a Helm view, only from a feed on the endpoint the view's `pin`
+    /// reads, so a context pointed elsewhere says nothing of the releases listed before.
+    pub fn helm_telemetry(
+        &self,
+        cluster: &str,
+        pin: &HelmPin,
+    ) -> Option<crate::telemetry::ClusterTelemetry> {
+        self.telemetry.get_on(cluster, &pin.pin)
+    }
+
     /// [`Self::telemetry`] of every cluster with a running feed, by cluster name.
     pub fn all_telemetry(&self) -> Vec<crate::telemetry::ClusterTelemetry> {
         self.telemetry.all()
@@ -1785,6 +1823,36 @@ impl CoreHandle {
         }
     }
 
+    /// Connects a member of the running set again now, if its connection failed, rather than when
+    /// its backoff ends. It does no more than the backoff's own retry: the member stays in the
+    /// set, nothing is selected, and only one that says [`FailedNext::Retry`] is tried. Any other
+    /// is refused, and so is one that changed or is no longer on `definition`
+    /// ([`KeepWatchView::definition`](crate::keep_watching::KeepWatchView)), as the button was
+    /// drawn with. Resolves once the attempt is asked for; its result arrives as the member's
+    /// status.
+    ///
+    /// Like the backoff, it goes by the kubeconfig as last read: in the moment between an edit of
+    /// the file and its reload it can contact the server the file named before.
+    pub fn retry_member(
+        &self,
+        member: &AdmittedMember,
+        definition: Option<u64>,
+    ) -> impl Future<Output = Result<(), String>> + Send + 'static {
+        let (reply, rx) = oneshot::channel();
+        let sent = self.requests.push(Request::RetryMember {
+            member: member.clone(),
+            definition,
+            reply,
+        });
+        async move {
+            if sent.is_err() {
+                return Err("the core is not running".to_owned());
+            }
+            rx.await
+                .unwrap_or_else(|_| Err("the core stopped before answering".to_owned()))
+        }
+    }
+
     /// For a click on a member's Sign in alone: runs its sign-in once, now, if it waits for one
     /// and is still exactly the member the set view showed, on `definition`
     /// ([`KeepWatchView::definition`](crate::keep_watching::KeepWatchView)) and, for an exec
@@ -1792,14 +1860,14 @@ impl CoreHandle {
     /// ([`KeepWatchView::shown_sign_in`](crate::keep_watching::KeepWatchView)). The click is the
     /// consent for that one start of the program: nothing is saved, nothing retries it, and it
     /// turns no background sign-in on. A change since refuses it, and nothing runs. Its program
-    /// must start within a minute of `clicked`, the click's instant, or it runs nothing. Resolves
+    /// must start within a minute of `clicked`, asleep or awake, or it runs nothing. Resolves
     /// once the attempt is asked for; its result arrives as the member's status.
     pub fn sign_in_member(
         &self,
         member: &AdmittedMember,
         definition: Option<u64>,
         shown: Option<u64>,
-        clicked: Instant,
+        clicked: SignInClick,
     ) -> impl Future<Output = Result<(), String>> + Send + 'static {
         let (reply, rx) = oneshot::channel();
         let sent = self.requests.push(Request::SignInMember {
@@ -1826,7 +1894,7 @@ impl CoreHandle {
     /// drawn. The same rules as [`Self::sign_in_member`]: the click is the consent for that one
     /// start of the program, with no input; nothing is saved, nothing retries it, and it turns no
     /// background sign-in on. A change since refuses it, and nothing runs. Its program must start
-    /// within a minute of `clicked`, the click's instant, or it runs nothing. Resolves once the
+    /// within a minute of `clicked`, asleep or awake, or it runs nothing. Resolves once the
     /// connection is started; its result arrives as the cluster's keep-watching state.
     pub fn sign_in_watched(
         &self,
@@ -1834,7 +1902,7 @@ impl CoreHandle {
         server: &str,
         definition: Option<u64>,
         shown: Option<u64>,
-        clicked: Instant,
+        clicked: SignInClick,
     ) -> impl Future<Output = Result<(), String>> + Send + 'static {
         let (reply, rx) = oneshot::channel();
         let sent = self.requests.push(Request::SignInWatched {
@@ -1869,7 +1937,7 @@ impl CoreHandle {
     pub fn start_sign_ins(
         &self,
         targets: Vec<crate::keep_watching::SignInTarget>,
-        clicked: Instant,
+        clicked: SignInClick,
     ) -> impl Future<Output = Result<(), String>> + Send + 'static {
         // As in `sign_in_watched`: a stop or disconnect since refuses that cluster's run.
         let targets = targets
@@ -1893,7 +1961,7 @@ impl CoreHandle {
         &self,
         queue: u64,
         targets: Vec<crate::keep_watching::SignInTarget>,
-        clicked: Instant,
+        clicked: SignInClick,
     ) -> impl Future<Output = Result<(), String>> + Send + 'static {
         self.ask_sign_ins(move |reply| Request::AllowSignIns {
             queue,
@@ -2535,6 +2603,33 @@ impl CoreHandle {
         }
     }
 
+    /// Records by hand a failing workload that automatic recording told as not recorded
+    /// ([`Self::auto_recordings`]): its logs from the lead-up on and its failed instances'. It is
+    /// bound to the object found under the name now, as an automatic start is. Refused once it is
+    /// no longer told, or its cluster is on another definition than `definition`.
+    pub fn record_unrecorded(
+        &self,
+        cluster: &str,
+        definition: u64,
+        namespace: &str,
+        target: crate::recordings::RecordingTarget,
+    ) -> impl Future<Output = Result<crate::recordings::RecordingId, String>> + Send + 'static {
+        let (reply, answer) = oneshot::channel();
+        let sent = self.requests.push(Request::RecordUnrecorded {
+            cluster: cluster.to_owned(),
+            definition,
+            namespace: namespace.to_owned(),
+            target,
+            reply,
+        });
+        async move {
+            sent.map_err(|_| "the core is not running".to_owned())?;
+            answer
+                .await
+                .map_err(|_| "the core stopped before answering".to_owned())?
+        }
+    }
+
     /// Ends a running recording; resolves once it has ended. `false` if it was not running.
     pub fn stop_recording(
         &self,
@@ -2608,6 +2703,20 @@ impl CoreHandle {
         &self,
     ) -> tokio::sync::watch::Receiver<Arc<[crate::recordings::RunningRecording]>> {
         self._runtime.1.watch()
+    }
+
+    /// Counts up whenever what a recording did not capture has changed (rows lost, a starred
+    /// recording full, pods left out), so a list on screen can be read again.
+    pub fn recording_losses(&self) -> tokio::sync::watch::Receiver<u64> {
+        self._runtime.1.watch_losses()
+    }
+
+    /// How automatic recording stands, as it changes: how many of its recordings run, and the
+    /// workloads that fail now and are not recorded, with why.
+    pub fn auto_recordings(
+        &self,
+    ) -> tokio::sync::watch::Receiver<crate::recordings::AutoRecordings> {
+        self._runtime.1.watch_auto()
     }
 
     /// Every recording, newest first ([`Self::query_recordings`]).

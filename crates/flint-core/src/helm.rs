@@ -116,6 +116,13 @@ pub struct HelmPin {
     pub(crate) revision: u64,
 }
 
+impl HelmPin {
+    /// The API server the view reads, as suppressions are matched against it.
+    pub fn server(&self) -> Option<&str> {
+        self.pin.server()
+    }
+}
+
 /// One release, by a name and namespace safe to put in a request path.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ReleaseRef {
@@ -190,6 +197,10 @@ pub struct HelmDetails {
     pub chart: String,
     pub chart_version: String,
     pub app_version: String,
+    /// Helm stored more of a failure reason than [`Self::description`] shows.
+    pub more_stored: bool,
+    /// Helm keeps this release in a ConfigMap, not in a Secret, its default.
+    pub in_config_map: bool,
 }
 
 /// One storage driver's objects, read namespace by namespace because they can't be listed
@@ -273,6 +284,8 @@ pub enum HelmOutput {
         truncated: bool,
         /// The list is incomplete because the cluster did not answer all of it in time.
         timed_out: bool,
+        /// Not every stored object was read: Flint stops at a bound on those it reads.
+        stopped: bool,
         /// What could be read only in some namespaces, or in none, one entry per driver.
         limited: Vec<LimitedView>,
     },
@@ -283,8 +296,11 @@ pub enum HelmOutput {
         /// Flint reads.
         truncated: bool,
     },
-    /// Values or a manifest, as YAML.
-    Text(Arc<str>),
+    /// Values or a manifest, as YAML, and the revision they were read from.
+    Text {
+        revision: u64,
+        text: Arc<str>,
+    },
 }
 
 /// Runs `query` with `client`, the cluster's read client, within `limit`. A list that runs out
@@ -314,9 +330,14 @@ async fn read(client: &kube::Client, query: &HelmQuery) -> Result<HelmOutput, He
                 full.version = latest.version;
             }
             let query = query.clone();
-            tokio::task::spawn_blocking(move || shown(&query, full))
+            let in_config_map = latest.driver == Driver::ConfigMaps;
+            let mut output = tokio::task::spawn_blocking(move || shown(&query, full))
                 .await
-                .map_err(|_| HelmError::BadOutput)?
+                .map_err(|_| HelmError::BadOutput)??;
+            if let HelmOutput::Details(details) = &mut output {
+                Arc::make_mut(details).in_config_map = in_config_map;
+            }
+            Ok(output)
         }
     }
 }
@@ -324,13 +345,18 @@ async fn read(client: &kube::Client, query: &HelmQuery) -> Result<HelmOutput, He
 /// What details, values or a manifest show of one record, masked against its own values.
 fn shown(query: &HelmQuery, mut full: Full) -> Result<HelmOutput, HelmError> {
     let config = storage::config_values(full.config.take())?;
+    let revision = full.version;
     match query {
-        HelmQuery::Values(_) => Ok(HelmOutput::Text(mask_values(config)?.into())),
+        HelmQuery::Values(_) => Ok(HelmOutput::Text {
+            revision,
+            text: mask_values(config)?.into(),
+        }),
         HelmQuery::Manifest(_) => {
             let hidden = HiddenValues::from_values(config);
-            Ok(HelmOutput::Text(
-                hidden.mask_manifest(&full.manifest).into(),
-            ))
+            Ok(HelmOutput::Text {
+                revision,
+                text: hidden.mask_manifest(&full.manifest).into(),
+            })
         }
         HelmQuery::Details(release) => {
             let hidden = HiddenValues::from_values(config);
@@ -344,6 +370,7 @@ fn shown(query: &HelmQuery, mut full: Full) -> Result<HelmOutput, HelmError> {
 
 /// A record's details, scrubbed against its revision's values (`hidden`).
 fn details(release: &ReleaseRef, full: Full, hidden: &HiddenValues) -> HelmDetails {
+    let more_stored = full.info.status == "failed" && holds_more(&full.info.description, hidden);
     let chart = full.chart.map(|c| c.metadata).unwrap_or_default();
     let or = |text: String, fallback: &str| {
         if text.is_empty() {
@@ -357,6 +384,8 @@ fn details(release: &ReleaseRef, full: Full, hidden: &HiddenValues) -> HelmDetai
         namespace: or(full.namespace, release.namespace()),
         revision: full.version,
         description: status_text(&full.info.status, &full.info.description, Some(hidden)),
+        more_stored,
+        in_config_map: false,
         status: full.info.status,
         first_deployed: full.info.first_deployed,
         last_deployed: full.info.last_deployed,
@@ -609,17 +638,35 @@ fn newest(stored: Vec<Stored>) -> Vec<Stored> {
     newest
 }
 
+/// `items` cut to `max`, keeping their order. Failed releases are kept before pending ones, and
+/// pending ones before the rest, so the cut does not lose a problem to its name.
+fn keeping_problems<T>(items: Vec<T>, max: usize, status: impl Fn(&T) -> &str) -> Vec<T> {
+    if items.len() <= max {
+        return items;
+    }
+    let mut ranked: Vec<(usize, T)> = items.into_iter().enumerate().collect();
+    // Stable, so releases of one rank are cut from the end of the list's order.
+    ranked.sort_by_key(|(_, item)| match status(item) {
+        "failed" => 0,
+        "pending-install" | "pending-upgrade" | "pending-rollback" => 1,
+        _ => 2,
+    });
+    ranked.truncate(max);
+    ranked.sort_by_key(|(at, _)| *at);
+    ranked.into_iter().map(|(_, item)| item).collect()
+}
+
 /// The releases, from their records' metadata alone: no record is fetched, so the list's work
 /// does not grow with their size. Cut short by `deadline`, it gives what it found and says so,
 /// and fails rather than show none.
 async fn list(client: &kube::Client, deadline: Instant) -> Result<HelmOutput, HelmError> {
     let listing = listing(client, deadline).await?;
-    let mut newest = newest(listing.stored);
+    let newest = newest(listing.stored);
     if listing.timed_out && newest.is_empty() {
         return Err(HelmError::TimedOut);
     }
     let truncated = listing.truncated || listing.timed_out || newest.len() > MAX_ROWS;
-    newest.truncate(MAX_ROWS);
+    let newest = keeping_problems(newest, MAX_ROWS, |s| &s.status);
     let releases = newest
         .into_iter()
         .map(|stored| HelmRelease {
@@ -633,6 +680,7 @@ async fn list(client: &kube::Client, deadline: Instant) -> Result<HelmOutput, He
         releases: releases.into(),
         truncated,
         timed_out: listing.timed_out,
+        stopped: listing.truncated,
         limited: listing.limited,
     })
 }
@@ -666,6 +714,18 @@ fn status_text(status: &str, description: &str, hidden: Option<&HiddenValues>) -
         _ => "No description.",
     };
     fixed.to_owned()
+}
+
+/// Whether a failed release's stored reason holds more than [`failure_reason`] shows: another
+/// line with something on it, or a first line cut short. None of its text is given.
+fn holds_more(description: &str, hidden: &HiddenValues) -> bool {
+    let shown = hidden.scrub_text(&redact::hide_server_values(description));
+    let cut = shown
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .is_some_and(|l| l.chars().count() > REASON_CHARS);
+    cut || description.lines().filter(|l| !l.trim().is_empty()).count() > 1
 }
 
 /// Helm's stored reason for a failed release, on one line and held to the rules for a server's

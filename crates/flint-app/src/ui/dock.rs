@@ -23,11 +23,12 @@
 //!    [`Dock::active_log`] and [`Dock::active_terminal`]) and guard them, as for any view.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 use flint_core::ClusterId;
 use flint_core::compare::CompareTarget;
+use flint_core::settings::ClusterTag;
 
 use gpui_kit::base::{TestSupportExt as _, TestTextExt as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -39,6 +40,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::cluster_chip::{ClusterChip, TabMark, cluster_chip};
+use super::cluster_tag::{tag_mark, tag_text};
 use super::compare::CompareView;
 use super::confirm::{self, DialogText};
 pub use super::dock_model::TabStatus;
@@ -203,6 +206,9 @@ struct Tab {
     cluster: TabCluster,
     /// Its context was re-pointed at another server since it opened.
     repointed: bool,
+    /// Its cluster's colour tag, access and place beside the main area, as the workspace last
+    /// said ([`Dock::set_marks`]).
+    mark: TabMark,
     /// Which copy of its session this is: 1 for the first, one more than the highest copy beside
     /// it for a restarted or reconnected one ([`dock_model::copy_title`]).
     copy: u32,
@@ -469,6 +475,14 @@ impl Dock {
         }
     }
 
+    /// Every compare tab, shown or not.
+    pub fn compare_tabs(&self) -> impl Iterator<Item = &Entity<CompareView>> {
+        self.tabs.iter().filter_map(|t| match &t.tab {
+            DockTab::Compare(view) => Some(view),
+            _ => None,
+        })
+    }
+
     pub fn active_terminal(&self) -> Option<&Entity<TerminalView>> {
         match self.active_tab().filter(|_| self.visible)? {
             DockTab::Shell(view) => Some(view),
@@ -534,28 +548,45 @@ impl Dock {
         cx: &App,
     ) -> LiveSessions {
         let mut live = LiveSessions::default();
-        for t in &self.tabs {
-            // A merged log tab runs a session on each of its clusters, not only its own.
-            if let (DockTab::SetLogs(view), Some(context)) = (&t.tab, context) {
-                live.logs += usize::from(view.read(cx).live_on(context));
-                continue;
-            }
-            if context.is_some_and(|context| t.cluster.context != context) {
-                continue;
-            }
-            let item = t.tab.item(cx);
-            let (reads_to_end, count) = match item.tab_key() {
-                TabKey::Shell(_) => (false, &mut live.shells),
-                TabKey::Logs(request) => (request.previous, &mut live.logs),
-                TabKey::SetLogs(_) => (false, &mut live.logs),
-                // Runs no session: closing it ends nothing. Forwards say so in their tooltip.
-                TabKey::Compare(..) | TabKey::Forwards(_) | TabKey::Helm(_) => continue,
-            };
-            if dock_model::ends_a_session(item.tab_status(), reads_to_end && !loading_previous) {
-                *count += 1;
-            }
+        for (_, shell) in self.live_tabs(context, loading_previous, cx) {
+            *(if shell {
+                &mut live.shells
+            } else {
+                &mut live.logs
+            }) += 1;
         }
         live
+    }
+
+    /// The tabs with a session [`Self::live_sessions_where`] counts, and whether each is a shell.
+    fn live_tabs(
+        &self,
+        context: Option<&str>,
+        loading_previous: bool,
+        cx: &App,
+    ) -> Vec<(&Tab, bool)> {
+        let is_live = |t: &Tab| {
+            // A merged log tab runs a session on each of its clusters, not only its own.
+            if let (DockTab::SetLogs(view), Some(context)) = (&t.tab, context) {
+                return view.read(cx).live_on(context);
+            }
+            if context.is_some_and(|context| t.cluster.context != context) {
+                return false;
+            }
+            let item = t.tab.item(cx);
+            let reads_to_end = match item.tab_key() {
+                TabKey::Logs(request) => request.previous,
+                TabKey::Shell(_) | TabKey::SetLogs(_) => false,
+                // Runs no session: closing it ends nothing. Forwards say so in their tooltip.
+                TabKey::Compare(..) | TabKey::Forwards(_) | TabKey::Helm(_) => return false,
+            };
+            dock_model::ends_a_session(item.tab_status(), reads_to_end && !loading_previous)
+        };
+        self.tabs
+            .iter()
+            .filter(|t| is_live(t))
+            .map(|t| (t, matches!(t.tab, DockTab::Shell(_))))
+            .collect()
     }
 
     /// The id of the tab whose session `key` names on `cluster` (its context and server).
@@ -653,6 +684,7 @@ impl Dock {
                 tab,
                 cluster,
                 repointed: false,
+                mark: TabMark::default(),
                 copy,
                 shown,
             },
@@ -775,19 +807,96 @@ impl Dock {
         }
     }
 
-    /// Tells tab `ix`'s view (a shell's toolbar) its chip: label, tooltip, and whether its
-    /// context points elsewhere now.
+    /// Tells tab `ix`'s view (a shell's toolbar, the port-forward form) its chip.
     fn show_cluster(&self, ix: usize, cx: &mut Context<Self>) {
-        let tab = &self.tabs[ix];
-        if let DockTab::Shell(view) = &tab.tab {
-            let label = self.label(&tab.cluster.context);
-            let removed = self.is_removed(&tab.cluster.context);
-            let mut tooltip = chip_tooltip(&tab.cluster);
-            if removed {
-                tooltip.push_str(&format!("\n{REMOVED}"));
+        let chip = self.chip(&self.tabs[ix]);
+        match &self.tabs[ix].tab {
+            DockTab::Shell(view) => view.update(cx, |view, cx| view.set_cluster(chip, cx)),
+            DockTab::Forwards(view) => view.update(cx, |view, cx| view.set_cluster(chip, cx)),
+            _ => {}
+        }
+    }
+
+    /// The chip of `tab`'s cluster.
+    fn chip(&self, tab: &Tab) -> ClusterChip {
+        let removed = self.is_removed(&tab.cluster.context);
+        let mut tooltip = chip_tooltip(&tab.cluster);
+        if removed {
+            tooltip.push_str(&format!("\n{REMOVED}"));
+        }
+        ClusterChip {
+            label: self.label(&tab.cluster.context).into(),
+            tooltip: tooltip.into(),
+            stale: tab.repointed || removed,
+            mark: tab.mark.clone(),
+        }
+    }
+
+    /// Each tab that runs on one cluster: its id, that cluster, and whether it is a shell. A
+    /// merged log and a comparison read several, so neither wears one's colour.
+    pub fn clusters(&self) -> impl Iterator<Item = (u64, &TabCluster, bool)> {
+        self.tabs
+            .iter()
+            .filter(|t| !matches!(t.tab, DockTab::SetLogs(_) | DockTab::Compare(_)))
+            .map(|t| (t.id, &t.cluster, matches!(t.tab, DockTab::Shell(_))))
+    }
+
+    /// The clusters of the running forwards in `ends`, each on the server that forward is for.
+    pub fn forward_clusters(&self, ends: &BTreeSet<u64>, cx: &App) -> Vec<TabCluster> {
+        let mut clusters = Vec::new();
+        for tab in &self.tabs {
+            let DockTab::Forwards(view) = &tab.tab else {
+                continue;
+            };
+            for (id, server) in view.read(cx).running_servers() {
+                if ends.contains(&id) {
+                    let server = server.unwrap_or_else(|| tab.cluster.server.clone());
+                    let context = tab.cluster.context.clone();
+                    clusters.push(TabCluster::new(context, server.as_deref()));
+                }
             }
-            let stale = tab.repointed || removed;
-            view.update(cx, |view, cx| view.set_cluster(label, tooltip, stale, cx));
+        }
+        clusters
+    }
+
+    /// The clusters of the sessions [`Self::live_sessions_on`] counts on `context`: one context
+    /// may have been on several servers since they opened.
+    pub fn live_clusters_on(&self, context: &str, cx: &App) -> Vec<TabCluster> {
+        self.live_tabs(Some(context), false, cx)
+            .into_iter()
+            .map(|(tab, _)| {
+                let server = match &tab.tab {
+                    DockTab::SetLogs(view) => view.read(cx).live_server(context),
+                    _ => Some(tab.cluster.server.clone()),
+                };
+                (context, server)
+            })
+            // Opened with no server of its own, it reads the one the context is on now.
+            .filter_map(|(context, server)| Some(TabCluster::new(context, server?.as_deref())))
+            .collect()
+    }
+
+    fn tag_of(&self, id: u64) -> Option<ClusterTag> {
+        self.tabs.iter().find(|t| t.id == id)?.mark.tag()
+    }
+
+    /// Whether [`Self::set_marks`] with `marks` would change nothing.
+    pub fn has_marks(&self, marks: &[(u64, TabMark)]) -> bool {
+        marks
+            .iter()
+            .all(|(id, mark)| self.tabs.iter().any(|t| t.id == *id && t.mark == *mark))
+    }
+
+    /// Takes in what each tab's cluster shows now, for its chip and the questions about it.
+    pub fn set_marks(&mut self, marks: Vec<(u64, TabMark)>, cx: &mut Context<Self>) {
+        for (id, mark) in marks {
+            if let Some(ix) = self.tabs.iter().position(|t| t.id == id)
+                && self.tabs[ix].mark != mark
+            {
+                self.tabs[ix].mark = mark;
+                self.show_cluster(ix, cx);
+                cx.notify();
+            }
         }
     }
 
@@ -872,6 +981,7 @@ impl Dock {
             tab,
             cluster,
             repointed: false,
+            mark: TabMark::default(),
             copy,
             shown,
         });
@@ -979,8 +1089,8 @@ impl Dock {
     }
 
     /// Closes tab `id` (its close button, Close Tab, Cmd-W and the File menu's Close Dock Tab
-    /// all come here), asking first if it holds a shell still running: closing ends it, and
-    /// whatever runs in it, in the pod. Enter cancels that question; only its OK closes the tab.
+    /// all come here), asking first if it holds a shell still running: closing ends
+    /// Flint's connection to it, and what runs in the pod may go on. Enter cancels that question; only its OK closes the tab.
     fn close(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         // Read before the question takes focus: confirming hands it on as closing at once does.
         let had_focus = self.focus.contains_focused(window, cx);
@@ -989,7 +1099,15 @@ impl Dock {
             return;
         };
         let dock = cx.weak_entity();
-        confirm::open(window, cx, dialog, move |window, cx| {
+        let marked = dock.clone();
+        let marks = move |cx: &App| {
+            let mark = marked.upgrade().and_then(|dock| {
+                let tabs = &dock.read(cx).tabs;
+                tabs.iter().find(|t| t.id == id)?.mark.mark.clone()
+            });
+            mark.into_iter().collect()
+        };
+        confirm::open_marked(window, cx, dialog, marks, move |window, cx| {
             let _ = dock.update(cx, |dock, cx| dock.close_now(id, had_focus, window, cx));
         });
     }
@@ -1025,7 +1143,7 @@ impl Dock {
         Some(DialogText {
             title,
             text,
-            ok: "End Shell".into(),
+            ok: "Close Shell".into(),
             cancel: "Cancel".into(),
             id: "close-shell-description",
             default_cancel: true,
@@ -1110,6 +1228,7 @@ impl Dock {
                 Some((tab.id, label, self.active == Some(tab.id)))
             })
             .collect();
+        let dock = cx.weak_entity();
         let menu = PopupMenu::build(window, cx, move |menu, window, cx| {
             menu_fit::dismiss_when_shrunk(window, cx);
             let menu = menu_fit::fit_menu(menu, window);
@@ -1125,7 +1244,7 @@ impl Dock {
             });
             entries.iter().fold(menu, |menu, (id, label, active)| {
                 menu.item(
-                    PopupMenuItem::new(label.clone())
+                    tab_list_item(dock.clone(), *id, label.clone().into())
                         .checked(*active)
                         .on_click(registry::on_click(ActivateTab { tab: *id })),
                 )
@@ -1234,6 +1353,11 @@ impl Dock {
             &dock_model::copy_title(&title, tab.copy),
             &tab.cluster,
         );
+        let tag = tab.mark.tag();
+        let label = match tag {
+            Some(tag) => format!("{label}, colour tag {}", tag.label()),
+            None => label,
+        };
         let mut tooltip = item.tab_tooltip().to_string();
         if let Some(server) = &tab.cluster.server {
             tooltip.push_str(&format!(" ({})", flint_core::redact::server_origin(server)));
@@ -1245,8 +1369,11 @@ impl Dock {
         if removed {
             tooltip.push_str(&format!("\n{REMOVED}"));
         }
+        if let Some(tag) = tag {
+            tooltip.push_str(&format!("\n{}", tag_text(tag)));
+        }
         let dot = match item.tab_status() {
-            TabStatus::Starting | TabStatus::Ended => theme.muted_foreground,
+            TabStatus::Starting | TabStatus::Read | TabStatus::Ended => theme.muted_foreground,
             TabStatus::Live => theme.success,
             TabStatus::Retrying => theme.warning,
             TabStatus::Failed => theme.danger,
@@ -1296,9 +1423,8 @@ impl Dock {
             // The tab's own tooltip names the context and server.
             .child(cluster_chip(
                 ("dock-tab-cluster", id as usize),
-                self.label(&tab.cluster.context),
-                tab.repointed || removed,
-                None,
+                &self.chip(tab),
+                false,
                 theme,
             ))
             .child(
@@ -1326,38 +1452,6 @@ impl Dock {
             .test_support()
             .into_any_element()
     }
-}
-
-/// The cluster a session runs on, as a small outlined label: on a dock tab and in a shell's
-/// toolbar. Struck through in the warning color once its context points elsewhere.
-pub fn cluster_chip(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    repointed: bool,
-    tooltip: Option<SharedString>,
-    theme: &Theme,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .when_some(tooltip, |el, tooltip| {
-            el.tooltip(move |window, cx| cap_width(Tooltip::new(tooltip.clone())).build(window, cx))
-                .tooltip_show_delay(SHOW_DELAY)
-        })
-        .flex_none()
-        .px_1()
-        .rounded_sm()
-        .border_1()
-        .border_color(theme.border)
-        .whitespace_nowrap()
-        .text_size(crate::ui::text_size::at_base(10.))
-        .text_color(if repointed {
-            theme.warning
-        } else {
-            theme.muted_foreground
-        })
-        .when(repointed, |el| el.line_through())
-        .child(label.into())
-        .test_support()
 }
 
 impl Dock {
@@ -1462,6 +1556,24 @@ impl Dock {
             .test_support()
             .into_any_element()
     }
+}
+
+/// Tab `id`'s entry in the open tab list, with its cluster's colour tag as it is now.
+fn tab_list_item(dock: WeakEntity<Dock>, id: u64, label: SharedString) -> PopupMenuItem {
+    PopupMenuItem::element(move |_, cx| {
+        let tag = dock.upgrade().and_then(|dock| dock.read(cx).tag_of(id));
+        h_flex()
+            .gap_2()
+            .items_center()
+            .when_some(tag, |el, tag| {
+                el.child(tag_mark(
+                    ("dock-tab-list-tag", id as usize),
+                    tag,
+                    cx.theme(),
+                ))
+            })
+            .child(menu_fit::wrapped_label(label.clone()))
+    })
 }
 
 /// The room the buttons ending the tab bar take: as measured, else [`dock_model::BAR_BUTTONS`].

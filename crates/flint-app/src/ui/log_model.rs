@@ -14,8 +14,8 @@ use std::ops::Range;
 
 use flint_core::logs::{ContainerWait, FailedHop, LineRanges, NETWORK_FAILURES};
 use flint_core::{
-    LineFormat, LineId, LineSelection, LineSource, LogLine, LogLines, LogOrder, LogRange, LogState,
-    LogSubject, PodSet, PodSetStatus, RowEdit, SearchQuery, WorkloadTarget,
+    LevelChoice, LineFormat, LineId, LineSelection, LineSource, LogLine, LogLines, LogOrder,
+    LogRange, LogState, LogSubject, PodSet, PodSetStatus, RowEdit, SearchQuery, WorkloadTarget,
 };
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -1136,13 +1136,28 @@ const CONTEXT_LABELS: [&str; 6] = [
 ];
 
 /// What a filtered tab with no rows says: which toggles filter it.
-pub fn filter_empty_text(spec: &flint_core::FilterSpec) -> String {
-    match (spec.query.is_some(), spec.errors_only) {
-        (true, true) => "No warnings or errors match the search".to_owned(),
-        (true, false) => "No lines match the search".to_owned(),
-        (false, true) => "No warnings or errors".to_owned(),
-        (false, false) => "No lines".to_owned(),
+pub fn filter_empty_text(spec: &flint_core::FilterSpec, unleveled: usize) -> String {
+    let found = match spec.levels {
+        LevelChoice::All => None,
+        LevelChoice::WarnUp => Some("warnings or errors"),
+        LevelChoice::Errors => Some("errors"),
+    };
+    let text = match (spec.query.is_some(), found) {
+        (true, Some(found)) => format!("No {found} match the search"),
+        (true, None) => "No lines match the search".to_owned(),
+        (false, Some(found)) => format!("No {found}"),
+        (false, None) => "No lines".to_owned(),
+    };
+    match unleveled_text(unleveled) {
+        Some(unleveled) => format!("{text} · {unleveled}"),
+        None => text,
     }
+}
+
+/// What a severity filter says about the lines it left out that state no level, which may be of
+/// any: "40 with no level".
+pub fn unleveled_text(lines: usize) -> Option<String> {
+    (lines > 0).then(|| format!("{} with no level", thousands(lines as u64)))
 }
 
 /// The toolbar's count: "1,234 lines", or "12 of 1,234 lines" while filtered.
@@ -1187,7 +1202,7 @@ pub enum Toggle {
     /// A workload's lines grouped by pod (or merged into one timeline).
     Grouped,
     Wrap,
-    ErrorsOnly,
+    Levels(LevelChoice),
     Regex,
     MatchingOnly,
     /// Lines of context around each row a filter shows.
@@ -1230,8 +1245,8 @@ pub struct MenuFacts {
     pub can_save: bool,
     pub has_matches: bool,
     pub has_selection: bool,
-    /// Only warnings and errors are shown.
-    pub errors_only: bool,
+    /// Which severities are shown.
+    pub levels: LevelChoice,
     /// The search is read as a regular expression.
     pub regex: bool,
     /// Only the lines matching the search are shown.
@@ -1290,11 +1305,13 @@ pub fn more_menu(f: &MenuFacts, fit: ToolbarFit) -> Vec<MenuRow> {
     }
     if !fit.pinned {
         rows.push(toggle("Wrap Lines", f.wrap, Toggle::Wrap));
-        rows.push(toggle(
-            "Errors and Warnings Only",
-            f.errors_only,
-            Toggle::ErrorsOnly,
-        ));
+        for levels in LevelChoice::EVERY {
+            rows.push(toggle(
+                levels.label(),
+                levels == f.levels,
+                Toggle::Levels(levels),
+            ));
+        }
     }
     // The search's toggles, which a narrow toolbar leaves out.
     rows.push(MenuRow::Separator);
@@ -1330,8 +1347,8 @@ pub fn active_filter_chip(f: &MenuFacts) -> Option<String> {
     if f.matching_only {
         parts.push("Matching".to_owned());
     }
-    if f.errors_only {
-        parts.push("Errors".to_owned());
+    if f.levels != LevelChoice::All {
+        parts.push(f.levels.label().to_owned());
     }
     if let Some(lines) = f.context
         && lines > 0
@@ -2714,7 +2731,7 @@ mod tests {
             can_save: true,
             has_matches: false,
             has_selection: false,
-            errors_only: true,
+            levels: LevelChoice::WarnUp,
             regex: false,
             matching_only: false,
             context: None,
@@ -2730,11 +2747,7 @@ mod tests {
         assert!(pinned_labels.iter().any(|l| l == "Regex Search"));
         assert!(pinned_labels.iter().any(|l| l == "Matching Lines Only"));
         assert!(!pinned_labels.iter().any(|l| l == "Wrap Lines"));
-        assert!(
-            !pinned_labels
-                .iter()
-                .any(|l| l == "Errors and Warnings Only")
-        );
+        assert!(!pinned_labels.iter().any(|l| l == "Errors Only"));
         assert!(!pinned_labels.iter().any(|l| l.starts_with("Save ")));
 
         let narrow_labels: Vec<String> = menu_entries(&more_menu(&facts, toolbar_fit(Some(470.))))
@@ -2742,11 +2755,9 @@ mod tests {
             .map(|e| e.label)
             .collect();
         assert!(narrow_labels.iter().any(|l| l == "Wrap Lines"));
-        assert!(
-            narrow_labels
-                .iter()
-                .any(|l| l == "Errors and Warnings Only")
-        );
+        for levels in ["All Levels", "Warn+", "Errors Only"] {
+            assert!(narrow_labels.iter().any(|l| l == levels), "{levels}");
+        }
         assert!(narrow_labels.iter().any(|l| l == "Save All Lines…"));
     }
 
@@ -2761,7 +2772,7 @@ mod tests {
             can_save: true,
             has_matches: false,
             has_selection: false,
-            errors_only: false,
+            levels: LevelChoice::All,
             regex: false,
             matching_only: false,
             context: None,
@@ -2779,12 +2790,12 @@ mod tests {
         );
         assert_eq!(
             active_filter_chip(&MenuFacts {
-                errors_only: true,
+                levels: LevelChoice::WarnUp,
                 context: Some(0),
                 range: LogRange::Last(300),
                 ..base
             }),
-            Some("Errors · Last 5 min".to_owned())
+            Some("Warn+ · Last 5 min".to_owned())
         );
     }
 

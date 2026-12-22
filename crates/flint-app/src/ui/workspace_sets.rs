@@ -24,6 +24,7 @@ use flint_core::display::{
 use flint_core::handle::MemberStatus;
 use flint_core::handle::{AdmittedMember, LeftOutMember, MemberReport, OpenedSet};
 use flint_core::settings::{ClusterPin, Settings, SettingsError};
+use flint_core::sign_in_click::SignInClick;
 use flint_core::{ClusterId, ClusterSummary, KindId, KindSnapshot, NavEntry, SyncState};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -47,13 +48,14 @@ use super::super::port_forward_view;
 use super::super::registry::{
     self, ActionError, ActivateSelectedCluster, Bind, CloseClusterSet, CloseDetail,
     DeleteClusterSet, EditClusterSet, FocusFilter, Forward, Guards, OpenClusterSet,
-    OpenClusterSetDashboard, OpenPickedClusters, OpenSelectedRow, RenameClusterSet, SaveClusterSet,
-    SelectFirst, SelectLast, SelectNext, SelectPrev, ShowClusterSetList, ShowRowMenu,
-    ToggleClusterPicking, TogglePickedCluster, ToggleSelectedClusterInChoice, WatchClusterSet,
+    OpenClusterSetDashboard, OpenPickedClusters, OpenSelectedRow, RenameClusterSet, RetrySetMember,
+    SaveClusterSet, SelectCluster, SelectFirst, SelectLast, SelectNext, SelectPrev,
+    ShowClusterSetList, ShowRowMenu, ToggleClusterPicking, TogglePickedCluster,
+    ToggleSelectedClusterInChoice, WatchClusterSet,
 };
 use super::super::set_members::{
-    self, MemberAction, MemberCause, MemberLine, MemberSignIn, SignInTarget, failed_cause,
-    paused_text, refusal_cause,
+    self, MemberAction, MemberCause, MemberHelp, MemberLine, MemberSignIn, SignInTarget,
+    failed_cause, paused_text, refusal_cause,
 };
 use super::super::set_watch;
 use super::super::validated_field::ValidatedField;
@@ -89,6 +91,9 @@ pub(super) struct ClusterSets {
     /// Set while a confirmed discard of an unsaved set runs its action.
     leave_confirmed: bool,
     error: Option<String>,
+    /// The Retry clicks the core was asked for, with the definition each was bound to.
+    #[cfg(test)]
+    retried: Vec<(ClusterId, Option<u64>)>,
     pub(super) running: Option<RunningSet>,
     /// The newest admission still waiting for the core's answer.
     opening: Option<PendingOpen>,
@@ -246,6 +251,8 @@ impl ClusterSets {
             _enter,
             leave_confirmed: false,
             error: None,
+            #[cfg(test)]
+            retried: Vec::new(),
             running: None,
             opening: None,
             next_opening: 0,
@@ -517,6 +524,20 @@ impl Workspace {
                 },
             )
             .when::<OpenSetProblem>(dashboard_open)
+            .add::<RetrySetMember>(
+                |ws, _| ws.sets.is_open(),
+                |ws, action, cx| {
+                    let cause = ws
+                        .sets
+                        .running
+                        .as_ref()
+                        .and_then(|run| ws.set_member_cause(run, &action.cluster, cx));
+                    let retries = cause.and_then(MemberCause::action) == Some(MemberAction::Retry);
+                    retries.then_some(()).ok_or_else(|| {
+                        ActionError::rejected::<RetrySetMember>("a retry does not bring it back")
+                    })
+                },
+            )
             .when::<registry::RefreshSetHelm>(|ws, cx| {
                 ws.set_dashboard()
                     .is_some_and(|view| view.read(cx).helm.can_refresh())
@@ -620,7 +641,8 @@ impl Workspace {
                     .bind::<OpenClusterSet>(Self::open_saved)
                     .bind::<RenameClusterSet>(Self::ask_rename_set)
                     .bind::<DeleteClusterSet>(Self::ask_delete_set)
-                    .bind::<CloseClusterSet>(Self::close_set),
+                    .bind::<CloseClusterSet>(Self::close_set)
+                    .bind::<RetrySetMember>(Self::retry_set_member),
             ),
         ))
     }
@@ -986,7 +1008,9 @@ impl Workspace {
         };
         let view = cx.weak_entity();
         let name = name.to_owned();
-        confirm::open(window, cx, dialog, move |window, cx| {
+        let ends = forwards.as_ref().map(|_| named.forwards().clone());
+        let marks = self.forward_marks(&ends.unwrap_or_default(), cx);
+        confirm::open_marked(window, cx, dialog, marks, move |window, cx| {
             let (name, named) = (name.clone(), named.clone());
             let _ = view.update(cx, |_, cx| {
                 cx.defer_in(window, move |ws, window, cx| {
@@ -1791,6 +1815,7 @@ impl Workspace {
             self.check_set_row(cx);
             self.tell_detail_sessions_blocked(cx);
             self.refresh_set_kinds(cx);
+            self.refresh_set_dashboard(cx);
             cx.notify();
         }
     }
@@ -1836,6 +1861,82 @@ impl Workspace {
         MemberSignIn::new(cx.entity().downgrade(), targets)
     }
 
+    /// The members of `run` that need the person, with what the set view offers each.
+    pub(super) fn member_help(&self, run: &RunningSet, cx: &Context<Self>) -> MemberHelp {
+        let model = self.model.read(cx);
+        let causes: Vec<(ClusterId, MemberCause)> = run
+            .members
+            .iter()
+            .filter_map(|m| {
+                let cause = self.set_member_cause(run, m.context(), cx)?;
+                Some((m.context().to_owned(), cause))
+            })
+            .collect();
+        MemberHelp {
+            signed_out: self.members_with(run, MemberCause::SignIn, cx),
+            failed: causes
+                .iter()
+                .filter(|(_, cause)| matches!(cause, MemberCause::Failed(_)))
+                .filter_map(|(cluster, _)| {
+                    let report = run.reports.iter().find(|r| r.cluster == *cluster)?;
+                    Some((cluster.clone(), set_members::failure_text(report)?))
+                })
+                .collect(),
+            actions: causes
+                .iter()
+                .filter_map(|(cluster, cause)| Some((cluster.clone(), cause.action()?)))
+                .collect(),
+            waits: run
+                .members
+                .iter()
+                .filter_map(|m| {
+                    let wait = model.sign_in_waits_for(m.context())?;
+                    Some((m.context().to_owned(), wait))
+                })
+                .collect(),
+            sign_in: Some(self.member_sign_in(run, cx)),
+        }
+    }
+
+    /// Connects a failed member of the open set again now, as the set admitted it. The core
+    /// refuses one that changed since; why shows in the set's error.
+    fn retry_set_member(
+        &mut self,
+        action: &RetrySetMember,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(member) = self.sets.member(&action.cluster) else {
+            return;
+        };
+        let model = self.model.read(cx);
+        let shown = || model.keep_watching(&action.cluster)?.definition;
+        let definition = action.definition.or_else(shown);
+        let asked = model.core().retry_member(member, definition);
+        #[cfg(test)]
+        self.sets.retried.push((action.cluster.clone(), definition));
+        self.sets.error = None;
+        self.show_member_error(asked, cx);
+        cx.notify();
+    }
+
+    /// Shows why the core refused what a click `asked` of a member, if it does.
+    fn show_member_error(
+        &self,
+        asked: impl Future<Output = Result<(), String>> + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |ws, cx| {
+            if let Err(why) = asked.await {
+                let _ = ws.update(cx, |ws, cx| {
+                    ws.sets.error = Some(why);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     /// For a click on a signed-out member's Sign in alone ([`MemberSignIn`]): runs its sign-in
     /// once, now, for the member as the set admitted it and the definitions its control was
     /// drawn with. The core refuses it if any of them changed since; why shows in the set's
@@ -1857,18 +1958,10 @@ impl Workspace {
             &target.member,
             target.definition,
             target.shown,
-            std::time::Instant::now(),
+            SignInClick::now(),
         );
         self.sets.error = None;
-        cx.spawn(async move |ws, cx| {
-            if let Err(why) = asked.await {
-                let _ = ws.update(cx, |ws, cx| {
-                    ws.sets.error = Some(why);
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
+        self.show_member_error(asked, cx);
         cx.notify();
     }
 
@@ -2502,11 +2595,17 @@ impl Workspace {
     }
 
     /// The members whose sign-in is what keeps them from showing rows.
+    #[cfg(test)]
     pub(super) fn signed_out_members(&self, run: &RunningSet, cx: &App) -> HashSet<ClusterId> {
+        self.members_with(run, MemberCause::SignIn, cx)
+    }
+
+    /// The members `cause` keeps from showing rows.
+    fn members_with(&self, run: &RunningSet, cause: MemberCause, cx: &App) -> HashSet<ClusterId> {
         run.members
             .iter()
             .map(|m| m.context())
-            .filter(|c| self.set_member_cause(run, c, cx) == Some(MemberCause::SignIn))
+            .filter(|c| self.set_member_cause(run, c, cx) == Some(cause))
             .map(str::to_owned)
             .collect()
     }
@@ -2582,10 +2681,16 @@ impl Workspace {
                                     .label(sign_in.label(&cluster))
                                     // not-an-action: the click is the consent for one sign-in run.
                                     .on_click(sign_in.on_click(&cluster)),
-                                MemberAction::Retry => super::theme::retry_button(
-                                    id,
-                                    set_members::retry_member(&cluster),
-                                ),
+                                MemberAction::Retry => {
+                                    super::theme::retry_button(id, sign_in.retry(&cluster))
+                                }
+                                MemberAction::Select => Button::new(id)
+                                    .xsmall()
+                                    .outline()
+                                    .label(action.label())
+                                    .on_click(registry::on_click(SelectCluster {
+                                        cluster: cluster.clone(),
+                                    })),
                             }
                         }))
                         .test_support()

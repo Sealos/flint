@@ -16,7 +16,7 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, Theme, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, Theme, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -33,13 +33,15 @@ use super::focus::{AfterMove, RevealBlocks, Reveals, cycle_focus_within, link_fo
 use super::home_sets::{self, HomeSet};
 use super::home_sign_in::{self, HomeSignIns, SignInClicks};
 use super::home_summary;
-use super::home_table::{self, CoverageFilter, HomeFilter, SeverityFilter, TableRow, TableSort};
+use super::home_table::{
+    self, CoverageFilter, HeldClusters, HomeFilter, SeverityFilter, TableRow, TableSort,
+};
 use super::keep_watching;
 use super::registry::{
     self, CancelSignIn, ClearHomeFilters, CycleHomeCoverageFilter, CycleHomeSetFilter,
     CycleHomeSeverityFilter, FocusHomeProblems, FocusNextHomeCard, FocusPreviousHomeCard,
-    SelectCluster, StopWatchingMissingCluster, ToggleHomeLayout, ToggleHomeOrder,
-    ToggleKeepWatching,
+    SelectCluster, StopWatchingMissingCluster, ToggleHomeHeldFilter, ToggleHomeLayout,
+    ToggleHomeOrder, ToggleKeepWatching,
 };
 use super::settings_view::{Section, ShowSettingsSection};
 use super::since_last_looked::SinceLastLooked;
@@ -796,6 +798,8 @@ pub(super) struct HomeView<'a> {
     pub healthy_expanded: bool,
     /// Active Home filter (name follows the sidebar filter; set/severity/coverage are local).
     pub filter: HomeFilter,
+    /// The clusters with something held or not checked for it, before the filters.
+    pub held_clusters: HeldClusters,
     /// New and resolved incidents per cluster since the user last looked (#1307).
     pub since_last_looked: Option<SinceLastLooked>,
     /// Why the last Sign in was refused.
@@ -1783,6 +1787,32 @@ pub(super) fn render(
             )
             .child(severity_btn)
             .child(coverage_btn)
+            .when(
+                view.held_clusters.offers_filter() || view.filter.held,
+                |el| {
+                    let label = view.held_clusters.label();
+                    let active = view.filter.held;
+                    let btn = Button::new("home-filter-held")
+                        .xsmall()
+                        .label(label.clone())
+                        .accessibility_label(format!(
+                            "Filter by holds: {label}. Activate to {}.",
+                            if active {
+                                "show all"
+                            } else {
+                                "show only these"
+                            }
+                        ))
+                        .tooltip(
+                            "Show only watched clusters with a paused or held autoscaler or a \
+                             protected node, and those not checked for one.",
+                        )
+                        .selected(active)
+                        .toggled(active)
+                        .on_click(registry::on_click(ToggleHomeHeldFilter));
+                    el.child(if active { btn.outline() } else { btn.ghost() })
+                },
+            )
             .when(!view.set_names.is_empty(), |el| {
                 let active = view.filter.set.is_some();
                 let label = match &view.filter.set {
@@ -1826,7 +1856,7 @@ pub(super) fn render(
                         .ghost()
                         .label("Clear Filters")
                         .accessibility_label("Clear Home filters")
-                        .tooltip("Reset Home severity, coverage, version and set filters.")
+                        .tooltip("Reset Home severity, coverage, held, version and set filters.")
                         .on_click(registry::on_click(ClearHomeFilters)),
                 )
             })
@@ -1949,7 +1979,12 @@ pub(super) fn render(
             if !order.healthy.is_empty() && (fold_healthy || view.offers_fold()) {
                 watched_section = watched_section.child(reveals.block(
                     "healthy-fold",
-                    home_table::render_healthy_fold(order.healthy.len(), !fold_healthy, theme),
+                    home_table::render_healthy_fold(
+                        order.healthy.len(),
+                        home_table::fold_holds(order.healthy.iter().map(|&i| &view.watched[i])),
+                        !fold_healthy,
+                        theme,
+                    ),
                     cx,
                 ));
             }
@@ -2699,6 +2734,7 @@ mod tests {
                         sort: Default::default(),
                         healthy_expanded: true,
                         filter: Default::default(),
+                        held_clusters: Default::default(),
                         since_last_looked: None,
                         paused: None,
                         error: None,
@@ -2895,6 +2931,7 @@ mod tests {
                         sort: Default::default(),
                         healthy_expanded: true,
                         filter: Default::default(),
+                        held_clusters: Default::default(),
                         since_last_looked: None,
                         paused: None,
                         error: None,
@@ -3064,6 +3101,7 @@ mod tests {
                         sort: Default::default(),
                         healthy_expanded: true,
                         filter: Default::default(),
+                        held_clusters: Default::default(),
                         since_last_looked: None,
                         paused: None,
                         error: None,
@@ -3243,6 +3281,7 @@ mod tests {
                         sort: Default::default(),
                         healthy_expanded: true,
                         filter: Default::default(),
+                        held_clusters: Default::default(),
                         since_last_looked: None,
                         paused: None,
                         error: None,

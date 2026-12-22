@@ -47,6 +47,10 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference,
 use k8s_openapi::jiff::{SignedDuration, Timestamp};
 
 use crate::cluster::SafeErrorText;
+use crate::conditions::{
+    ABLE_TO_SCALE, ConditionHealth, SCALING_ACTIVE, SCALING_DISABLED, SCALING_LIMITED,
+    TOO_MANY_REPLICAS, condition_health,
+};
 use crate::discovery::api_group;
 use crate::external_secrets::EsKind;
 use crate::thresholds::ThresholdMetric;
@@ -1626,13 +1630,13 @@ impl Classifier {
         let stuck = [condition(ABLE_TO_SCALE), condition(SCALING_ACTIVE)]
             .into_iter()
             .flatten()
-            .filter(|c| c.status == "False" && !is_scaling_disabled(c))
+            .filter(|c| says(c) == ConditionHealth::Failing)
             .map(|c| (time(&c.last_transition_time).or(created), c))
             .min_by_key(|(since, _)| since.unwrap_or(self.now));
         let disabled = condition(SCALING_ACTIVE).is_some_and(is_scaling_disabled);
         let min = hpa.spec.min_replicas.unwrap_or(DEFAULT_REPLICAS);
         let limited = condition(SCALING_LIMITED)
-            .filter(|c| c.status == "True" && c.reason.as_deref() == Some(TOO_MANY_REPLICAS))
+            .filter(|c| says(c) == ConditionHealth::Warning)
             .filter(|_| !disabled && min < hpa.spec.max_replicas);
 
         let subject = scaler_subject(Scaler::Hpa, meta)?;
@@ -1983,6 +1987,15 @@ fn scaler_subject(scaler: Scaler, meta: &ObjectMeta) -> Option<ProblemSubject> {
     })
 }
 
+/// What an HPA's condition says, by the rule its detail pane colours it with.
+fn says(condition: &HorizontalPodAutoscalerCondition) -> ConditionHealth {
+    condition_health(
+        &condition.type_,
+        &condition.status,
+        condition.reason.as_deref(),
+    )
+}
+
 /// Whether `condition` says the autoscaler is off because its target was scaled to zero.
 fn is_scaling_disabled(condition: &HorizontalPodAutoscalerCondition) -> bool {
     condition.type_ == SCALING_ACTIVE
@@ -2010,21 +2023,6 @@ const OOM_KILLED: &str = "OOMKilled";
 
 /// The Deployment condition reason for a rollout that stopped making progress.
 const PROGRESS_DEADLINE_EXCEEDED: &str = "ProgressDeadlineExceeded";
-
-/// The HPA condition saying whether it can read and change its target's scale.
-const ABLE_TO_SCALE: &str = "AbleToScale";
-
-/// The HPA condition saying whether it can compute a scale from its metrics.
-const SCALING_ACTIVE: &str = "ScalingActive";
-
-/// The HPA condition saying whether its minimum or maximum held back the scale it wanted.
-const SCALING_LIMITED: &str = "ScalingLimited";
-
-/// The `ScalingActive` reason when the target was scaled to zero, which turns the HPA off.
-const SCALING_DISABLED: &str = "ScalingDisabled";
-
-/// The `ScalingLimited` reason when the HPA wanted more than its maximum.
-const TOO_MANY_REPLICAS: &str = "TooManyReplicas";
 
 /// The update strategy under which pods change only when something else deletes them.
 const ON_DELETE: &str = "OnDelete";

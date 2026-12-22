@@ -1,6 +1,6 @@
 //! Several watched clusters signing in as one queue: what one click runs, and what ends it.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::super::ClusterManager;
 use super::super::keep_watching::KeptConnectError;
@@ -11,6 +11,7 @@ use crate::handle::Command;
 use crate::keep_watching::{
     BackgroundSignIn, KeepWatching, SignInQueueView, SignInResult, SignInTarget,
 };
+use crate::sign_in_click::SignInClick;
 
 const SERVER: &str = "http://127.0.0.1:1";
 
@@ -58,7 +59,7 @@ fn start(manager: &mut ClusterManager, ids: &[&str]) -> Result<(), String> {
         .iter()
         .map(|id| (target(manager, id), manager.kept_grants().revocations(id)))
         .collect();
-    let started = manager.start_sign_ins(targets, Instant::now());
+    let started = manager.start_sign_ins(targets, SignInClick::now());
     sync(manager);
     started
 }
@@ -144,7 +145,9 @@ async fn one_click_covers_one_definition_and_the_next_asks_again() {
 
     let queue = view(&manager).id;
     let ask = view(&manager).asks.unwrap().targets;
-    manager.allow_sign_ins(queue, &ask, Instant::now()).unwrap();
+    manager
+        .allow_sign_ins(queue, &ask, SignInClick::now())
+        .unwrap();
     assert_eq!(view(&manager).running.as_deref(), Some("three"));
     wait_for_starts(&plugin, 3).await;
     land(&mut manager, "three").await;
@@ -173,7 +176,7 @@ async fn a_click_on_another_ask_is_refused() {
     start(&mut manager, &["dev", "three"]).unwrap();
     let queue = view(&manager).id;
     let three = target(&manager, "three");
-    let now = Instant::now();
+    let now = SignInClick::now();
 
     assert!(
         manager
@@ -192,7 +195,7 @@ async fn a_click_on_another_ask_is_refused() {
     ] {
         assert!(manager.allow_sign_ins(queue, targets, now).is_err());
     }
-    let old = now.checked_sub(Duration::from_secs(61)).unwrap();
+    let old = SignInClick::aged(Duration::from_secs(61));
     let late = manager.allow_sign_ins(queue, std::slice::from_ref(&three), old);
     assert!(late.unwrap_err().contains("too long ago"));
 
@@ -297,7 +300,7 @@ async fn a_program_changed_before_its_ask_is_answered_stops_the_queue() {
     let mut body = std::fs::read_to_string(&path).unwrap();
     body.push_str("# another program\n");
     std::fs::write(&path, body).unwrap();
-    let _ = manager.allow_sign_ins(view(&manager).id, &asks, Instant::now());
+    let _ = manager.allow_sign_ins(view(&manager).id, &asks, SignInClick::now());
     for _ in 0..250 {
         if view(&manager).stopped.is_some() {
             break;
@@ -320,7 +323,7 @@ async fn a_click_never_moves_on_to_another_run() {
     let targets = vec![(target(&manager, "dev"), 0), (target(&manager, "three"), 0)];
     manager.active = Some("dev".to_owned());
 
-    manager.start_sign_ins(targets, Instant::now()).unwrap();
+    manager.start_sign_ins(targets, SignInClick::now()).unwrap();
     sync(&mut manager);
 
     assert_eq!(view(&manager).running, None);
@@ -340,12 +343,29 @@ async fn a_turn_after_the_window_asks_again() {
 
     let queue = manager.sign_in_queue.current.as_mut().unwrap();
     let clicked = queue.waiting[0].clicked.as_mut().unwrap();
-    *clicked = clicked.checked_sub(Duration::from_secs(61)).unwrap();
+    *clicked = SignInClick::aged(Duration::from_secs(61));
     land(&mut manager, "dev").await;
 
     assert!(!runs(&manager, "two"));
     assert_eq!(asked(&manager), ["two"]);
     assert!(view(&manager).asks.unwrap().again);
+}
+
+// Time the computer sleeps counts: the next one does not start on wake from a click made before.
+#[tokio::test]
+async fn a_turn_after_a_sleep_asks_again() {
+    let plugin = FakePlugin::hanging();
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = waiting_three(&plugin, config.path().to_owned()).await;
+    start(&mut manager, &["dev", "two"]).unwrap();
+    crate::sleep_clock::fake::sleep(Duration::from_secs(3600));
+    land(&mut manager, "dev").await;
+
+    assert!(
+        !runs(&manager, "two"),
+        "started from a click before the sleep"
+    );
+    assert_eq!(asked(&manager), ["two"]);
 }
 
 // So does one whose click ran out behind another sign-in, before its program started: nothing
@@ -363,7 +383,7 @@ async fn a_click_that_runs_out_behind_another_sign_in_is_asked_again() {
     let queue = manager.sign_in_queue.current.as_mut().unwrap();
     let running = queue.running.as_mut().unwrap();
     let clicked = running.queued.clicked.as_mut().unwrap();
-    *clicked = clicked.checked_sub(Duration::from_secs(61)).unwrap();
+    *clicked = SignInClick::aged(Duration::from_secs(61));
     queue.waiting[0].clicked = running.queued.clicked;
     fail(&mut manager, "dev");
 
@@ -438,7 +458,7 @@ async fn a_cancel_on_a_waiting_clusters_card_takes_it_out_of_the_queue() {
             two.definition,
             two.shown,
             revoked,
-            Instant::now(),
+            SignInClick::now(),
         )
         .unwrap();
     assert!(runs(&manager, "two"), "behind dev's");
@@ -713,7 +733,7 @@ async fn a_stale_click_starts_nothing() {
         stale(|t| t.shown = None),
     ];
     for targets in clicks {
-        let refused = manager.start_sign_ins(targets, Instant::now());
+        let refused = manager.start_sign_ins(targets, SignInClick::now());
         assert!(refused.unwrap_err().contains("changed"));
         assert_eq!(manager.sign_in_queue_view(), None);
     }

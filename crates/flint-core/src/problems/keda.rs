@@ -23,6 +23,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference}
 use serde::{Deserialize, Serialize};
 
 use crate::autoscaler_hold::{HoldState, keda_state_of};
+use crate::conditions::{ConditionHealth, condition_health};
 
 use super::{
     Classifier, Problem, ProblemDetail, ProblemKind, ProblemReason, ProblemSubject,
@@ -127,9 +128,12 @@ impl ScaledObject {
         if self.is_paused() {
             return None;
         }
-        let failed = |type_: &str, status: &str| {
+        let failed = |type_: &str| {
             self.condition(type_)
-                .filter(|c| c.status == status)
+                .filter(|c| {
+                    condition_health(type_, &c.status, c.reason.as_deref())
+                        == ConditionHealth::Failing
+                })
                 .map(|c| {
                     (
                         ProblemReason::of_keda(c.reason.as_deref()),
@@ -137,8 +141,8 @@ impl ScaledObject {
                     )
                 })
         };
-        failed(READY, "False").or_else(|| {
-            failed(FALLBACK, "True")
+        failed(READY).or_else(|| {
+            failed(FALLBACK)
                 .map(|(reason, message)| (reason.or(Some(ProblemReason::FallbackExists)), message))
         })
     }

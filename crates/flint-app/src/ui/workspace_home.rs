@@ -18,6 +18,7 @@ use flint_core::cluster_sets::{ClusterSet, MAX_OPEN_TOGETHER_MEMBERS};
 use flint_core::display::ClusterNames;
 use flint_core::keep_watching::KeepWatching;
 use flint_core::settings::HomeLayout;
+use flint_core::sign_in_click::SignInClick;
 use flint_core::telemetry::SideNeed;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -668,6 +669,11 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(super) fn toggle_home_held_filter(&mut self, cx: &mut Context<Self>) {
+        self.home.filter.held = !self.home.filter.held;
+        cx.notify();
+    }
+
     pub(super) fn cycle_home_set_filter(&mut self, cx: &mut Context<Self>) {
         let names: Vec<String> = self
             .sets
@@ -1200,6 +1206,7 @@ impl Workspace {
             self.scoped_problems(&watched, &names)
         };
         let versions = home::versions(&watched);
+        let held_clusters = home_table::HeldClusters::of(&watched);
         let mut coverage = home::FleetCoverage::of(&watched);
         if counts_set && let Some(pins) = set_members {
             coverage.not_watched = pins.len().saturating_sub(watched.len());
@@ -1268,6 +1275,7 @@ impl Workspace {
             set_names,
             fleet,
             problems,
+            held_clusters,
             since_last_looked,
             error: self.home.sign_in_error.clone(),
             paused: settings.map(|problem| match model.still_watched_note() {
@@ -1358,7 +1366,7 @@ impl Workspace {
             &target.server,
             target.definition,
             target.shown,
-            std::time::Instant::now(),
+            SignInClick::now(),
         );
         self.await_home_sign_in(asked, cx);
     }
@@ -1371,7 +1379,7 @@ impl Workspace {
         click: SignInsClick,
         cx: &mut Context<Self>,
     ) {
-        let clicked = std::time::Instant::now();
+        let clicked = SignInClick::now();
         let core = self.model.read(cx).core().clone();
         match click {
             SignInsClick::Start(targets) => {
