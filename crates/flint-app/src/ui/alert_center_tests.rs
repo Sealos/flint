@@ -672,19 +672,8 @@ fn a_long_outage_is_reported_once_and_recovery_raises_nothing_old() {
 #[test]
 fn a_recovered_problem_is_no_longer_open_and_a_second_raise_is() {
     let prod = connected(PROD);
-    let other = connected("other");
     let mut tracker = tracker();
     let first = raised(&mut tracker, &prod, "n1");
-    // The same problem on another cluster is another incident.
-    let mut event = tracker.find(&first.tag).unwrap().event.clone();
-    let AlertEvent::Raised(alert) = &mut event else {
-        panic!("not a raise");
-    };
-    alert.cluster = "other".into();
-    let elsewhere = tracker
-        .record(event, &input(&other, Reading::NotWatched), at(600))
-        .tag;
-    assert_eq!(tracker.unacknowledged_count(), 2);
     feed(&mut tracker, &prod, vec![], at(610));
     assert_eq!(
         tracker.find(&first.tag).unwrap().recovered_at(),
@@ -696,8 +685,7 @@ fn a_recovered_problem_is_no_longer_open_and_a_second_raise_is() {
     assert_eq!(entry.recovered_at(), Some(at(1210)));
     assert!(!entry.acknowledged, "recovering acknowledges nothing");
     assert_eq!(tracker.find(&resolved[0].tag).unwrap().recovered_at(), None);
-    assert_eq!(tracker.find(&elsewhere).unwrap().recovered_at(), None);
-    assert_eq!(tracker.unacknowledged_count(), 1);
+    assert_eq!(tracker.unacknowledged_count(), 0);
 
     let again = feed(&mut tracker, &prod, vec![bad_node(PROD, "n1")], at(1225));
     assert_eq!(tracker.find(&again[0].tag).unwrap().recovered_at(), None);
@@ -705,7 +693,7 @@ fn a_recovered_problem_is_no_longer_open_and_a_second_raise_is() {
         tracker.find(&first.tag).unwrap().recovered_at(),
         Some(at(1210))
     );
-    assert_eq!(tracker.unacknowledged_count(), 2);
+    assert_eq!(tracker.unacknowledged_count(), 1);
 
     // Read back in another run, the first is still recovered.
     let mut later = super::AlertTracker::new("later".to_owned());
@@ -713,6 +701,28 @@ fn a_recovered_problem_is_no_longer_open_and_a_second_raise_is() {
     later.resume(at(1300), |_| Some(AlertOrigin::of(&prod)));
     let recovered = later.recent().filter(|r| r.recovered_at().is_some());
     assert_eq!(recovered.count(), 1);
+}
+
+#[test]
+fn a_recovery_ends_only_the_same_problem_of_the_same_cluster_and_server() {
+    let prod = connected(PROD);
+    let mut tracker = tracker();
+    let first = raised(&mut tracker, &prod, "n1").tag;
+    let AlertEvent::Raised(alert) = tracker.find(&first).unwrap().event.clone() else {
+        panic!("not a raise");
+    };
+    let mut elsewhere = alert.clone();
+    elsewhere.cluster = "other".into();
+    let mut moved = connected(PROD);
+    moved.info.server = Some("https://moved.example:6443".into());
+    let mut end = |alert: &flint_core::alerts::Alert, cluster: &ClusterSummary| {
+        let input = input(cluster, Reading::NotWatched);
+        tracker.record(AlertEvent::Resolved(alert.clone()), &input, at(700));
+        tracker.find(&first).unwrap().recovered_at()
+    };
+    assert_eq!(end(&elsewhere, &connected("other")), None);
+    assert_eq!(end(&alert, &moved), None, "another server");
+    assert_eq!(end(&alert, &prod), Some(at(700)));
 }
 
 #[test]
