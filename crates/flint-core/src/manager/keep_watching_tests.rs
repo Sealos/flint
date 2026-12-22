@@ -1506,6 +1506,62 @@ async fn a_retry_under_consent_runs_the_sign_in_as_the_backoff_does() {
     assert_eq!(plugin.starts().len(), started);
 }
 
+// #1166: a Retry starts its connection the way every start does, so while Flint's `PATH` is still
+// being looked up it runs no program; it does once the PATH is known. The PATH is the process's,
+// so this runs in a child process of its own.
+#[test]
+fn a_retry_waits_for_the_path_as_every_start_does() {
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "manager::keep_watching::tests::retry_waits_child",
+            "--exact",
+            "--nocapture",
+        ])
+        .env(RETRY_CHILD, "1")
+        .status()
+        .unwrap();
+    assert!(status.success(), "the child failed");
+}
+
+/// Set for the child of [`a_retry_waits_for_the_path_as_every_start_does`].
+const RETRY_CHILD: &str = "FLINT_TEST_RETRY_PATH_CHILD";
+
+#[tokio::test]
+async fn retry_waits_child() {
+    if std::env::var_os(RETRY_CHILD).is_none() {
+        return;
+    }
+    let plugin = FakePlugin::hanging();
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
+    allow(&mut manager).await;
+    open_set(&mut manager);
+    plugin.wait_started().await;
+    fail_member(&mut manager, "dev");
+    let member = dev_member(&manager);
+    let started = plugin.starts().len();
+
+    // From here on the PATH is being looked up.
+    crate::env_path::expect_for_tests();
+    retry(&mut manager, &member).expect("the person lets it run");
+    assert!(attempting(&manager, "dev"), "its connection started");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        plugin.starts().len(),
+        started,
+        "nothing runs before the PATH is known"
+    );
+
+    crate::env_path::answer_for_tests("/usr/bin:/bin");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while plugin.starts().len() == started {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("it runs once the PATH is known");
+}
+
 #[tokio::test]
 async fn a_member_that_is_not_as_drawn_is_not_retried() {
     let plugin = token_plugin();
