@@ -949,6 +949,22 @@ async fn a_failing_workload_past_the_limit_is_told_and_can_be_recorded() {
     assert!(server.writes().is_empty(), "a recording reads only");
 }
 
+/// What the store says recording `id` did not capture, once `done` holds, however long it takes.
+async fn uncaptured_within(
+    core: &Core,
+    id: RecordingId,
+    done: impl Fn(&Uncaptured) -> bool,
+) -> Uncaptured {
+    loop {
+        let listed = core.handle.list_recordings().await.expect("a list");
+        let summary = listed.into_iter().find(|s| s.id == id).expect("listed");
+        if done(&summary.uncaptured) {
+            return summary.uncaptured;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// Settings of a cluster kept watching that records its trouble.
 fn records_trouble(server: &FakeApiServer) -> flint_core::Settings {
     flint_core::Settings {
@@ -1020,36 +1036,35 @@ async fn events_read_whole(core: &Core, id: RecordingId, from_ms: i64, to_ms: i6
     }
 }
 
-// covers UP-112: a recording that read its events all along says so, and one whose pods could not
-// be listed does not, though the events themselves were read.
+// covers UP-112: events count as read only with the pods they belong to. While the pods can't be
+// listed, a new pod's events are left out: the time is not read whole, and the pods are named.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn events_count_as_read_only_with_the_pods_they_belong_to() {
-    for pods_denied in [false, true] {
-        let server = FakeApiServer::start().await.unwrap();
-        let core = Core::start_with(&server, Some("demo"), Default::default()).await;
-        let read = web_read(&core, &server).await;
-        if pods_denied {
-            server.inject(Fault::forbidden().on(&server.gvr("pods")).verb(Verb::List));
-        }
-        let id = core
-            .handle
-            .start_recording(CONTEXT, read, "demo", web())
-            .await
-            .expect("recording starts");
-        // The log feed can't list the pods either, but a selector is known: a check says.
-        let missing = uncaptured_until(&core, id, |u| u.events.is_some()).await;
-        let listed = core.handle.list_recordings().await.expect("a list");
-        let started = listed.iter().find(|s| s.id == id).unwrap().started_ms;
-        let whole = events_read_whole(&core, id, started, started + 1_000).await;
-        assert_eq!(whole, !pods_denied, "{missing:?}");
-        if pods_denied {
-            let why = missing
-                .events
-                .and_then(|e| e.last_missed)
-                .map(|(why, _)| why);
-            assert_eq!(why, Some(Missed::PodsDenied));
-        }
-    }
+    let server = FakeApiServer::start().await.unwrap();
+    let core = Core::start_with(&server, Some("demo"), Default::default()).await;
+    let read = web_read(&core, &server).await;
+    let id = core
+        .handle
+        .start_recording(CONTEXT, read, "demo", web())
+        .await
+        .expect("recording starts");
+    server.wait_for_log_streams(2, WAIT).await.unwrap();
+    uncaptured_until(&core, id, |u| u.events.is_some_and(|e| e.read > 0)).await;
+    let listed = core.handle.list_recordings().await.expect("a list");
+    let started = listed.iter().find(|s| s.id == id).unwrap().started_ms;
+    assert!(events_read_whole(&core, id, started, started + 1_000).await);
+
+    // The streams go on; only the check's list is refused from here on.
+    server.inject(Fault::forbidden().on(&server.gvr("pods")).verb(Verb::List));
+    let missing = tokio::time::timeout(
+        Duration::from_secs(45),
+        uncaptured_within(&core, id, |u| u.events.is_some_and(|e| e.missed > 0)),
+    )
+    .await
+    .expect("the check that missed is told");
+    let (why, at) = missing.events.and_then(|e| e.last_missed).unwrap();
+    assert_eq!(why, Missed::PodsDenied);
+    assert!(!events_read_whole(&core, id, started, at).await);
 }
 
 // covers UP-113: the core tells when a starred recording fills, with no list read or action; once
