@@ -35,23 +35,20 @@ use flint_core::handle::{CoreHandle, PinnedReadError, ReadPin, SlotBinding};
 use flint_core::table::human_duration;
 use flint_core::write::ReadBinding;
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, Theme, h_flex, v_flex,
-};
+use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jiff::Timestamp;
 
 use super::external_secrets_batches::{Batch, Batches};
-use super::external_secrets_rows::{ATTENTION_LIST, OPEN_GROUP_UP_TO, STORES_LIST, grouped};
-pub use super::external_secrets_rows::{MAX_ROWS, Opened};
+use super::external_secrets_draw::{
+    Drawing, Item, Left, attention_list, note, section, stores_table,
+};
+pub use super::external_secrets_rows::Opened;
+use super::external_secrets_rows::{OPEN_GROUP_UP_TO, grouped};
 use super::external_secrets_tiles::{Tile, Tone, tiles};
 use super::focus::{RevealBlocks, Reveals, link_focus_then};
-use super::registry::{
-    self, OpenObject, RefreshExternalSecret, RefreshExternalSecretsBehindStore,
-    ShowMoreExternalSecrets, ToggleExternalSecretsGroup,
-};
+use super::registry::{OpenObject, RefreshExternalSecret, RefreshExternalSecretsBehindStore};
 use super::write_binding::ConnectionGuard;
 
 /// How often the open screen reads the cluster again.
@@ -422,7 +419,7 @@ pub struct Takes {
 }
 
 impl Takes {
-    fn is_part(self) -> bool {
+    pub(super) fn is_part(self) -> bool {
         self.next < self.of
     }
 
@@ -436,7 +433,7 @@ impl Takes {
         }
     }
 
-    fn description(self) -> String {
+    pub(super) fn description(self) -> String {
         let Takes { next, of } = self;
         if self.is_part() {
             format!("Refresh the next {next} of {of} failing or stale ExternalSecrets")
@@ -467,12 +464,6 @@ impl StoreRow {
             Some(age) => format!("{} {age}", self.ready.label()),
             None => self.ready.label().to_owned(),
         }
-    }
-
-    pub(super) fn status_cell(&self, column: Column, theme: &Theme) -> Div {
-        cell(column, self.status_text(), theme).when(self.ready == StoreStatus::NotReady, |el| {
-            el.text_color(theme.danger)
-        })
     }
 
     /// The Read by cell.
@@ -1638,131 +1629,6 @@ impl Focusable for ExternalSecretsView {
     }
 }
 
-fn section(title: &'static str, theme: &Theme) -> Div {
-    v_flex().gap_2().w_full().min_w_0().child(
-        div()
-            .text_sm()
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(theme.muted_foreground)
-            .child(title),
-    )
-}
-
-fn note(id: &'static str, text: String, color: Hsla) -> impl IntoElement + use<> {
-    div()
-        .id(id)
-        .aria_label(text.clone())
-        .text_sm()
-        .text_color(color)
-        .child(text)
-        .test_support()
-}
-
-/// A table column. One with a `width` starts at it and shrinks, down to `min`, in a narrow
-/// window; one without takes what is left, down to `min` too. The columns that say most (name,
-/// status, read by) keep a readable minimum; the others give way first.
-#[derive(Clone, Copy)]
-pub(super) struct Column {
-    label: &'static str,
-    width: Option<f32>,
-    min: f32,
-}
-
-pub(super) const fn column(label: &'static str, width: Option<f32>, min: f32) -> Column {
-    Column { label, width, min }
-}
-
-pub(super) fn sized(el: Div, column: Column) -> Div {
-    el.when_some(column.width, |el, width| el.w(px(width)))
-        .when(column.width.is_none(), |el| el.flex_1())
-        .min_w(px(column.min))
-        .truncate()
-}
-
-pub(super) fn cell(column: Column, text: impl Into<SharedString>, theme: &Theme) -> Div {
-    sized(div(), column)
-        .text_color(theme.foreground)
-        .child(text.into())
-}
-
-pub(super) fn heading(columns: &[Column], theme: &Theme) -> Div {
-    h_flex()
-        .w_full()
-        .min_w_0()
-        .gap_3()
-        .px_2()
-        .text_xs()
-        .text_color(theme.muted_foreground)
-        .children(
-            columns
-                .iter()
-                .map(|column| sized(div(), *column).child(column.label)),
-        )
-}
-
-/// The width of the column of Refresh buttons, at the end of each table.
-const REFRESH_WIDTH: f32 = 96.;
-
-/// As [`REFRESH_WIDTH`], for the stores table while a button says it takes only part.
-const REFRESH_PART_WIDTH: f32 = 170.;
-
-/// `row` with its Refresh button, or the room for one, `width` wide after it.
-fn with_refresh(row: impl IntoElement, refresh: Option<AnyElement>, width: f32) -> Div {
-    h_flex()
-        .w_full()
-        .min_w_0()
-        .gap_2()
-        .child(div().flex_1().min_w_0().child(row))
-        .child(div().flex_none().w(px(width)).children(refresh))
-}
-
-/// A row's Refresh button: `label` drawn, `description` read out. Off while `read_only` says why
-/// nothing may be changed on the cluster.
-fn refresh_button(
-    id: String,
-    label: String,
-    description: String,
-    action: impl Action + Clone,
-    read_only: Option<&str>,
-) -> AnyElement {
-    Button::new(SharedString::from(id))
-        .label(label)
-        .accessibility_label(match read_only {
-            Some(why) => format!("{description} Not available: {why}."),
-            None => description,
-        })
-        .ghost()
-        .xsmall()
-        .disabled(read_only.is_some())
-        .when_some(read_only, |el, why| el.tooltip(why.to_owned()))
-        .on_click(registry::on_click(action))
-        .into_any_element()
-}
-
-const ATTENTION_COLUMNS: [Column; 6] = [
-    column("Kind", Some(150.), 0.),
-    column("Name", None, 40.),
-    column("Namespace", Some(140.), 0.),
-    column("Type", Some(150.), 70.),
-    column("Message", None, 0.),
-    column("Last synced", Some(80.), 60.),
-];
-
-/// What a section is drawn with: the theme, why its refreshes are off, and the blocks that Up and
-/// Down scroll to.
-struct Drawing<'a, 'b> {
-    theme: &'a Theme,
-    read_only: Option<&'a str>,
-    reveals: &'a mut Reveals<'b>,
-    cx: &'a App,
-}
-
-impl Drawing<'_, '_> {
-    fn block(&mut self, key: impl Into<SharedString>, child: impl IntoElement) -> Stateful<Div> {
-        self.reveals.block(key, child, self.cx)
-    }
-}
-
 fn attention_section(model: &ScreenModel, on: &mut Drawing<'_, '_>) -> impl IntoElement + use<> {
     let theme = on.theme;
     let body = if model.attention.is_empty() {
@@ -1771,47 +1637,18 @@ fn attention_section(model: &ScreenModel, on: &mut Drawing<'_, '_>) -> impl Into
             model.empty_text().to_owned(),
             theme.muted_foreground,
         )
-        .into_any_element()
     } else {
-        let mut list = v_flex()
-            .id("external-secrets-attention")
-            .w_full()
-            .min_w_0()
-            .gap_px()
-            .child(with_refresh(
-                heading(&ATTENTION_COLUMNS, theme),
-                None,
-                REFRESH_WIDTH,
-            ));
-        // The group whose "show more" comes after its last child.
-        let mut open_group: Option<(&str, usize)> = None;
-        let mut rows = model.attention.iter().peekable();
-        while let Some(row) = rows.next() {
-            let drawn = attention_row_view(row, on.read_only, theme);
-            list = list.child(on.block(row.id.clone(), drawn));
-            if let Some(group) = row.group {
-                list = list.child(on.block(format!("{}/toggle", row.id), group_toggle(row, group)));
-                open_group = (group.open && group.more > 0).then_some((&row.id, group.more));
-            }
-            if rows.peek().is_none_or(|next| !next.child)
-                && let Some((id, more)) = open_group.take()
-            {
-                let key = format!("{id}/more");
-                let drawn = more_rows(key.clone(), id.to_owned(), more, theme);
-                list = list.child(on.block(key, drawn));
-            }
-        }
-        if model.attention_more > 0 {
-            let key = "external-secrets-attention-more";
-            let drawn = more_rows(
-                key.to_owned(),
-                ATTENTION_LIST.to_owned(),
-                model.attention_more,
-                theme,
-            );
-            list = list.child(on.block(key, drawn));
-        }
-        list.into_any_element()
+        let items: Vec<_> = model
+            .attention
+            .iter()
+            .map(|row| Item {
+                id: &row.id,
+                row,
+                description: row.description(),
+                member: None,
+            })
+            .collect();
+        attention_list(&items, left(model.attention_more), on)
     };
     section("Needs attention", theme)
         .children(
@@ -1820,228 +1657,53 @@ fn attention_section(model: &ScreenModel, on: &mut Drawing<'_, '_>) -> impl Into
                 .clone()
                 .map(|text| note("external-secrets-stale", text, theme.warning)),
         )
-        .children(
-            model
-                .notes
-                .iter()
-                .enumerate()
-                .map(|(i, text)| note_numbered(i, text.clone(), theme.muted_foreground)),
-        )
-        .children(
-            on.read_only
-                .filter(|_| model.offers_refresh())
-                .map(|why| read_only_note(why, theme)),
-        )
+        .children(model.notes.iter().enumerate().map(|(i, text)| {
+            note(
+                ("external-secrets-note", i),
+                text.clone(),
+                theme.muted_foreground,
+            )
+        }))
+        // Why the Refresh buttons are off, said once for all of them.
+        .children(on.read_only.filter(|_| model.offers_refresh()).map(|why| {
+            note(
+                "external-secrets-read-only",
+                format!("Refresh is off: {why}."),
+                theme.muted_foreground,
+            )
+        }))
         .child(body)
 }
 
-/// Why the Refresh buttons are off, said once for all of them.
-fn read_only_note(why: &str, theme: &Theme) -> impl IntoElement + use<> {
-    note(
-        "external-secrets-read-only",
-        format!("Refresh is off: {why}."),
-        theme.muted_foreground,
-    )
+/// What says that `more` rows are not drawn, when some are not.
+fn left(more: usize) -> Option<Left> {
+    (more > 0).then(|| Left {
+        more,
+        text: format!("And {more} more."),
+    })
 }
-
-/// Shows or hides what is behind the root cause `row`.
-fn group_toggle(row: &AttentionRow, group: Group) -> impl IntoElement + use<> {
-    let label = group.toggle_label();
-    h_flex().pl_4().child(
-        Button::new(SharedString::from(format!("{}/toggle", row.id)))
-            .label(label.clone())
-            .accessibility_label(format!("{label} behind {} {}", row.kind.kind(), row.name))
-            .ghost()
-            .xsmall()
-            .on_click(registry::on_click(ToggleExternalSecretsGroup {
-                row: row.id.clone(),
-            })),
-    )
-}
-
-/// How many rows of `list` are not drawn, and the control that draws more of them.
-fn more_rows(id: String, list: String, more: usize, theme: &Theme) -> impl IntoElement + use<> {
-    let next = more.min(MAX_ROWS);
-    h_flex()
-        .gap_2()
-        .px_2()
-        .child(
-            div()
-                .id(SharedString::from(id.clone()))
-                .aria_label(format!("And {more} more."))
-                .text_sm()
-                .text_color(theme.muted_foreground)
-                .child(format!("And {more} more."))
-                .test_support(),
-        )
-        .child(
-            Button::new(SharedString::from(format!("{id}/show")))
-                .label(format!("Show {next} More"))
-                .ghost()
-                .xsmall()
-                .on_click(registry::on_click(ShowMoreExternalSecrets { list })),
-        )
-}
-
-fn attention_row_view(
-    row: &AttentionRow,
-    read_only: Option<&str>,
-    theme: &Theme,
-) -> impl IntoElement + use<> {
-    let refresh = row.refresh.clone().map(|action| {
-        refresh_button(
-            format!("{}/refresh", row.id),
-            "Refresh…".to_owned(),
-            format!(
-                "Refresh ExternalSecret {} in {}…",
-                row.name,
-                row.namespace.as_deref().unwrap_or_default()
-            ),
-            action,
-            read_only,
-        )
-    });
-    with_refresh(attention_row_button(row, theme), refresh, REFRESH_WIDTH)
-        .when(row.child, |el| el.pl_4())
-}
-
-fn attention_row_button(row: &AttentionRow, theme: &Theme) -> impl IntoElement + use<> {
-    let [kind, name, namespace, failure, message, synced] = ATTENTION_COLUMNS;
-    Button::new(SharedString::from(row.id.clone()))
-        .accessibility_label(format!("Open {}", row.description()))
-        .ghost()
-        .small()
-        .w_full()
-        .child(
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .gap_3()
-                .text_xs()
-                .child(cell(kind, row.kind.kind(), theme))
-                .child(cell(name, row.name.clone(), theme))
-                .child(cell(
-                    namespace,
-                    row.namespace.clone().unwrap_or_else(|| NO_VALUE.to_owned()),
-                    theme,
-                ))
-                .child(cell(failure, row.failure.clone(), theme).text_color(theme.danger))
-                .child(cell(message, row.message.clone(), theme).text_color(theme.muted_foreground))
-                .child(cell(synced, row.last_synced.clone(), theme)),
-        )
-        .on_click(registry::on_click(row.open.clone()))
-}
-
-const STORE_COLUMNS: [Column; 6] = [
-    column("Kind", Some(150.), 0.),
-    column("Name", None, 40.),
-    column("Namespace", Some(140.), 0.),
-    column("Provider", Some(120.), 0.),
-    column("Status", Some(115.), 80.),
-    column("Read by", Some(110.), 60.),
-];
 
 fn stores_section(model: &ScreenModel, on: &mut Drawing<'_, '_>) -> impl IntoElement + use<> {
-    let theme = on.theme;
     let body = if model.stores.is_empty() {
         note(
             "external-secrets-stores-empty",
             NO_STORES.to_owned(),
-            theme.muted_foreground,
+            on.theme.muted_foreground,
         )
-        .into_any_element()
     } else {
-        let part = |row: &StoreRow| {
-            row.refresh
-                .as_ref()
-                .is_some_and(|(takes, _)| takes.is_part())
-        };
-        let width = if model.stores.iter().any(part) {
-            REFRESH_PART_WIDTH
-        } else {
-            REFRESH_WIDTH
-        };
-        let mut list = v_flex()
-            .id("external-secrets-stores")
-            .w_full()
-            .min_w_0()
-            .gap_px()
-            .child(with_refresh(heading(&STORE_COLUMNS, theme), None, width));
-        for row in &model.stores {
-            let drawn = store_row_view(row, on.read_only, width, theme);
-            list = list.child(on.block(row.id.clone(), drawn));
-        }
-        if model.stores_more > 0 {
-            let key = "external-secrets-stores-more";
-            let drawn = more_rows(
-                key.to_owned(),
-                STORES_LIST.to_owned(),
-                model.stores_more,
-                theme,
-            );
-            list = list.child(on.block(key, drawn));
-        }
-        list.into_any_element()
+        let items: Vec<_> = model
+            .stores
+            .iter()
+            .map(|row| Item {
+                id: &row.id,
+                row,
+                description: row.description(),
+                member: None,
+            })
+            .collect();
+        stores_table(&items, left(model.stores_more), on)
     };
-    section("Stores", theme).child(body)
-}
-
-fn store_row_view(
-    row: &StoreRow,
-    read_only: Option<&str>,
-    width: f32,
-    theme: &Theme,
-) -> impl IntoElement + use<> {
-    let refresh = row.refresh.clone().map(|(takes, action)| {
-        refresh_button(
-            format!("{}/refresh", row.id),
-            takes.label(),
-            format!(
-                "{} behind {} {}…",
-                takes.description(),
-                row.kind.kind(),
-                row.name
-            ),
-            action,
-            read_only,
-        )
-    });
-    with_refresh(store_row_button(row, theme), refresh, width)
-}
-
-fn store_row_button(row: &StoreRow, theme: &Theme) -> impl IntoElement + use<> {
-    let [kind, name, namespace, provider, status, readers] = STORE_COLUMNS;
-    Button::new(SharedString::from(row.id.clone()))
-        .accessibility_label(format!("Open {}", row.description()))
-        .ghost()
-        .small()
-        .w_full()
-        .child(
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .gap_3()
-                .text_xs()
-                .child(cell(kind, row.kind.kind(), theme))
-                .child(cell(name, row.name.clone(), theme))
-                .child(cell(
-                    namespace,
-                    row.namespace.clone().unwrap_or_else(|| NO_VALUE.to_owned()),
-                    theme,
-                ))
-                .child(cell(provider, row.provider.clone(), theme))
-                .child(
-                    row.status_cell(status, theme)
-                        .id(SharedString::from(format!("{}/status", row.id)))
-                        .test_support(),
-                )
-                .child(
-                    cell(readers, row.readers_text(), theme)
-                        .id(SharedString::from(format!("{}/read-by", row.id)))
-                        .test_support(),
-                ),
-        )
-        .on_click(registry::on_click(row.open.clone()))
+    section("Stores", on.theme).child(body)
 }
 
 impl Render for ExternalSecretsView {
@@ -2066,6 +1728,8 @@ impl Render for ExternalSecretsView {
         let mut reveals = Reveals::new(&self.blocks, &self.scroll);
         let read = (model.status == Status::Ready).then(|| {
             let mut on = Drawing {
+                prefix: "external-secrets",
+                set: false,
                 theme,
                 read_only: self.read_only.as_deref(),
                 reveals: &mut reveals,
@@ -2123,16 +1787,6 @@ impl Render for ExternalSecretsView {
             },
         )
     }
-}
-
-fn note_numbered(index: usize, text: String, color: Hsla) -> impl IntoElement + use<> {
-    div()
-        .id(("external-secrets-note", index))
-        .aria_label(text.clone())
-        .text_sm()
-        .text_color(color)
-        .child(text)
-        .test_support()
 }
 
 #[cfg(any(test, feature = "automation"))]

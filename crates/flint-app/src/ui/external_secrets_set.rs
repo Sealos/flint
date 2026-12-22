@@ -23,22 +23,22 @@ use flint_core::external_secrets::{EsKind, EsoKinds};
 use flint_core::handle::ReadPin;
 use flint_core::settings::ClusterTag;
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, Theme, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jiff::Timestamp;
 
-use super::cluster_tag::tag_mark;
 use super::external_secrets::{
-    AGE_EVERY, AttentionRow, Column, ExternalSecretsView, Group, MAX_ROWS, NO_VALUE, NOTHING_FOUND,
-    Opened, Reads, ScreenModel, Status, StoreRow, WAS_EMPTY, cell, column, heading, kind_label,
-    sized,
+    AGE_EVERY, AttentionRow, ExternalSecretsView, NOTHING_FOUND, Opened, Reads, ScreenModel,
+    Status, StoreRow, WAS_EMPTY, kind_label,
+};
+use super::external_secrets_draw::{
+    Drawing, Item, Left, Member as RowMember, attention_list, member_name, note, section,
+    stores_table,
 };
 use super::external_secrets_rows::{ATTENTION_LIST, STORES_LIST, kind_rank};
 use super::external_secrets_tiles::{OUT_OF_DATE, Tile, Tone, tiles};
 use super::focus::{RevealBlocks, Reveals, link_focus_then};
-use super::registry::{self, ShowMoreExternalSecrets, ToggleExternalSecretsGroup};
 
 pub const NO_MEMBER_COUNTS: &str = "No cluster in this set can show External Secrets yet.";
 pub const NOTHING_TO_ATTEND: &str = "Nothing needs attention on the clusters counted.";
@@ -917,26 +917,6 @@ impl Focusable for ExternalSecretsSetView {
     }
 }
 
-fn section(title: &'static str, theme: &Theme) -> Div {
-    v_flex().gap_2().w_full().min_w_0().child(
-        div()
-            .text_sm()
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(theme.muted_foreground)
-            .child(title),
-    )
-}
-
-fn note(id: impl Into<ElementId>, text: String, color: Hsla) -> impl IntoElement {
-    div()
-        .id(id)
-        .aria_label(text.clone())
-        .text_sm()
-        .text_color(color)
-        .child(text)
-        .test_support()
-}
-
 /// `shown`, saying so when it is out of date.
 fn cluster_text(shown: &str, out_of_date: bool) -> String {
     if out_of_date {
@@ -944,45 +924,6 @@ fn cluster_text(shown: &str, out_of_date: bool) -> String {
     } else {
         shown.to_owned()
     }
-}
-
-/// The Cluster cell of `row`: the member's colour tag and name, and that its rows are out of
-/// date, which a long name does not push out.
-fn cluster_cell(
-    row: &str,
-    shown: &str,
-    tag: Option<ClusterTag>,
-    out_of_date: bool,
-    theme: &Theme,
-) -> impl IntoElement + use<> {
-    sized(h_flex(), CLUSTER_COLUMN)
-        .gap_1()
-        .when_some(tag, |el, tag| el.child(member_tag(row, tag, theme)))
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .text_color(theme.foreground)
-                .child(shown.to_owned()),
-        )
-        .when(out_of_date, |el| {
-            el.child(
-                div()
-                    .id(SharedString::from(format!("{row}/out-of-date")))
-                    .aria_label(OUT_OF_DATE)
-                    .flex_none()
-                    .text_color(theme.warning)
-                    .child(OUT_OF_DATE)
-                    .test_support(),
-            )
-        })
-        .id(SharedString::from(format!("{row}/cluster")))
-        .test_support()
-}
-
-/// A member's colour tag on the line or row `id`.
-fn member_tag(id: &str, tag: ClusterTag, theme: &Theme) -> impl IntoElement + use<> {
-    tag_mark(SharedString::from(format!("{id}/tag")), tag, theme)
 }
 
 fn members_section(model: &SetModel, theme: &Theme) -> impl IntoElement {
@@ -1006,16 +947,7 @@ fn members_section(model: &SetModel, theme: &Theme) -> impl IntoElement {
                             .w(px(180.))
                             .flex_none()
                             .gap_1()
-                            .when_some(line.tag, |el, tag| {
-                                el.child(member_tag(&line.id, tag, theme))
-                            })
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_color(theme.foreground)
-                                    .child(line.shown.clone()),
-                            ),
+                            .children(member_name(&line.id, &line.shown, line.tag, theme)),
                     )
                     .child(
                         div()
@@ -1046,77 +978,31 @@ fn members_section(model: &SetModel, theme: &Theme) -> impl IntoElement {
     )
 }
 
-/// Wide enough, at its narrowest, for a colour tag and "Out of date".
-const CLUSTER_COLUMN: Column = column("Cluster", Some(170.), 90.);
-
-const ATTENTION_COLUMNS: [Column; 7] = [
-    CLUSTER_COLUMN,
-    column("Kind", Some(150.), 0.),
-    column("Name", None, 40.),
-    column("Namespace", Some(130.), 0.),
-    column("Type", Some(140.), 70.),
-    column("Message", None, 0.),
-    column("Last synced", Some(80.), 60.),
-];
-
-fn attention_section(
-    model: &SetModel,
-    theme: &Theme,
-    reveals: &mut Reveals<'_>,
-    cx: &App,
-) -> impl IntoElement + use<> {
+fn attention_section(model: &SetModel, on: &mut Drawing<'_, '_>) -> impl IntoElement + use<> {
+    let theme = on.theme;
     let body = if model.attention.is_empty() {
         note(
             "external-secrets-set-attention-empty",
             model.empty_text().to_owned(),
             theme.muted_foreground,
         )
-        .into_any_element()
     } else {
-        let mut list = v_flex()
-            .id("external-secrets-set-attention")
-            .w_full()
-            .min_w_0()
-            .gap_px()
-            .child(heading(&ATTENTION_COLUMNS, theme));
-        let mut open_group: Option<(&str, usize)> = None;
-        let mut rows = model.attention.iter().peekable();
-        while let Some(row) = rows.next() {
-            let drawn = div()
-                .when(row.row.child, |el| el.pl_4())
-                .child(attention_row(row, theme));
-            list = list.child(reveals.block(row.id.clone(), drawn, cx));
-            if let Some(group) = row.row.group {
-                let toggle = group_toggle(row, group);
-                list = list.child(reveals.block(format!("{}/toggle", row.id), toggle, cx));
-                open_group = (group.open && group.more > 0).then_some((&row.id, group.more));
-            }
-            if rows.peek().is_none_or(|next| !next.row.child)
-                && let Some((id, more)) = open_group.take()
-            {
-                let key = format!("{id}/more");
-                let drawn = more_rows(
-                    key.clone(),
-                    id.to_owned(),
-                    more,
-                    format!("And {more} more."),
-                    theme,
-                );
-                list = list.child(reveals.block(key, drawn, cx));
-            }
-        }
-        if model.attention_more > 0 {
-            let key = "external-secrets-set-attention-more";
-            let drawn = more_rows(
-                key.to_owned(),
-                ATTENTION_LIST.to_owned(),
-                model.attention_more,
-                left_out_text(model.attention_more, &model.attention_left_out),
-                theme,
-            );
-            list = list.child(reveals.block(key, drawn, cx));
-        }
-        list.into_any_element()
+        let items: Vec<_> = model
+            .attention
+            .iter()
+            .map(|row| Item {
+                id: &row.id,
+                row: &row.row,
+                description: row.description(),
+                member: Some(RowMember {
+                    shown: &row.shown,
+                    tag: row.tag,
+                    out_of_date: row.out_of_date,
+                }),
+            })
+            .collect();
+        let left = left(model.attention_more, &model.attention_left_out);
+        attention_list(&items, left, on)
     };
     section("Needs attention", theme)
         .children(model.notes.iter().enumerate().map(|(i, text)| {
@@ -1129,189 +1015,39 @@ fn attention_section(
         .child(body)
 }
 
-/// Shows or hides what is behind the root cause `row`.
-fn group_toggle(row: &SetAttention, group: Group) -> impl IntoElement + use<> {
-    let label = group.toggle_label();
-    h_flex().pl_4().child(
-        Button::new(SharedString::from(format!("{}/toggle", row.id)))
-            .label(label.clone())
-            .accessibility_label(format!(
-                "{label} behind {} {} on {}",
-                row.row.kind.kind(),
-                row.row.name,
-                row.shown
-            ))
-            .ghost()
-            .xsmall()
-            .on_click(registry::on_click(ToggleExternalSecretsGroup {
-                row: row.id.clone(),
-            })),
-    )
+/// What says which clusters' rows are not drawn, when some are not.
+fn left(more: usize, left_out: &[(String, usize)]) -> Option<Left> {
+    (more > 0).then(|| Left {
+        more,
+        text: left_out_text(more, left_out),
+    })
 }
 
-/// What of `list` is not drawn, and the control that draws more of it.
-fn more_rows(
-    id: String,
-    list: String,
-    more: usize,
-    text: String,
-    theme: &Theme,
-) -> impl IntoElement + use<> {
-    let next = more.min(MAX_ROWS);
-    h_flex()
-        .gap_2()
-        .px_2()
-        .child(note(
-            SharedString::from(id.clone()),
-            text,
-            theme.muted_foreground,
-        ))
-        .child(
-            Button::new(SharedString::from(format!("{id}/show")))
-                .label(format!("Show {next} More"))
-                .ghost()
-                .xsmall()
-                .on_click(registry::on_click(ShowMoreExternalSecrets { list })),
-        )
-}
-
-fn attention_row(row: &SetAttention, theme: &Theme) -> impl IntoElement {
-    let [_, kind, name, namespace, failure, message, synced] = ATTENTION_COLUMNS;
-    let inner = &row.row;
-    Button::new(SharedString::from(row.id.clone()))
-        .accessibility_label(format!("Open {}", row.description()))
-        .ghost()
-        .small()
-        .w_full()
-        .child(
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .gap_3()
-                .text_xs()
-                .child(cluster_cell(
-                    &row.id,
-                    &row.shown,
-                    row.tag,
-                    row.out_of_date,
-                    theme,
-                ))
-                .child(cell(kind, inner.kind.kind(), theme))
-                .child(cell(name, inner.name.clone(), theme))
-                .child(cell(
-                    namespace,
-                    inner
-                        .namespace
-                        .clone()
-                        .unwrap_or_else(|| NO_VALUE.to_owned()),
-                    theme,
-                ))
-                .child(cell(failure, inner.failure.clone(), theme).text_color(theme.danger))
-                .child(
-                    cell(message, inner.message.clone(), theme).text_color(theme.muted_foreground),
-                )
-                .child(cell(synced, inner.last_synced.clone(), theme)),
-        )
-        .on_click(registry::on_click(inner.open.clone()))
-}
-
-const STORE_COLUMNS: [Column; 7] = [
-    CLUSTER_COLUMN,
-    column("Kind", Some(150.), 0.),
-    column("Name", None, 40.),
-    column("Namespace", Some(130.), 0.),
-    column("Provider", Some(110.), 0.),
-    column("Status", Some(115.), 80.),
-    column("Read by", Some(100.), 60.),
-];
-
-fn stores_section(
-    model: &SetModel,
-    theme: &Theme,
-    reveals: &mut Reveals<'_>,
-    cx: &App,
-) -> impl IntoElement + use<> {
+fn stores_section(model: &SetModel, on: &mut Drawing<'_, '_>) -> impl IntoElement + use<> {
     let body = if model.stores.is_empty() {
         note(
             "external-secrets-set-stores-empty",
             NO_STORES.to_owned(),
-            theme.muted_foreground,
+            on.theme.muted_foreground,
         )
-        .into_any_element()
     } else {
-        let mut list = v_flex()
-            .id("external-secrets-set-stores")
-            .w_full()
-            .min_w_0()
-            .gap_px()
-            .child(heading(&STORE_COLUMNS, theme))
-            .children(
-                model
-                    .stores
-                    .iter()
-                    .map(|row| reveals.block(row.id.clone(), store_row(row, theme), cx)),
-            );
-        if model.stores_more > 0 {
-            let key = "external-secrets-set-stores-more";
-            let drawn = more_rows(
-                key.to_owned(),
-                STORES_LIST.to_owned(),
-                model.stores_more,
-                left_out_text(model.stores_more, &model.stores_left_out),
-                theme,
-            );
-            list = list.child(reveals.block(key, drawn, cx));
-        }
-        list.into_any_element()
+        let items: Vec<_> = model
+            .stores
+            .iter()
+            .map(|row| Item {
+                id: &row.id,
+                row: &row.row,
+                description: row.description(),
+                member: Some(RowMember {
+                    shown: &row.shown,
+                    tag: row.tag,
+                    out_of_date: row.out_of_date,
+                }),
+            })
+            .collect();
+        stores_table(&items, left(model.stores_more, &model.stores_left_out), on)
     };
-    section("Stores", theme).child(body)
-}
-
-fn store_row(row: &SetStore, theme: &Theme) -> impl IntoElement {
-    let [_, kind, name, namespace, provider, status, readers] = STORE_COLUMNS;
-    let inner = &row.row;
-    Button::new(SharedString::from(row.id.clone()))
-        .accessibility_label(format!("Open {}", row.description()))
-        .ghost()
-        .small()
-        .w_full()
-        .child(
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .gap_3()
-                .text_xs()
-                .child(cluster_cell(
-                    &row.id,
-                    &row.shown,
-                    row.tag,
-                    row.out_of_date,
-                    theme,
-                ))
-                .child(cell(kind, inner.kind.kind(), theme))
-                .child(cell(name, inner.name.clone(), theme))
-                .child(cell(
-                    namespace,
-                    inner
-                        .namespace
-                        .clone()
-                        .unwrap_or_else(|| NO_VALUE.to_owned()),
-                    theme,
-                ))
-                .child(cell(provider, inner.provider.clone(), theme))
-                .child(
-                    inner
-                        .status_cell(status, theme)
-                        .id(SharedString::from(format!("{}/status", row.id)))
-                        .test_support(),
-                )
-                .child(
-                    cell(readers, inner.readers_text(), theme)
-                        .id(SharedString::from(format!("{}/read-by", row.id)))
-                        .test_support(),
-                ),
-        )
-        .on_click(registry::on_click(inner.open.clone()))
+    section("Stores", on.theme).child(body)
 }
 
 impl Render for ExternalSecretsSetView {
@@ -1321,14 +1057,22 @@ impl Render for ExternalSecretsSetView {
         let reading_none = model.counted() == 0;
         let mut reveals = Reveals::new(&self.blocks, &self.scroll);
         let read = (!reading_none).then(|| {
+            let mut on = Drawing {
+                prefix: "external-secrets-set",
+                set: true,
+                theme,
+                read_only: None,
+                reveals: &mut reveals,
+                cx,
+            };
             (
                 tiles(
                     "external-secrets-set-count",
                     model.counts.iter().map(SetCount::tile).collect(),
                     theme,
                 ),
-                attention_section(&model, theme, &mut reveals, cx),
-                stores_section(&model, theme, &mut reveals, cx),
+                attention_section(&model, &mut on),
+                stores_section(&model, &mut on),
             )
         });
         // Up and Down walk the rows, which are buttons.

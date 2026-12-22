@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use super::super::external_secrets::{
     CHECKING_TARGETS, Input, Loaded, NOTHING_FOUND, OpenScope, Opened, Refused, ScreenModel,
 };
+use super::super::external_secrets_rows::MAX_ROWS;
 use super::super::nav::EXTERNAL_SECRETS_ID;
 use super::super::support_tests::{
     CURRENT_GENERATION, TestWorkspace, WAIT, discovery, entry, objects, open_workspace, section,

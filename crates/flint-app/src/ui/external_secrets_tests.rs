@@ -23,6 +23,7 @@ use jiff::Timestamp;
 use serde_json::{Value, json};
 
 use super::*;
+use crate::ui::external_secrets_rows::MAX_ROWS;
 use crate::ui::nav::{NavEvent, NavPanel, NavRow};
 use crate::ui::support_tests::{discovery, entry, section};
 use crate::ui::view_state::ExternalSecretsStatus;
