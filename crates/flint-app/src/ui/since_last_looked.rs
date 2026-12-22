@@ -1083,10 +1083,10 @@ mod tests {
             highest: None,
         });
         let summary = recent("sum", "prod", summary, "2026-12-18T15:40:00Z", false, false);
-        assert_eq!(resolved(&[&summary, &first]), 4);
+        let beside_a_summary = resolved(&[&summary, &first]);
         // Two Flints raised the same problem.
         let second = raise("two", "2026-12-18T15:00:01Z");
-        assert_eq!(resolved(&[&second, &first]), 1);
+        assert_eq!((beside_a_summary, resolved(&[&second, &first])), (4, 1));
     }
 
     // The owner's screenshot: rows of one earlier run each said "Earlier run ·"; it is said once.
