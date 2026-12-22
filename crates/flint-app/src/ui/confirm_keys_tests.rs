@@ -391,8 +391,7 @@ async fn a_key_pressed_during_a_stall_confirms_nothing(cx: &mut TestAppContext, 
         // Nothing runs for three seconds, then what was pressed meanwhile is handled.
         cx.executor().advance_clock(Duration::from_secs(3));
         if !early {
-            // The wait is over by the clock, and one frame came since.
-            frame(cx, window);
+            // The wait is over by the clock, and only one frame came since.
             frame(cx, window);
         }
         down(cx, window, key, false);
