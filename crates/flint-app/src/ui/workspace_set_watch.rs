@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use flint_core::ClusterId;
 use flint_core::handle::AdmittedMember;
-use flint_core::keep_watching::{BackgroundSignIn, SetWatchOutcome};
+use flint_core::keep_watching::{BackgroundSignIn, KeepWatching, SetWatchOutcome};
 use gpui_kit::*;
 
 use super::super::super::registry::{Bind, WatchClusterSet};
@@ -163,6 +163,35 @@ impl Workspace {
         }
     }
 
+    /// Whether `cluster` is kept watched in the background now, so it stays checked once the set
+    /// closes.
+    fn set_member_kept(&self, cluster: &str, cx: &App) -> bool {
+        self.model
+            .read(cx)
+            .keep_watching(cluster)
+            .is_some_and(|view| {
+                view.status == KeepWatching::Watching && view.session != Some(false)
+            })
+    }
+
+    /// The set bar's [`set_watch::close_note`]: the members closing the set stops checking. The
+    /// selected cluster stays selected, and so checked.
+    pub(super) fn set_close_note(&self, run: &RunningSet, cx: &App) -> Option<String> {
+        let names = self.cluster_names(cx);
+        let only: Vec<String> = run
+            .members
+            .iter()
+            .map(|member| member.context())
+            .filter(|cluster| {
+                !run.disconnected.contains(*cluster)
+                    && self.cluster.as_deref() != Some(*cluster)
+                    && !self.set_member_kept(cluster, cx)
+            })
+            .map(|cluster| names.exact(cluster))
+            .collect();
+        set_watch::close_note(&only)
+    }
+
     /// The set bar's words for `member` of the running set: its watch, background sign-in and
     /// alert state, or that it changed since the set opened, rather than another server's state
     /// under its name.
@@ -188,9 +217,16 @@ impl Workspace {
                 model.any_kept_watching(),
             );
         let view = model.keep_watching(cluster);
+        let unread = model
+            .clusters
+            .iter()
+            .find(|summary| summary.info.name == cluster)
+            .and_then(|summary| model.sidebar_status(summary).phase.word());
         set_watch::member_state(
             &model.coverage_of(cluster),
             view.and_then(|view| view.session),
+            self.set_member_kept(cluster, cx),
+            unread,
             view.is_some_and(|view| view.sign_in == BackgroundSignIn::On),
             alerts,
         )

@@ -1130,3 +1130,16 @@ fn a_pod_rows_logs_wait_for_a_container() {
     assert!(row.logs.is_err(), "{:?}", row.logs);
     assert!(!row.has_previous());
 }
+
+// #1408: a set's dashboard reads members that need not be kept watching.
+#[test]
+fn a_sets_grouped_rows_call_no_cluster_watched() {
+    let a = card("a", vec![short("a", "web", Some("uid-a"), 120)], vec![]);
+    let b = card("b", vec![short("b", "web", Some("uid-b"), 100)], vec![]);
+    let state = CrossClusterProblems::build([("a", Some(&a)), ("b", Some(&b))], at(180))
+        .of_set()
+        .view_state();
+    let description = &state.rows[0].description;
+    assert!(description.contains("on 2 of 2 clusters"), "{description}");
+    assert!(!description.contains("watched"), "{description}");
+}

@@ -216,25 +216,57 @@ fn kept(standing: &BTreeMap<ClusterId, Standing>) -> BTreeSet<ClusterId> {
 /// The set bar's words for a member no longer the context the set admitted.
 pub(super) const MEMBER_CHANGED: &str = "changed since the set opened";
 
-/// The set bar's words for a member: its state as the core's store says it, as the sidebar and
-/// Home say it, then, while it is followed, its background sign-in when that is on and whether it
-/// posts alerts. `session` is its choice for this session, if one is set; `alerts` is whether it
-/// posts desktop alerts now.
+/// The set bar's words for a member: its state as the core's store says it, then, while it is
+/// followed, its background sign-in when that is on and whether it posts alerts. Only a member
+/// `kept` watching in the background is said to be watched: the set's own feed, which ends when
+/// the set closes, is "live while open". `unread` is what a feed that has no current values says
+/// instead ("starting", "unavailable"). `session` is its choice for this session, if one is set;
+/// `alerts` is whether it posts desktop alerts now.
 pub(super) fn member_state(
     coverage: &Coverage,
     session: Option<bool>,
+    kept: bool,
+    unread: Option<&str>,
     sign_in_on: bool,
     alerts: bool,
 ) -> String {
     if matches!(coverage, Coverage::NotWatched | Coverage::Idle) {
         return "not watched".to_owned();
     }
-    let mut parts = vec![super::home::state_word(coverage, session)];
+    let mut parts = Vec::new();
+    let fed = matches!(
+        coverage,
+        Coverage::Watching { .. } | Coverage::Reconnecting { .. }
+    );
+    if fed {
+        let reconnecting = matches!(coverage, Coverage::Reconnecting { .. });
+        if let Some(word) = unread.or(reconnecting.then_some("reconnecting…")) {
+            parts.push(word.to_owned());
+        }
+        if kept {
+            parts.push(super::keep_watching::for_session("kept watching", session));
+        } else if parts.is_empty() {
+            parts.push("live while open".to_owned());
+        }
+    } else {
+        parts.push(super::home::state_word(coverage, session));
+    }
     if sign_in_on {
         parts.push("background sign-in on".to_owned());
     }
     parts.push(if alerts { "alerts on" } else { "alerts off" }.to_owned());
     parts.join(" · ")
+}
+
+/// What the set bar says beside "Watch Set" about the members, by shown name, that only the open
+/// set reads: closing it ends their checks. `None` with none.
+pub(super) fn close_note(only_while_open: &[String]) -> Option<String> {
+    let who = match only_while_open {
+        [] => return None,
+        [one] => one.clone(),
+        many => format!("{} members not kept watching", many.len()),
+    };
+    Some(format!("Closing the set stops checking {who}"))
 }
 
 #[cfg(test)]

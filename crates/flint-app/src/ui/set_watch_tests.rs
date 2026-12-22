@@ -269,21 +269,21 @@ fn a_members_state_names_alerts_only_while_it_is_watched() {
         source: FeedSource::Kept,
     };
     assert_eq!(
-        member_state(&Coverage::NotWatched, None, false, false),
+        member_state(&Coverage::NotWatched, None, false, None, false, false),
         "not watched"
     );
     assert_eq!(
-        member_state(&Coverage::Idle, None, false, true),
+        member_state(&Coverage::Idle, None, false, None, false, true),
         "not watched",
         "alerts on for an unwatched member says nothing"
     );
     assert_eq!(
-        member_state(&watching, None, false, true),
-        "watching · alerts on"
+        member_state(&watching, None, true, None, false, true),
+        "kept watching · alerts on"
     );
     assert_eq!(
-        member_state(&watching, None, true, true),
-        "watching · background sign-in on · alerts on"
+        member_state(&watching, None, true, None, true, true),
+        "kept watching · background sign-in on · alerts on"
     );
     let confirm = Coverage::NeedsSignIn {
         may_need_browser: false,
@@ -291,8 +291,57 @@ fn a_members_state_names_alerts_only_while_it_is_watched() {
         waiting_for: None,
     };
     assert_eq!(
-        member_state(&confirm, None, false, true),
+        member_state(&confirm, None, false, None, false, true),
         "sign-in needed · alerts on"
+    );
+}
+
+// #1408: only a member kept watching is said to be watched; the set's own feed is not.
+#[test]
+fn a_member_read_only_by_the_set_is_never_said_to_be_watched() {
+    use super::Coverage;
+    use flint_core::cluster_status::FeedSource;
+    let slot = Coverage::Watching {
+        source: FeedSource::Slot,
+    };
+    // Slot feed only, and off for this session while the set reads it.
+    for session in [None, Some(false)] {
+        assert_eq!(
+            member_state(&slot, session, false, None, false, false),
+            "live while open · alerts off"
+        );
+    }
+    assert_eq!(
+        member_state(&slot, Some(true), true, None, false, true),
+        "kept watching · this session · alerts on"
+    );
+    assert_eq!(
+        member_state(&slot, None, false, Some("starting"), false, false),
+        "starting · alerts off"
+    );
+    let lost = Coverage::Reconnecting {
+        error: "refused".into(),
+    };
+    assert_eq!(
+        member_state(&lost, None, false, None, false, false),
+        "reconnecting… · alerts off"
+    );
+    assert_eq!(
+        member_state(&lost, None, true, None, false, true),
+        "reconnecting… · kept watching · alerts on"
+    );
+}
+
+#[test]
+fn the_close_note_names_what_closing_the_set_stops_checking() {
+    assert_eq!(close_note(&[]), None);
+    assert_eq!(
+        close_note(&["west".to_owned()]).as_deref(),
+        Some("Closing the set stops checking west")
+    );
+    assert_eq!(
+        close_note(&["west".to_owned(), "east".to_owned()]).as_deref(),
+        Some("Closing the set stops checking 2 members not kept watching")
     );
 }
 
@@ -306,11 +355,11 @@ fn a_members_state_is_the_stores() {
         retry_at: None,
     };
     assert_eq!(
-        member_state(&unreachable, None, false, true),
+        member_state(&unreachable, None, true, None, false, true),
         "can't reach · alerts on"
     );
     assert_eq!(
-        member_state(&Coverage::WaitingTurn, Some(true), false, false),
+        member_state(&Coverage::WaitingTurn, Some(true), true, None, false, false),
         "waiting to connect · this session · alerts off"
     );
 }

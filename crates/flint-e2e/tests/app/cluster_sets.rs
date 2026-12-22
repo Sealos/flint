@@ -1258,11 +1258,12 @@ fn up_85_watch_a_set_as_one_unit() -> Result<()> {
     let app = App::launch(AppOptions::new(two.kubeconfig()))?;
     connect(&app, A)?;
     open_together(&app, &[A, B])?;
-    // A running set reads each member, so each is watching; none is kept, so none posts alerts.
+    // A running set reads each member while it is open; none is kept, so none says it is watched
+    // or posts alerts.
     for cluster in [A, B] {
         app.wait_for(
             "/sets/open/members",
-            Any(json!({"cluster": cluster, "watch": "watching · alerts off"})),
+            Any(json!({"cluster": cluster, "watch": "live while open · alerts off"})),
         )?;
     }
     ensure!(
@@ -1280,7 +1281,7 @@ fn up_85_watch_a_set_as_one_unit() -> Result<()> {
     for cluster in [A, B] {
         app.wait_for(
             "/sets/open/members",
-            Any(json!({"cluster": cluster, "watch": "watching · alerts on"})),
+            Any(json!({"cluster": cluster, "watch": "kept watching · alerts on"})),
         )?;
     }
     let settings = std::fs::read_to_string(app.config_dir().join("settings.toml"))?;

@@ -2710,22 +2710,37 @@ impl Workspace {
                             .test_support()
                     }),
             )
+            // One chip per member, so one member's words don't run into the next's.
             .children(run.members.iter().map(|member| {
                 let context = member.context();
-                let text = format!(
-                    "{}: {}",
-                    names.exact(context),
-                    self.set_member_watch(run, member, cx)
-                );
-                div()
+                let name = names.exact(context);
+                let state = self.set_member_watch(run, member, cx);
+                h_flex()
                     .id(SharedString::from(format!("set-member-watch-{context}")))
-                    .aria_label(text.clone())
-                    .text_color(theme.muted_foreground)
-                    .child(text)
+                    .aria_label(format!("{name}: {state}"))
+                    .gap_1()
+                    .px_1p5()
+                    .border_1()
+                    .border_color(theme.border)
+                    .rounded(theme.radius)
+                    .child(
+                        div()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("{name}:")),
+                    )
+                    .child(div().text_color(theme.foreground).child(state))
                     .test_support()
             }))
             .child(div().flex_1())
             .children(self.render_set_edit(run, theme))
+            .children(self.set_close_note(run, cx).map(|note| {
+                div()
+                    .id("set-close-note")
+                    .aria_label(note.clone())
+                    .text_color(theme.muted_foreground)
+                    .child(note)
+                    .test_support()
+            }))
             .when(set_watch::offered(&self.set_watch_plan(run, cx)), |el| {
                 el.child(
                     Button::new("watch-cluster-set")

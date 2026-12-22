@@ -196,6 +196,7 @@ pub(in crate::ui) fn assemble(mut cards: Vec<SetCard>) -> SetDashboardModel {
             cards.iter().map(|card| (card.cluster.as_str(), Some(card))),
             Timestamp::now(),
         )
+        .of_set()
         .expandable(false),
         cards,
         totals,

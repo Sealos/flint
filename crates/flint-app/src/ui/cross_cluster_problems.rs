@@ -764,6 +764,17 @@ impl CrossClusterProblems {
         }
     }
 
+    /// The list of a set's dashboard, whose members need not be kept watching: a group counts
+    /// its clusters, and calls none watched.
+    pub fn of_set(mut self) -> Self {
+        for entry in &mut self.entries {
+            if let Some(header) = entry.header_mut() {
+                header.coverage = header.coverage.replace(" watched clusters", " clusters");
+            }
+        }
+        self
+    }
+
     /// The list offers to show every row past the top [`MAX_PROBLEM_ROWS`], and shows them all
     /// while `expanded`.
     pub fn expandable(mut self, expanded: bool) -> Self {
