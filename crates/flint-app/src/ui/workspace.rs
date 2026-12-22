@@ -5261,9 +5261,6 @@ impl Render for Workspace {
             .map(|el| self.register_settings_actions(el, cx))
             .map(|el| self.register_recordings_actions(el, cx))
             .map(|el| self.register_action_log_actions(el, cx))
-            .capture_key_up(|event, _, cx| {
-                super::confirm_keys::released(&event.keystroke.key, cx);
-            })
             // Captured, as the list reports no change for the row already selected: asking for
             // a row or object shows the detail, and asking for the filter shows the list. A
             // right-click selects its row without leaving it: the row hosts the context menu.

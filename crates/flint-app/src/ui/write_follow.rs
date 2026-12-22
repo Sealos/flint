@@ -27,7 +27,6 @@ use gpui_kit::*;
 
 use super::notice::{notice_stack, stacked_notice_with};
 use super::registry::{self, StopFollowingRollout, StopFollowingRollouts};
-use super::resource_actions::WriteKey;
 use super::write_confirm::{DONE_SHOWN, Tone, show};
 use super::write_notices::{self, Written};
 
@@ -49,7 +48,7 @@ impl Global for Follows {}
 
 /// One rollout followed now.
 struct Active {
-    key: WriteKey,
+    written: Written,
     /// What the write did, which names its object.
     done: String,
     /// The object's kind, which `done` leaves out: a Deployment and a StatefulSet of one name
@@ -59,6 +58,10 @@ struct Active {
     /// The window whose strip shows it, and whose Stop all ends it; `None` (a confirmation
     /// without a window) is shown in none and stopped only as every follow is.
     window: Option<WindowId>,
+    /// A newer write of the object is on its way: how this rollout ended meanwhile is said only
+    /// if that write does not go through, as it may be what ended it.
+    rewriting: bool,
+    ended: Option<RolloutEnd>,
 }
 
 impl Active {
@@ -68,16 +71,18 @@ impl Active {
 }
 
 impl Follows {
-    /// Adds a line for a write to `key`, shown in `window`, and says which it is.
-    fn add(&mut self, key: WriteKey, done: String, window: Option<WindowId>) -> u64 {
+    /// Adds a line for a write to `written`, shown in `window`, and says which it is.
+    fn add(&mut self, written: Written, done: String, window: Option<WindowId>) -> u64 {
         self.next += 1;
         let text = format!("{done} {FOLLOWING}");
         let active = Active {
-            kind: kind_word(key.kind()),
-            key,
+            kind: kind_word(written.key.kind()),
+            written,
             done,
             text,
             window,
+            rewriting: false,
+            ended: None,
         };
         self.active.insert(self.next, active);
         self.next
@@ -103,7 +108,6 @@ impl Follows {
 pub(in crate::ui) struct Followed {
     id: u64,
     done: String,
-    written: Written,
 }
 
 /// Starts the line of a write to `written` that did `done`, whose rollout is followed from now on,
@@ -115,15 +119,44 @@ pub(in crate::ui) fn start(
     cx: &mut App,
 ) -> Followed {
     let id = cx.update_default_global::<Follows, _>(|follows, _| {
-        follows.add(written.key.clone(), done.clone(), window)
+        follows.add(written, done.clone(), window)
     });
     cx.refresh_windows();
-    Followed { id, done, written }
+    Followed { id, done }
 }
 
-/// Ends every follow of `key`, saying nothing: a newer write of it is about to run, or ran.
-pub(in crate::ui) fn stop_object(key: &WriteKey, cx: &mut App) {
-    remove_where(|_, active| active.key == *key, cx);
+/// Ends every follow of `written`, saying nothing: a newer write of it went through.
+pub(in crate::ui) fn stop_object(written: &Written, cx: &mut App) {
+    remove_where(|_, active| active.written == *written, cx);
+}
+
+/// A newer write of `written` is on its way: its follows go on, but say no end until
+/// [`stop_object`] or [`not_written`].
+pub(in crate::ui) fn rewriting(written: &Written, cx: &mut App) {
+    cx.update_default_global::<Follows, _>(|follows, _| {
+        for active in follows.active.values_mut() {
+            active.rewriting |= active.written == *written;
+        }
+    });
+}
+
+/// The newer write of `written` did not go through: its follows say how they ended meanwhile, if
+/// they did, and go on otherwise.
+pub(in crate::ui) fn not_written(written: &Written, cx: &mut App) {
+    let ended: Vec<(u64, RolloutEnd)> = cx.update_default_global::<Follows, _>(|follows, _| {
+        follows
+            .active
+            .iter_mut()
+            .filter(|(_, active)| active.written == *written)
+            .filter_map(|(id, active)| {
+                active.rewriting = false;
+                Some((*id, active.ended.take()?))
+            })
+            .collect()
+    });
+    for (id, end) in ended {
+        say_ended(id, &end, cx);
+    }
 }
 
 /// Ends the follow on line `id` alone, if `window`'s strip shows it, saying nothing (its row's
@@ -162,11 +195,10 @@ fn is_active(id: u64, cx: &App) -> bool {
         .is_some_and(|follows| follows.active.contains_key(&id))
 }
 
-/// Takes `id`'s line down, saying whether it was still there.
-fn take(id: u64, cx: &mut App) -> bool {
-    let taken =
-        cx.update_default_global::<Follows, _>(|follows, _| follows.active.remove(&id).is_some());
-    if taken {
+/// Takes `id`'s line down, and gives it if it was still there.
+fn take(id: u64, cx: &mut App) -> Option<Active> {
+    let taken = cx.update_default_global::<Follows, _>(|follows, _| follows.active.remove(&id));
+    if taken.is_some() {
         cx.refresh_windows();
     }
     taken
@@ -190,17 +222,31 @@ fn say_rolling(followed: &Followed, at: &str, cx: &mut App) {
 }
 
 /// Takes `followed`'s line down and, if it was still followed, says how its rollout ended: in
-/// the done notice, or in one that stays if it did not end well.
+/// the done notice, or in one that stays if it did not end well. While the object is written
+/// again, that waits for how the write goes.
 pub(in crate::ui) fn say_followed(followed: &Followed, end: &RolloutEnd, cx: &mut App) {
-    if !take(followed.id, cx) {
-        return;
+    let waits = cx.update_default_global::<Follows, _>(|follows, _| {
+        let active = follows.active.get_mut(&followed.id);
+        active.filter(|active| active.rewriting).map(|active| {
+            active.ended = Some(end.clone());
+        })
+    });
+    if waits.is_none() {
+        say_ended(followed.id, end, cx);
     }
-    if let Some((text, tone)) = followed_text(&followed.done, end) {
+}
+
+/// Takes line `id` down and says how its rollout ended, if it was still followed.
+fn say_ended(id: u64, end: &RolloutEnd, cx: &mut App) {
+    let Some(active) = take(id, cx) else {
+        return;
+    };
+    if let Some((text, tone)) = followed_text(&active.done, end) {
         match tone {
             Tone::Done | Tone::Stopped => {
                 show(text, tone, Some(DONE_SHOWN), cx);
             }
-            Tone::Warning | Tone::Failed => write_notices::keep(&followed.written, text, tone, cx),
+            Tone::Warning | Tone::Failed => write_notices::keep(&active.written, text, tone, cx),
         }
     }
 }
@@ -425,10 +471,12 @@ mod tests {
     use gpui_kit::{TestAppContext, WindowId};
 
     use super::{
-        Follows, Tone, WriteKey, followed_text, is_active, is_following, is_following_in,
-        rolling_text, row_text, start, stop_all_label, stop_in, stop_label, stop_object, stop_one,
+        Follows, Tone, followed_text, is_active, is_following, is_following_in, not_written,
+        rewriting, rolling_text, row_text, say_followed, start, stop_all_label, stop_in,
+        stop_label, stop_object, stop_one,
     };
-    use crate::ui::write_notices::Written;
+    use crate::ui::resource_actions::WriteKey;
+    use crate::ui::write_notices::{self, Written};
 
     fn key(name: &str) -> WriteKey {
         WriteKey::new(
@@ -459,9 +507,9 @@ mod tests {
     fn dismissing_one_follow_keeps_the_others() {
         let (here, there) = (WindowId::from(1), WindowId::from(2));
         let mut follows = Follows::default();
-        let web = follows.add(key("web"), "web".to_owned(), Some(here));
-        follows.add(key("api"), "api".to_owned(), Some(here));
-        follows.add(key("db"), "db".to_owned(), Some(there));
+        let web = follows.add(written("web"), "web".to_owned(), Some(here));
+        follows.add(written("api"), "api".to_owned(), Some(here));
+        follows.add(written("db"), "db".to_owned(), Some(there));
         assert_eq!(shown(&follows, here), ["web", "api"]);
         assert_eq!(shown(&follows, there), ["db"]);
 
@@ -484,7 +532,8 @@ mod tests {
         ];
         for (plural, _) in kinds {
             let key = WriteKey::new("prod", &KindId::new("apps", plural), Some("demo"), "web");
-            follows.add(key, done.to_owned(), Some(here));
+            let written = Written { key, server: None };
+            follows.add(written, done.to_owned(), Some(here));
         }
         let rows: Vec<_> = follows.shown_in(here).map(|(_, a)| row_text(a)).collect();
         let labels: Vec<_> = follows.shown_in(here).map(|(_, a)| stop_label(a)).collect();
@@ -537,9 +586,45 @@ mod tests {
             assert!(!is_following_in(here, cx));
             assert!(is_following_in(there, cx) && is_following(cx));
 
-            stop_object(&key("db"), cx);
-            stop_object(&key("cache"), cx);
+            // The same name on a context pointed at another server is another object.
+            let elsewhere = Written {
+                server: Some("https://other.example.invalid".to_owned()),
+                ..written("db")
+            };
+            stop_object(&elsewhere, cx);
+            assert!(is_active(db.id, cx));
+            stop_object(&written("db"), cx);
+            stop_object(&written("cache"), cx);
             assert!(!is_following(cx));
+        });
+    }
+
+    // covers #1416: while its object is written again a rollout says no end, which the write may
+    // have caused; one that goes through drops it, and one that is refused lets it be told.
+    #[gpui_kit::test]
+    fn an_end_during_a_newer_write_waits_for_it(cx: &mut TestAppContext) {
+        let failed = RolloutEnd::Failed(RolloutFailure::Failed("it gave up.".to_owned()));
+        cx.update(|cx| {
+            for (goes_through, told) in [(true, 0), (false, 1)] {
+                let web = start(written("web"), "Scaled web.".to_owned(), None, cx);
+                rewriting(&written("web"), cx);
+                say_followed(&web, &failed, cx);
+                assert!(!write_notices::any(cx) && is_active(web.id, cx));
+                if goes_through {
+                    stop_object(&written("web"), cx);
+                } else {
+                    not_written(&written("web"), cx);
+                }
+                assert_eq!(write_notices::kept(cx).len(), told);
+                assert!(!is_active(web.id, cx));
+            }
+            // One that had not ended goes on, and says its end as before.
+            let api = start(written("api"), "Scaled api.".to_owned(), None, cx);
+            rewriting(&written("api"), cx);
+            not_written(&written("api"), cx);
+            assert!(is_active(api.id, cx));
+            say_followed(&api, &failed, cx);
+            assert_eq!(write_notices::kept(cx).len(), 2);
         });
     }
 

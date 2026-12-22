@@ -230,3 +230,120 @@ async fn a_gated_footer_says_what_enter_does(cx: &mut TestAppContext) {
         Some("Enter confirms")
     );
 }
+
+// covers #1404: a key held down in another application as this window becomes active confirms
+// nothing, though the platform marks no repeats and its press was never heard; pressed again after
+// the wait it confirms.
+#[gpui_kit::test]
+async fn a_key_from_another_application_confirms_nothing(cx: &mut TestAppContext) {
+    use gpui_kit::VisualTestContext;
+    let window = window(cx);
+    let answers = Rc::default();
+    for (n, key) in ["enter", "space"].into_iter().enumerate() {
+        open_write(cx, window, "Scale", false, &answers);
+        wait(cx, window, SETTLE * 4);
+        cx.update_window(window, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        VisualTestContext::from_window(window, cx).deactivate_window();
+        cx.update_window(window, |_, window, _| {
+            assert!(!window.is_window_active());
+            window.activate_window();
+        })
+        .unwrap();
+        draw(cx, window);
+        cx.update_window(window, |_, window, _| assert!(window.is_window_active()))
+            .unwrap();
+        for _ in 0..10 {
+            down(cx, window, key, false);
+            wait(cx, window, SETTLE / 4);
+        }
+        up(cx, window, key);
+        assert_eq!(answers.borrow().len(), n, "{key}: held from before");
+        assert!(is_open(cx, window), "{key}");
+        down(cx, window, key, false);
+        up(cx, window, key);
+        assert_eq!(answers.borrow().len(), n + 1, "{key}: pressed here");
+    }
+}
+
+// covers #1404: a repeat whose press was never heard counts for no dialog, however late, where
+// the platform marks it.
+#[gpui_kit::test]
+async fn a_marked_repeat_without_a_press_confirms_nothing(cx: &mut TestAppContext) {
+    let window = window(cx);
+    let answers = Rc::default();
+    open_write(cx, window, "Scale", false, &answers);
+    wait(cx, window, SETTLE * 4);
+    down(cx, window, "space", true);
+    up(cx, window, "space");
+    assert!(answers.borrow().is_empty() && is_open(cx, window));
+    down(cx, window, "space", false);
+    up(cx, window, "space");
+    assert_eq!(*answers.borrow(), ["Scale"]);
+}
+
+// covers #1404: a release is heard with focus on the dialog itself (a click on the strip above
+// it) and with focus nowhere, so the next press counts.
+#[gpui_kit::test]
+async fn a_release_is_heard_wherever_focus_is(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, VisualTestContext, point, px};
+    let window = window(cx);
+    let answers: Rc<RefCell<Vec<&'static str>>> = Rc::default();
+    for on_strip in [true, false] {
+        open_write(cx, window, "Scale", false, &answers);
+        let ok = cx
+            .update_window(window, |_, window, cx| window.focused(cx))
+            .unwrap()
+            .expect("OK has focus");
+        // Pressed too early, and let go once focus has moved.
+        down(cx, window, "enter", false);
+        if on_strip {
+            VisualTestContext::from_window(window, cx)
+                .simulate_click(point(px(300.), px(5.)), Modifiers::none());
+        } else {
+            cx.update_window(window, |_, window, cx| window.blur(cx))
+                .unwrap();
+        }
+        draw(cx, window);
+        let moved = cx
+            .update_window(window, |_, window, cx| window.focused(cx))
+            .unwrap();
+        assert_ne!(moved.as_ref(), Some(&ok), "strip {on_strip}");
+        up(cx, window, "enter");
+        cx.update_window(window, |_, window, cx| window.focus(&ok, cx))
+            .unwrap();
+        wait(cx, window, SETTLE);
+        assert!(answers.borrow().is_empty() && is_open(cx, window));
+        down(cx, window, "enter", false);
+        up(cx, window, "enter");
+        assert_eq!(answers.take(), ["Scale"], "strip {on_strip}");
+    }
+}
+
+// covers #1404: an Enter held from confirming one step does not cancel the plan that opens next,
+// where Enter cancels; pressed again it does, at once, as Escape does.
+#[gpui_kit::test]
+async fn a_held_enter_does_not_cancel_the_next_question(cx: &mut TestAppContext) {
+    let window = window(cx);
+    let answers: Rc<RefCell<Vec<&'static str>>> = Rc::default();
+    for key in ["enter", "escape"] {
+        answers.borrow_mut().clear();
+        open_write(cx, window, "Choose", false, &answers);
+        wait(cx, window, SETTLE);
+        down(cx, window, "enter", false);
+        assert_eq!(*answers.borrow(), ["Choose"]);
+        wait(cx, window, Duration::from_millis(50));
+        open_write(cx, window, "Plan", true, &answers);
+        for _ in 0..5 {
+            down(cx, window, "enter", true);
+            wait(cx, window, SETTLE / 2);
+        }
+        up(cx, window, "enter");
+        assert!(is_open(cx, window), "the plan stays");
+        down(cx, window, key, false);
+        up(cx, window, key);
+        assert!(!is_open(cx, window), "{key} cancels at once");
+        assert_eq!(*answers.borrow(), ["Choose"]);
+    }
+}

@@ -1256,3 +1256,35 @@ async fn many_notices_fold_and_dismiss_together(cx: &mut TestAppContext) {
     assert_eq!(drawn(cx), 0);
     assert!(t.find(cx, "write-notices-more").is_none());
 }
+
+// covers #1416: a newer write the cluster refuses leaves the rollout of the one before followed,
+// so its failure is still told; one that goes through takes its place.
+#[gpui_kit::test]
+async fn a_refused_write_keeps_the_earlier_follow(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let server = fake_api_with(Options {
+        rollouts: Rollouts::Started,
+        ..Options::default()
+    });
+    let t = connected_to_fake(cx, dir.path(), &server).await;
+    let written = Written::of(&act(&server));
+    let earlier = cx.update(|cx| {
+        let window = Some(t.window.window_id());
+        write_follow::start(written, "Restarted demo/act.".to_owned(), window, cx)
+    });
+    let failed = RolloutEnd::Failed(RolloutFailure::Failed("it gave up.".to_owned()));
+    server.inject(
+        Fault::forbidden()
+            .on(&deployments())
+            .subresource("scale")
+            .verb(Verb::Other)
+            .times(1),
+    );
+    let flow = open_on(cx, &t, act(&server), SCALE, true).await;
+    t.click(cx, "ok");
+    wait_done(cx, &flow);
+    flow.result().expect_err("the server refuses it");
+    assert!(cx.update(|cx| write_follow::is_following(cx)));
+    cx.update(|cx| write_follow::say_followed(&earlier, &failed, cx));
+    assert_eq!(kept_rows(cx, &t).len(), 1, "its failure is told");
+}

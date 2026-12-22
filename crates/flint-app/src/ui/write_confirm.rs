@@ -28,7 +28,6 @@ use gpui_kit::*;
 use super::blast_text;
 use super::confirm::{self, DialogText, ObjectGuard};
 use super::notice::notice;
-use super::resource_actions::WriteKey;
 use super::resource_actions::{hold_state_text, range_text};
 use super::write_binding::ConnectionGuard;
 use super::write_follow;
@@ -766,8 +765,9 @@ pub(in crate::ui) fn confirmation(
         let (target, action) = (review.target().clone(), review.action().clone());
         let (tell, told) = async_channel::unbounded();
         let intent = review.clone().into_intent();
-        // A newer write of the object: an older follow of it would only see this change.
-        write_follow::stop_object(&WriteKey::of(&target), cx);
+        // An older follow of the object may see this change before it is known to be stored.
+        let written = Written::by(&target, &action);
+        write_follow::rewriting(&written, cx);
         // Stamped right before the write: a disconnect asked for from here on ends the follow.
         let follow = core.rollout_follow(&intent, following.connection.clone());
         let run = core.run_write_telling(intent, Some(tell));
@@ -794,9 +794,12 @@ pub(in crate::ui) fn confirmation(
                 _ => None,
             };
             let followed = cx.update(|cx| {
-                // Only a write that went through: a refused one left the object as it was.
+                // Only for a write that went through: a refused one left the object as it was.
                 if result.is_ok() {
-                    write_notices::written_again(&Written::by(&target, &action), cx);
+                    write_follow::stop_object(&written, cx);
+                    write_notices::written_again(&written, cx);
+                } else {
+                    write_follow::not_written(&written, cx);
                 }
                 let followed = match &result {
                     Ok(outcome) if open || matches!(outcome.stored, Stored::Altered(_)) => {

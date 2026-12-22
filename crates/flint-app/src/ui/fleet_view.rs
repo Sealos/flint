@@ -1226,7 +1226,7 @@ fn start_run(
                 // An older follow of it would only see this change, and may have by now: its
                 // notice goes too. One whose turn never came keeps both.
                 cx.update(|cx| {
-                    write_follow::stop_object(&on.key, cx);
+                    write_follow::stop_object(on, cx);
                     write_notices::written_again(on, cx);
                 });
             }

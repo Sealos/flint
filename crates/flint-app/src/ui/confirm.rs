@@ -451,7 +451,6 @@ fn open_dialog(
                     .when_some(content.clone(), |this, content| this.child(content))
                     .track_focus(&focuses.description)
                     .when(default_cancel, |this| this.key_context(DEFAULT_CANCEL))
-                    .capture_key_up(note_release)
                     .test_support(),
             )
             .ok_text(dialog.ok.clone())
@@ -461,6 +460,9 @@ fn open_dialog(
             .footer(footer(&dialog, gated.as_ref(), None, &focuses, window, cx))
             // A press drawn before this dialog was answered must not close the one under it.
             .on_cancel(move |_, window, cx| {
+                if live_cancel.key_held_over(cx) {
+                    return false;
+                }
                 if let Some(closed) = &closed_cancel {
                     closed();
                 }
@@ -549,7 +551,6 @@ pub fn open_with_alternative(
                     .id(dialog.id)
                     .aria_label(dialog.text.clone())
                     .track_focus(&focuses.description)
-                    .capture_key_up(note_release)
                     .on_action(move |_: &ConfirmAlternative, window, cx| {
                         if !live_alternative.key_too_early(window, cx)
                             && live_alternative.retire(window, cx)
@@ -571,7 +572,9 @@ pub fn open_with_alternative(
                 window,
                 cx,
             ))
-            .on_cancel(move |_, window, cx| live_cancel.retire(window, cx))
+            .on_cancel(move |_, window, cx| {
+                !live_cancel.key_held_over(cx) && live_cancel.retire(window, cx)
+            })
             .on_ok(move |_, window, cx| {
                 if !live_ok.key_too_early(window, cx) && live_ok.retire(window, cx) {
                     window.close_dialog(cx);
@@ -642,6 +645,12 @@ impl LiveDialog {
             && confirm_keys::too_early(self.0.drawn.get(), cx)
     }
 
+    /// Whether a key asks to cancel now that was down before this dialog was drawn: held on from
+    /// answering the one before it, say.
+    fn key_held_over(&self, cx: &App) -> bool {
+        confirm_keys::held_over(self.0.drawn.get(), cx)
+    }
+
     /// Whether the connection this dialog is about has changed since it opened.
     fn is_stale(&self, cx: &App) -> bool {
         self.0.connection.as_ref().is_some_and(|g| !g.holds(cx))
@@ -678,9 +687,16 @@ fn draw_again(stack: &[Weak<Guards>]) {
     }
 }
 
-/// Notes a key's release on its way through a dialog ([`confirm_keys`]).
-fn note_release(event: &KeyUpEvent, _: &mut Window, cx: &mut App) {
-    confirm_keys::released(&event.keystroke.key, cx);
+/// The dialogs open in `window` count as drawn anew: it was not active, so a key held down in
+/// another application may reach them now.
+pub(super) fn draw_all_again(window: &Window, cx: &App) {
+    let id = window.window_handle().window_id();
+    let open = cx
+        .try_global::<LiveDialogs>()
+        .and_then(|live| live.0.get(&id));
+    for dialog in open.into_iter().flatten().filter_map(Weak::upgrade) {
+        dialog.drawn.set(None);
+    }
 }
 
 /// Closes the newest confirmation from code, keeping [`LiveDialogs`] in step.
@@ -1235,7 +1251,6 @@ fn footer(
         .when(dialog.default_cancel, |this| {
             this.key_context(DEFAULT_CANCEL)
         })
-        .capture_key_up(note_release)
         .child(beside)
         .child(
             div().flex_none().child(
@@ -1959,8 +1974,6 @@ mod tests {
             .unwrap();
             ringed(cx, window);
             cx.executor().advance_clock(confirm_keys::SETTLE);
-            // The Enter before was let go once its dialog was gone, with no workspace to hear it.
-            cx.update(|cx| confirm_keys::released("enter", cx));
             for _ in 0..tabs {
                 cx.update_window(window, |_, window, cx| window.press("tab", cx))
                     .unwrap();

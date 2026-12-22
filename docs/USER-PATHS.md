@@ -510,8 +510,10 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   Cancel or a third button, Enter presses that one. The footer of each confirmation with a choice says what Enter
   does, except while its button is disabled or an editor has focus. A confirmation opens once its review is in, so a
   key meant for something else can reach it. Such a key confirms no write: one that was down already when the dialog
-  was drawn, repeated or let go, or one pressed in the first half second after. Escape, Cancel and the mouse answer at
-  once, and later Space presses the focused button, as everywhere. Scale asks for
+  was drawn, repeated or let go, or one pressed in the first half second after; and the half second starts again when
+  the window becomes active, for a key held down in another application. A key held on from before the dialog does not
+  cancel it either. Escape, a newly pressed Enter where Enter cancels, Cancel and the mouse answer at once, and later
+  Space presses the focused button, as everywhere. Scale asks for
   the count first and shows from and to; it applies to Deployments, StatefulSets, ReplicaSets, ReplicationControllers,
   and custom resources whose definition declares a `scale` subresource with replica paths Flint can read (the field
   its definition names at review is patched on the object itself, so the review's field is the one written). A
@@ -533,7 +535,7 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   template on a paused Deployment, or on a StatefulSet or DaemonSet updated OnDelete, keeps the old pods until it is
   resumed or they are deleted. An edit of metadata only, or a scale to the same count, is not followed. Following stops,
   saying why, if the object is changed again, replaced or deleted, or the cluster is locked, disconnected or its
-  connection changes; it stops silently on Stop Following or Stop all, when the same object is written again, or when
+  connection changes; it stops silently on Stop Following or Stop all, when a newer write of the object goes through, or when
   the window closes. A write that went through says so for a few seconds. One that did not end well (its rollout failed,
   got stuck, was not rolled out or could not be followed to its end, or the cluster stored something else than I
   confirmed) keeps a row of its own in every window, above the rollouts followed, until I dismiss it or the same object
