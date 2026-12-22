@@ -12,9 +12,29 @@ use flint_core::{ClusterId, Column, ColumnRole, CoreHandle, Row};
 use gpui_kit::{AppContext as _, Context, Task};
 
 use super::list::ResourceList;
+use super::list_model::Tone;
 use super::list_usage::{cpu_text, memory_text};
 
 const UNAVAILABLE: &str = "unavailable";
+const REQUESTS_UNREAD: &str = "pod requests are loading or could not be read";
+/// Before a sum that leaves running pods out.
+const AT_LEAST: &str = "≥ ";
+/// Before a sum whose pods are not known.
+const ABOUT: &str = "≈ ";
+
+/// How an aggregate cell is coloured: a count of problems stands out, and a value that is not
+/// known recedes.
+pub(super) fn tone(role: ColumnRole, text: &str) -> Option<Tone> {
+    if !role.is_namespace_aggregate() {
+        None
+    } else if text == UNAVAILABLE {
+        Some(Tone::Muted)
+    } else if role == ColumnRole::NamespaceProblems && text != "0" {
+        Some(Tone::Warning)
+    } else {
+        None
+    }
+}
 
 pub(super) fn follow(
     core: &CoreHandle,
@@ -55,7 +75,7 @@ pub(super) fn follow(
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct NamespaceCell {
     pub text: String,
-    pub hover: Option<&'static str>,
+    pub hover: Option<String>,
 }
 
 impl NamespaceCell {
@@ -84,35 +104,57 @@ impl NamespaceCell {
         amount: impl Fn(Usage) -> u64,
         display: impl Fn(Usage) -> String,
     ) -> Self {
+        let (used, usage_hint) = match row.usage {
+            NamespaceUsage::Current(used) => (Some(display(used)), None),
+            NamespaceUsage::Partial {
+                used,
+                sampled,
+                running,
+            } => (
+                Some(format!("{AT_LEAST}{}", display(used))),
+                Some(format!("usage from {sampled} of {running} running pods")),
+            ),
+            NamespaceUsage::Unchecked(used) => (
+                Some(format!("{ABOUT}{}", display(used))),
+                Some("may miss running pods or include finished ones".to_owned()),
+            ),
+            NamespaceUsage::Unmeasured { running } => (
+                None,
+                Some(match running {
+                    0 => "no running pod to measure".to_owned(),
+                    1 => "the running pod is not measured yet".to_owned(),
+                    _ => format!("none of the {running} running pods is measured yet"),
+                }),
+            ),
+            NamespaceUsage::NotInstalled => {
+                (None, Some("metrics-server is not installed".to_owned()))
+            }
+            NamespaceUsage::Forbidden => (None, Some("metrics not allowed".to_owned())),
+            NamespaceUsage::Unknown => (None, Some("metrics unavailable".to_owned())),
+        };
+        let hover = |other: Option<&str>| {
+            let lines: Vec<&str> = usage_hint.as_deref().into_iter().chain(other).collect();
+            (!lines.is_empty()).then(|| lines.join("\n"))
+        };
         let Some(requests) = row.requests else {
             return Self {
-                text: UNAVAILABLE.to_owned(),
-                hover: None,
+                text: match used {
+                    Some(used) => format!("{used} / {UNAVAILABLE}"),
+                    None => UNAVAILABLE.to_owned(),
+                },
+                hover: hover(Some(REQUESTS_UNREAD)),
             };
         };
-        let (used, metrics_hint) = match row.usage {
-            NamespaceUsage::Current(used) => (display(used), None),
-            NamespaceUsage::NotInstalled => {
-                (String::new(), Some("metrics-server is not installed"))
-            }
-            NamespaceUsage::Forbidden => (String::new(), Some("metrics not allowed")),
-            NamespaceUsage::Unknown => (String::new(), Some("metrics unavailable")),
-        };
+        let used = used.unwrap_or_default();
         if amount(requests) > 0 {
             return Self {
                 text: format!("{used} / {}", display(requests)),
-                hover: metrics_hint,
+                hover: hover(None),
             };
         }
-        let hover = match row.usage {
-            NamespaceUsage::Current(_) => "no requests",
-            NamespaceUsage::NotInstalled => "metrics-server is not installed\nno requests",
-            NamespaceUsage::Forbidden => "metrics not allowed\nno requests",
-            NamespaceUsage::Unknown => "metrics unavailable\nno requests",
-        };
         Self {
             text: used,
-            hover: Some(hover),
+            hover: hover(Some("no requests")),
         }
     }
 }
@@ -124,15 +166,17 @@ pub(super) fn sorted(
     role: ColumnRole,
     descending: bool,
 ) -> Arc<[u32]> {
-    // The pair of measurements is ordered by usage when reported, with requests breaking ties.
-    // Without usage, requests still give a meaningful order. Unavailable cells stay at the end.
+    // Measured namespaces are ordered by usage, with requests breaking ties. Sums whose pods are
+    // not known follow, then those without usage, by requests: all of them while the cluster's
+    // metrics cannot be read. Unavailable cells stay at the end.
+    let measured = summary.metrics_current();
     let key = |i: u32| {
         let row = summary.row(&all[i as usize].name);
         match role {
-            ColumnRole::NamespaceProblems => row.problems.map(|count| (count, 0)),
-            ColumnRole::NamespacePods => row.pods.map(|count| (count, 0)),
-            ColumnRole::NamespaceCpu => resource_key(row, |u| u.cpu.nanos()),
-            ColumnRole::NamespaceMemory => resource_key(row, |u| u.memory.bytes()),
+            ColumnRole::NamespaceProblems => row.problems.map(|count| (0, count, 0)),
+            ColumnRole::NamespacePods => row.pods.map(|count| (0, count, 0)),
+            ColumnRole::NamespaceCpu => resource_key(row, measured, |u| u.cpu.nanos()),
+            ColumnRole::NamespaceMemory => resource_key(row, measured, |u| u.memory.bytes()),
             _ => None,
         }
     };
@@ -141,11 +185,11 @@ pub(super) fn sorted(
         let value = key(i);
         (
             value.is_none(),
-            value.map(|(first, second)| {
+            value.map(|(group, first, second)| {
                 if descending {
-                    (u64::MAX - first, u64::MAX - second)
+                    (group, u64::MAX - first, u64::MAX - second)
                 } else {
-                    (first, second)
+                    (group, first, second)
                 }
             }),
         )
@@ -153,13 +197,20 @@ pub(super) fn sorted(
     sorted.into()
 }
 
-fn resource_key(row: NamespaceRow, amount: impl Fn(Usage) -> u64) -> Option<(u64, u64)> {
-    let requested = amount(row.requests?);
-    let primary = match row.usage {
-        NamespaceUsage::Current(used) => amount(used),
-        _ => requested,
-    };
-    Some((primary, requested))
+/// The group a namespace sorts in, then what it sorts by within it.
+fn resource_key(
+    row: NamespaceRow,
+    measured: bool,
+    amount: impl Fn(Usage) -> u64,
+) -> Option<(u8, u64, u64)> {
+    let requested = row.requests.map(&amount);
+    match row.usage {
+        NamespaceUsage::Current(used) | NamespaceUsage::Partial { used, .. } => {
+            Some((0, amount(used), requested.unwrap_or_default()))
+        }
+        NamespaceUsage::Unchecked(used) => Some((1, amount(used), requested.unwrap_or_default())),
+        _ => requested.map(|requested| (2 * u8::from(measured), requested, requested)),
+    }
 }
 
 pub(super) fn fit_widths(
@@ -173,7 +224,7 @@ pub(super) fn fit_widths(
             let widest = rows
                 .iter()
                 .filter_map(|row| NamespaceCell::of(column.role, summary.row(&row.name)))
-                .map(|cell| cell.text.len())
+                .map(|cell| cell.text.chars().count())
                 .max()
                 .unwrap_or_default();
             *width = widest.max(*width);

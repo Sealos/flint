@@ -533,6 +533,17 @@ impl Workspace {
                     })
                 },
             )
+            .add::<registry::OpenSetHelmRelease>(
+                |ws, _| ws.set_dashboard().is_some(),
+                |ws, action, cx| ws.check_set_helm_release(action, cx),
+            )
+            .when::<registry::ToggleSetHelmDifferences>(|ws, cx| {
+                ws.set_dashboard()
+                    .is_some_and(|view| view.read(cx).helm.can_filter())
+            })
+            // Over Home too: a large set's dashboard draws the same matrix.
+            .when::<registry::ScrollSetHelmLeft>(|ws, _| ws.set_dashboard().is_some())
+            .when::<registry::ScrollSetHelmRight>(|ws, _| ws.set_dashboard().is_some())
             .when::<registry::RefreshSetHelm>(|ws, cx| {
                 ws.set_dashboard()
                     .is_some_and(|view| view.read(cx).helm.can_refresh())
