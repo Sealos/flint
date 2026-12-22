@@ -652,6 +652,9 @@ async fn a_missing_clusters_alerts_are_turned_on_in_its_overrides(cx: &mut TestA
 
     let dir = tempfile::tempdir().unwrap();
     let t = fed(cx, dir.path()).await;
+    cx.update(|cx| {
+        super::super::alert_center::install_with(&t.model, Arc::new(Answering), cx);
+    });
     let settings = Settings {
         watched_clusters: vec![WatchedCluster::new("kind-beta", t.server.clone())],
         cluster_alerts: vec![flint_core::settings::ClusterAlerts {

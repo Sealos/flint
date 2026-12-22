@@ -4113,7 +4113,8 @@ fn what_a_summary_counts_is_known_also_with_alerts_off() {
     assert!(matches!(counted[0].event, AlertEvent::Resolved(_)));
     assert_eq!(counted[0].delivery, Delivery::Off, "nothing was sent");
     // Also after a restart.
-    let later = next_run(&tracker);
+    let mut later = next_run(&tracker);
+    feed(&mut later, &prod, vec![], at(1700));
     assert_eq!(later.recent().filter(|r| r.in_summary).count(), 1);
 }
 
