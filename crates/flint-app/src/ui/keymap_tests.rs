@@ -174,10 +174,17 @@ async fn saving_the_setting_switches_the_keys_at_runtime(cx: &mut TestAppContext
                 "terminal"
             }
         );
-        // Temporary: close while the Save is unanswered, as the race did.
         dispatch(cx, &t, "settings::SaveSettings", Value::Null).unwrap();
-        let _ = keymap;
+        let model = t.model.clone();
+        cx.wait_for(t.window, WAIT, move |_, cx| {
+            model.read(cx).settings.keymap == keymap
+        })
+        .await;
+        assert!(t.settings_toml().contains(&format!("keymap = \"{name}\"")));
         dispatch(cx, &t, "settings::CloseSettings", Value::Null).unwrap();
+        // The new setting can arrive before the Save's own answer, and Settings then closes
+        // only once that does.
+        t.wait_for_closed_dialog(cx, 0).await;
         show_pod(cx, &t, "web");
         t.press(cx, "k");
         let moved = selected(cx, &t).as_deref() == Some("api");
