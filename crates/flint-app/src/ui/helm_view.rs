@@ -356,7 +356,7 @@ fn helm_problems_changed(previous: &mut Arc<[Problem]>, current: Option<Arc<[Pro
     let Some(current) = current else {
         return false;
     };
-    // The wake-up is shared by all clusters and all kinds of telemetry.
+    // The wake-up is shared by all kinds of the cluster's telemetry.
     if Arc::ptr_eq(previous, &current) {
         return false;
     }
@@ -377,7 +377,7 @@ impl HelmView {
             });
         });
         // Subscribe before taking the baseline so a change during the first read isn't lost.
-        let mut updates = core.telemetry_updates();
+        let mut updates = core.telemetry_updates_of([cluster.as_str()]);
         let snapshot = {
             let core = core.clone();
             let cluster = cluster.clone();
