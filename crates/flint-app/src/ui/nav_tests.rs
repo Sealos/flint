@@ -1256,3 +1256,314 @@ fn draw(cx: &mut TestAppContext, t: &TestWorkspace) {
         .unwrap();
     cx.run_until_parked();
 }
+
+// #1411: problems found on `clusters`, as the navigation's badges are made from them. `blind`
+// is a kind that could not be read.
+fn problems_on(
+    problems: Vec<flint_core::problems::Problem>,
+    blind: Option<flint_core::telemetry::WatchedKind>,
+) -> crate::ui::list::problems::ClusterProblems {
+    use flint_core::telemetry::{Availability, ClusterTelemetry, KindCheck};
+    let mut telemetry =
+        ClusterTelemetry::for_tests(Availability::Checked, Default::default(), false);
+    let snapshot = Arc::make_mut(&mut telemetry.snapshot);
+    snapshot.problems = problems.into();
+    snapshot.unchecked.clear();
+    for (kind, check) in &mut snapshot.kinds {
+        *check = if Some(*kind) == blind {
+            KindCheck::Failed(flint_core::telemetry::CheckFailure {
+                cause: flint_core::telemetry::FailureCause::Forbidden,
+                detail: flint_core::SafeErrorText::reduced("forbidden"),
+            })
+        } else {
+            KindCheck::Current
+        };
+    }
+    snapshot.recount_problems();
+    // Every category read, so only `blind` is unchecked.
+    snapshot.counts = flint_core::dashboard::ProblemSummariser::default().summarise(
+        &flint_core::dashboard::ProblemSnapshot {
+            problems: &snapshot.problems,
+            unchecked: &[],
+            warning_events: 0,
+            pending_claims: 0,
+        },
+        snapshot.at,
+    );
+    crate::ui::list::problems::ClusterProblems::read(Some(snapshot))
+}
+
+/// The accessible name of `id` once the window is drawn again.
+fn drawn(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    id: impl Into<gpui_kit::ElementId>,
+) -> Option<String> {
+    cx.run_until_parked();
+    cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    t.label(cx, id)
+}
+
+fn failing(
+    kind: flint_core::problems::ProblemKind,
+    subject: flint_core::problems::ProblemSubject,
+) -> flint_core::problems::Problem {
+    flint_core::problems::Problem {
+        id: flint_core::problems::ProblemId {
+            cluster: "kind-alpha".into(),
+            kind,
+            subject,
+        },
+        owner: None,
+        owner_known: true,
+        configured_hold_down: None,
+        affected: 1,
+        reason: None,
+        since: None,
+        detail: None,
+    }
+}
+
+fn node_down(name: &str) -> flint_core::problems::Problem {
+    failing(
+        flint_core::problems::ProblemKind::NodeNotReady,
+        flint_core::problems::ProblemSubject::Node {
+            name: name.into(),
+            uid: None,
+        },
+    )
+}
+
+fn store_down(name: &str) -> flint_core::problems::Problem {
+    use flint_core::external_secrets::{EsKind, Subject};
+    use flint_core::problems::{ExternalSecretsIssue, ProblemKind, ProblemSubject};
+    failing(
+        ProblemKind::ExternalSecrets(EsKind::SecretStore, ExternalSecretsIssue::StoreNotReady),
+        ProblemSubject::ExternalSecrets(Subject {
+            kind: EsKind::SecretStore,
+            namespace: Some("default".into()),
+            name: name.into(),
+            uid: None,
+        }),
+    )
+}
+
+#[gpui_kit::test]
+async fn a_collapsed_section_says_the_problems_of_the_kinds_inside_it(cx: &mut TestAppContext) {
+    use crate::ui::list::problems::nav_badges;
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let sections = standard_sections();
+    t.connect_alpha(cx, sections.clone()).await;
+    let nav = nav(cx, &t);
+    assert_eq!(collapsed(cx, &t, "Cluster"), Some(true));
+    let header = ("nav-section", 3_usize);
+    // Nothing has read the cluster yet, which is not a clean section.
+    assert_eq!(
+        drawn(cx, &t, header).as_deref(),
+        Some("Cluster, Problems cannot be checked: Nodes")
+    );
+    nav.update(cx, |nav, cx| {
+        let healthy = problems_on(vec![], None);
+        nav.set_problem_badges(nav_badges(&[healthy], &[]), cx);
+    });
+    assert_eq!(drawn(cx, &t, header).as_deref(), Some("Cluster"));
+
+    nav.update(cx, |nav, cx| {
+        let one = problems_on(vec![node_down("a")], None);
+        nav.set_problem_badges(nav_badges(&[one], &[]), cx);
+    });
+    assert_eq!(
+        drawn(cx, &t, "nav-section-problems-3").as_deref(),
+        Some("1 problem: 1 Nodes")
+    );
+    assert_eq!(
+        drawn(cx, &t, header).as_deref(),
+        Some("Cluster, 1 problem: 1 Nodes")
+    );
+    // Open, its entries say it, not the header.
+    nav.update(cx, |nav, cx| {
+        nav.collapsed
+            .entry("kind-alpha".into())
+            .or_default()
+            .open_titled("Cluster");
+        cx.notify();
+    });
+    assert_eq!(drawn(cx, &t, header).as_deref(), Some("Cluster"));
+    assert_eq!(drawn(cx, &t, "nav-section-problems-3"), None);
+    nav.update(cx, |nav, cx| {
+        nav.collapsed.clear();
+        cx.notify();
+    });
+
+    // A set: the members' objects are summed, and an unread member is said.
+    nav.update(cx, |nav, cx| {
+        let members = [
+            problems_on(vec![node_down("a")], None),
+            problems_on(vec![node_down("b")], None),
+            crate::ui::list::problems::ClusterProblems::unchecked(),
+        ];
+        nav.set_problem_badges(nav_badges(&members, &[]), cx);
+    });
+    assert_eq!(
+        drawn(cx, &t, "nav-section-problems-3").as_deref(),
+        Some("2 problems: 2 Nodes, some checks couldn't run (Nodes)")
+    );
+
+    // Nothing found and nothing readable is not a clean header.
+    nav.update(cx, |nav, cx| {
+        let unread = [crate::ui::list::problems::ClusterProblems::unchecked()];
+        nav.set_problem_badges(nav_badges(&unread, &[]), cx);
+    });
+    assert_eq!(
+        drawn(cx, &t, "nav-section-problems-3").as_deref(),
+        Some("Problems cannot be checked: Nodes")
+    );
+}
+
+#[gpui_kit::test]
+async fn the_external_secrets_entry_counts_its_four_kinds_once(cx: &mut TestAppContext) {
+    use crate::ui::list::problems::nav_badges;
+    use flint_core::telemetry::WatchedKind;
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let sections = vec![flint_core::NavSection {
+        title: super::CONFIG_AND_STORAGE.into(),
+        ..standard_sections()[2].clone()
+    }];
+    t.connect_alpha(cx, sections.clone()).await;
+    let nav = nav(cx, &t);
+    let show = |cx: &mut TestAppContext, problems, blind, open: bool| {
+        let config = sections[0].clone();
+        nav.update(cx, |nav, cx| {
+            nav.external_secrets = true;
+            if open {
+                nav.collapsed
+                    .entry("kind-alpha".into())
+                    .or_default()
+                    .open_titled(&config.title);
+            }
+            let read = [problems_on(problems, blind)];
+            nav.set_problem_badges(nav_badges(&read, &[]), cx);
+            cx.notify();
+        });
+    };
+
+    show(cx, vec![store_down("vault")], None, false);
+    assert_eq!(
+        drawn(cx, &t, "nav-section-problems-0").as_deref(),
+        Some("1 problem: 1 External Secrets")
+    );
+    show(cx, vec![store_down("vault")], None, true);
+    assert_eq!(
+        drawn(cx, &t, "nav-problems-external-secrets").as_deref(),
+        Some("1 problem: 1 SecretStore")
+    );
+
+    show(cx, vec![], None, true);
+    assert_eq!(drawn(cx, &t, "nav-problems-external-secrets"), None);
+    t.wait_for_element(cx, "nav-external-secrets").await;
+
+    show(cx, vec![], Some(WatchedKind::SecretStores), true);
+    assert_eq!(
+        drawn(cx, &t, "nav-problems-external-secrets").as_deref(),
+        Some("No problems found, some checks couldn't run (SecretStore)")
+    );
+}
+
+// Some kinds of a section read and clean, and the rest: `?` is only for none read. A kind still
+// loading has not failed.
+#[test]
+fn a_section_is_unknown_only_when_none_of_its_kinds_could_be_checked() {
+    use crate::ui::list::problems::{ProblemBadge, nav_badges};
+    use flint_core::telemetry::WatchedKind;
+    let nodes = KindId::new("", "nodes");
+    let read = [problems_on(vec![], Some(WatchedKind::Nodes))];
+    let failed = nav_badges(&read, &[]);
+    let beside_clean =
+        ProblemBadge::combined([("Nodes", failed.get(&nodes)), ("Pods", None)]).expect("partial");
+    assert_eq!(beside_clean.text, "partial");
+    let alone = ProblemBadge::combined([("Nodes", failed.get(&nodes))]).expect("unknown");
+    assert_eq!(alone.text, "?");
+
+    let mut telemetry = flint_core::telemetry::ClusterTelemetry::for_tests(
+        flint_core::telemetry::Availability::Partial,
+        Default::default(),
+        false,
+    );
+    let snapshot = Arc::make_mut(&mut telemetry.snapshot);
+    for (kind, check) in &mut snapshot.kinds {
+        if *kind != WatchedKind::Nodes {
+            *check = flint_core::telemetry::KindCheck::Current;
+        }
+    }
+    let loading = nav_badges(
+        &[crate::ui::list::problems::ClusterProblems::read(Some(
+            snapshot,
+        ))],
+        &[],
+    );
+    assert_eq!(
+        ProblemBadge::combined([("Nodes", loading.get(&nodes)), ("Pods", None)]),
+        None
+    );
+}
+
+// All four External Secrets kinds are read, but a target Secret may not be: the entry keeps
+// its mark, as that is not loading.
+#[test]
+fn an_external_secret_with_an_unread_target_is_not_taken_for_loading() {
+    use crate::ui::list::problems::{ClusterProblems, ProblemBadge, nav_badges};
+    use flint_core::external_secrets::{EsKind, Subject};
+    let mut telemetry = flint_core::telemetry::ClusterTelemetry::for_tests(
+        flint_core::telemetry::Availability::Checked,
+        Default::default(),
+        false,
+    );
+    let snapshot = Arc::make_mut(&mut telemetry.snapshot);
+    for (_, check) in &mut snapshot.kinds {
+        *check = flint_core::telemetry::KindCheck::Current;
+    }
+    snapshot.counts = flint_core::dashboard::ProblemCounts::from_fn(|_| Some(0));
+    snapshot.unverified = vec![flint_core::alerts::AlertKey::external_secret_target(
+        &Subject {
+            kind: EsKind::ExternalSecret,
+            namespace: Some("default".into()),
+            name: "pending".into(),
+            uid: None,
+        },
+    )];
+    let badges = nav_badges(&[ClusterProblems::read(Some(snapshot))], &[]);
+    let id = EsKind::ExternalSecret.id();
+    let entry =
+        ProblemBadge::combined([("ExternalSecret", badges.get(&id)), ("SecretStore", None)]);
+    assert_eq!(entry.map(|badge| badge.text), Some("partial".to_owned()));
+}
+
+// A kind that failed is not hidden by another that is still loading.
+#[test]
+fn a_failed_kind_shows_while_another_is_still_loading() {
+    use crate::ui::list::problems::{ClusterProblems, ProblemBadge, nav_badges};
+    use flint_core::telemetry::{KindCheck, WatchedKind};
+    let mut telemetry = flint_core::telemetry::ClusterTelemetry::for_tests(
+        flint_core::telemetry::Availability::Partial,
+        Default::default(),
+        false,
+    );
+    let snapshot = Arc::make_mut(&mut telemetry.snapshot);
+    for (kind, check) in &mut snapshot.kinds {
+        *check = match kind {
+            WatchedKind::Nodes => KindCheck::Failed(flint_core::telemetry::CheckFailure {
+                cause: flint_core::telemetry::FailureCause::Forbidden,
+                detail: flint_core::SafeErrorText::reduced("forbidden"),
+            }),
+            WatchedKind::Jobs => KindCheck::Starting,
+            _ => KindCheck::Current,
+        };
+    }
+    let badges = nav_badges(&[ClusterProblems::read(Some(snapshot))], &[]);
+    let nodes = KindId::new("", "nodes");
+    let section = ProblemBadge::combined([("Nodes", badges.get(&nodes)), ("Pods", None)]);
+    assert_eq!(section.map(|badge| badge.text), Some("partial".to_owned()));
+}

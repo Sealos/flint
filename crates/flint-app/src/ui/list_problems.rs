@@ -450,6 +450,8 @@ pub struct ClusterProblems {
     by_kind: [KindProblems; ProblemListKind::ALL.len()],
     /// Why each kind was not checked, where that is known.
     unread: [Option<Arc<str>>; ProblemListKind::ALL.len()],
+    /// Which kinds have neither answered nor failed yet.
+    loading: [bool; ProblemListKind::ALL.len()],
 }
 
 impl Default for ClusterProblems {
@@ -464,6 +466,7 @@ impl ClusterProblems {
         Self {
             by_kind: ProblemListKind::ALL.map(|_| KindProblems::Unchecked),
             unread: Default::default(),
+            loading: [false; ProblemListKind::ALL.len()],
         }
     }
 
@@ -507,7 +510,19 @@ impl ClusterProblems {
                 reasons: reasons.remove(&object_kind).unwrap_or_default(),
             }))
         });
-        Self { by_kind, unread }
+        let starting = |watched| *snapshot.kind(watched) == KindCheck::Starting;
+        let loading = ProblemListKind::ALL.map(|kind| {
+            // A ScaledObject is judged with its HPA.
+            starting(kind.watched())
+                || (kind == ProblemListKind::ScaledObjects
+                    && *snapshot.kind(kind.watched()) == KindCheck::Current
+                    && starting(WatchedKind::HorizontalPodAutoscalers))
+        });
+        Self {
+            by_kind,
+            unread,
+            loading,
+        }
     }
 
     fn of(&self, kind: ProblemListKind) -> &KindProblems {
@@ -516,6 +531,15 @@ impl ClusterProblems {
 
     fn checked(&self, kind: ProblemListKind) -> bool {
         matches!(self.of(kind), KindProblems::Checked(_))
+    }
+
+    /// Core's count of `kind`'s problem objects, if it was checked and counted: a kind whose rows
+    /// can be judged may still have none, as ExternalSecrets with an unverified target do.
+    fn tally(&self, kind: ProblemListKind) -> Option<&KindTally> {
+        match self.of(kind) {
+            KindProblems::Unchecked => None,
+            KindProblems::Checked(findings) => findings.tally.as_ref(),
+        }
     }
 
     /// Whether `row` stays with the toggle on: a problem, of a kind that was not checked, or an
@@ -574,6 +598,7 @@ impl ClusterProblems {
     /// Whether both hold the same values, compared by identity so that a pass is O(kinds).
     fn same(&self, other: &Self) -> bool {
         self.unread == other.unread
+            && self.loading == other.loading
             && self
                 .by_kind
                 .iter()
@@ -597,6 +622,16 @@ pub struct ProblemBadge {
     pub detail: String,
     /// Worst among the counted objects, unknown for `?`.
     pub severity: Option<ProblemSeverity>,
+    /// Problem objects counted.
+    found: usize,
+    /// Some cluster could not be checked, so there may be more.
+    partial: bool,
+    /// Some cluster was checked.
+    checked: bool,
+    /// Every cluster not checked is still loading.
+    loading: bool,
+    /// Only the selected namespaces are counted.
+    scoped: bool,
 }
 
 impl ProblemBadge {
@@ -609,7 +644,9 @@ impl ProblemBadge {
         unchecked: usize,
         clusters: usize,
         scoped: bool,
+        loading: bool,
     ) -> Option<Self> {
+        let checked = unchecked < clusters;
         let where_ = if scoped {
             " in the selected namespaces"
         } else {
@@ -627,6 +664,11 @@ impl ProblemBadge {
                 text: "?".to_owned(),
                 detail,
                 severity: None,
+                found,
+                partial: true,
+                checked,
+                loading,
+                scoped,
             });
         }
         let mut text = found.to_string();
@@ -642,6 +684,89 @@ impl ProblemBadge {
             text,
             detail,
             severity,
+            found,
+            partial: unchecked > 0,
+            checked,
+            loading,
+            scoped,
+        })
+    }
+
+    /// One badge over several kinds, each with the name it is listed by and its badge (`None`:
+    /// checked, with no problem): the sum of their problem objects in the worst severity, naming
+    /// which kinds. With nothing found, `?` only when none of them could be checked, else
+    /// "partial" for those that failed, and nothing while they are only still loading. `None`
+    /// for no badge.
+    pub fn combined<'a>(
+        kinds: impl IntoIterator<Item = (&'a str, Option<&'a Self>)>,
+    ) -> Option<Self> {
+        let mut found = 0;
+        let mut severity = None;
+        let mut partial = false;
+        let mut scoped = false;
+        let mut checked = false;
+        let mut loading = true;
+        let mut counted = Vec::new();
+        let mut unchecked = Vec::new();
+        for (label, badge) in kinds {
+            let Some(badge) = badge else {
+                checked = true;
+                continue;
+            };
+            found += badge.found;
+            severity = severity.max(badge.severity);
+            partial |= badge.partial;
+            scoped |= badge.scoped;
+            checked |= badge.checked;
+            if badge.found > 0 {
+                counted.push(format!("{} {label}", badge.found));
+            }
+            if badge.partial {
+                loading &= badge.loading;
+                unchecked.push(label);
+            }
+        }
+        if found == 0 && (!partial || (checked && loading)) {
+            return None;
+        }
+        let where_ = if scoped {
+            " in the selected namespaces"
+        } else {
+            ""
+        };
+        let failed = unchecked.join(", ");
+        let (text, detail) = if found == 0 && !checked {
+            (
+                "?".to_owned(),
+                format!("Problems cannot be checked{where_}: {failed}"),
+            )
+        } else if found == 0 {
+            (
+                "partial".to_owned(),
+                format!("No problems found{where_}, some checks couldn't run ({failed})"),
+            )
+        } else {
+            let mut text = found.to_string();
+            let mut detail = format!(
+                "{}{where_}: {}",
+                crate::ui::clusters::problem_count_label(found),
+                counted.join(", ")
+            );
+            if partial {
+                text.push('+');
+                detail.push_str(&format!(", some checks couldn't run ({failed})"));
+            }
+            (text, detail)
+        };
+        Some(Self {
+            text,
+            detail,
+            severity,
+            found,
+            partial,
+            checked,
+            loading,
+            scoped,
         })
     }
 }
@@ -659,11 +784,7 @@ struct Count {
 fn count(kind: ProblemListKind, clusters: &[ClusterProblems], namespaces: &[String]) -> Count {
     let mut total = Count::default();
     for cluster in clusters {
-        let tally = match cluster.of(kind) {
-            KindProblems::Unchecked => None,
-            KindProblems::Checked(findings) => findings.tally.as_ref(),
-        };
-        match tally {
+        match cluster.tally(kind) {
             Some(tally) => {
                 let (found, worst) = tally.summary_in_namespaces(namespaces);
                 total.found += found as usize;
@@ -682,12 +803,17 @@ fn badge(
 ) -> Option<ProblemBadge> {
     let count = count(kind, clusters, namespaces);
     let scoped = !namespaces.is_empty() && kind.namespaced();
+    let loading = clusters
+        .iter()
+        .filter(|cluster| cluster.tally(kind).is_none())
+        .all(|cluster| cluster.loading[kind as usize]);
     ProblemBadge::new(
         count.found,
         count.worst,
         count.unchecked,
         clusters.len(),
         scoped,
+        loading,
     )
 }
 

@@ -83,6 +83,12 @@ pub(super) fn approval_origin(
     }
 }
 
+/// Whether the click [`button_label`] names saves watching on. An unread view reads "Keep
+/// Watching".
+pub(super) fn click_saves_on(view: Option<&KeepWatchView>) -> bool {
+    view.is_none_or(saves_on)
+}
+
 /// The keep-watching button's label for `view`: the action its click performs. While a choice
 /// for the session is set, that is saving watching on or off ([`saves_on`]), whatever the session
 /// shows now, which [`session_state`] says apart. "Stop Watching" never saves watching on.
@@ -639,6 +645,11 @@ mod tests {
                     KeepWatching::Paused,
                 ] {
                     let v = view(status, session, saved);
+                    assert_eq!(
+                        click_saves_on(Some(&v)),
+                        button_label(Some(&v)) != "Stop Watching",
+                        "{v:?}"
+                    );
                     if button_label(Some(&v)) == "Stop Watching" {
                         assert!(!saves_on(&v), "{v:?}");
                     }
