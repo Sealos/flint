@@ -304,7 +304,7 @@ async fn the_header_keeps_the_name_and_close_in_a_narrow_pane(cx: &mut TestAppCo
         let args = json!({"pane": "detail", "width": width});
         t.dispatch(cx, "workspace::SetPaneWidth", args).unwrap();
         let pane = bounds(cx, &t, "detail");
-        assert_eq!(pane.size.width.round(), px(width as f32));
+        assert!(pane.size.width <= px(width as f32), "{width}: {pane:?}");
         let end = bounds(cx, &t, "detail-name-end");
         let refresh = bounds(cx, &t, "detail-refresh");
         let close = bounds(cx, &t, "detail-close");

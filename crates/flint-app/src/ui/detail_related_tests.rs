@@ -2,7 +2,7 @@
 //! meant, on the cluster and connection the pane's object was read on, or say why not.
 
 use flint_core::{KindId, NavSection, SyncState};
-use gpui_kit::{ElementId, TestAppContext};
+use gpui_kit::{TestAppContext, VisualTestContext, px, size};
 use serde_json::{Value, json};
 
 use super::*;
@@ -39,6 +39,8 @@ async fn showing(
     object: ObjectDetail,
 ) -> TestWorkspace {
     let t = open_workspace(cx, dir.path()).await;
+    // Tall enough for every section without scrolling.
+    VisualTestContext::from_window(t.window, cx).simulate_resize(size(px(1500.), px(1400.)));
     let name = object.object["metadata"]["name"]
         .as_str()
         .unwrap()
@@ -92,24 +94,19 @@ fn shown(cx: &mut TestAppContext, t: &TestWorkspace) -> (String, Option<String>,
     })
 }
 
-/// Moves focus to the pane, then with Tab to its link `id`.
-fn tab_to_link(cx: &mut TestAppContext, t: &TestWorkspace, id: impl Into<ElementId>) {
-    let id = id.into();
-    let focus = view(cx, t).read_with(cx, |v, _| v.focus_handle().clone());
+/// Moves focus to the pane, then with one Tab to its first link.
+fn tab_to_first_link(cx: &mut TestAppContext, t: &TestWorkspace) {
+    let v = view(cx, t);
+    let focus = v.read_with(cx, |v, _| v.focus_handle().clone());
     cx.update_window(t.window, |_, window, cx| {
         window.render_frame(cx);
         window.focus(&focus, cx);
     })
     .unwrap();
-    for _ in 0..12 {
-        t.press(cx, "tab");
-        if t.find(cx, id.clone())
-            .is_some_and(|link| link.focused() == Some(true))
-        {
-            return;
-        }
-    }
-    panic!("Tab does not reach {id}");
+    t.press(cx, "tab");
+    let link = v.read_with(cx, |v, _| v.link_stops()[0].clone());
+    let focused = cx.update_window(t.window, |_, window, _| link.is_focused(window));
+    assert!(focused.unwrap(), "Tab goes from the pane to its first link");
 }
 
 // covers #1445: a pod's owner opens on the same cluster, and Go Back returns to the pod.
@@ -271,7 +268,7 @@ async fn synced_by_opens_the_external_secret(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 async fn synced_by_opens_the_external_secret_from_the_keyboard(cx: &mut TestAppContext) {
     follow_synced_by(cx, |cx, t| {
-        tab_to_link(cx, t, "detail-synced-by");
+        tab_to_first_link(cx, t);
         t.press(cx, "enter");
     })
     .await;
