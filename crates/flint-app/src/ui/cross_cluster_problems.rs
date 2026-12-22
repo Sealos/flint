@@ -298,6 +298,7 @@ pub(in crate::ui) struct WorkloadOn {
 
 #[derive(Clone, Debug, PartialEq)]
 struct Row {
+    id: String,
     at_ms: Option<i64>,
     subject: ProblemSubject,
     owner: Option<ProblemOwner>,
@@ -499,6 +500,41 @@ fn logs_of(row: &problem_list::ProblemRow) -> Result<LogSubject, &'static str> {
     }
 }
 
+/// The element id of a problem's row, from what it is about and never from its place in a list:
+/// the cluster and its server, the kind of problem, and the object with its uid, or the
+/// controller for a row of several. So its focus and menu follow the problem, on every view.
+pub(in crate::ui) fn row_id(row: &problem_list::ProblemRow, open: &OpenObject) -> String {
+    let kind = format!("{:?}", row.kind);
+    let grouped = row.owner.is_some() && row.count > 1;
+    let uid = (!grouped).then(|| subject_uid(&row.subject)).flatten();
+    let container = row_container(row);
+    // Each field after its length, so no two rows share an id whatever the names hold.
+    let fields = [
+        open.cluster.as_deref().unwrap_or_default(),
+        open.server.as_deref().unwrap_or_default(),
+        &kind,
+        &open.kind,
+        open.namespace.as_deref().unwrap_or_default(),
+        &open.name,
+        container.as_deref().unwrap_or_default(),
+        uid.unwrap_or_default(),
+    ];
+    let mut id = String::from("cross-cluster-problem");
+    for field in fields {
+        id.push_str(&format!("-{}:{field}", field.len()));
+    }
+    id
+}
+
+/// The container a row is about: none for a row that stands for several problems.
+fn row_container(row: &problem_list::ProblemRow) -> Option<String> {
+    let grouped = row.owner.is_some() && row.count > 1;
+    match (&row.subject, grouped) {
+        (ProblemSubject::Container { container, .. }, false) => Some(container.clone()),
+        _ => None,
+    }
+}
+
 impl Row {
     fn new(row: problem_list::ProblemRow, card: &ClusterCard, now: Timestamp) -> Self {
         let workload = ProblemWorkload::of(&row);
@@ -515,10 +551,12 @@ impl Row {
             (&card.server, card.definition, card.fingerprint),
         );
         let description = cleaned(&row.description());
-        let grouped = row.owner.is_some() && row.count > 1;
+        let container = row_container(&row);
         let (object, open) =
             problem_target(&row, (!card.server.is_empty()).then(|| card.server.clone()));
+        let id = row_id(&row, &open);
         Self {
+            id,
             at_ms: row.age.map(|age| (now - age).as_millisecond()),
             subject: row.subject.clone(),
             owner: row.owner,
@@ -528,10 +566,7 @@ impl Row {
             record,
             workload,
             kind: row.kind,
-            container: match (&row.subject, grouped) {
-                (ProblemSubject::Container { container, .. }, false) => Some(container.clone()),
-                _ => None,
-            },
+            container,
             handle: None,
             bounds: RowBounds::default(),
             read: RowRead::of(card),
@@ -667,7 +702,7 @@ fn workload_groups(rows: &[Row]) -> Vec<WorkloadGroup> {
     groups
 }
 
-fn age(age: SignedDuration) -> String {
+pub(in crate::ui) fn age(age: SignedDuration) -> String {
     let seconds = age.as_secs();
     match seconds {
         ..=0 => "now".to_owned(),
@@ -808,6 +843,30 @@ impl CrossClusterProblems {
             &self.entries
         } else {
             &self.entries[..self.entries.len().min(MAX_PROBLEM_ROWS)]
+        }
+    }
+
+    /// The focus of the row `id`, once it has one.
+    pub(in crate::ui) fn focus_of(&self, id: &str) -> Option<FocusHandle> {
+        self.rows
+            .iter()
+            .find(|row| row.id() == id)
+            .and_then(|row| row.handle.clone())
+    }
+
+    /// `button`, drawn by another view for the row `id`, with that row's menu, Record and keys.
+    /// `button` alone while the list has no such row.
+    pub(in crate::ui) fn with_row_actions(
+        &self,
+        id: &str,
+        button: Button,
+        focus: &FocusHandle,
+    ) -> AnyElement {
+        match self.rows.iter().find(|row| row.id() == id) {
+            Some(row) => row
+                .with_actions(button.flex_1().min_w_0(), focus, None)
+                .into_any_element(),
+            None => button.into_any_element(),
         }
     }
 
@@ -1235,22 +1294,7 @@ impl Row {
     /// The element id, from what the row is about and not its rank, so keyboard focus stays
     /// with the same problem when the list refreshes and never passes to the next one.
     fn id(&self) -> String {
-        let open = &self.open;
-        let kind = format!("{:?}", self.kind);
-        // Each field after its length, so no two rows share an id whatever the names hold.
-        let fields = [
-            open.cluster.as_deref().unwrap_or_default(),
-            &kind,
-            &open.kind,
-            open.namespace.as_deref().unwrap_or_default(),
-            &open.name,
-            self.container.as_deref().unwrap_or_default(),
-        ];
-        let mut id = String::from("cross-cluster-problem");
-        for field in fields {
-            id.push_str(&format!("-{}:{field}", field.len()));
-        }
-        id
+        self.id.clone()
     }
 }
 
@@ -1263,7 +1307,7 @@ impl Row {
         }
     }
 
-    fn render(&self, focus: &FocusHandle, theme: &Theme, anchor: ScrollAnchor) -> impl IntoElement {
+    fn render(&self, focus: &FocusHandle, theme: &Theme, anchor: ScrollAnchor) -> AnyElement {
         let details = self.details();
         let color = crate::ui::theme::severity_color(Some(self.severity), theme);
         let id = self.id();
@@ -1298,6 +1342,19 @@ impl Row {
                     .child(div().truncate().text_color(color).child(details)),
             )
             .on_click(registry::on_click_in(focus.clone(), self.open_action()));
+        self.with_actions(button, focus, Some(anchor))
+            .into_any_element()
+    }
+
+    /// `button`, the row itself, with its menu button, Record, their keys and the note of where
+    /// it was drawn.
+    fn with_actions(
+        &self,
+        button: Button,
+        focus: &FocusHandle,
+        anchor: Option<ScrollAnchor>,
+    ) -> Stateful<Div> {
+        let id = self.id();
         let show_menu = ShowProblemRowMenu { row: id.clone() };
         let menu = Button::new(format!("{id}-menu"))
             .accessibility_label(format!("Actions for {} on {}", self.object, self.cluster))
@@ -1343,7 +1400,7 @@ impl Row {
             .w_full()
             .min_w_0()
             .gap_1()
-            .anchor_scroll(Some(anchor))
+            .anchor_scroll(anchor)
             // Where the row is drawn, for its menu to open beside it from the keyboard.
             .child(
                 canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {})

@@ -56,10 +56,11 @@ writable from the start.
   dashboard to compare problem counts and usage across watched clusters, the unhealthiest first. A member whose
   context now points at another server is left out.
 - **Compare across clusters.** **Compare Across Clusters** in an object's row menu (or the command palette) opens a
-  dock tab with one column per connected cluster, named exactly, showing the fields that differ. Toggles show matching
-  fields and the fields each cluster assigns for itself, and Refresh reads them again. It is strictly read-only and
-  reads through connections that already exist. A cluster set's dashboard and merged lists also compare members at a
-  glance.
+  dock tab with one column per connected cluster, named exactly, showing the fields that differ and the cluster unlike
+  the most common value. It compares the configuration; toggles add the matching fields, the status and the fields each
+  cluster assigns for itself. An object that is being deleted or not ready is named even when nothing differs. **Copy
+  Comparison** copies the differences as Markdown, with a Secret's values hidden. It is strictly read-only and reads
+  through connections that already exist. A cluster set's dashboard and merged lists also compare members at a glance.
 - **Act across a set.** **Rollout Restart Across Set…**, **Scale Across Set…**, **Apply YAML Across Set…** and
   **Delete Across Set…** dry-run every member, let you leave members out, show one confirmation listing each member's
   change, then write one member at a time and stop at the first failure. Restart, scale and Apply YAML wait for each
