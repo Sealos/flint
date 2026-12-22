@@ -870,7 +870,7 @@ mod tests {
             ("12:00:00 [main] info page loaded", Normal, false),
             (r#"12:00:00 [main] "TRACE /api" 200"#, Normal, false),
             ("12:00:00 [main] [worker] INFO x", Normal, false),
-            ("12:00:00 [pool-ALERT-1] saved", Normal, false),
+            ("12:00:00 [pool.ALERT.1] saved", Normal, false),
             // A level in the brackets is the line's: the word after it is not another.
             ("12:00:00 [notice] ALERT rule saved", Normal, true),
             ("12:00:00 [crit] INFO x", Error, true),
