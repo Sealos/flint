@@ -41,9 +41,8 @@ use super::object::{
 use super::registry::{
     self, ApplyYamlEdit, BackToYamlEdit, CancelYamlEdit, Close, EditYaml, OpenContainerLogs,
     OpenContainerShell, OpenLogs, OpenPreviousLogs, OpenShell, OpenShellWithCommand,
-    RecordSelected, Refresh, ReloadYamlEdit, ReviewYamlEdit, ShowHelmReleases, ShowOverview,
-    ShowYaml, StopSelectedRecording, ToggleAnnotations, ToggleIdentifiers, ToggleLabels,
-    ToggleManagedFields, ToggleSecretValue, UnlockCluster,
+    RecordSelected, Refresh, ReloadYamlEdit, ReviewYamlEdit, ShowOverview, ShowYaml,
+    StopSelectedRecording, ToggleManagedFields, ToggleSecretValue, UnlockCluster,
 };
 use super::row_menu::pod_choices;
 use super::shell_command::ShellCommand;

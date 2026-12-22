@@ -207,7 +207,7 @@ impl DetailView {
                 let link = links.link(&format!("related-{i}"), &related.link, theme, cx);
                 key_row(("related", i), related.label, theme)
                     .child(link)
-                    .child(kind_note(&related.link, related.label, theme))
+                    .children(kind_note(&related.link, related.label, theme))
                     .into_any_element()
             })
             .collect();
@@ -578,7 +578,7 @@ pub(super) fn section(
     count: Option<String>,
     content: impl IntoElement,
     theme: &Theme,
-) -> impl IntoElement + use<> {
+) -> Stateful<Div> {
     let heading = match count {
         Some(count) => format!("{} ({count})", title.to_uppercase()),
         None => title.to_uppercase(),
@@ -594,7 +594,7 @@ pub(super) fn section(
                 .text_color(theme.muted_foreground)
                 .child(heading),
         )
-        .child(content.into_any_element())
+        .child(content)
         .test_support()
 }
 
@@ -667,8 +667,10 @@ mod tests {
     use gpui_kit::component::ActiveTheme as _;
     use serde_json::{Value, json};
 
-    use super::super::super::object;
-    use super::*;
+    use k8s_openapi::api::core::v1::Event;
+
+    use super::super::super::object::{self, Condition};
+    use super::{Evidence, condition_color, split_name};
 
     fn condition(type_: &str, status: &str, reason: &str) -> Condition {
         Condition {

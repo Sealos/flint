@@ -6,8 +6,9 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use flint_e2e::app::{App, AppOptions};
 use flint_e2e::backend::TestCluster;
-use flint_e2e::fake_api::{FIXTURE_NOW_SECONDS, FakeApiServer, Fault, Gvr, Options, Verb};
-use jiff::Timestamp;
+use flint_e2e::fake_api::clock::FIXTURE_NOW_SECONDS;
+use flint_e2e::fake_api::{FakeApiServer, Fault, Gvr, Options, Verb};
+use k8s_openapi::jiff::Timestamp;
 use serde_json::{Value, json};
 
 use crate::support::*;
