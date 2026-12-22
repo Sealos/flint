@@ -2645,27 +2645,24 @@ impl<E: InteractiveElement, V: 'static> Bind<V> for Forward<E, V> {
 /// [`Forward`] to the view `current` finds on `owner` when an action comes, rather than the
 /// one drawn: an action that follows a change of view before the next frame (a key, or an
 /// automation step, right after selecting another row) reaches the new view. Without a view
-/// when drawn, the actions are not handled here.
+/// open when drawn, the actions are not handled here.
 pub struct ForwardCurrent<E, W: 'static, V: 'static> {
     element: E,
     owner: WeakEntity<W>,
-    current: fn(&W) -> Option<&Entity<V>>,
-    shown: bool,
+    current: CurrentView<W, V>,
+    open: bool,
 }
 
+/// The view of `W` an action goes to now, if it may act.
+type CurrentView<W, V> = for<'a> fn(&'a W, &App) -> Option<&'a Entity<V>>;
+
 impl<E: InteractiveElement, W: 'static, V: 'static> ForwardCurrent<E, W, V> {
-    pub fn new(
-        element: E,
-        owner: &W,
-        cx: &Context<W>,
-        current: fn(&W) -> Option<&Entity<V>>,
-    ) -> Self {
-        let shown = current(owner).is_some();
+    pub fn new(element: E, open: bool, cx: &Context<W>, current: CurrentView<W, V>) -> Self {
         Self {
             element,
             owner: cx.weak_entity(),
             current,
-            shown,
+            open,
         }
     }
 
@@ -2676,7 +2673,7 @@ impl<E: InteractiveElement, W: 'static, V: 'static> ForwardCurrent<E, W, V> {
 
 impl<E: InteractiveElement, W: 'static, V: 'static> Bind<V> for ForwardCurrent<E, W, V> {
     fn bind<A: Action>(self, handler: Handler<V, A>) -> Self {
-        if !self.shown {
+        if !self.open {
             return self;
         }
         let owner = self.owner.clone();
@@ -2687,8 +2684,8 @@ impl<E: InteractiveElement, W: 'static, V: 'static> Bind<V> for ForwardCurrent<E
                     let Some(owner) = owner.upgrade() else {
                         return;
                     };
-                    // The view closed since this frame was drawn: nothing to do.
-                    let Some(view) = current(owner.read(cx)).cloned() else {
+                    // The view closed since this frame was drawn, or is covered: nothing to do.
+                    let Some(view) = current(owner.read(cx), cx).cloned() else {
                         return;
                     };
                     view.update(cx, |view, cx| handler(view, action, window, cx));
@@ -2723,6 +2720,8 @@ const ROW_MENU: &str = "(ResourceList || PortForwards || ProblemRow) && !Input";
 const LIST_FILTER: &str = "ResourceList > Input";
 /// The bottom dock's key context.
 pub const DOCK: &str = "Dock";
+/// The Helm releases tab's key context.
+pub const HELM_VIEW: &str = "HelmReleases";
 pub const HELM_TEXT: &str = "HelmText";
 const HELM_FIND_INPUT: &str = "HelmText > Input";
 /// A log tab's key context.

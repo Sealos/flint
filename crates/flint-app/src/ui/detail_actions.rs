@@ -180,6 +180,32 @@ impl From<&Pending> for Opening {
 impl DetailView {
     /// Every detail action and its handler, for [`Bind`].
     pub fn bind_actions<B: Bind<Self>>(bind: B) -> B {
+        Self::bind_bound_actions(Self::bind_shown_actions(bind))
+    }
+
+    /// The actions that also run while another view covers the pane: a command whose dialog
+    /// already named its pod and connection, and Cancel, which brings the edit in front.
+    pub fn bind_bound_actions<B: Bind<Self>>(bind: B) -> B {
+        bind.bind::<CancelYamlEdit>(|view, _, window, cx| view.cancel_edit(window, cx))
+            .bind::<RunShellCommand>(|view, action, window, cx| {
+                let pod = action.pod.clone().zip(action.on);
+                let unbound = pod.is_none();
+                let shell = Pending::Shell {
+                    container: action.container.clone(),
+                    pod: pod.map(|(pod, on)| PickedPod::Bound(pod, on)),
+                    command: action.command.clone(),
+                };
+                // Its guard refuses this too: without a pod it would open in whichever is first.
+                if unbound {
+                    let e = ActionError::unavailable::<RunShellCommand>();
+                    return view.refuse(&shell, &e, cx);
+                }
+                view.request(shell, window, cx)
+            })
+    }
+
+    /// The actions on the object the pane shows, which run only while it is on screen.
+    pub fn bind_shown_actions<B: Bind<Self>>(bind: B) -> B {
         bind.bind::<Refresh>(|view, _, window, cx| view.refresh(window, cx))
             .bind::<Close>(|_, _, _, cx| cx.emit(DetailEvent::Close))
             .bind::<ShowOverview>(|view, _, window, cx| {
@@ -200,7 +226,6 @@ impl DetailView {
             .bind::<ApplyYamlEdit>(|view, _, window, cx| view.apply_edit(window, cx))
             .bind::<ReloadYamlEdit>(|view, _, window, cx| view.reload_edit(window, cx))
             .bind::<BackToYamlEdit>(|view, _, window, cx| view.back_to_edit(window, cx))
-            .bind::<CancelYamlEdit>(|view, _, window, cx| view.cancel_edit(window, cx))
             .bind::<ToggleLabels>(|view, _, _, cx| {
                 view.show_labels = !view.show_labels;
                 cx.notify();
@@ -248,21 +273,6 @@ impl DetailView {
                     pod,
                     command,
                 };
-                view.request(shell, window, cx)
-            })
-            .bind::<RunShellCommand>(|view, action, window, cx| {
-                let pod = action.pod.clone().zip(action.on);
-                let unbound = pod.is_none();
-                let shell = Pending::Shell {
-                    container: action.container.clone(),
-                    pod: pod.map(|(pod, on)| PickedPod::Bound(pod, on)),
-                    command: action.command.clone(),
-                };
-                // Its guard refuses this too: without a pod it would open in whichever is first.
-                if unbound {
-                    let e = ActionError::unavailable::<RunShellCommand>();
-                    return view.refuse(&shell, &e, cx);
-                }
                 view.request(shell, window, cx)
             })
     }

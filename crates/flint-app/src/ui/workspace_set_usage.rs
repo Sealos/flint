@@ -70,7 +70,11 @@ impl Workspace {
             || self.local_screen_open()
             || self.dock_maximized
             || self.sets.running.as_ref().map_or_else(
-                || self.dashboard.is_some() || self.external_secrets.is_some(),
+                // An edit left without its list is drawn in place of these.
+                || {
+                    (self.dashboard.is_some() || self.external_secrets.is_some())
+                        && self.edit_shown_alone(cx).is_none()
+                },
                 |run| run.dashboard.is_some() || run.external_secrets.is_some(),
             )
     }
@@ -745,6 +749,41 @@ mod tests {
             first.is_some() && first != before,
             "stepping did nothing: {before:?} {first:?}"
         );
+    }
+
+    // Home, End and the arrows step through a set's rows one after another with only the detail on
+    // screen, with no focus set by hand between them.
+    #[gpui_kit::test]
+    async fn keys_step_more_than_once_behind_a_narrow_detail(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = narrow_with_a_detail_open(cx, dir.path()).await;
+        feed(
+            cx,
+            &t,
+            "kind-alpha",
+            &[("default", "web", 1), ("default", "zed", 1)],
+        );
+        let shown = |cx: &mut TestAppContext| {
+            redraw(cx, &t);
+            let alone = t.workspace.read_with(cx, |ws, _| ws.set_detail_alone());
+            assert!(alone, "the detail stays alone in front");
+            t.workspace.read_with(cx, |ws, cx| {
+                let detail = ws.detail_view().unwrap();
+                let object = detail.read(cx).object();
+                (object.cluster.to_string(), object.name.clone())
+            })
+        };
+        let mut seen = Vec::new();
+        for key in ["home", "end", "home", "down", "up", "end"] {
+            t.press(cx, key);
+            seen.push(shown(cx));
+        }
+        let (first, last) = (seen[0].clone(), seen[1].clone());
+        assert_ne!(first, last, "{seen:?}");
+        assert_eq!(seen[2], first, "{seen:?}");
+        assert_ne!(seen[3], first, "{seen:?}");
+        assert_eq!(seen[4], first, "{seen:?}");
+        assert_eq!(seen[5], last, "{seen:?}");
     }
 
     // Discard on an unapplied edit opens the row asked for, though the list updated meanwhile.

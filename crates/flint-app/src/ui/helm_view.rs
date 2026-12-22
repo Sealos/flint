@@ -1190,12 +1190,17 @@ impl Render for HelmView {
                 )
                 .into_any_element(),
         };
+        let mut keys = KeyContext::default();
+        keys.add(registry::HELM_VIEW);
+        if self.displayed_text().is_some() {
+            keys.add(registry::HELM_TEXT);
+        }
         v_flex()
             .id("helm-releases-view")
             .aria_label("Helm releases")
             .track_focus(&self.focus)
+            .key_context(keys)
             .when(self.displayed_text().is_some(), |el| {
-                let el = el.key_context(registry::HELM_TEXT);
                 Self::bind_text_actions(registry::OnView::new(el, cx)).into_element()
             })
             .when(self.find.is_some(), |el| {

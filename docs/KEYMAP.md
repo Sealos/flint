@@ -46,6 +46,12 @@ The letters work in the window, but never in a text field (the list's filter, th
 palette) and never in a shell tab: there they are typed or sent to the shell. Press Escape to leave a text field, or
 click the list, and the letters work again.
 
+The keys that move over the list or act on the selected object work only while that list and object are on screen. On
+Home, in Alerts, on Recordings or the Action Log, behind Settings, on an overview and with the dock maximized they do
+nothing: Flint never acts on an object another screen covers. The menus, the command palette and Flint's own shortcuts
+follow the same rule. In the Helm releases and Port Forwards tabs `j`, `k`, `g` and `Shift-G` move over that tab's own
+rows, and `d`, `y`, `e`, `l`, `p`, `s` and `Ctrl-D` do nothing. `m` opens a forward's menu, or that of a problem on Home.
+
 ## Keys
 
 | Key | Does | Action |

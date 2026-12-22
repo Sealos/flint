@@ -96,9 +96,7 @@ pub(in crate::ui) fn available(ws: &Workspace, choice: FleetChoice, cx: &App) ->
     let Some(members) = ws.set_members_to_act_on(cx) else {
         return Err("no cluster set is open".to_owned());
     };
-    let Some(detail) = ws.detail_view() else {
-        return Err("no object is selected".to_owned());
-    };
+    let detail = ws.shown_detail(cx)?;
     let object = detail.read(cx).object();
     if !members.iter().any(|(m, _)| m.context() == object.cluster) {
         return Err("the selected row is not from the open cluster set".to_owned());

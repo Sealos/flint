@@ -822,8 +822,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(detail) = self.detail_view() else {
-            return;
+        let detail = match self.shown_detail(cx) {
+            Ok(detail) => detail,
+            Err(why) => return self.refuse(port_forward_view::refused(why), cx),
         };
         let (cluster, target, uid, checked) = {
             let detail = detail.read(cx);

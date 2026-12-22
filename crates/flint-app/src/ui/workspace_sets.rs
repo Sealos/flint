@@ -196,6 +196,9 @@ pub(super) struct RunningSet {
     _list_events: Subscription,
 }
 
+/// Why an action on the selected object is refused while another view covers it.
+const SELECTION_COVERED: &str = "another screen covers the detail pane";
+
 impl RunningSet {
     /// Whether a screen of the set (its dashboard or External Secrets) is shown in place of the
     /// combined list, which is kept behind it.
@@ -486,9 +489,12 @@ impl Workspace {
                 .and_then(|view| view.read(cx).row_navigation_available_in(focus, window, cx))
                 .unwrap_or_else(|| list_open(ws, cx))
         }
-        // A single cluster's list, or the set's while it is drawn: not behind its dashboard,
+        // A single cluster's list, or the set's while it is drawn: not behind another view,
         // nor behind a row's detail in a narrow window, where its menu would not show.
         fn list_row_menu(ws: &Workspace, cx: &App) -> bool {
+            if ws.selection_covered(cx) {
+                return false;
+            }
             ws.list
                 .as_ref()
                 .is_some_and(|list| list.read(cx).can_show_row_menu())
@@ -496,7 +502,6 @@ impl Workspace {
                     .sets
                     .running
                     .as_ref()
-                    .filter(|run| run.dashboard.is_none())
                     .filter(|_| !ws.set_detail_alone())
                     .is_some_and(|run| run.list.read(cx).can_show_row_menu())
         }
@@ -1664,18 +1669,37 @@ impl Workspace {
         self.refuse(why, cx);
     }
 
-    /// Whether another view covers the running set's combined list: its dashboard, External
-    /// Secrets, Home, the Alerts inbox, a local screen, a maximized dock, or Settings. A detail
-    /// alone in a narrow window does not count: it depends on the list for whether its object
-    /// is gone, for stepping and for reopening a row, so the list keeps working behind it.
-    fn set_list_covered(&self, cx: &App) -> bool {
+    /// Whether another view covers the list and the detail pane, so the selected object is not
+    /// what the person is looking at: a dashboard, External Secrets, Home, the Alerts inbox, a
+    /// local screen, a maximized dock, or Settings. A set's list then computes nothing, and no
+    /// action takes its target from the selection ([`Self::shown_detail`]).
+    ///
+    /// The list and the detail do not cover each other in a narrow window: the detail depends on
+    /// the list for whether its object is gone, for stepping and for reopening a row, and the
+    /// list in front shows the same object as its selected row.
+    pub(in crate::ui) fn selection_covered(&self, cx: &App) -> bool {
         self.usage_panes_covered(cx) || self.settings_page.open
+    }
+
+    /// The detail pane, for an action that takes its target from it: refused, saying why, while
+    /// nothing is selected or another view covers the selection. Every such action asks this, in
+    /// its guard and in its handler. What is already bound to a target (an open dialog, a review)
+    /// reads [`Self::detail_view`] instead.
+    pub(in crate::ui) fn shown_detail(
+        &self,
+        cx: &App,
+    ) -> Result<&Entity<DetailView>, &'static str> {
+        let detail = self.detail.as_ref().ok_or("no object is selected")?;
+        if self.selection_covered(cx) {
+            return Err(SELECTION_COVERED);
+        }
+        Ok(detail)
     }
 
     /// Tells the running set's list whether it is covered, as the workspace draws. A list shown
     /// again merges and computes once, over the newest rows.
     pub(super) fn follow_set_list(&mut self, cx: &mut Context<Self>) {
-        let shown = !self.set_list_covered(cx);
+        let shown = !self.selection_covered(cx);
         let Some(run) = &mut self.sets.running else {
             return;
         };

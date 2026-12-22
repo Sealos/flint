@@ -5252,6 +5252,7 @@ impl Render for Workspace {
             .id("workspace")
             .key_context(super::keymap::workspace_context(
                 self.model.read(cx).settings.keymap,
+                !self.selection_covered(cx),
             ))
             .map(|el| self.register_actions(el, cx))
             .map(|el| self.register_set_actions(el, cx))

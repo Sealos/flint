@@ -472,9 +472,7 @@ pub(in crate::ui) fn check(
     action: ResourceAction,
     cx: &App,
 ) -> Result<(), Refusal> {
-    let Some(detail) = ws.detail_view() else {
-        return Err("no object is selected".to_owned().into());
-    };
+    let detail = ws.shown_detail(cx).map_err(str::to_owned)?;
     let detail = detail.read(cx);
     let object = detail.object();
     let key = WriteKey::new(
