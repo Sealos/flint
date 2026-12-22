@@ -8,6 +8,7 @@ use flint_core::{
 };
 use gpui_kit::component::button::Button;
 use gpui_kit::component::{Sizable as _, Theme, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::clusters::{ClustersModel, Coverage};
@@ -25,6 +26,7 @@ pub(super) fn title(kind: FailureKind) -> &'static str {
         FailureKind::Unreachable => "Can't reach the cluster",
         FailureKind::Proxy => "Can't connect through the proxy",
         FailureKind::Tls => "Secure connection failed",
+        FailureKind::WaitsForConnect => "Not connected",
         FailureKind::Other => "Connection failed",
     }
 }
@@ -36,6 +38,7 @@ pub(super) fn word(kind: FailureKind) -> &'static str {
         FailureKind::Unreachable => "can't reach",
         FailureKind::Proxy => "proxy failed",
         FailureKind::Tls => "TLS failed",
+        FailureKind::WaitsForConnect => "not connected",
         FailureKind::Other => "unavailable",
     }
 }
@@ -47,7 +50,19 @@ pub(super) fn label(kind: FailureKind) -> &'static str {
         FailureKind::Unreachable => "Can't reach",
         FailureKind::Proxy => "Proxy failed",
         FailureKind::Tls => "TLS failed",
+        FailureKind::WaitsForConnect => "Not connected",
         FailureKind::Other => "Unavailable",
+    }
+}
+
+/// Why a cluster is not connected, in one text for its row. One that waits for a person has not
+/// failed, so its reason is a sentence of its own.
+pub(super) fn line(why: &SafeErrorText) -> String {
+    let title = title(why.kind());
+    if why.waits_for_connect() {
+        format!("{title}. {why}")
+    } else {
+        format!("{title}: {why}")
     }
 }
 
@@ -86,13 +101,16 @@ pub(super) fn copied_error(info: &ContextInfo, error: &SafeErrorText) -> String 
 
 impl ClustersModel {
     /// [`copied_error`] of the active cluster, while its failed connection is what its screen says.
+    /// None for one that waits for a person: there is no error.
     /// The error is the store's and the context the list's: after a reload the store can be ahead,
     /// and an error is never copied beside another definition's server.
     pub(super) fn connection_error_to_copy(&self) -> Option<String> {
         let cluster = self.active_cluster()?;
         match self.coverage(cluster) {
             // Asked after the error was read: a newer slot never goes back to an older one.
-            Coverage::Failed(error) if self.is_stores_slot(cluster) => {
+            Coverage::Failed(error)
+                if !error.waits_for_connect() && self.is_stores_slot(cluster) =>
+            {
                 Some(copied_error(&cluster.info, &error))
             }
             _ => None,
@@ -107,7 +125,8 @@ impl ClustersModel {
     }
 }
 
-/// The main area of a cluster whose connection failed with `error`.
+/// The main area of a cluster whose connection failed with `error`, or that waits for a person to
+/// connect it: Retry then reads Connect, and there is no error to copy.
 pub(super) fn failed(
     cluster: &ClusterSummary,
     error: &SafeErrorText,
@@ -115,6 +134,7 @@ pub(super) fn failed(
     theme: &Theme,
 ) -> AnyElement {
     let kind = error.kind();
+    let waits = error.waits_for_connect();
     let muted = |id: &'static str, text: String| {
         div()
             .id(id)
@@ -131,7 +151,7 @@ pub(super) fn failed(
             div()
                 .id("connection-failed")
                 .aria_label(title(kind))
-                .text_color(theme.danger)
+                .when(!waits, |el| el.text_color(theme.danger))
                 .child(title(kind))
                 .test_support(),
         )
@@ -143,15 +163,18 @@ pub(super) fn failed(
                 .pt_2()
                 .gap_2()
                 .items_center()
-                .child(theme::retry_button("connection-retry", RetryConnection))
                 .child(
+                    theme::retry_button("connection-retry", RetryConnection)
+                        .when(waits, |button| button.label("Connect")),
+                )
+                .children((!waits).then(|| {
                     Button::new("connection-copy-error")
                         .label("Copy Error")
                         .xsmall()
                         .outline()
                         .tooltip("Copy the error with the context, its server and the proxy")
-                        .on_click(registry::on_click(CopyConnectionError)),
-                )
+                        .on_click(registry::on_click(CopyConnectionError))
+                }))
                 .children(settings_section(kind, &cluster.info).map(|section| {
                     Button::new("connection-open-settings")
                         .label("Open Settings")

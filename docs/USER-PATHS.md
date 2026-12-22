@@ -124,6 +124,27 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - **Then** the sidebar updates without a restart. If the active cluster is removed, it is deselected with a notice above
   the main area, which stays until I dismiss it or the context returns. A file caught half-written does not make
   clusters flicker away.
+- A path in `kubeconfig_paths` may be a folder with one file per cluster. Its files are read in the order of their names
+  (compared byte by byte: `10` before `2`, `B` before `a`), in the folder's place in the list, and the first file that
+  defines a name wins. A file that is also listed by itself keeps its own place. A file put in the folder shows its
+  clusters by itself, and no sign-in command runs because of it.
+  - A new file that sorts before another one can take over a context, or the cluster or user entry it names. A cluster
+    whose definition moves to another file of the folder waits until I connect it again, whether it is selected, in the
+    open set or kept watching. The main area and the row say "Not connected" and name the file, and the main area
+    offers Connect; a cluster kept watching asks to be confirmed. Its session unlock and its allowed background sign-in end, and a write reviewed before
+    is refused, also when the server is the same. Its shells and log tabs end when the server or proxy is another one; on
+    the same server those already open go on. A cluster trusted in Settings stays trusted on its server.
+  - An edit within the same file, and the same definition in another file, behave as for a listed file: the cluster
+    connects again by itself, and an unlock holds on the same server.
+  - Saving a file that gives nothing, such as a note or a sign-in command's own cache, ends no port-forward and no
+    running sign-in.
+  - A file in it that is broken, half-written or can't be read counts as a listed one does: it is named, what it defined
+    stays, and writes to clusters it could redefine wait. A folder that can't be read, or that is gone after it gave a
+    cluster, is treated the same: its clusters stay, held, until it is back or its path is removed in Settings.
+  - Subfolders, hidden files, editor and lock leftovers and Markdown files are left out. Links are followed. A file that
+    shows no sign of being a kubeconfig is named in a quiet "Skipped, not a kubeconfig" line in the sidebar, and holds
+    nothing back. The limits are in [LIMITS.md](LIMITS.md).
+  - A folder named by `KUBECONFIG` is refused, as `kubectl` refuses it.
 - A kubeconfig file that is missing or can't be read is named in a notice above the main area, with Open Settings and
   Dismiss; it says that its clusters are not listed and whether Keep Watching is held back. A dismissed notice returns
   when that file fails in another way, or breaks again after it was read. A default `~/.kube/config` that never was
@@ -135,7 +156,9 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   it; it is not watched again by itself.
 - While a kubeconfig file can't be read, a cluster already gone when Flint started reads "not listed" with that file's
   name, and raises no alert.
-- Tests: unit (watcher, `flint-core/src/manager/missing_watch_tests.rs`), ui (`ui/watch_gaps_tests.rs`), cluster.
+- Tests: unit (watcher, `flint-core/src/manager/missing_watch_tests.rs`, folders in
+  `flint-core/src/kubeconfig/folder_tests.rs` and `flint-core/src/manager/kubeconfig_folder_tests.rs`), ui
+  (`ui/watch_gaps_tests.rs`), cluster.
 
 ### UP-12 Settings change outside the app
 - **When** `settings.toml` is edited by hand or by another Flint process, or is malformed.
@@ -337,6 +360,17 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   stays one row in a narrow dock (the toggles and Save move into a "⋯" menu), and one notice line at a time shows
   under it. Esc in the search field clears the search, then returns to the lines; Esc in the lines clears the
   selection and never closes the detail pane. Memory stays bounded on chatty pods.
+  Reconnect goes on in a new tab beside the ended one, with the same search, filters, exclusions, range and view (not
+  the selection, the scroll position or a pause). Its text begins with a line that says when it reconnected, when the
+  ended tab's last line was logged and whether lines after that may be missing, so a gap is not taken for silence. It
+  also says when the pod was replaced by another one with the same name, or when Flint could not check that. While I
+  read further down, the notice line says the same. Reconnect
+  reads only on the connection the tab was opened on, and so does every other new read of the tab: another range, Retry
+  of one of a workload's streams, or one of its pods' logs. Once anything in the context's definition changed (its
+  server, user, credentials or certificate authority, but also a new static token or default namespace), it is refused
+  with the reason, and Open New Logs reads the logs on the current connection in a tab that does not claim to go on. A
+  tab that was reconnected or given another range is held to its connection while it runs too: at such a change its
+  stream ends. After a disconnect an ended tab reads nothing again, and connects nothing, until I connect the cluster.
 - Tests: cluster, ui.
 
 ### UP-41 Shell into a container
@@ -362,7 +396,13 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   stays readable and copyable until I close the tab: Page Up and Page Down scroll it, and Tab moves on to the tab's
   buttons and then to the next pane. Restart Shell
   (Cmd-R on macOS, Ctrl+Shift+R on Linux) starts a new shell in a tab beside it, on the API server the tab was
-  opened on: if the context points at another server since, Restart Shell is refused, naming both. It is not offered,
+  opened on: if the context points at another server since, Restart Shell is refused, naming both. It is refused too
+  if anything else in the context's definition changed: its user, credentials or certificate authority, or a new
+  static token or default namespace. Before it starts, Flint reads the pod: if another pod has
+  the name since, it asks, saying so and when that pod was created; Enter cancels, and the shell opens in that pod
+  only. It also asks when I may not read the pod, or when Flint never knew which pod the shell was in. If the pod is
+  gone, it is refused. A key held or pressed before that question could be read does not open the shell (UP-53). It is
+  not offered,
   by button, key or palette, after a failure that would only repeat: no permission, no shell (or not the command I
   chose) in the image, or a pod or connection that is no longer there. With no shell in the image the tab offers the
   container's logs instead, on the connection the shell was opened on and of the same pod: if the context's server,
@@ -388,8 +428,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   closes, opening nothing, if the pod it names is gone or replaced, even by one with the same name, or the connection
   changes. Open lists a workload's pods again, and Flint reads the named pod once more before it sends the command: if
   that pod was replaced, is gone or can't be read (my access may not allow it), nothing is sent and the tab says why.
-  Restart Shell makes the same check for the pod its tab was opened in, and says to open the shell again from the new
-  pod. A pod replaced after that read is not caught, since Kubernetes takes only the pod's name; the read is at most 2
+  Restart Shell of a chosen command makes the same check for the pod its tab was opened in, and says to open the shell
+  again from the new pod. A pod replaced after that read is not caught, since Kubernetes takes only the pod's name; the read is at most 2
   seconds old when Flint starts to send the command, counting time the computer slept, and Flint gives up after three
   checks that take longer. The command also runs only on the connection I confirmed it on: once the context has another
   server, user or credentials, Open and Restart Shell send nothing and say to open the shell again. The same command in
@@ -896,7 +936,19 @@ M4 used every number in the 6x block, so its later paths continue at UP-120.
   suppressed. Long lines scroll sideways, also with Shift-Left and Shift-Right.
 - A release that is selected or asked for is never swapped for another: once it is gone from the list, nothing is
   selected and the tab says so.
-- Tests: cluster, app (order, filter, missing release).
+- The pane names the revision it read, and says when the list shows an older or newer one; a newer one also reads the
+  list again. A list read again keeps the pane, its place and its Find: the text stays, marked "Reading again…", until
+  the new one is in, and stays, saying why, when it could not be read. Page Up and Page Down go on from what is on
+  screen and skip no line.
+- A list or pane that could not be read says so in the colour of failures. On a cluster that is not connected, which
+  one only kept watching is not, the button is **Connect**: it selects the cluster as the sidebar does, and the
+  releases are read once it is connected.
+- After a disconnect the tab reads nothing by itself. **Connect**, **Refresh** or opening the releases again reads on in
+  the same tab, while the cluster has the definition the tab opened on. After a kubeconfig change, also one that was
+  put back, the button is **Reopen**, and that or opening the releases again shows a tab on the new definition; the old
+  tab keeps its list, selection and filter and never reads the new cluster. A tab that never showed a list is opened
+  again in place, as a new one would be.
+- Tests: cluster, app (order, filter, missing release, place kept, paging, Connect, Reopen, disconnect).
 
 ### UP-162 See failed and stuck Helm releases
 - **When** a watched cluster has a Helm release whose latest revision failed, or has been `pending-install`,
@@ -906,6 +958,7 @@ M4 used every number in the 6x block, so its later paths continue at UP-120.
   upgrade fixed by a later one is not a problem, and nor is a release being uninstalled. Clicking its row opens the
   cluster's Helm releases on the server it was read from with that release selected, or nothing if the cluster now
   points elsewhere. Clicking the count opens them with **Problems Only** on and a problem release selected.
+- A problem that appears or clears while the tab is open reads its list again without moving the release being read.
 - Watching reads only the labels and times of Helm's Secrets and ConfigMaps, never a release's contents. A server
   that answers with whole objects is refused, and the count shows as cannot be checked. A cluster where either kind
   cannot be listed shows the count as cannot be checked, never as zero; while only the ConfigMaps cannot be read,
@@ -1305,7 +1358,7 @@ Deferred until cluster sets are scheduled (#199).
 - **Then** each log limit is checked as I type it (lines per tab 1,000 to 1,000,000, MiB per tab 8 to 1,024, MiB for
   all tabs 64 to 16,384); a value out of range shows an error under its field, and Save writes nothing but brings that
   field into view until I fix it or Revert; quitting or closing with such a field asks to discard it. Text I type while
-  a Save is being written stays in the draft. Save writes every edit in one save, or none of them. Add… opens a file picker and adds the files I choose to the kubeconfig list (a file already listed, or one
+  a Save is being written stays in the draft. Save writes every edit in one save, or none of them. Add… opens a file picker and adds the files I choose, or on macOS folders of them, to the kubeconfig list (a file already listed, or one
   that is not there, is refused with a note; files already in the list stay accepted), Remove drops the row I chose,
   and after Save the clusters reload as after a hand edit.
   `PATH` takes absolute folders separated by colons and applies after a restart; left empty it uses the login shell's.
@@ -2009,13 +2062,18 @@ Deferred until cluster sets are scheduled (#199).
 - **Then** the logs jump to that moment, with the lines leading up to it above and the CPU and memory tracks showing
   usage around it. The timeline starts on the whole recording; Zoom In, Zoom Out, Earlier and Later (`=`, `-`, the left
   and right arrows) move the stretch shown, so every event, sample and line of a long recording can be reached. A
-  running recording opens on its newest lines and keeps up with its end. The list marks recordings still running, and
-  changes as soon as one starts or ends. Tab and the up and down arrows move through recordings and events, Return opens or jumps, and Esc goes back.
+  running recording opens on its newest lines and keeps up with its end. Moved to an event, zoomed in elsewhere or
+  scrolled up it does not, and offers Jump to Newest (`End`). A zoom or a move shows its stretch, with its times, once
+  that is read; when it can't be, or a refresh fails, what is shown stays, with why and when it was read, and Live
+  becomes "Live at" that time. The list has the clusters with a running recording first, then by their newest one. It
+  marks recordings still running, and changes as soon as one starts or ends. A search (`/`) and filters for state,
+  cluster and cluster set narrow it. The header names the recording's cluster whole, and which connection of it when
+  its context was re-pointed since; the sidebar says how many recordings run here, and how many of those are paused. Tab and the up and down arrows move through recordings and events, Return opens or jumps, and Esc goes back.
   Everything is read from this computer's store, so it works with every cluster offline, and browsing leaves another
   Flint's running recordings alone. Opening Recordings closes the cluster's list, detail and overview behind it
   (asking first about an unapplied edit or an unsaved set); it gives way once another view opens. The selected
   recording (the one open, or the one the keys are on) has Stop while it runs, Star or Unstar, and Delete, which asks
-  first (Enter cancels) and is refused while it runs. A recording a Flint that crashed or was force-quit left open
+  first (Enter cancels) and is refused while it runs. They name it, and act on that one even when the list moves. A recording a Flint that crashed or was force-quit left open
   lists as Interrupted, not running, as soon as that Flint is gone, so Delete is offered at once; listing never
   ends or changes it. Its timeline ends at the last it stored or paused, not now; once another Flint writes to the
   store it is ended there, and still lists as Interrupted. So does one whose end this Flint could not store (a
@@ -2041,9 +2099,13 @@ Deferred until cluster sets are scheduled (#199).
 
 ### UP-114 Credentials expire while recording
 - **When** a recorded cluster's token expires and its exec plugin would need to run.
-- **Then** the recording pauses with a "sign-in needed" badge and a notification, no plugin runs in the background, and
-  signing in resumes it with the gap marked.
-- Tests: unit, ui.
+- **Then** the recording pauses: its row and header say "Paused: sign-in needed" (or "Paused: disconnected"), the
+  timeline lists the pause it is in first, and the sidebar counts it as paused. A pause for a sign-in sends one
+  notification, when alerts are on for its cluster; a click on it opens Recordings. No plugin runs in the background.
+  Recordings offers that cluster's Sign In Once, the same as on Home and with the same rules, or Open Cluster where it
+  signs in elsewhere. Signing in resumes the recording with the gap marked.
+- Tests: unit (`recordings/capture_tests.rs`, `notifications.rs`), view (`ui/recordings_tests.rs`), e2e
+  (`tests/recordings.rs`: told once), app e2e (`tests/app/recordings.rs`).
 
 ### UP-116 Export a recording
 - **When** I export the last 30 minutes of a recording.

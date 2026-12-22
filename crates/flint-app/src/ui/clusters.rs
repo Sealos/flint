@@ -127,6 +127,8 @@ pub struct ClustersModel {
     pub clusters: Vec<ClusterSummary>,
     pub shadowed: Vec<flint_core::kubeconfig::ShadowedEntry>,
     pub kubeconfig_errors: Vec<(PathBuf, String)>,
+    /// Files in configured kubeconfig folders that are something else.
+    pub kubeconfig_skipped: Vec<PathBuf>,
     /// Every kubeconfig path the core looked at, and whether it existed, for the empty state.
     pub kubeconfig_paths: Vec<(PathBuf, bool)>,
     /// `KUBECONFIG` as this process saw it, for the empty state.
@@ -255,6 +257,7 @@ impl ClustersModel {
             clusters: Vec::new(),
             shadowed: Vec::new(),
             kubeconfig_errors: Vec::new(),
+            kubeconfig_skipped: Vec::new(),
             kubeconfig_paths: Vec::new(),
             kubeconfig_env: std::env::var_os("KUBECONFIG"),
             loaded: false,
@@ -324,6 +327,7 @@ impl ClustersModel {
                 });
                 self.shadowed.clone_from(&snapshot.shadowed);
                 self.kubeconfig_errors = snapshot.errors.clone();
+                self.kubeconfig_skipped.clone_from(&snapshot.skipped);
                 self.kubeconfig_paths = snapshot.paths.clone();
                 self.loaded = true;
                 self.forget_changed_dismissals();
@@ -1576,6 +1580,8 @@ impl CoverageView for Coverage {
             Self::OffThisSession | Self::NotWatched | Self::Idle => {
                 (theme.muted_foreground, DotShape::Dash)
             }
+            // Nothing failed: it needs a person, as a sign-in does.
+            Self::Failed(why) if why.waits_for_connect() => (theme.warning, DotShape::Ring),
             Self::Failed(_) => (theme.danger, DotShape::Square),
         }
     }
@@ -1669,9 +1675,7 @@ fn cluster_details_without_source(
     // The connection's own details (its server's version), beside the state the store names.
     let state = match (coverage, &cluster.state) {
         (Coverage::Reconnecting { error }, _) => reconnecting_text(error),
-        (Coverage::Failed(why), _) => {
-            format!("{}: {why}", connection_failure::title(why.kind()))
-        }
+        (Coverage::Failed(why), _) => connection_failure::line(why),
         (_, ConnectionState::Connected(v)) => format!("Connected, Kubernetes {}", v.git_version),
         (_, other) => state_label(other).to_owned(),
     };

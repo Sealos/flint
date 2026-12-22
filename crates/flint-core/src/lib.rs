@@ -106,8 +106,8 @@ pub use handle::{
     AutoRecording, ClusterSummary, ClustersSnapshot, Command, ConnectionIdentity,
     ConnectionProgress, ConnectionState, CoreConfig, CoreHandle, Event, ForwardReconnect,
     LogSession, LogUpdates, OverviewInterest, PROXY_REPORT_AFTER, ProxyApplied,
-    ProxyReconnectReport, ReloadError, RunningSignIn, SignInWait, SlotBinding, Subscription,
-    WatchTiming,
+    ProxyReconnectReport, RecordingNews, ReloadError, RunningSignIn, SignInWait, SlotBinding,
+    Subscription, WatchTiming,
 };
 pub use kind_use::{KindUse, ObjectCount, UseTracker};
 pub use logs::{

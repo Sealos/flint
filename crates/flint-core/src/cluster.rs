@@ -508,6 +508,20 @@ impl SafeErrorText {
         Self::other(redact::safe_error_summary(text))
     }
 
+    /// Why a context waits to be connected by hand: its definition moved to `file`.
+    pub(crate) fn moved_to(file: &str) -> Self {
+        let file = crate::display::single_line(file);
+        Self::reduced(&format!(
+            "Its definition now comes from {file}. Connect to use it."
+        ))
+        .of_kind(FailureKind::WaitsForConnect)
+    }
+
+    /// Whether this says that a context waits to be connected by hand, and nothing failed.
+    pub fn waits_for_connect(&self) -> bool {
+        self.kind == FailureKind::WaitsForConnect
+    }
+
     /// An API server's own text, such as a condition's message, reduced as
     /// [`redact::safe_server_error`] does: credentials, bearer values and quoted values hidden,
     /// cut to one short line.

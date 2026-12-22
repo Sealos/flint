@@ -18,6 +18,9 @@ pub enum FailureKind {
     Proxy,
     /// The server was reached, but no trusted TLS connection was made.
     Tls,
+    /// Nothing failed: the context's definition moved to another file of a kubeconfig folder, and it
+    /// waits for a person to connect it ([`crate::SafeErrorText::waits_for_connect`]).
+    WaitsForConnect,
     /// Anything else, a cancelled attempt included: nothing more is known.
     #[default]
     Other,

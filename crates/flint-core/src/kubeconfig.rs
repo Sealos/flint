@@ -2,9 +2,11 @@
 //!
 //! Sources: the `KUBECONFIG` list if set, else `~/.kube/config`, then extra paths from settings.
 //! Files are merged in order and the first file to define a name wins (`Kubeconfig::merge`).
+//! An extra path may be a folder, read as its files in name order (`folder.rs`).
 //! Every context becomes a Flint cluster, and Flint records which file each one came from.
 
 pub(crate) mod definition;
+pub(crate) mod folder;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -17,6 +19,7 @@ use kube::config::{Kubeconfig, KubeconfigError, NamedContext};
 use tokio::sync::{Mutex, OwnedMutexGuard, oneshot};
 use tokio::time::Instant;
 
+pub use self::folder::{SkipReason, SkippedFile};
 use crate::connection::proxy::ProxySource;
 pub use crate::recheck::{ConfirmedDefinitions, JudgedRead, ReadOutcome};
 use crate::settings::{Settings, expand_tilde};
@@ -88,9 +91,13 @@ pub struct LoadedKubeconfig {
     pub shadowed: Vec<ShadowedEntry>,
     /// Contexts in merge order.
     pub contexts: Vec<ContextInfo>,
-    /// Every path Flint looked at, existing or not. These are the files to watch, and the list
-    /// given to `helm` as `KUBECONFIG`.
+    /// Every path Flint looked at, existing or not, in the order they rank. A folder comes before
+    /// the files found in it.
     pub paths: Vec<PathBuf>,
+    /// The folders among `paths` that could be listed.
+    pub folders: Vec<PathBuf>,
+    /// The files in those folders that are no kubeconfig. They hold nothing back.
+    pub skipped: Vec<SkippedFile>,
     /// Files that exist but could not be read or parsed. They are skipped, like kubectl's
     /// behavior for a missing file, but reported so the UI can show them.
     pub errors: Vec<(PathBuf, String)>,
@@ -110,6 +117,15 @@ pub struct LoadedKubeconfig {
 }
 
 impl LoadedKubeconfig {
+    /// Whether `path` gave the merge something: a context, shadowed or not, or a winning cluster
+    /// or user entry.
+    pub(crate) fn gives(&self, path: &Path) -> bool {
+        (self.defines.iter()).any(|(file, names)| file == path && !names.is_empty())
+            || (self.cluster_sources.values())
+                .chain(self.user_sources.values())
+                .any(|file| file == path)
+    }
+
     pub fn context(&self, name: &str) -> Option<&ContextInfo> {
         self.contexts.iter().find(|c| c.name == name)
     }
@@ -152,7 +168,8 @@ pub fn append_paths(base: &[PathBuf], extra: &[PathBuf]) -> Vec<PathBuf> {
         .collect()
 }
 
-/// `base` plus the settings' `kubeconfig_paths`: the files to load for these settings.
+/// `base` plus the settings' `kubeconfig_paths`: the files to load for these settings. Only the
+/// latter may be folders.
 pub fn paths_for_settings(
     base: &[PathBuf],
     settings: &Settings,
@@ -394,6 +411,8 @@ pub fn load(paths: &[PathBuf]) -> LoadedKubeconfig {
         merged,
         contexts,
         paths: paths.to_vec(),
+        folders: Vec::new(),
+        skipped: Vec::new(),
         errors,
         defines,
         cluster_sources,
@@ -401,6 +420,25 @@ pub fn load(paths: &[PathBuf]) -> LoadedKubeconfig {
         blank,
         proxy_generation,
     }
+}
+
+/// The files behind `paths` as they are now, with each folder, but for those in `files_only`,
+/// replaced by the files read from it, in order.
+pub fn listed_files(paths: &[PathBuf], files_only: &[PathBuf]) -> Vec<PathBuf> {
+    folder::Listing::of(paths, files_only).files()
+}
+
+/// [`load`] with the folders among `paths` read too, but for those in `files_only`, and with the
+/// files in `known`, which gave something when they last loaded, counted as failed when their
+/// folder no longer shows them ([`folder::fail_lost`]).
+pub(crate) fn load_folders(
+    paths: &[PathBuf],
+    files_only: &[PathBuf],
+    known: &HashSet<PathBuf>,
+) -> LoadedKubeconfig {
+    let mut loaded = folder::Listing::of(paths, files_only).load(load);
+    folder::fail_lost(&mut loaded, known);
+    loaded
 }
 
 /// [`load`] for a process that judges definitions across reads: a path behind a symbolic link
@@ -435,7 +473,7 @@ fn read_config(path: &Path) -> Result<Kubeconfig, String> {
 }
 
 /// [`read_config`] from `file`, just opened at `path`.
-fn read_opened(path: &Path, mut file: std::fs::File) -> Result<Kubeconfig, String> {
+fn read_opened(path: &Path, file: std::fs::File) -> Result<Kubeconfig, String> {
     use std::io::Read;
     let failed = |e: std::io::Error| KubeconfigError::ReadConfig(e, path.into()).to_string();
     let meta = file.metadata().map_err(failed)?;
@@ -443,7 +481,13 @@ fn read_opened(path: &Path, mut file: std::fs::File) -> Result<Kubeconfig, Strin
         return Err("not a regular file".to_owned());
     }
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(failed)?;
+    let limit = folder::limit_of(path);
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(failed)?;
+    if bytes.len() as u64 > limit {
+        return Err(folder::too_large());
+    }
     let text = decode_config(bytes).map_err(failed)?;
     let mut config = Kubeconfig::from_yaml(&text).map_err(|e| e.to_string())?;
     if let Some(dir) = path.parent() {
@@ -573,6 +617,10 @@ enum InputFile {
     Failed(std::io::ErrorKind),
     /// Not a regular file, so its content is not read: opening one can block.
     Special(FileIdentity),
+    /// A folder read for its files, which are inputs of their own, and whether it could be listed.
+    Folder {
+        listed: bool,
+    },
     Regular(FileIdentity, Vec<u8>),
     /// The path no longer showed this file once its bytes were read, so they may be a version
     /// that is already gone.
@@ -604,6 +652,11 @@ impl FileIdentity {
 
 impl InputFile {
     fn of(path: &Path) -> Self {
+        Self::up_to(path, u64::MAX)
+    }
+
+    /// [`Self::of`], reading at most `limit` bytes.
+    fn up_to(path: &Path, limit: u64) -> Self {
         use std::io::ErrorKind;
         // Known from the path alone: opening a FIFO or a device can have effects of its own.
         if let Ok(meta) = std::fs::metadata(path)
@@ -612,7 +665,7 @@ impl InputFile {
             return InputFile::Special(FileIdentity::of(&meta));
         }
         match open_nonblocking(path) {
-            Ok(file) => Self::from_open(path, file),
+            Ok(file) => Self::from_open(path, file, limit),
             // Asked after the open failed, so a link that appeared before that failure is seen.
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
                 if dangling_link(path) {
@@ -625,8 +678,18 @@ impl InputFile {
         }
     }
 
-    /// What `file`, just opened at `path`, holds.
-    fn from_open(path: &Path, mut file: std::fs::File) -> Self {
+    /// A path that is not read, told apart by what the file system says of it.
+    fn unread(path: &Path) -> Self {
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.is_dir() => InputFile::Folder { listed: false },
+            Ok(meta) => InputFile::Special(FileIdentity::of(&meta)),
+            Err(e) => InputFile::Failed(e.kind()),
+        }
+    }
+
+    /// What `file`, just opened at `path`, holds. One that grew past `limit` since it was listed
+    /// is changing: the next pass lists it as too large.
+    fn from_open(path: &Path, file: std::fs::File, limit: u64) -> Self {
         use std::io::Read;
         let meta = match file.metadata() {
             Ok(meta) => meta,
@@ -637,18 +700,17 @@ impl InputFile {
             return InputFile::Special(identity);
         }
         let mut bytes = Vec::new();
-        if let Err(e) = file.read_to_end(&mut bytes) {
+        if let Err(e) = file.take(limit.saturating_add(1)).read_to_end(&mut bytes) {
             return InputFile::Failed(e.kind());
+        }
+        if bytes.len() as u64 > limit {
+            return InputFile::Changing;
         }
         // The handle keeps a replaced file readable, so only the path can say it is gone.
         match std::fs::metadata(path) {
             Ok(now) if FileIdentity::of(&now) == identity => InputFile::Regular(identity, bytes),
             _ => InputFile::Changing,
         }
-    }
-
-    fn all(paths: &[PathBuf]) -> Vec<Self> {
-        paths.iter().map(|path| Self::of(path)).collect()
     }
 
     /// Whether the path still showed this file when its reading ended.
@@ -670,7 +732,8 @@ pub(crate) struct BlankFile {
 #[derive(Debug)]
 pub(crate) struct FileRead {
     pub loaded: LoadedKubeconfig,
-    /// Each path, and whether it exists.
+    /// Each configured path, and whether it exists. A file in a folder is named only if it is a
+    /// link without its target.
     pub exist: Vec<(PathBuf, bool)>,
     /// The files that parsed to nothing ([`LoadedKubeconfig::blank`]). Whether that is a failed
     /// load depends on what they defined before
@@ -712,7 +775,11 @@ impl FileRead {
     /// the new list shows otherwise, what they defined is not known to be gone.
     pub fn keep_undecided<'a>(&mut self, previous: impl Iterator<Item = &'a PathBuf>) {
         for path in previous {
-            let listed = self.loaded.paths.contains(path);
+            let listed = self.loaded.paths.contains(path)
+                // It is unknown with its folder already.
+                || path
+                    .parent()
+                    .is_some_and(|dir| self.loaded.errors.iter().any(|(p, _)| p == dir));
             if !listed && !self.loaded.errors.iter().any(|(p, _)| p == path) {
                 let reason = "waiting for a finished read of the new file list".to_owned();
                 self.loaded.errors.push((path.clone(), reason));
@@ -724,11 +791,12 @@ impl FileRead {
     /// the last one.
     fn settled(
         paths: &[PathBuf],
+        files_only: &[PathBuf],
         load: fn(&[PathBuf]) -> LoadedKubeconfig,
         deadline: std::time::Instant,
     ) -> Self {
         loop {
-            let read = Self::of(paths, load);
+            let read = Self::listing(paths, files_only, load);
             if read.consistent || std::time::Instant::now() + SETTLE_PAUSE >= deadline {
                 return read;
             }
@@ -736,16 +804,25 @@ impl FileRead {
         }
     }
 
+    #[cfg(test)]
     fn of(paths: &[PathBuf], load: fn(&[PathBuf]) -> LoadedKubeconfig) -> Self {
+        Self::listing(paths, &[], load)
+    }
+
+    /// One pass over `paths` and the files in the folders among them. The files loaded are the
+    /// ones listed first; a folder that shows others at the end makes the read inconsistent.
+    fn listing(
+        paths: &[PathBuf],
+        files_only: &[PathBuf],
+        load: fn(&[PathBuf]) -> LoadedKubeconfig,
+    ) -> Self {
         let order = READ_ORDER.fetch_add(1, Ordering::SeqCst) + 1;
-        let before = InputFile::all(paths);
-        let stamps: HashMap<&PathBuf, _> = paths.iter().map(|p| (p, file_stamp(p))).collect();
-        let loaded = load(paths);
-        let exist = loaded
-            .paths
-            .iter()
-            .map(|p| (p.clone(), p.exists()))
-            .collect();
+        let listing = folder::Listing::of(paths, files_only);
+        let before = listing.inputs();
+        let stamps: HashMap<&PathBuf, _> =
+            listing.paths.iter().map(|p| (p, file_stamp(p))).collect();
+        let loaded = listing.load(load);
+        let exist = listing.exist();
         let blank = loaded
             .blank
             .iter()
@@ -754,17 +831,17 @@ impl FileRead {
                 stamp: stamps.get(path).copied().flatten(),
             })
             .collect();
-        let after = InputFile::all(paths);
-        let held_still = before
-            .iter()
-            .zip(&after)
-            .take_while(|(before, after)| before == after && after.held_still())
+        let relisted = folder::Listing::of(paths, files_only);
+        let after = relisted.inputs();
+        let held_still = (listing.paths.iter().zip(&before))
+            .zip(relisted.paths.iter().zip(&after))
+            .take_while(|(before, after)| before == after && after.1.held_still())
             .count();
         FileRead {
             loaded,
             exist,
             blank,
-            consistent: held_still == paths.len(),
+            consistent: held_still == listing.paths.len() && held_still == relisted.paths.len(),
             held_still,
             order,
         }
@@ -783,6 +860,7 @@ impl KubeconfigRead {
         let deadline = std::time::Instant::now() + READ_TIMEOUT;
         KubeconfigRead(FileRead::settled(
             paths,
+            &[],
             load_counting_dangling_links,
             deadline,
         ))
@@ -799,6 +877,8 @@ impl KubeconfigRead {
 pub(crate) struct KubeconfigReader {
     load: fn(&[PathBuf]) -> LoadedKubeconfig,
     timeout: Duration,
+    /// The paths never read as a folder.
+    files_only: Arc<[PathBuf]>,
     /// One lock per list of files, held by the thread reading them.
     turns: Arc<StdMutex<ReadTurns>>,
 }
@@ -825,8 +905,16 @@ impl KubeconfigReader {
         KubeconfigReader {
             load,
             timeout,
+            files_only: Arc::default(),
             turns: Arc::default(),
         }
+    }
+
+    /// This reader with `paths`, those `KUBECONFIG` names or the default one, read as files only:
+    /// a folder there is refused, as `kubectl` refuses it.
+    pub(crate) fn with_files_only(mut self, paths: &[PathBuf]) -> Self {
+        self.files_only = paths.into();
+        self
     }
 
     /// The lock for `paths`. Forgets the locks nothing holds or waits for.
@@ -928,17 +1016,20 @@ impl KubeconfigReader {
     ) -> Option<oneshot::Receiver<FileRead>> {
         let (reply, answer) = oneshot::channel();
         let (load, owned) = (self.load, paths.to_vec());
+        let files_only = self.files_only.clone();
         let thread = std::thread::Builder::new()
             .name("kubeconfig-read".to_owned())
             .spawn(move || {
                 let mut read = match settle_by {
-                    Some(deadline) => FileRead::settled(&owned, load, deadline.into_std()),
-                    None => FileRead::of(&owned, load),
+                    Some(deadline) => {
+                        FileRead::settled(&owned, &files_only, load, deadline.into_std())
+                    }
+                    None => FileRead::listing(&owned, &files_only, load),
                 };
                 // Nobody is waiting on this thread any more, so one more pass costs the caller
                 // nothing and can turn a late result into one that shows the files as they are.
                 if settle_by.is_some() && !read.consistent && reply.is_closed() {
-                    read = FileRead::of(&owned, load);
+                    read = FileRead::listing(&owned, &files_only, load);
                 }
                 drop(turn);
                 if let Err(read) = reply.send(read) {
@@ -1068,16 +1159,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = write(dir.path(), "a", &dev_at("https://old"));
         let quiet = open_nonblocking(&path).unwrap();
-        assert!(InputFile::from_open(&path, quiet).held_still());
+        assert!(InputFile::from_open(&path, quiet, u64::MAX).held_still());
 
         let replaced = open_nonblocking(&path).unwrap();
         let next = write(dir.path(), "next", &dev_at("https://new"));
         std::fs::rename(&next, &path).unwrap();
-        assert!(!InputFile::from_open(&path, replaced).held_still());
+        assert!(!InputFile::from_open(&path, replaced, u64::MAX).held_still());
 
         let removed = open_nonblocking(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
-        assert!(!InputFile::from_open(&path, removed).held_still());
+        assert!(!InputFile::from_open(&path, removed, u64::MAX).held_still());
     }
 
     // covers UP-06: the step that opens and parses a file refuses a FIFO itself, so a path that

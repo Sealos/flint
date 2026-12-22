@@ -69,6 +69,7 @@ fn every_kind_has_its_own_words() {
         FailureKind::Unreachable,
         FailureKind::Proxy,
         FailureKind::Tls,
+        FailureKind::WaitsForConnect,
         FailureKind::Other,
     ] {
         assert_eq!(label(kind).to_lowercase(), word(kind).to_lowercase());
@@ -234,6 +235,69 @@ async fn a_missing_sign_in_program_leads_to_the_path_setting(cx: &mut TestAppCon
     assert!(error.contains("applies after Flint restarts"), "{error}");
     t.click(cx, "connection-open-settings");
     assert_eq!(shown_section(cx, &t), Section::Paths);
+}
+
+/// A context whose definition moved to another file of a folder, as the core says it.
+fn moved() -> flint_core::SafeErrorText {
+    flint_core::SafeErrorText::reduced("Its definition now comes from b.yaml. Connect to use it.")
+        .of_kind(FailureKind::WaitsForConnect)
+}
+
+async fn moved_beta(cx: &mut TestAppContext, t: &TestWorkspace) {
+    t.activate(cx, "kind-beta").await;
+    t.wait_for_state(cx, "kind-beta", |s| matches!(s, ConnectionState::Failed(_)))
+        .await;
+    t.stop_core_events(cx);
+    t.feed(
+        cx,
+        Event::ConnectionChanged {
+            cluster: "kind-beta".into(),
+            state: ConnectionState::Failed(moved()),
+        },
+    );
+}
+
+// covers UP-06: a context that waits for a person has not failed. Its screen says so, names the file
+// and offers Connect alone, which is the action behind Retry.
+#[gpui_kit::test]
+async fn a_moved_definition_offers_connect_and_no_error(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    moved_beta(cx, &t).await;
+    let label = |cx: &mut TestAppContext, id: &'static str| t.label(cx, id);
+    assert_eq!(
+        label(cx, "connection-failed").as_deref(),
+        Some("Not connected")
+    );
+    let why = label(cx, "connection-error").unwrap();
+    assert!(why.contains("b.yaml"), "{why}");
+    assert_eq!(label(cx, "connection-retry").as_deref(), Some("Connect"));
+    assert_eq!(label(cx, "nav-status").as_deref(), Some("Not connected."));
+    assert!(t.find(cx, "connection-copy-error").is_none());
+    assert!(t.find(cx, "connection-open-settings").is_none());
+    let offered = t.available(cx);
+    assert!(!offered.contains(&"workspace::CopyConnectionError"));
+    assert!(offered.contains(&"workspace::RetryConnection"));
+}
+
+// covers UP-06: its row does not say that the cluster is down.
+#[gpui_kit::test]
+async fn a_moved_definitions_row_says_not_connected(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    moved_beta(cx, &t).await;
+    assert_eq!(
+        t.label(cx, "cluster-state-kind-beta").as_deref(),
+        Some("not connected")
+    );
+    let row = t.description(cx, "cluster-kind-beta").unwrap();
+    assert!(
+        row.contains("\nNot connected. Its definition now comes from b.yaml."),
+        "{row}"
+    );
+    for never in ["failed", "navailable"] {
+        assert!(!row.contains(never), "{row}");
+    }
 }
 
 // covers UP-04: a proxy failure leads to the proxy setting in one click.

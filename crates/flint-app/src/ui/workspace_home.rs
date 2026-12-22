@@ -152,6 +152,8 @@ pub(in crate::ui) struct HomePage {
     problems_expanded: bool,
     /// Why the last card's Sign in was refused, until the next one.
     pub(in crate::ui) sign_in_error: Option<String>,
+    /// The cluster that one was of. `None` for a Sign in to several.
+    pub(super) sign_in_asked: Option<String>,
     _read: Option<Task<()>>,
     _watch: Vec<Task<()>>,
     /// Keeps the cards' clusters' Warning events and claims polled while the cards show.
@@ -836,7 +838,7 @@ impl Workspace {
     }
 
     /// Use the same route and sign-in eligibility for the card note and its button.
-    fn home_sign_in(
+    pub(super) fn home_sign_in(
         &self,
         cluster: &str,
         cx: &App,
@@ -1374,6 +1376,7 @@ impl Workspace {
         target: home::CardSignIn,
         cx: &mut Context<Self>,
     ) {
+        self.home.sign_in_asked = Some(target.cluster.clone());
         let asked = self.model.read(cx).core().sign_in_watched(
             &target.cluster,
             &target.server,
@@ -1393,6 +1396,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let clicked = SignInClick::now();
+        self.home.sign_in_asked = None;
         let core = self.model.read(cx).core().clone();
         match click {
             SignInsClick::Start(targets) => {

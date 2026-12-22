@@ -520,6 +520,9 @@ actions!(
         PrevTab,
         /// Open the active log tab's stream again once it ended or failed, in a new tab beside it.
         ReconnectLogs,
+        /// Read the active log tab's logs on the connection its context has now, in a tab of their
+        /// own, once Reconnect is refused for that change.
+        OpenNewLogs,
         /// Start a new shell once the active shell tab's exited or failed, in a new tab beside it.
         RestartShell,
         /// Open the logs of the container the active shell tab found no shell in.
@@ -795,6 +798,8 @@ actions!(
     [
         /// Read the releases in the Helm releases tab again.
         RefreshHelmReleases,
+        /// Select the cluster of the Helm releases tab and connect to it, to read its releases.
+        ConnectHelmCluster,
         /// Show only the failed and stuck releases in the Helm releases tab, or all again.
         ToggleHelmProblemsOnly,
         /// Move focus to the filter over the Helm releases.
@@ -880,6 +885,34 @@ pub struct StopRecordingById {
     pub id: i64,
 }
 
+/// Star one recording, so retention keeps it, or unstar it: the button of that recording, which
+/// stays its own while the list moves.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Action)]
+#[action(namespace = recordings, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct StarRecordingById {
+    pub id: i64,
+    pub starred: bool,
+}
+
+/// Delete one ended recording and everything it holds, after asking.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Action)]
+#[action(namespace = recordings, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteRecordingById {
+    pub id: i64,
+}
+
+/// Narrow the list of recordings by state (Running, Paused, Starred), by cluster (a kubeconfig
+/// context) or by cluster set (its id); no value shows them all again.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Action)]
+#[action(namespace = recordings, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct SetRecordingFilter {
+    pub field: super::recordings_list::ListField,
+    pub value: Option<String>,
+}
+
 /// Move the open timeline's logs to the moment of one of its events, as clicking it does.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
 #[action(namespace = recordings, no_json)]
@@ -913,6 +946,12 @@ actions!(
         ShowEarlierInRecording,
         /// Move the open timeline's stretch later.
         ShowLaterInRecording,
+        /// Show a running recording's newest lines again, and follow them.
+        JumpToNewestInRecording,
+        /// Move focus to the search over the list of recordings.
+        FocusRecordingFilter,
+        /// Show every recording again: no search and no filters.
+        ClearRecordingFilters,
         /// Start recording the workload or pod the detail pane shows.
         RecordSelected,
         /// End the selected recording, or the recording of the workload or pod the detail pane
@@ -3525,6 +3564,22 @@ const ROW: &[Arg] = &[
     arg("name", "object name", ArgKind::Text),
 ];
 const RECORDING: &[Arg] = &[arg("id", "the recording's number", ArgKind::Number)];
+const STAR_RECORDING: &[Arg] = &[
+    arg("id", "the recording's number", ArgKind::Number),
+    arg("starred", "whether to keep it", ArgKind::Bool),
+];
+const RECORDING_FILTER: &[Arg] = &[
+    arg(
+        "field",
+        "what to narrow by",
+        ArgKind::Choice(&["State", "Cluster", "Set"]),
+    ),
+    arg(
+        "value",
+        "a state's word, a kubeconfig context or a cluster set's id; none shows all",
+        ArgKind::Text,
+    ),
+];
 const REOPEN_COMPARE: &[Arg] = &[
     arg("cluster", "kubeconfig context name", ArgKind::Cluster),
     arg(
@@ -4558,6 +4613,11 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Read the releases in the Helm releases tab again.",
         )
         .of(C::Cluster, S::Workspace),
+        Spec::unit::<ConnectHelmCluster>(
+            "Connect to Helm Releases' Cluster",
+            "Select the cluster of the Helm releases tab, connect to it and read its releases.",
+        )
+        .of(C::Cluster, S::Workspace),
         Spec::unit::<FocusHelmFilter>(
             "Filter Helm Releases",
             "Move focus to the filter over the Helm releases.",
@@ -4719,6 +4779,44 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::View, S::Recordings)
         .keys(&["right"], Some(RECORDINGS_PLAIN)),
+        Spec::unit::<JumpToNewestInRecording>(
+            "Jump to Newest in Recording",
+            "Show a running recording's newest lines again, and follow them.",
+        )
+        .of(C::View, S::Recordings)
+        .keys(&["end"], Some(RECORDINGS_PLAIN)),
+        Spec::unit::<FocusRecordingFilter>(
+            "Filter Recordings",
+            "Move focus to the search over the list of recordings.",
+        )
+        .of(C::View, S::Recordings)
+        .keys(&["/"], Some(RECORDINGS_PLAIN)),
+        Spec::unit::<ClearRecordingFilters>(
+            "Clear Recording Filters",
+            "Show every recording again: no search and no filters.",
+        )
+        .of(C::View, S::Recordings),
+        Spec::with_args::<SetRecordingFilter>(
+            "Set Recording Filter…",
+            "Narrow the list of recordings by state, cluster or cluster set.",
+            RECORDING_FILTER,
+        )
+        .of(C::View, S::Recordings)
+        .hidden(),
+        Spec::with_args::<StarRecordingById>(
+            "Star Recording…",
+            "Star one recording, so retention keeps it until it is deleted, or unstar it.",
+            STAR_RECORDING,
+        )
+        .of(C::View, S::Recordings)
+        .hidden(),
+        Spec::with_args::<DeleteRecordingById>(
+            "Delete Recording…",
+            "Delete one ended recording and everything it holds from this computer, after asking.",
+            RECORDING,
+        )
+        .of(C::View, S::Recordings)
+        .hidden(),
         Spec::unit::<ShowActionLog>(
             "Show Action Log",
             "See what Flint changed on clusters from this computer, and how each change ended.",
@@ -6054,10 +6152,18 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<ReconnectLogs>(
             "Reconnect Logs",
             "Open the active log tab's stream again once it ended or failed, in a new tab beside \
-             it (the ended tab keeps its lines), on the API server its context points at now.",
+             it (the ended tab keeps its lines) with the same search, filters, range and view. Only \
+             on the connection the tab was opened on.",
         )
         .of(C::Logs, S::Dock)
         .keys(&["secondary-r"], Some(DOCK)),
+        Spec::unit::<OpenNewLogs>(
+            "Open New Logs",
+            "Read the ended log tab's logs on the connection its context has now, in a tab of their \
+             own. For a context whose definition in kubeconfig changed in any part, which Reconnect \
+             and another range refuse.",
+        )
+        .of(C::Logs, S::Workspace),
         Spec::unit::<RestartShell>(
             "Restart Shell",
             "Start a new shell once the active shell tab's exited or failed, in a new tab beside \
