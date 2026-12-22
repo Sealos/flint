@@ -24,6 +24,33 @@ fn other_server() -> ServerIdentity {
     ServerIdentity::new("https://two.example:6443")
 }
 
+/// Whatever it was doing, a member whose definition moved waits: no time or resume starts it, and
+/// activating it does.
+#[test]
+fn a_member_whose_definition_moved_waits_to_be_activated() {
+    let now = Instant::now();
+    let later = now + Duration::from_secs(3600);
+    for signed_out in [false, true] {
+        let (mut member, _) = Member::join(server(), None, None);
+        let mut apply = |event, at| member.apply(event, at, &mut NoJitter);
+        if signed_out {
+            let _ = apply(MemberEvent::SignInStopped { reason: text("x") }, now);
+        }
+        let reason = text("moved");
+        let held = apply(MemberEvent::Paused(Pause::Provisional), now);
+        assert!(matches!(held, MemberAction::None | MemberAction::Dequeue));
+        let _ = apply(MemberEvent::Activated, now);
+        assert_eq!(
+            apply(MemberEvent::Moved { reason }, now),
+            MemberAction::Dequeue
+        );
+        let resumed = apply(MemberEvent::Resumed(Pause::Provisional), later);
+        assert_eq!(resumed, MemberAction::None, "an earlier choice is over");
+        assert_eq!(apply(MemberEvent::Tick, later), MemberAction::None);
+        assert_eq!(apply(MemberEvent::Activated, later), MemberAction::StartNow);
+    }
+}
+
 fn repointed(server: ServerIdentity, confirmed: bool) -> MemberEvent {
     MemberEvent::Repointed { server, confirmed }
 }

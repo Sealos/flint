@@ -110,6 +110,27 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - **Then** the sidebar updates without a restart. If the active cluster is removed, it is deselected with a notice above
   the main area, which stays until I dismiss it or the context returns. A file caught half-written does not make
   clusters flicker away.
+- A path in `kubeconfig_paths` may be a folder with one file per cluster. Its files are read in the order of their names
+  (compared byte by byte: `10` before `2`, `B` before `a`), in the folder's place in the list, and the first file that
+  defines a name wins. A file that is also listed by itself keeps its own place. A file put in the folder shows its
+  clusters by itself, and no sign-in command runs because of it.
+  - A new file that sorts before another one can take over a context, or the cluster or user entry it names. A cluster
+    whose definition moves to another file of the folder waits until I connect it again, whether it is selected, in the
+    open set or kept watching. The main area says "Not connected", names the file and offers Connect; a cluster kept
+    watching asks to be confirmed. Its session unlock and its allowed background sign-in end, and a write reviewed before
+    is refused, also when the server is the same. Its shells and log tabs end when the server or proxy is another one; on
+    the same server those already open go on. A cluster trusted in Settings stays trusted on its server.
+  - An edit within the same file, and the same definition in another file, behave as for a listed file: the cluster
+    connects again by itself, and an unlock holds on the same server.
+  - Saving a file that gives nothing, such as a note or a sign-in command's own cache, ends no port-forward and no
+    running sign-in.
+  - A file in it that is broken, half-written or can't be read counts as a listed one does: it is named, what it defined
+    stays, and writes to clusters it could redefine wait. A folder that can't be read, or that is gone after it gave a
+    cluster, is treated the same: its clusters stay, held, until it is back or its path is removed in Settings.
+  - Subfolders, hidden files, editor and lock leftovers and Markdown files are left out. Links are followed. A file that
+    shows no sign of being a kubeconfig is named in a quiet "Skipped, not a kubeconfig" line in the sidebar, and holds
+    nothing back. The limits are in [LIMITS.md](LIMITS.md).
+  - A folder named by `KUBECONFIG` is refused, as `kubectl` refuses it.
 - A kubeconfig file that is missing or can't be read is named in a notice above the main area, with Open Settings and
   Dismiss; it says that its clusters are not listed and whether Keep Watching is held back. A dismissed notice returns
   when that file fails in another way, or breaks again after it was read. A default `~/.kube/config` that never was
@@ -121,7 +142,9 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   it; it is not watched again by itself.
 - While a kubeconfig file can't be read, a cluster already gone when Flint started reads "not listed" with that file's
   name, and raises no alert.
-- Tests: unit (watcher, `flint-core/src/manager/missing_watch_tests.rs`), ui (`ui/watch_gaps_tests.rs`), cluster.
+- Tests: unit (watcher, `flint-core/src/manager/missing_watch_tests.rs`, folders in
+  `flint-core/src/kubeconfig/folder_tests.rs` and `flint-core/src/manager/kubeconfig_folder_tests.rs`), ui
+  (`ui/watch_gaps_tests.rs`), cluster.
 
 ### UP-12 Settings change outside the app
 - **When** `settings.toml` is edited by hand or by another Flint process, or is malformed.
@@ -1355,7 +1378,7 @@ Deferred until cluster sets are scheduled (#199).
 - **Then** each log limit is checked as I type it (lines per tab 1,000 to 1,000,000, MiB per tab 8 to 1,024, MiB for
   all tabs 64 to 16,384); a value out of range shows an error under its field, and Save writes nothing but brings that
   field into view until I fix it or Revert; quitting or closing with such a field asks to discard it. Text I type while
-  a Save is being written stays in the draft. Save writes every edit in one save, or none of them. Add… opens a file picker and adds the files I choose to the kubeconfig list (a file already listed, or one
+  a Save is being written stays in the draft. Save writes every edit in one save, or none of them. Add… opens a file picker and adds the files I choose, or on macOS folders of them, to the kubeconfig list (a file already listed, or one
   that is not there, is refused with a note; files already in the list stay accepted), Remove drops the row I chose,
   and after Save the clusters reload as after a hand edit.
   `PATH` takes absolute folders separated by colons and applies after a restart; left empty it uses the login shell's.
