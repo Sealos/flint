@@ -223,7 +223,11 @@ pub(super) fn raised_label(at: Timestamp, now: Timestamp, zone: &jiff::tz::TimeZ
 }
 
 /// The time today, the day too before today.
-pub(super) fn short_time(at: Timestamp, now: Timestamp, zone: &jiff::tz::TimeZone) -> String {
+pub(in crate::ui) fn short_time(
+    at: Timestamp,
+    now: Timestamp,
+    zone: &jiff::tz::TimeZone,
+) -> String {
     let (at, now) = (at.to_zoned(zone.clone()), now.to_zoned(zone.clone()));
     let format = if at.date() == now.date() {
         "%H:%M"

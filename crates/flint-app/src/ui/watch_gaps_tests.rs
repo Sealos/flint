@@ -8,7 +8,7 @@ use flint_core::handle::ClusterSummary;
 use flint_core::keep_watching::{KeepWatching, WatchedCluster};
 use flint_core::settings::Settings;
 use flint_core::{ClustersSnapshot, Command, Event};
-use gpui_kit::TestAppContext;
+use gpui_kit::{AppContext as _, TestAppContext};
 use serde_json::{Value, json};
 
 use super::super::background_tests::views;

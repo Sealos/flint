@@ -1716,7 +1716,7 @@ async fn a_watched_context_that_leaves_kubeconfig_is_told(cx: &mut TestAppContex
                 && matches!(
                     r.event,
                     AlertEvent::ClusterUnavailable {
-                        reason: Some(CoverageLoss::NotInKubeconfig),
+                        reason: Some(flint_core::alerts::CoverageLoss::NotInKubeconfig),
                         ..
                     }
                 )
