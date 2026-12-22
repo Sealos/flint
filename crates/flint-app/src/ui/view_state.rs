@@ -396,9 +396,11 @@ pub struct ExternalSecretsSetMemberState {
     pub id: String,
     pub cluster: String,
     pub shown: String,
-    /// `counted`, `empty`, `loading`, `forbidden`, `unreadable`, `no_operator`, `not_confirmed`,
-    /// `waiting` or `blocked`.
+    /// `counted`, `partly_read`, `out_of_date`, `empty`, `loading`, `forbidden`, `unreadable`,
+    /// `no_operator`, `not_confirmed`, `waiting` or `blocked`.
     pub state: &'static str,
+    /// What fails on it, of what was read (`1 store not ready, 2 External Secrets failing`).
+    pub failures: Option<String>,
     pub detail: String,
 }
 
