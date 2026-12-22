@@ -6232,7 +6232,7 @@ async fn bottom_sidebar_controls_are_labelled_and_reached_in_focus_order(cx: &mu
 // covers #1395: a set's header names its members and never offers the active cluster's choices.
 #[gpui_kit::test]
 async fn a_sets_alerts_menu_offers_its_members_by_name(cx: &mut TestAppContext) {
-    use gpui_kit::test::TestQueryExt as _;
+    use crate::ui::alert_center::menu::tests::{configure, in_menu};
 
     let dir = tempfile::tempdir().unwrap();
     let t = open_quiet_workspace(cx, dir.path()).await;
@@ -6244,20 +6244,16 @@ async fn a_sets_alerts_menu_offers_its_members_by_name(cx: &mut TestAppContext) 
         );
     });
     open_both(cx, &t).await;
-    crate::ui::alert_center::menu::tests::configure(cx, &t, true, &[("kind-beta", false)], &[]);
+    configure(cx, &t, true, &[("kind-beta", false)], &[]);
     assert_eq!(
         t.label(cx, "alerts-menu").as_deref(),
         Some("Alerts on for 1 of 2 members")
     );
     t.click(cx, "alerts-menu");
-    cx.update_window(t.window, |_, window, cx| {
-        window.render_frame(cx);
-        for item in ["kind-alpha: alerts on", "kind-beta: alerts off"] {
-            assert!(window.try_find_by_label(item).is_some(), "{item}");
-        }
-        for item in ["This cluster", "Alerts on", "Alerts off"] {
-            assert!(window.try_find_by_label(item).is_none(), "{item}");
-        }
-    })
-    .unwrap();
+    for item in ["kind-alpha: alerts on", "kind-beta: alerts off"] {
+        assert!(in_menu(cx, &t, item), "{item}");
+    }
+    for item in ["This cluster", "Alerts on", "Alerts off"] {
+        assert!(!in_menu(cx, &t, item), "{item}");
+    }
 }

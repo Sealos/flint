@@ -4,14 +4,14 @@ use std::time::Duration;
 use flint_core::SafeErrorText;
 use flint_core::cluster_status::FeedSource;
 use flint_core::keep_watching::KeepWatching;
-use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext};
 use serde_json::{Value, json};
 
 use super::{Reach, Report, Silence, Silent, WatchedCluster};
 use crate::notifications::FreedesktopSender;
 use crate::ui::alert_center::install_with;
-use crate::ui::alert_center::menu::tests::{configure, view};
+use crate::ui::alert_center::menu::tests::{configure, in_menu, view};
 use crate::ui::clusters::Coverage;
 use crate::ui::dashboard::cluster_card::ReadPhase;
 use crate::ui::support_tests::{TestWorkspace, open_workspace};
@@ -152,11 +152,7 @@ async fn a_rows_menu_offers_its_alert_setting_without_selecting_it(cx: &mut Test
     })
     .unwrap();
     cx.run_until_parked();
-    cx.update_window(t.window, |_, window, cx| {
-        window.render_frame(cx);
-        assert!(window.try_find_by_label("Alerts").is_some());
-    })
-    .unwrap();
+    assert!(in_menu(cx, &t, "Alerts"));
     t.model
         .read_with(cx, |model, _| assert!(model.active_cluster().is_none()));
 }

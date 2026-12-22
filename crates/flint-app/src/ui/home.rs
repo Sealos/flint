@@ -1565,14 +1565,19 @@ pub(super) fn render(
                     .gap_2()
                     .items_start()
                     .justify_between()
-                    .child(v_flex().gap_1().child(div().text_lg().child("Home")).child(
-                        div().text_sm().text_color(theme.muted_foreground).child(
-                            "Clusters kept watching show their health here. Opening this \
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(div().text_lg().child("Home"))
+                            .child(div().text_sm().text_color(theme.muted_foreground).child(
+                                "Clusters kept watching show their health here. Opening this \
                      screen connects nothing.",
-                        ),
-                    ))
+                            )),
+                    )
                     // The alerts inbox, which reads only what is already held.
-                    .children(alerts),
+                    .children(alerts.map(|alerts| div().flex_none().child(alerts))),
                 cx,
             ),
         )

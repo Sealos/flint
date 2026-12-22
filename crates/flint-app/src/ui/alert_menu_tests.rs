@@ -73,10 +73,14 @@ async fn workspace(cx: &mut TestAppContext, dir: &std::path::Path) -> TestWorksp
 }
 
 /// Whether the open menu holds an item or label reading `text`.
-fn in_menu(cx: &mut TestAppContext, t: &TestWorkspace, text: &str) -> bool {
+pub(in crate::ui) fn in_menu(cx: &mut TestAppContext, t: &TestWorkspace, text: &str) -> bool {
     cx.update_window(t.window, |_, window, cx| {
         window.render_frame(cx);
-        window.try_find_by_label(text).is_some()
+        window.elements().into_iter().any(|element| {
+            let in_popup = (element.path().iter())
+                .any(|id| matches!(id, gpui_kit::ElementId::Name(name) if name == "popup-menu"));
+            in_popup && element.label() == Some(text)
+        })
     })
     .unwrap()
 }

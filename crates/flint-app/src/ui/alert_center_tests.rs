@@ -676,7 +676,11 @@ fn a_recovered_problem_is_no_longer_open_and_a_second_raise_is() {
     let mut tracker = tracker();
     let first = raised(&mut tracker, &prod, "n1");
     // The same problem on another cluster is another incident.
-    let event = tracker.find(&first.tag).unwrap().event.clone();
+    let mut event = tracker.find(&first.tag).unwrap().event.clone();
+    let AlertEvent::Raised(alert) = &mut event else {
+        panic!("not a raise");
+    };
+    alert.cluster = "other".into();
     let elsewhere = tracker
         .record(event, &input(&other, Reading::NotWatched), at(600))
         .tag;
