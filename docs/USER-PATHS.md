@@ -1094,7 +1094,8 @@ Deferred until cluster sets are scheduled (#199).
   nothing meant to be kept watching, closing the last window quits, as before.
 - With none of them watched, the notification says monitoring is blocked instead. The menu bar item stays, with its own
   icon and "Monitoring blocked" with the reason, until no cluster is meant to be kept watching. Choosing a
-  "Sign in needed" row opens Flint at that cluster's row on Home; nothing signs in until I click there. A watch stopped
+  "Sign in needed" row opens Flint at that cluster's row on Home; nothing signs in until I click there. While a dialog
+  is open, the row leaves it as it is and says to close it first. A watch stopped
   for this session does not count. With `settings.toml` unreadable since launch Flint does not know what was watched:
   the item then only says that the file can't be read, and closing the last window quits.
 - Tests: unit and view (`ui/background_tests.rs`, `ui/single_instance.rs`,

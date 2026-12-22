@@ -175,13 +175,21 @@ impl Workspace {
     }
 
     /// Opens Home and goes to `cluster`'s row there, for the menu bar. Selects and connects
-    /// nothing.
+    /// nothing. Under a dialog, Settings included, it would take the keys from it: it says so
+    /// instead.
     pub(in crate::ui) fn show_home_cluster(
         &mut self,
         cluster: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if gpui_kit::component::WindowExt::has_active_dialog(window, cx) {
+            self.model.update(cx, |model, cx| {
+                model.last_error = Some("Close the open dialog to show this cluster.".to_owned());
+                cx.notify();
+            });
+            return;
+        }
         self.open_home(window, cx);
         // A screen over Home gives way to it now, not at the next draw: the row is looked for here.
         self.recordings_follow_main(cx);

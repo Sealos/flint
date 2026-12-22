@@ -151,19 +151,22 @@ fn state(
         total.incomplete |= counts.incomplete;
     }
     let not_checked = watching.saturating_sub(read);
-    total.incomplete |= not_checked > 0;
+    // Nobody knows how many a settings.toml unreadable since launch stopped.
+    let unknown = stopped.settings.is_some() && stopped.by_settings.is_none();
+    let unchecked = not_checked > 0 || unknown;
+    total.incomplete |= unchecked;
     let (icon, severity) = if total.critical > 0 {
         (Icon::Critical, "Critical")
     } else if total.warning > 0 {
         (Icon::Warning, "Warning")
-    } else if not_checked > 0 {
+    } else if unchecked {
         (Icon::NotChecked, "Not checked")
     } else {
         (Icon::Watching, "Watching")
     };
     let mut summary = format!("Flint · {severity}");
     // "At least 0 problems" says nothing when no read cluster shows one.
-    if total.count() > 0 || not_checked == 0 {
+    if total.count() > 0 || !unchecked {
         let qualifier = if total.incomplete { "at least " } else { "" };
         summary.push_str(&format!(
             " · {qualifier}{}",
@@ -177,7 +180,7 @@ fn state(
     if let Some(problem) = stopped.settings {
         summary.push_str(&format!(" · {}", settings_words(problem)));
     }
-    let count = if total.count() == 0 && not_checked > 0 {
+    let count = if total.count() == 0 && unchecked {
         "?".to_owned()
     } else {
         total.text()
