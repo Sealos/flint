@@ -806,7 +806,8 @@ opens in a tab in the bottom dock.
   control character other than a tab acts as a key even inside a bracketed paste (Ctrl-C), so text holding one is
   asked about in any mode. Enter cancels; only the paste button sends it, and only to the shell attempt it was asked
   for, while it still takes pastes the way the question said (`ExecSession::ask_paste`, `paste_confirmed`): as typed
-  lines, or as one paste without its escape characters. Whether the program has
+  lines, or as one paste without its escape characters. The question follows the rule for keys that a write's
+  confirmation has (`confirm_keys.rs`). Whether the program has
   bracketed paste on is the core's call when the paste arrives (`ExecSession::paste_if_bracketed`), not the tab's
   last snapshot: bash turns it off while it runs a command. A clipboard over 256 KB is refused with a note rather
   than queued: the session's input channel is unbounded (#152).

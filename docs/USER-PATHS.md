@@ -192,6 +192,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - **Then** the old cluster's watches stop. Switching back loads fresh data; a cluster kept watching keeps its recent
   lists (UP-78). Log and exec sessions keep running across the switch; a port-forward keeps running only if its
   cluster has keep watching on. One never starts on a connection a click signed in for a fleet action alone (UP-103).
+- A switch or a closed set that would end a port-forward says in its question how Keep Watching would keep it: turned
+  on, or signed in or confirmed again where it is on and waits for that. Where it could not, the question says nothing.
 - A move that would end a running port-forward asks first, naming each one by its quoted cluster and its target, local
   address and remote port; Enter cancels and nothing moves. It asks before a switch (also the first pick, and a pick
   of the selected cluster that leaves a set), Disconnect (which on the selected cluster ends the forwards of every
@@ -377,7 +379,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   20,000 characters or 1,000 lines it says how much it does not show. Text with a control character (such as Ctrl-C;
   tabs aside) asks in every shell, with the character drawn as a symbol or code, and a printed symbol of that kind as
   its code. The text is shown as it arrives: escape characters that are left out are not drawn, and the question says
-  so. Enter cancels, and only the paste
+  so. The question opens by itself, so a key held or pressed before it could be read does not send the paste, as for a
+  write (UP-53). Enter cancels, and only the paste
   button sends it. A huge clipboard is refused. If the context is re-pointed at another API server, Flint ends its connection to the shell and says why;
   what runs in it may go on in the pod. A command I choose runs as
   typed, with no shell around it: spaces separate its arguments, quotes keep words together, and `$`, `*`, `|` and the
@@ -417,7 +420,10 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   With something else to end, or started between the two presses, the question opens instead and names them. Quit from
   the app menu, the palette or the tray asks even when only watching stops, and
   closing the last window leaves Flint running with no window (UP-159). Cmd-J shows and hides the
-  dock, and its height is remembered. Every tab names its cluster beside its title, except Port Forwards, which holds
+  dock, and its height is remembered. A button beside Hide maximizes the dock and restores it. A cluster's "2 live"
+  in the sidebar shows the dock on what is open on that cluster, also when hidden, without selecting it; again goes to
+  the next one. Its tooltip says what ends its port forwards. **Close Ended Dock Tabs** closes every log and shell tab
+  that ended or failed, and none that runs. Every tab names its cluster beside its title, except Port Forwards, which holds
   every cluster's and names each over its forwards (UP-70), and two clusters never read the
   same. The cluster's name leads with its colour tag, if it has one, also in the tab list, a shell's toolbar and the
   port-forward form; an open shell has the tag's strip along its top. The questions before a paste, closing a running
@@ -848,6 +854,10 @@ M4 used every number in the 6x block, so its later paths continue at UP-120.
   and Forward are checked against the forward's own cluster, whichever one is selected. Forward and Restart are refused
   for a cluster that is neither selected, nor in the open set, nor kept watching, as the forward would end at the next
   change of cluster: the refusal says to select it or keep watching it.
+- Every listening row has **Copy Address** (`127.0.0.1:8080`), also in its menu, and **Copy URL** in the menu for a
+  port that says it speaks HTTP. A forward in use says so ("2 connections open") on its row, and as counted when asked
+  in the questions that would end it, Quit and Close Window among them. **Stop** ends a forward at once and keeps its row as `Stopped`, with Restart (the same target and
+  local port, under the same checks) and Dismiss. **Clear Ended** takes every ended row away and touches none that runs.
 - The tab's dot shows its worst forward: red once one failed, amber while one drops connections, green only when all
   is well. The tab list counts them ("2 listening, 1 failed").
 - A forward that fails by itself is announced over the dock, also with the dock hidden and another cluster selected.
