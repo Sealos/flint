@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use flint_core::handle::ClusterSummary;
-use flint_core::keep_watching::{KeepWatching, WatchedCluster};
+use flint_core::keep_watching::{KeepWatching, MAX_WATCHED_CLUSTERS, WatchedCluster};
 use flint_core::settings::Settings;
 use flint_core::{ClustersSnapshot, Command, Event};
 use gpui_kit::{AppContext as _, TestAppContext};
@@ -173,7 +173,10 @@ async fn a_fixed_file_that_waits_for_a_restart_is_not_called_invalid(cx: &mut Te
 fn watches_stopped_by_a_file_unreadable_at_launch_are_unknown() {
     let mut gaps = WatchGaps::default();
     // The first report of a run finds it broken: how many were saved is not known.
-    let saved = |count: usize| (0..count).map(|i| format!("c{i}")).collect::<Vec<_>>();
+    let saved = |count: usize| {
+        let entry = |i| WatchedCluster::new(format!("c{i}"), "https://prod");
+        (0..count).map(entry).collect::<Vec<_>>()
+    };
     gaps.settings_changed(saved(0), true, false);
     assert_eq!(gaps.watched_before, None);
     // Broken again in another way, still unknown.
@@ -659,7 +662,9 @@ async fn a_refusal_before_a_restart_says_to_restart(cx: &mut TestAppContext) {
 async fn a_cluster_past_the_cap_is_not_missing(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = fed(cx, dir.path()).await;
-    let gone: Vec<String> = (0..MAX_WATCHED_CLUSTERS).map(|i| format!("c{i:02}")).collect();
+    let gone: Vec<String> = (0..MAX_WATCHED_CLUSTERS)
+        .map(|i| format!("c{i:02}"))
+        .collect();
     let saved: Vec<&str> = std::iter::once("kind-alpha")
         .chain(gone.iter().map(String::as_str))
         .collect();

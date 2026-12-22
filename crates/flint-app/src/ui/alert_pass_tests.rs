@@ -21,7 +21,7 @@ use super::super::tests::{
 use super::super::{
     AlertCenter, AlertJudge, Delivery, MAX_DISCARDED, PASS_EVERY, PASS_GAP, Reading, kept_watching,
 };
-use super::{AlertConfig, Found, Held, Judged, PassInput, Presence, Running, Seen};
+use super::{AlertConfig, Found, Held, Judged, PassInput, Running, Seen};
 use crate::notifications::{FreedesktopSender, Notification};
 use crate::ui::support_tests::{WAIT, kubeconfig_yaml, open_workspace, open_workspace_with};
 
@@ -107,128 +107,16 @@ impl Late {
     }
 }
 
-// covers UP-124: a watched cluster whose context leaves kubeconfig is told as a coverage loss after
-// the grace period, once, and that ends with its first full check back on the same server, though
-// in a new slot. On another server nothing of it carries over.
-#[test]
-fn a_context_that_leaves_kubeconfig_is_a_coverage_loss_until_it_is_back() {
-    use flint_core::alerts::CoverageLoss;
-    for same_server in [true, false] {
-        let prod = connected(PROD);
-        let discovery = complete();
-        let mut tracker = tracker();
-        let healthy = snapshot(PROD, Vec::new(), at(0));
-        tracker.observe(&[kept(&prod, feed_of(&healthy, &discovery))], at(0));
-
-        let gone = || [kept(&prod, Reading::Missing)];
-        let grace = tracker.grace.as_secs();
-        assert!(tracker.observe(&gone(), at(10)).is_empty(), "in its grace");
-        assert_eq!(tracker.observe(&gone(), at(10 + grace)).len(), 1);
-        assert!(tracker.observe(&gone(), at(20 + grace)).is_empty(), "once");
-        assert!(matches!(
-            tracker.recent().next().unwrap().event,
-            AlertEvent::ClusterUnavailable {
-                reason: Some(CoverageLoss::NotInKubeconfig),
-                ..
-            }
-        ));
-
-        let mut back = prod.clone();
-        back.generation += 1;
-        back.definition += 1;
-        if !same_server {
-            back.info.server = Some("https://elsewhere.example".into());
-        }
-        let left = |tracker: &AlertTracker| {
-            let mut told = tracker.recent().filter(|r| {
-                matches!(
-                    r.event,
-                    AlertEvent::ClusterUnavailable {
-                        reason: Some(CoverageLoss::NotInKubeconfig),
-                        ..
-                    }
-                )
-            });
-            told.any(|r| !r.acknowledged)
-        };
-        assert!(left(&tracker));
-        // Connecting again is not a check yet.
-        assert!(
-            tracker
-                .observe(&[kept(&back, Reading::Lost)], at(30 + grace))
-                .is_empty()
-        );
-        let healthy = snapshot(PROD, Vec::new(), at(40 + grace));
-        tracker.observe(
-            &[kept(&back, feed_of(&healthy, &discovery))],
-            at(40 + grace),
-        );
-        let closed = tracker
-            .recent()
-            .any(|r| matches!(r.event, AlertEvent::ClusterAvailable { .. }));
-        assert_eq!(closed, same_server);
-        assert!(!left(&tracker), "it no longer says that it is gone");
-    }
-}
-
-// covers UP-124: a context that is back and can't be checked, on another server too, is told for
-// what keeps it so now, and no longer as gone. While a file that may define it can't be read,
-// nothing changes.
-#[test]
-fn a_context_that_is_back_and_needs_a_sign_in_is_told_as_that() {
-    use flint_core::alerts::CoverageLoss::{NotInKubeconfig, SignIn};
-    for same_server in [true, false] {
-        let prod = connected(PROD);
-        let mut tracker = tracker();
-        let grace = tracker.grace.as_secs();
-        let open = |tracker: &AlertTracker| -> Vec<_> {
-            (tracker.recent())
-                .filter(|r| !r.acknowledged)
-                .filter_map(|r| match &r.event {
-                    AlertEvent::ClusterUnavailable { reason, .. } => *reason,
-                    _ => None,
-                })
-                .collect()
-        };
-        for second in [0, grace] {
-            tracker.observe(&[kept(&prod, Reading::Missing)], at(second));
-        }
-        assert_eq!(open(&tracker), [NotInKubeconfig]);
-        let paused = TrackerInput {
-            presence: Some(Presence::Paused),
-            left: true,
-            ..input(&prod, Reading::NotWatched)
-        };
-        for second in [grace + 1, grace + 200] {
-            assert!(
-                tracker
-                    .observe(std::slice::from_ref(&paused), at(second))
-                    .is_empty()
-            );
-        }
-        assert_eq!(open(&tracker), [NotInKubeconfig], "nothing new is known");
-
-        let mut back = prod.clone();
-        back.generation += 1;
-        if !same_server {
-            back.info.server = Some("https://elsewhere.example".into());
-        }
-        let since = grace + 201;
-        for second in [since, since + grace, since + 2 * grace] {
-            tracker.observe(&[kept(&back, Reading::SignIn)], at(second));
-        }
-        assert_eq!(open(&tracker), [SignIn], "same server: {same_server}");
-    }
-}
-
 /// The outages the inbox holds that nobody closed, and how many it was ever told of.
-fn outages(tracker: &AlertTracker) -> (Vec<flint_core::alerts::CoverageLoss>, usize) {
+pub(in super::super) fn outages(
+    tracker: &AlertTracker,
+) -> (Vec<flint_core::alerts::CoverageLoss>, usize) {
     let mut open = Vec::new();
     let mut told = 0;
     for recent in tracker.recent() {
         if let AlertEvent::ClusterUnavailable { reason, .. } = &recent.event {
             told += 1;
-            open.extend(reason.filter(|_| !recent.acknowledged));
+            open.extend(reason.filter(|_| recent.is_open_outage()));
         }
     }
     (open, told)

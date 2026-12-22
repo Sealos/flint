@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use flint_core::ClusterId;
 use flint_core::display::{file_name, single_line};
 use flint_core::handle::ClusterSummary;
-use flint_core::keep_watching::{KeepWatching, MAX_WATCHED_CLUSTERS, WatchedCluster};
+use flint_core::keep_watching::{KeepWatching, WatchedCluster};
 use flint_core::problem_objects::SeverityCounts;
 use jiff::Timestamp;
 
@@ -70,7 +70,7 @@ pub(super) struct WatchGaps {
     settings_seen: bool,
     /// The saved watches in force when `settings.toml` stopped being readable. `None` while it
     /// reads, or when it never did in this run: then nobody knows.
-    watched_before: Option<Vec<ClusterId>>,
+    watched_before: Option<Vec<WatchedCluster>>,
     /// The selected cluster that left kubeconfig, until dismissed or back.
     removed_active: Option<ClusterId>,
     /// The unread kubeconfig files whose notice was dismissed, while they stay as they were.
@@ -260,7 +260,7 @@ impl WatchGaps {
     /// the settings were readable if `was_readable`; now they are if `readable`.
     pub fn settings_changed(
         &mut self,
-        watched: Vec<ClusterId>,
+        watched: Vec<WatchedCluster>,
         was_readable: bool,
         readable: bool,
     ) {
@@ -288,14 +288,17 @@ impl ClustersModel {
         })
     }
 
-    /// The saved watches in force, in their saved order: not one stopped for this session, nor one
-    /// past the cap.
+    /// The saved watches in force, in their saved order: those the core watches, without the ones
+    /// stopped for this session.
     fn saved_in_force(&self) -> Vec<&WatchedCluster> {
-        let mut seen = HashSet::new();
-        (self.settings.watched_clusters.iter())
-            .filter(|entry| seen.insert(entry.context.as_str()))
+        let settings = &self.settings;
+        // The entry the core goes by, if it is among those that may run.
+        let in_force = |entry: &&WatchedCluster| {
+            (settings.watched_cluster(&entry.context)).is_some_and(|by| std::ptr::eq(by, *entry))
+        };
+        (settings.watched_clusters.iter())
+            .filter(in_force)
             .filter(|entry| self.session_choice(&entry.context) != Some(false))
-            .take(MAX_WATCHED_CLUSTERS)
             .collect()
     }
 
@@ -314,27 +317,11 @@ impl ClustersModel {
         if !self.loaded {
             return Vec::new();
         }
-        let listed = |cluster: &str| self.clusters.iter().any(|c| c.info.name == cluster);
         let saved = self.saved_in_force();
-        let unread: Vec<String> = (self.kubeconfig_errors.iter())
-            .map(|(path, _)| shown_file(path))
-            .collect();
+        let listed = |cluster: &str| self.is_listed(cluster);
         let mut missing: Vec<MissingWatch> = (saved.iter())
             .filter(|entry| !listed(&entry.context))
-            .map(|entry| match self.gaps.departed.get(&entry.context) {
-                Some(departed) => departed.missing(entry.api_server(), false),
-                None => MissingWatch {
-                    cluster: entry.context.clone(),
-                    server: entry.api_server().to_owned(),
-                    since: None,
-                    // One that left in this run was confirmed gone: the core keeps listing a
-                    // context that an unreadable file defined.
-                    unread: unread.clone(),
-                    session: false,
-                    last: None,
-                    counts: None,
-                },
-            })
+            .map(|entry| self.missing_watch(entry))
             .collect();
         let mut session: Vec<_> = (self.gaps.departed.values())
             .filter(|departed| departed.session == Some(true))
@@ -345,6 +332,42 @@ impl ClustersModel {
         session.sort_by(|a, b| a.cluster.cmp(&b.cluster));
         missing.extend(session);
         missing
+    }
+
+    fn is_listed(&self, cluster: &str) -> bool {
+        self.clusters.iter().any(|c| c.info.name == cluster)
+    }
+
+    /// The saved watch `entry`, whose context is not listed.
+    fn missing_watch(&self, entry: &WatchedCluster) -> MissingWatch {
+        if let Some(departed) = self.gaps.departed.get(&entry.context) {
+            // It left in this run, so it was confirmed gone: the core keeps listing a context that
+            // an unreadable file defined.
+            return departed.missing(entry.api_server(), false);
+        }
+        MissingWatch {
+            cluster: entry.context.clone(),
+            server: entry.api_server().to_owned(),
+            since: None,
+            unread: (self.kubeconfig_errors.iter())
+                .map(|(path, _)| shown_file(path))
+                .collect(),
+            session: false,
+            last: None,
+            counts: None,
+        }
+    }
+
+    /// The saved watches not listed that were in force when `settings.toml` stopped being readable.
+    /// Whether they still are is not known until it reads again.
+    pub(super) fn held_watches(&self) -> Vec<MissingWatch> {
+        if self.settings_error.is_none() {
+            return Vec::new();
+        }
+        (self.gaps.watched_before.iter().flatten())
+            .filter(|entry| !self.is_listed(&entry.context))
+            .map(|entry| self.missing_watch(entry))
+            .collect()
     }
 
     /// Forgets that `cluster` was watched for this session when it left kubeconfig.
@@ -369,9 +392,7 @@ impl ClustersModel {
 
     /// Notes what the settings about to be replaced had in force.
     pub(super) fn note_settings(&mut self, readable: bool) {
-        let watched = (self.saved_in_force().iter())
-            .map(|entry| entry.context.clone())
-            .collect();
+        let watched = self.saved_in_force().into_iter().cloned().collect();
         let was_readable = self.settings_error.is_none();
         self.gaps.settings_changed(watched, was_readable, readable);
     }
@@ -406,7 +427,7 @@ impl ClustersModel {
             return Some(0);
         }
         let watched = self.gaps.watched_before.as_ref()?;
-        let left = |cluster: &&ClusterId| self.session_choice(cluster).is_none();
+        let left = |entry: &&WatchedCluster| self.session_choice(&entry.context).is_none();
         Some(watched.iter().filter(left).count())
     }
 

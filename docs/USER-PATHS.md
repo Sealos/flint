@@ -113,10 +113,9 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   there is not announced. The collapsed sidebar marks both.
 - A cluster kept watching whose context leaves kubeconfig keeps a row on Home, "Not in kubeconfig since 14:02" with its
   last known counts, and counts as unavailable. Nothing reads or connects it. After the usual grace period it raises a
-  coverage alert, which closes with its first full check once the context is back on the same server. Stop Watching on
-  the row forgets it. A sign-in command still has to be allowed again after the context returns. One back but still not
-  checked, or back on another server, is told as that instead. A cluster watched for this session only keeps a row too,
-  marked so, until it is back or I stop it; it is not watched again by itself.
+  coverage alert (UP-124). Stop Watching on the row forgets it. A sign-in command still has to be allowed again after
+  the context returns. A cluster watched for this session only keeps a row too, marked so, until it is back or I stop
+  it; it is not watched again by itself.
 - While a kubeconfig file can't be read, a cluster already gone when Flint started reads "not listed" with that file's
   name, and raises no alert.
 - Tests: unit (watcher, `flint-core/src/manager/missing_watch_tests.rs`), ui (`ui/watch_gaps_tests.rs`), cluster.
@@ -986,6 +985,11 @@ Deferred until cluster sets are scheduled (#199).
   Each entry says when it was raised. One from an earlier run says so too, keeps its acknowledgement and
   snooze, and shows once its context points at the API server it was raised on; opening it goes to that context only while it still does. A
   history file that cannot be read starts the view empty and never stops Flint from starting.
+- One outage of a watched cluster is one alert, from the first check it misses to its next full check, also through a
+  restart of Flint. When what keeps it from being checked changes (not in kubeconfig, sign-in, unreachable), the
+  alert's text and the time of the change follow, with no second notification. It closes with a recovery at a full
+  check, or as ended when I stop watching the cluster or its context points at another server. While `settings.toml`
+  or a kubeconfig file can't be read, no such alert is told, changed or closed.
 - **Send Test Notification** in Settings > Alerts (or the command palette, which opens that page) works even with desktop alerts off, and never asks the system for permission: only turning notifications on does. Settings shows the system's answer beside the test button and reports delivery for real alerts separately. The last permission answer and the last real delivery stay shown after alerts are turned off; a refusal is shown once. Clicking a test notification does not bring Flint forward.
 - Tests: e2e (`flint-e2e/tests/app/notifications.rs`), ui (`ui/alert_inbox_tests.rs`).
 

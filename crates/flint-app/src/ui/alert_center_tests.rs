@@ -135,8 +135,8 @@ pub(super) struct TrackerInput<'a> {
     pub(super) origin: AlertOrigin,
     pub(super) label: String,
     pub(super) reading: Reading<'a>,
-    /// By `reading` when not given.
-    pub(super) presence: Option<super::Presence>,
+    pub(super) unsure: bool,
+    pub(super) provisional: bool,
     pub(super) left: bool,
     pub(super) watching: bool,
     pub(super) deliver: bool,
@@ -151,10 +151,8 @@ impl TrackerInput<'_> {
             cluster: Arc::clone(&self.cluster),
             origin: self.origin.clone(),
             label: self.label.clone(),
-            presence: self.presence.unwrap_or(match self.reading {
-                Reading::Missing => super::Presence::Missing,
-                _ => super::Presence::Listed,
-            }),
+            unsure: self.unsure,
+            provisional: self.provisional,
             left: self.left,
             watching: self.watching,
             deliver: self.deliver,
@@ -282,7 +280,8 @@ pub(super) fn input<'a>(cluster: &ClusterSummary, reading: Reading<'a>) -> Track
         origin: AlertOrigin::of(cluster),
         label: cluster.info.name.clone(),
         reading,
-        presence: None,
+        unsure: false,
+        provisional: false,
         left: false,
         watching: false,
         deliver: true,
@@ -1842,11 +1841,7 @@ fn passes(cx: &mut TestAppContext, center: &gpui_kit::Entity<AlertCenter>) {
 /// The outages of `cluster` that nobody closed.
 fn open_outages(center: &AlertCenter, cluster: &str) -> Vec<String> {
     (center.tracker.recent())
-        .filter(|r| {
-            &*r.notification.cluster == cluster
-                && !r.acknowledged
-                && matches!(r.event, AlertEvent::ClusterUnavailable { .. })
-        })
+        .filter(|r| &*r.notification.cluster == cluster && r.is_open_outage())
         .map(|r| r.id.clone())
         .collect()
 }
@@ -1862,7 +1857,9 @@ async fn a_restart_behind_a_broken_file_closes_no_outage(cx: &mut TestAppContext
         !outages(center, "prod").is_empty()
     });
     let first = center.read_with(cx, |center, _| outages(center, "prod"));
-    center.update(cx, |center, cx| center.save_on_quit(cx)).await;
+    center
+        .update(cx, |center, cx| center.save_on_quit(cx))
+        .await;
     drop(center);
 
     list_without(cx, &t, "none", &["/k/broken.yaml"]);
@@ -1901,10 +1898,7 @@ async fn a_broken_settings_file_keeps_a_missing_clusters_alert(cx: &mut TestAppC
         restart_needed: false,
         trust_settled: 0,
     };
-    for event in [
-        broken,
-        saved_watches(&[("kind-beta", t.server.as_str())]),
-    ] {
+    for event in [broken, saved_watches(&[("kind-beta", t.server.as_str())])] {
         t.feed(cx, event);
         passes(cx, &center);
         let now = center.read_with(cx, |center, _| {
@@ -2151,7 +2145,8 @@ async fn investigate_copies_a_plain_prompt_for_any_cluster(cx: &mut TestAppConte
             highest: Some(ProblemSeverity::Critical),
         });
         let input = TrackerInput {
-            presence: None,
+            unsure: false,
+            provisional: false,
             left: false,
             turned_off: 0,
             rules: Vec::new(),
@@ -2466,7 +2461,8 @@ async fn a_stale_alert_click_does_not_override_a_later_navigation(cx: &mut TestA
             highest: Some(ProblemSeverity::Critical),
         });
         let input = TrackerInput {
-            presence: None,
+            unsure: false,
+            provisional: false,
             left: false,
             turned_off: 0,
             rules: Vec::new(),
@@ -2581,7 +2577,8 @@ async fn a_cancelled_alert_click_does_not_close_the_open_set(cx: &mut TestAppCon
             highest: Some(ProblemSeverity::Critical),
         });
         let input = TrackerInput {
-            presence: None,
+            unsure: false,
+            provisional: false,
             left: false,
             turned_off: 0,
             rules: Vec::new(),

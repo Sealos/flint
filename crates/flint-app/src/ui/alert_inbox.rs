@@ -179,10 +179,16 @@ impl Row {
             level: Level::of(&alert.event),
             acknowledged: alert.acknowledged,
             snoozed: alert.snoozed_until.is_some(),
-            when: if alert.earlier_run {
-                earlier_run_label(alert.at, now, zone)
-            } else {
-                raised_label(alert.at, now, zone)
+            when: {
+                let raised = if alert.earlier_run {
+                    earlier_run_label(alert.at, now, zone)
+                } else {
+                    raised_label(alert.at, now, zone)
+                };
+                match alert.outage_note(now, zone) {
+                    Some(note) => format!("{raised} · {note}"),
+                    None => raised,
+                }
             },
             unsent: (alert.delivery == super::Delivery::Off).then(|| alert.delivery.text()),
             replay: None,

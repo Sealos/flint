@@ -21,6 +21,7 @@
 //!   ever kept.
 //! - **A panic is a failed pass.** It is shown in the Alerts view until a pass works. What it read is
 //!   let go of, as reading it again could fail again.
+//! - **An outage lives in the inbox.** Each pass is handed the ones open there ([`super::outage`]).
 //! - **Timed by its start.** Hold-downs, cooldowns and an incident's time count from when the pass
 //!   read the feeds, however late its answer is.
 
@@ -33,32 +34,22 @@ use std::sync::Arc;
 
 use flint_core::alerts::{
     AlertConfig, AlertEngine, AlertEvent, AlertKey, ClusterLimitReached, ClusterSnapshot,
-    CoverageLoss,
+    CoverageLoss, OutageChange,
 };
 use flint_core::discovery::ClusterDiscovery;
 use flint_core::problems::{Problem, ProblemKind};
-use flint_core::settings::server_identity;
 use flint_core::suppressions::Suppression;
 use flint_core::telemetry::{Availability, KeptCoverage, TelemetrySnapshot};
 use flint_core::thresholds::Thresholds;
 use gpui_kit::Task;
 use jiff::{SignedDuration, Timestamp};
 
+use super::outage::OpenOutages;
 use super::{
-    ALL_KINDS, AlertOrigin, AlertTracker, Delivery, Reading, RecentAlert, UNWATCHED_GRACE,
-    coverage_loss, out_of_scope_kinds,
+    ALL_KINDS, AlertOrigin, AlertTracker, Delivery, Reading, UNWATCHED_GRACE, coverage_loss,
+    out_of_scope_kinds,
 };
 use crate::notifications::Notification;
-
-/// Whether kubeconfig lists a cluster.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Presence {
-    Listed,
-    /// A kubeconfig file that can't be read could still define or change it: nothing new is known.
-    Paused,
-    /// It is kept watching, and its context is gone.
-    Missing,
-}
 
 /// What decides a pass for one cluster, besides what its feed holds.
 #[derive(Clone, Debug, PartialEq)]
@@ -67,8 +58,11 @@ pub(super) struct Standing {
     pub(super) origin: AlertOrigin,
     /// What a notification calls it ([`flint_core::display::ClusterNames::with_real`]).
     pub(super) label: String,
-    /// Whether kubeconfig lists it.
-    pub(super) presence: Presence,
+    /// It is not known now whether it is kept watching or where it is: a file that says so can't be
+    /// read, or the core has not said it yet. An outage told of it stays as it is.
+    pub(super) unsure: bool,
+    /// The server it shows may not be its own: a kubeconfig file can't be read.
+    pub(super) provisional: bool,
     /// It was paused or disconnected, and nothing of it is told until it is back. A feed that only
     /// restarts does not count.
     pub(super) left: bool,
@@ -193,6 +187,7 @@ pub(super) struct PassInput {
     earlier: Vec<Seen>,
     seen: Seen,
     unacknowledged: Vec<Unacknowledged>,
+    outages: OpenOutages,
 }
 
 impl PassInput {
@@ -214,10 +209,12 @@ impl PassInput {
                 .iter()
                 .any(|cluster| !cluster.rules.is_empty());
         let unacknowledged = inbox.begin(&view, suppressing, now);
+        let outages = inbox.begin_outages(&view, now);
         Self {
             earlier,
             seen: Seen { view, held, now },
             unacknowledged,
+            outages,
         }
     }
 
@@ -231,7 +228,7 @@ impl PassInput {
             judge.set_coverage_loss_after(view.grace);
             let mut found = Found::default();
             for seen in self.earlier.iter().chain([&self.seen]) {
-                judge.observe(view, seen, &self.unacknowledged, &mut found);
+                judge.observe(view, seen, &self.unacknowledged, &self.outages, &mut found);
             }
             Judged {
                 judge: Arc::new(judge),
@@ -274,18 +271,27 @@ impl Judged {
     }
 }
 
+/// What a pass has to say about one cluster.
+#[derive(Clone, Debug)]
+enum Change {
+    /// To enter and send.
+    Tell(AlertEvent),
+    /// Of an outage already told: the inbox follows it, and nothing is sent.
+    Outage(OutageChange),
+}
+
 /// What a pass found.
 #[derive(Default)]
 struct Found {
     /// What to report of each cluster and when it was read, in the order to report it. A message
     /// about several clusters is with the first of them.
-    events: Vec<(Arc<str>, AlertEvent, Timestamp)>,
+    changes: Vec<(Arc<str>, Change, Timestamp)>,
     /// Clusters the last reading could check for every kind of problem.
     checked: BTreeSet<Arc<str>>,
     /// The tag of each alert in the inbox whose problem is suppressed.
     suppressed: Vec<String>,
-    /// Clusters no longer missing from kubeconfig whose alert saying so is over.
-    back: BTreeSet<Arc<str>>,
+    /// The clusters whose engine was handed the outage the inbox holds open.
+    recalled_outages: HashSet<Arc<str>>,
 }
 
 /// A pass under way.
@@ -306,13 +312,6 @@ pub struct AlertJudge {
     /// The clusters [`Self::quiet_engine`] follows.
     pub(super) quiet: HashSet<Arc<str>>,
     pub(super) origins: HashMap<Arc<str>, AlertOrigin>,
-    /// The clusters whose context was gone when kubeconfig was last known.
-    missing: HashSet<Arc<str>>,
-    /// The clusters back on the server they left, and since when, until a full check or until
-    /// their outage is told again for what keeps it going now.
-    returned: HashMap<Arc<str>, Timestamp>,
-    /// [`View::grace`] of the last pass.
-    grace: SignedDuration,
     unwatched_since: HashMap<Arc<str>, Timestamp>,
     /// [`Standing::turned_off`] of each cluster in its last pass.
     turned_off: HashMap<Arc<str>, u64>,
@@ -328,9 +327,6 @@ impl AlertJudge {
             quiet_engine: AlertEngine::new(config),
             quiet: HashSet::new(),
             origins: HashMap::new(),
-            missing: HashSet::new(),
-            returned: HashMap::new(),
-            grace: config.coverage_loss_after,
             unwatched_since: HashMap::new(),
             turned_off: HashMap::new(),
             #[cfg(test)]
@@ -339,7 +335,6 @@ impl AlertJudge {
     }
 
     fn set_coverage_loss_after(&mut self, grace: SignedDuration) {
-        self.grace = grace;
         self.engine.set_coverage_loss_after(grace);
         self.quiet_engine.set_coverage_loss_after(grace);
     }
@@ -348,8 +343,6 @@ impl AlertJudge {
         self.engine.forget(cluster);
         self.quiet_engine.forget(cluster);
         self.origins.remove(cluster);
-        self.missing.remove(cluster);
-        self.returned.remove(cluster);
         self.unwatched_since.remove(cluster);
     }
 
@@ -381,6 +374,7 @@ impl AlertJudge {
         view: &View,
         seen: &Seen,
         unacknowledged: &[Unacknowledged],
+        outages: &OpenOutages,
         found: &mut Found,
     ) {
         let (clusters, now) = (&view.clusters, seen.now);
@@ -400,7 +394,6 @@ impl AlertJudge {
         }
         self.quiet.retain(|known| listed.contains(&**known));
         self.turned_off.retain(|known, _| listed.contains(&**known));
-        self.missing.retain(|known| listed.contains(&**known));
         found.checked.clear();
         for input in clusters {
             let Some((then, held)) = before.get(&*input.cluster) else {
@@ -412,32 +405,26 @@ impl AlertJudge {
             let reading = held.reading();
             let mut input = Cow::Borrowed(input);
             if input.watching && !then.watching {
-                input.to_mut().watching = false;
+                // Not stopped since: only what was seen then says nothing of its watch.
+                let input = input.to_mut();
+                (input.watching, input.unsure) = (false, true);
             }
             let input = &*input;
-            match input.presence {
-                Presence::Missing => {
-                    self.missing.insert(Arc::clone(&input.cluster));
-                }
-                // It may be back or still gone: what was told of it stands until that is known.
-                Presence::Paused if self.missing.contains(&input.cluster) => {
-                    self.engine_of(&input.cluster).mark_unknown(&input.cluster);
-                    continue;
-                }
-                Presence::Paused => {}
-                Presence::Listed if self.missing.remove(&input.cluster) => {
-                    self.returned(input, now, found);
-                }
-                Presence::Listed => {}
-            }
-            // A context that now means another cluster shares no history with the old one.
-            if self
-                .origins
-                .get(&input.cluster)
-                .is_some_and(|origin| *origin != input.origin)
+            // A context that now means another cluster shares no history with the old one. On the
+            // same server only its outage goes on: it was not checked meanwhile.
+            if let Some(origin) = self.origins.get(&input.cluster)
+                && *origin != input.origin
             {
-                self.forget(&input.cluster);
+                if origin.same_server(input.origin.pin.server.as_deref()) {
+                    self.engine_of(&input.cluster).restart(&input.cluster, now);
+                    self.unwatched_since.remove(&input.cluster);
+                    let origin = input.origin.clone();
+                    self.origins.insert(Arc::clone(&input.cluster), origin);
+                } else {
+                    self.forget(&input.cluster);
+                }
             }
+            self.recall_outage(input, outages, found);
             // Turning notifications on or off for a cluster carries its state to the engine of
             // its new kind. Its alerts stay listed. Off and on again since the last pass, it goes
             // through the same step, which drops what was counted for a summary.
@@ -449,15 +436,15 @@ impl AlertJudge {
             }
             let events = match reading {
                 Reading::NotWatched if !input.watching => {
-                    self.note_unwatched(&input.cluster, now);
-                    if !self.origins.contains_key(&input.cluster) {
-                        found.back.insert(Arc::clone(&input.cluster));
+                    if !input.unsure {
+                        self.engine_of(&input.cluster).end_outage(&input.cluster);
+                        self.take_outage_changes(&input.cluster, now, found);
                     }
+                    self.note_unwatched(&input.cluster, now);
                     continue;
                 }
                 Reading::Lost | Reading::NotWatched | Reading::SignIn | Reading::Missing => {
                     self.unwatched_since.remove(&input.cluster);
-                    self.retell_overdue(&input.cluster, now, found);
                     self.unavailable(input, reading, now)
                 }
                 Reading::Feed { snapshot, .. } | Reading::Kept { snapshot, .. } => {
@@ -468,7 +455,7 @@ impl AlertJudge {
                     }
                     let shown = Shown::of(input, snapshot, input.rules != then.rules, now);
                     found.note_suppressed(input, &shown.suppressed, unacknowledged);
-                    self.read(input, reading, snapshot, &shown, found, now)
+                    self.read(input, reading, snapshot, &shown, &mut found.checked, now)
                 }
             };
             let events = match events {
@@ -487,10 +474,9 @@ impl AlertJudge {
                 // Its expected outage ended unreported, or it was never admitted.
                 self.origins.remove(&input.cluster);
             }
-            let events = events.into_iter();
-            found
-                .events
-                .extend(events.map(|event| (Arc::clone(&input.cluster), event, now)));
+            self.take_outage_changes(&input.cluster, now, found);
+            let events = events.into_iter().map(Change::Tell);
+            (found.changes).extend(events.map(|change| (Arc::clone(&input.cluster), change, now)));
         }
         #[cfg(test)]
         assert!(!self.panics, "a pass made to fail");
@@ -502,7 +488,7 @@ impl AlertJudge {
                 _ => continue,
             };
             let cluster = Arc::clone(cluster);
-            (found.events).extend(event.map(|event| (cluster, event, now)));
+            (found.changes).extend(event.map(|event| (cluster, Change::Tell(event), now)));
         }
     }
 
@@ -513,7 +499,7 @@ impl AlertJudge {
         reading: Reading<'_>,
         snapshot: &TelemetrySnapshot,
         shown: &Shown<'_>,
-        found: &mut Found,
+        checked: &mut BTreeSet<Arc<str>>,
         now: Timestamp,
     ) -> Result<Vec<AlertEvent>, ClusterLimitReached> {
         let out_of_scope = match reading {
@@ -538,10 +524,7 @@ impl AlertJudge {
             && unchecked.is_empty()
             && shown.unverified.is_empty();
         if full {
-            found.checked.insert(Arc::clone(&input.cluster));
-            self.returned.remove(&input.cluster);
-        } else {
-            self.retell_overdue(&input.cluster, now, found);
+            checked.insert(Arc::clone(&input.cluster));
         }
         let engine = self.engine_of(&input.cluster);
         engine.suppress(&input.cluster, &shown.suppressed);
@@ -554,7 +537,9 @@ impl AlertJudge {
             unverified: &shown.unverified,
             partial: &partial,
         };
-        if !input.watching {
+        if input.unsure {
+            engine.observe_unsure(&input.cluster, now, pass)
+        } else if !input.watching {
             engine.observe(&input.cluster, now, pass)
         } else if full {
             engine.observe_full_check(&input.cluster, now, pass)
@@ -563,37 +548,31 @@ impl AlertJudge {
         }
     }
 
-    /// `input`'s cluster is in kubeconfig again. On the server it left, in a new slot, it goes on
-    /// with its history, so the outage told meanwhile ends with its next full check. On another
-    /// server nothing of it carries over.
-    fn returned(&mut self, input: &Standing, now: Timestamp, found: &mut Found) {
+    /// Hands the engine the outage of `input`'s cluster that the inbox holds open, once for each
+    /// pass: from then on the engine is ahead of the inbox.
+    fn recall_outage(&mut self, input: &Standing, outages: &OpenOutages, found: &mut Found) {
         let cluster = &input.cluster;
-        // One gone before this run is known by its saved entry, which may lack a trailing slash.
-        let identity = |origin: &AlertOrigin| {
-            let server = origin.pin.server.as_deref();
-            server.map(|server| server_identity(server).to_owned())
+        let Some(open) = outages.get(cluster) else {
+            return;
         };
-        match self.origins.get_mut(cluster) {
-            Some(origin) if identity(origin) == identity(&input.origin) => {
-                *origin = input.origin.clone();
-                self.returned.insert(Arc::clone(cluster), now);
-            }
-            _ => {
-                self.forget(cluster);
-                found.back.insert(Arc::clone(cluster));
-            }
+        if !(input.origin.same_server(open.server.as_deref())
+            && found.recalled_outages.insert(Arc::clone(cluster)))
+        {
+            return;
+        }
+        // The engine it goes to is the one that follows the cluster from here on.
+        self.engine_of(cluster)
+            .recall_outage(cluster, open.since, open.reason);
+        if self.engine_of(cluster).tracks(cluster) {
+            let origin = self.origins.entry(Arc::clone(cluster));
+            origin.or_insert_with(|| input.origin.clone());
         }
     }
 
-    /// Ends the report that `cluster` left kubeconfig once it has been back for [`View::grace`] with no full
-    /// check, so what keeps it from being checked now is told instead.
-    fn retell_overdue(&mut self, cluster: &Arc<str>, now: Timestamp, found: &mut Found) {
-        if (self.returned.get(cluster)).is_some_and(|back| now.duration_since(*back) >= self.grace)
-        {
-            self.returned.remove(cluster);
-            self.engine_of(cluster).retell_outage(cluster);
-            found.back.insert(Arc::clone(cluster));
-        }
+    fn take_outage_changes(&mut self, cluster: &Arc<str>, now: Timestamp, found: &mut Found) {
+        let changes = self.engine_of(cluster).take_outage_changes(cluster);
+        let changes = changes.into_iter().map(Change::Outage);
+        (found.changes).extend(changes.map(|change| (Arc::clone(cluster), change, now)));
     }
 
     /// The engine that follows `cluster`: the quiet one while its notifications are off.
@@ -629,11 +608,12 @@ impl AlertJudge {
                 reason,
             )
         } else {
-            self.engine_of(&input.cluster).observe(
-                &input.cluster,
-                now,
-                ClusterSnapshot::Unavailable,
-            )
+            let (engine, unread) = (self.engine_of(&input.cluster), ClusterSnapshot::Unavailable);
+            if input.unsure {
+                engine.observe_unsure(&input.cluster, now, unread)
+            } else {
+                engine.observe(&input.cluster, now, unread)
+            }
         }
     }
 
@@ -778,33 +758,10 @@ impl AlertTracker {
             .collect()
     }
 
-    /// Closes what says that `cluster` is not in kubeconfig.
-    fn close_missing(&mut self, cluster: &str) {
-        let missing = |alert: &&mut RecentAlert| {
-            &*alert.notification.cluster == cluster
-                && !alert.acknowledged
-                && matches!(
-                    alert.event,
-                    AlertEvent::ClusterUnavailable {
-                        reason: Some(CoverageLoss::NotInKubeconfig),
-                        ..
-                    }
-                )
-        };
-        for alert in self.recent.iter_mut().filter(missing) {
-            alert.acknowledged = true;
-            alert.snoozed_until = None;
-            alert.changed();
-        }
-    }
-
     /// Enters the answer of a pass that still [holds](Judged::holds), and returns what to send.
     /// [`Judged::judge`] is the judge to go on with.
     pub(super) fn apply(&mut self, judged: &mut Judged) -> Vec<Notification> {
         let found = std::mem::take(&mut judged.found);
-        for cluster in found.checked.union(&found.back) {
-            self.close_missing(cluster);
-        }
         self.checked = found.checked;
         for tag in found.suppressed {
             self.acknowledge(&tag);
@@ -817,12 +774,18 @@ impl AlertTracker {
         }
         let clusters = judged.seen.view.by_cluster();
         let mut sent = Vec::new();
-        for (cluster, event, now) in found.events {
+        for (cluster, change, now) in found.changes {
             let Some(of) = clusters.get(&*cluster) else {
                 continue;
             };
-            let notification = self.enter(event, &of.origin, &of.label, of.deliver, now);
-            sent.extend(of.deliver.then_some(notification));
+            match change {
+                Change::Tell(event) => {
+                    self.close_recovered(&event, &of.origin, now);
+                    let notification = self.enter(event, &of.origin, &of.label, of.deliver, now);
+                    sent.extend(of.deliver.then_some(notification));
+                }
+                Change::Outage(change) => self.follow_outage(change, &cluster, of, now),
+            }
         }
         sent
     }
