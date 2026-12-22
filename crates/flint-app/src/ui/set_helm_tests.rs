@@ -540,3 +540,125 @@ async fn over_home_down_reaches_the_helm_section_and_shift_right_scrolls_it(
         .expect("available over Home");
     assert_eq!(offset(cx), before);
 }
+
+/// Two servers with only the fixtures' releases, which are alike.
+fn alike() -> (FakeApiServer, FakeApiServer) {
+    let a = FakeApiServer::start_blocking(Options::default()).unwrap();
+    let b = FakeApiServer::start_blocking(Options::default()).unwrap();
+    (a, b)
+}
+
+/// The record of a deployed release with these fields, on `server`.
+fn record_of(server: &FakeApiServer, name: &str, record: Value) {
+    server.set_object(
+        &Gvr::core("secrets"),
+        helm_release_secret("demo", name, 1, "deployed", &record),
+    );
+}
+
+/// Compare Versions, then the header once every read has its answer.
+async fn compared(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    view: &Entity<SetDashboardView>,
+) -> String {
+    t.dispatch(cx, "cluster_sets::CompareSetHelmVersions", Value::Null)
+        .unwrap();
+    let answered = view.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        answered.read(cx).helm.reading.is_empty()
+    })
+    .await;
+    t.label(cx, "set-helm-summary").expect("the header")
+}
+
+#[gpui_kit::test]
+async fn an_object_without_a_status_label_does_not_differ(cx: &mut TestAppContext) {
+    let (a, b) = alike();
+    release(&a, "demo", "api", "deployed", "1.0.0");
+    let record = json!({
+        "name": "api", "namespace": "demo", "version": 1,
+        "info": {"status": "deployed"},
+        "chart": {"metadata": {"name": "api", "version": "1.0.0", "appVersion": "1"}},
+    });
+    let mut unlabelled = helm_release_secret("demo", "api", 1, "deployed", &record);
+    let labels = unlabelled["metadata"]["labels"].as_object_mut().unwrap();
+    labels.remove("status").expect("a status label");
+    b.set_object(&Gvr::core("secrets"), unlabelled);
+    let dir = tempfile::tempdir().unwrap();
+    let (t, _view) = open_set(cx, dir.path(), &a, &b).await;
+    assert_eq!(
+        t.label(cx, "set-helm-summary").unwrap(),
+        "None known to differ · 0 of 2 releases compared"
+    );
+}
+
+#[gpui_kit::test]
+async fn a_record_without_a_chart_version_is_not_compared(cx: &mut TestAppContext) {
+    let (a, b) = alike();
+    for server in [&a, &b] {
+        let record = json!({
+            "name": "api", "namespace": "demo", "version": 1,
+            "info": {"status": "deployed"},
+        });
+        record_of(server, "api", record);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (t, view) = open_set(cx, dir.path(), &a, &b).await;
+    // Neither `api` nor the fixtures' `podinfo` has a record that says its version.
+    assert_eq!(
+        compared(cx, &t, &view).await,
+        "None known to differ · 0 of 2 releases compared"
+    );
+}
+
+#[gpui_kit::test]
+async fn a_hidden_app_version_leaves_the_chart_version_compared(cx: &mut TestAppContext) {
+    const SECRET: &str = "q7-helm-hunter";
+    let (a, b) = alike();
+    for (server, chart, app) in [(&a, "1.0.0", SECRET), (&b, "2.0.0", "1")] {
+        let record = json!({
+            "name": "api", "namespace": "demo", "version": 1,
+            "info": {"status": "deployed"},
+            "chart": {"metadata": {"name": "api", "version": chart, "appVersion": app}},
+            "config": {"db": {"password": SECRET}},
+        });
+        record_of(server, "api", record);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (t, view) = open_set(cx, dir.path(), &a, &b).await;
+    // The chart versions differ; with one app version hidden, `api` is not fully compared.
+    assert_eq!(
+        compared(cx, &t, &view).await,
+        "1 differs · 0 of 2 releases compared"
+    );
+}
+
+#[gpui_kit::test]
+async fn a_release_that_comes_onto_the_page_is_read_too(cx: &mut TestAppContext) {
+    let (a, b) = alike();
+    // One release more than a page. `b` labels each failed, its records say deployed: each
+    // stops differing as it is read.
+    for at in 0..13 {
+        let name = format!("r{at:02}");
+        release(&a, "demo", &name, "deployed", "1.0.0");
+        let record = json!({
+            "name": name, "namespace": "demo", "version": 1,
+            "info": {"status": "deployed"},
+            "chart": {"metadata": {"name": name, "version": "1.0.0", "appVersion": "1"}},
+        });
+        b.set_object(
+            &Gvr::core("secrets"),
+            helm_release_secret("demo", &name, 1, "failed", &record),
+        );
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (t, view) = open_set(cx, dir.path(), &a, &b).await;
+    t.dispatch(cx, "cluster_sets::ToggleSetHelmDifferences", Value::Null)
+        .unwrap();
+    // `podinfo` alone is left, on no page asked for.
+    assert_eq!(
+        compared(cx, &t, &view).await,
+        "None known to differ · 13 of 14 releases compared"
+    );
+}

@@ -5,7 +5,7 @@
 //! What is not known (a member not read, a list cut short, a record not read) is never counted
 //! as the same as anything, nor as not installed. The table is drawn in [`table`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 
 use flint_core::CoreHandle;
@@ -36,6 +36,10 @@ pub struct OpenSetHelmRelease {
 
 const NOT_INSTALLED: &str = "Not installed";
 const PAGE: usize = 12;
+/// What is compared of a release: its status, chart version and app version.
+const FIELDS: usize = 3;
+const CHART: usize = 1;
+const APP: usize = 2;
 const PARALLEL: usize = 4;
 /// The most characters kept of a status or version: a record can decode to 32 MiB.
 const CAP: usize = 64;
@@ -63,8 +67,11 @@ pub(in crate::ui) struct Matrix {
     compare: bool,
     /// Show only the releases known to differ.
     differences_only: bool,
-    /// The records being read now.
+    /// The records asked for and not answered yet: those in [`Self::queue`] and those being
+    /// read, [`PARALLEL`] at once.
     reading: BTreeSet<(String, Key)>,
+    queue: VecDeque<(String, Key)>,
+    in_flight: usize,
     /// The first release of the page while only the differences show; [`Self::start`] keeps the
     /// place in the whole list.
     differences_start: usize,
@@ -102,6 +109,21 @@ struct Text {
 }
 
 impl Text {
+    /// Stands for the value when it is compared as a status or chart version, which every
+    /// release has: empty is unknown, and so is one with hidden values scrubbed out.
+    fn status(&self) -> Option<u64> {
+        (!self.hidden && !self.shown.is_empty()).then_some(self.whole)
+    }
+
+    fn chart(&self) -> Option<u64> {
+        self.status()
+    }
+
+    /// An app version is optional, so none is a value of its own.
+    fn app(&self) -> Option<u64> {
+        (!self.hidden).then_some(self.whole)
+    }
+
     fn new(text: &str) -> Self {
         let mut hasher = DefaultHasher::new();
         text.hash(&mut hasher);
@@ -341,73 +363,87 @@ impl SetDashboardView {
         }
         matrix.tasks.clear();
         matrix.reading.clear();
+        matrix.queue.clear();
+        matrix.in_flight = 0;
         let wanted = matrix.turn_to(start).unwrap_or_default();
         cx.notify();
         self.read_helm_records(wanted, cx);
     }
 
     fn read_helm_records(&mut self, wanted: Vec<(String, Key)>, cx: &mut Context<Self>) {
-        if wanted.is_empty() {
-            return;
-        }
+        self.helm.enqueue(wanted);
+        self.read_next_records(cx);
+    }
+
+    /// Starts queued reads until [`PARALLEL`] are under way.
+    fn read_next_records(&mut self, cx: &mut Context<Self>) {
         let matrix = &mut self.helm;
-        let bound = matrix.bound.clone();
-        let reads: Vec<_> = wanted
-            .into_iter()
-            .filter_map(|(cluster, key)| {
-                let pin = matrix.pins.get(&cluster)?.clone();
-                Some((cluster, pin, key))
-            })
-            .collect();
-        matrix.reading.extend(
-            reads
-                .iter()
-                .map(|(cluster, _, key)| (cluster.clone(), key.clone())),
-        );
-        let task = cx.spawn(async move |this, cx| {
-            let mut pending = stream::iter(reads.into_iter().filter_map(|(cluster, pin, key)| {
-                let core = bound.get(&cluster)?.clone();
-                Some(async move {
-                    let result = match ReleaseRef::new(&key.0, &key.1) {
-                        Ok(release) => {
-                            core.helm_read(&cluster, &pin, HelmQuery::Details(release))
-                                .await
-                        }
-                        Err(err) => Err(err),
-                    };
-                    (cluster, key, result)
-                })
-            }))
-            .buffer_unordered(PARALLEL);
-            while let Some((cluster, key, result)) = pending.next().await {
-                let _ = this.update(cx, |view, cx| {
-                    view.helm.reading.remove(&(cluster.clone(), key.clone()));
-                    let Some(release) = view
-                        .helm
-                        .lists
-                        .get_mut(&cluster)
-                        .and_then(|list| list.releases.get_mut(&key))
-                    else {
-                        return;
-                    };
-                    release.versions = Some(match result {
-                        Ok(HelmOutput::Details(d)) => {
-                            if !d.status.is_empty() {
-                                release.status = Text::new(&d.status);
-                            }
-                            view.helm
-                                .versions_read_at
-                                .get_or_insert_with(Timestamp::now);
-                            Ok((Text::new(&d.chart_version), Text::new(&d.app_version)))
-                        }
-                        Ok(_) => Err(HelmError::BadOutput),
-                        Err(error) => Err(error),
-                    });
-                    cx.notify();
-                });
-            }
-        });
-        matrix.tasks.push(task);
+        while matrix.in_flight < PARALLEL {
+            let Some((cluster, key)) = matrix.queue.pop_front() else {
+                return;
+            };
+            // Only a member that was listed is ever queued, and it has both.
+            let (Some(core), Some(pin)) = (
+                matrix.bound.get(&cluster).cloned(),
+                matrix.pins.get(&cluster).cloned(),
+            ) else {
+                matrix.reading.remove(&(cluster, key));
+                continue;
+            };
+            matrix.in_flight += 1;
+            let task = cx.spawn(async move |this, cx| {
+                let result = match ReleaseRef::new(&key.0, &key.1) {
+                    Ok(release) => {
+                        core.helm_read(&cluster, &pin, HelmQuery::Details(release))
+                            .await
+                    }
+                    Err(err) => Err(err),
+                };
+                let _ = this.update(cx, |view, cx| view.record_read(cluster, key, result, cx));
+            });
+            matrix.tasks.push(task);
+        }
+    }
+
+    fn record_read(
+        &mut self,
+        cluster: String,
+        key: Key,
+        result: Result<HelmOutput, HelmError>,
+        cx: &mut Context<Self>,
+    ) {
+        let matrix = &mut self.helm;
+        matrix.in_flight = matrix.in_flight.saturating_sub(1);
+        matrix.reading.remove(&(cluster.clone(), key.clone()));
+        if let Some(release) = matrix
+            .lists
+            .get_mut(&cluster)
+            .and_then(|list| list.releases.get_mut(&key))
+        {
+            release.versions = Some(match result {
+                Ok(HelmOutput::Details(d)) => {
+                    if !d.status.is_empty() {
+                        release.status = Text::new(&d.status);
+                    }
+                    // Every chart has a version: without one, the record was not readable.
+                    if d.chart_version.is_empty() {
+                        Err(HelmError::BadOutput)
+                    } else {
+                        matrix.versions_read_at.get_or_insert_with(Timestamp::now);
+                        Ok((Text::new(&d.chart_version), Text::new(&d.app_version)))
+                    }
+                }
+                Ok(_) => Err(HelmError::BadOutput),
+                Err(error) => Err(error),
+            });
+        }
+        // An answer can take a release out of the differences, and another onto the page.
+        if matrix.compare {
+            let shown = matrix.records_of(matrix.page());
+            matrix.enqueue(shown);
+        }
+        cx.notify();
+        self.read_next_records(cx);
     }
 }
 
@@ -428,9 +464,10 @@ struct Cell {
     note: Option<&'static str>,
     /// Why its versions could not be read.
     why: Option<String>,
-    /// What stands for the whole status, chart version and app version: what is drawn is cut.
+    /// What stands for the whole status, chart version and app version, each only when its
+    /// record was read and it is known: what is drawn is cut.
     #[serde(skip)]
-    whole: (u64, u64, u64),
+    whole: [Option<u64>; FIELDS],
     /// "Drift" from the most common combination, "Different" when none is most common, or
     /// "Missing" where another member has the release.
     mark: Option<&'static str>,
@@ -456,15 +493,19 @@ impl Cell {
             cell.held = true;
             cell.status.clone_from(&r.status.shown);
             cell.note = match &r.versions {
-                // Hidden values were scrubbed out of it: not comparable, so it never votes.
-                Some(Ok((chart, app))) if [chart, app, &r.status].iter().any(|v| v.hidden) => {
-                    Some("Version hidden")
-                }
                 Some(Ok((chart, app))) => {
-                    cell.chart.clone_from(&chart.shown);
-                    cell.app.clone_from(&app.shown);
-                    cell.whole = (r.status.whole, chart.whole, app.whole);
-                    None
+                    cell.whole = [r.status.status(), chart.chart(), app.app()];
+                    if cell.whole[CHART].is_some() {
+                        cell.chart.clone_from(&chart.shown);
+                    }
+                    if cell.whole[APP].is_some() {
+                        cell.app.clone_from(&app.shown);
+                    }
+                    // Hidden values were scrubbed out of it: not comparable, so it never votes.
+                    [chart, app, &r.status]
+                        .iter()
+                        .any(|v| v.hidden)
+                        .then_some("Version hidden")
                 }
                 Some(Err(error)) => {
                     cell.why = Some(error.to_string());
@@ -480,22 +521,31 @@ impl Cell {
 
 impl Row {
     fn new((name, namespace): &Key, mut cells: Vec<Cell>) -> Self {
-        // Compare known releases only.
-        let mut counts = BTreeMap::new();
-        for cell in cells.iter().filter(|c| c.note.is_none()) {
-            *counts.entry(cell.whole).or_insert(0usize) += 1;
-        }
-        if counts.len() > 1 {
+        // Field by field, among the values known: one hidden or missing takes no other with it.
+        for field in 0..FIELDS {
+            let mut counts = BTreeMap::new();
+            for value in cells.iter().filter_map(|c| c.whole[field]) {
+                *counts.entry(value).or_insert(0usize) += 1;
+            }
+            if counts.len() < 2 {
+                continue;
+            }
             let most = counts.values().copied().max().unwrap_or_default();
             let mut leading = counts.iter().filter(|(_, n)| **n == most);
-            let first = leading.next().map(|(whole, _)| *whole);
-            // With two combinations in the lead, none is the odd one out.
+            let first = leading.next().map(|(value, _)| *value);
+            // With two values in the lead, none is the odd one out.
             let reference = first.filter(|_| leading.next().is_none());
-            for cell in cells.iter_mut().filter(|c| c.note.is_none()) {
-                cell.mark = match reference {
-                    None => Some("Different"),
-                    Some(whole) => (cell.whole != whole).then_some("Drift"),
+            for cell in &mut cells {
+                let Some(value) = cell.whole[field] else {
+                    continue;
                 };
+                match reference {
+                    None => cell.mark = Some("Different"),
+                    Some(reference) if value != reference => {
+                        cell.mark.get_or_insert("Drift");
+                    }
+                    Some(_) => {}
+                }
             }
         }
         if cells.iter().any(|c| c.held) {
@@ -555,8 +605,7 @@ impl Matrix {
         let mut holders = 0;
         let mut absent = 0;
         let mut read = 0;
-        let mut statuses = BTreeSet::new();
-        let mut versions = BTreeSet::new();
+        let mut values: [BTreeSet<u64>; FIELDS] = Default::default();
         for list in self.lists.values() {
             let Some(release) = list.releases.get(key) else {
                 // Only a whole list can say that a release is not there.
@@ -567,19 +616,19 @@ impl Matrix {
             // A part of a list may not show the newest revision: its status counts only once
             // the record was read.
             let newest = list.partial.is_none() || matches!(release.versions, Some(Ok(_)));
-            if newest && !release.status.hidden {
-                statuses.insert(release.status.whole);
-            }
-            if let Some(Ok((chart, app))) = &release.versions
-                && ![chart, app, &release.status].iter().any(|v| v.hidden)
-            {
-                read += 1;
-                versions.insert((chart.whole, app.whole));
+            let status = newest.then(|| release.status.status()).flatten();
+            let (chart, app) = match &release.versions {
+                Some(Ok((chart, app))) => (chart.chart(), app.app()),
+                _ => (None, None),
+            };
+            read += usize::from(status.is_some() && chart.is_some() && app.is_some());
+            for (values, value) in values.iter_mut().zip([status, chart, app]) {
+                values.extend(value);
             }
         }
         let all_known = holders + absent == self.members.len();
         Verdict {
-            differs: statuses.len() > 1 || versions.len() > 1 || holders > 0 && absent > 0,
+            differs: values.iter().any(|v| v.len() > 1) || holders > 0 && absent > 0,
             compared: holders > 0 && read == holders && all_known && self.members.len() >= 2,
         }
     }
@@ -654,7 +703,12 @@ impl Matrix {
         self.turn_to(self.current_start()).unwrap_or_default()
     }
 
-    /// The records of `keys` not read yet and not being read.
+    fn enqueue(&mut self, wanted: Vec<(String, Key)>) {
+        self.reading.extend(wanted.iter().cloned());
+        self.queue.extend(wanted);
+    }
+
+    /// The records of `keys` not read yet and not asked for.
     fn records_of(&self, keys: Vec<&Key>) -> Vec<(String, Key)> {
         let mut reads = Vec::new();
         for key in keys {

@@ -14,7 +14,7 @@ use gpui_kit::*;
 
 use super::super::super::cluster_card::CardState;
 use super::super::SetDashboardView;
-use super::{Cell, OpenSetHelmRelease, PAGE, Row, error_reason};
+use super::{APP, CHART, Cell, OpenSetHelmRelease, PAGE, Row, error_reason};
 use crate::ui::focus::Reveals;
 use crate::ui::helm_view::{read_clock, status_color};
 use crate::ui::registry::{
@@ -267,13 +267,13 @@ impl SetDashboardView {
                 text.to_owned()
             }
         };
-        let versions = cell.note.is_none().then(|| {
-            [
-                format!("Chart {}", value(&cell.chart)),
-                format!("App {}", value(&cell.app)),
-            ]
-        });
-        let lines = lines.children(versions.clone().into_iter().flatten());
+        // Each version that is known: a hidden one does not take the other with it.
+        let versions: Vec<String> = [("Chart", CHART, &cell.chart), ("App", APP, &cell.app)]
+            .into_iter()
+            .filter(|(_, field, _)| cell.whole[*field].is_some())
+            .map(|(label, _, text)| format!("{label} {}", value(text)))
+            .collect();
+        let lines = lines.children(versions.clone());
         if !cell.held {
             return (None, lines.px_2().py_1().into_any_element());
         }
@@ -285,7 +285,7 @@ impl SetDashboardView {
         ]
         .into_iter()
         .flatten()
-        .chain(versions.into_iter().flatten())
+        .chain(versions)
         .chain(cell.why.clone())
         .filter(|part| !part.is_empty())
         .collect();
