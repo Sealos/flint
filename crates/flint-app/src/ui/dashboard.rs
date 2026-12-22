@@ -111,11 +111,7 @@ const METRICS_SERVER_VERSION: &str = "v0.9.1";
 /// shown unambiguously: empty (kubectl reads `--context ''` as no override), or holding a control
 /// or invisible character.
 pub fn install_command(context: &str) -> Option<String> {
-    let showable = !context.is_empty()
-        && !context
-            .chars()
-            .any(|c| c.is_control() || flint_core::display::is_invisible(c));
-    showable.then(|| {
+    showable(context).then(|| {
         format!(
             "kubectl --context {} apply -f https://github.com/kubernetes-sigs/metrics-server/\
          releases/download/{METRICS_SERVER_VERSION}/components.yaml",
@@ -124,9 +120,17 @@ pub fn install_command(context: &str) -> Option<String> {
     })
 }
 
+/// Whether a context's name can be shown in a command without misleading.
+pub(in crate::ui) fn showable(context: &str) -> bool {
+    !context.is_empty()
+        && !context
+            .chars()
+            .any(|c| c.is_control() || flint_core::display::is_invisible(c))
+}
+
 /// `value` as one POSIX shell word: left bare when it holds only characters the shell never
 /// treats specially, otherwise in single quotes with each embedded quote closed and escaped.
-fn shell_word(value: &str) -> String {
+pub(in crate::ui) fn shell_word(value: &str) -> String {
     let plain = !value.is_empty()
         && !value.starts_with('-')
         && value

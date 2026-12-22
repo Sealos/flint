@@ -85,6 +85,7 @@ async fn list(core: CoreHandle, cluster: &str) -> Option<(HelmPin, List)> {
         truncated,
         timed_out,
         limited,
+        ..
     } = core.helm_read(cluster, &pin, HelmQuery::List).await.ok()?
     else {
         return None;

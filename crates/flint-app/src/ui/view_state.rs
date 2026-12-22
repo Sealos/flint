@@ -1280,7 +1280,10 @@ impl LogTabState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FilterState {
     pub matching_only: bool,
-    pub errors_only: bool,
+    /// Which severities are shown, as the menu words it.
+    pub levels: &'static str,
+    /// Lines the severity filter left out that state no level.
+    pub without_level: usize,
     /// Lines shown around each line that passes.
     pub context: usize,
     /// Rows shown while filtered (`None`: every line is shown).

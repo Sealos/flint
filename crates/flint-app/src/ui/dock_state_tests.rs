@@ -92,7 +92,7 @@ async fn log_filter_actions_are_guarded(cx: &mut TestAppContext) {
     activate(cx, &t, "kind-alpha").await;
     open_list(cx, &t, pods_entry(), pods(&[("demo", "web", 1)]), "web").await;
     for name in [
-        "logs::ToggleErrorsOnly",
+        "logs::CycleLogLevels",
         "logs::ToggleMatchingOnly",
         "logs::ToggleLogRegex",
     ] {
@@ -134,7 +134,7 @@ async fn log_filter_actions_are_guarded(cx: &mut TestAppContext) {
     draw(cx, &t);
 
     dispatch(cx, &t, "logs::SelectLine", json!({"line": 0})).unwrap();
-    dispatch(cx, &t, "logs::ToggleErrorsOnly", Value::Null).unwrap();
+    dispatch(cx, &t, "logs::CycleLogLevels", Value::Null).unwrap();
     cx.wait_for(t.window, WAIT, |_, cx| {
         let v = view.read(cx);
         v.is_filtered() && !v.has_selection()
@@ -145,11 +145,17 @@ async fn log_filter_actions_are_guarded(cx: &mut TestAppContext) {
     assert!(dispatch(cx, &t, "logs::DragSelection", json!({"line": 2})).is_err());
 
     // After mouse-up, a selection the filter hides takes no drag: the handler would ignore it.
-    dispatch(cx, &t, "logs::ToggleErrorsOnly", Value::Null).unwrap();
+    dispatch(
+        cx,
+        &t,
+        "logs::ChooseLogLevels",
+        json!({"levels": "All Levels"}),
+    )
+    .unwrap();
     cx.wait_for(t.window, WAIT, |_, cx| !view.read(cx).is_filtered())
         .await;
     dispatch(cx, &t, "logs::SelectLine", json!({"line": 0})).unwrap();
-    dispatch(cx, &t, "logs::ToggleErrorsOnly", Value::Null).unwrap();
+    dispatch(cx, &t, "logs::CycleLogLevels", Value::Null).unwrap();
     cx.wait_for(t.window, WAIT, |_, cx| {
         let v = view.read(cx);
         v.is_filtered() && !v.has_selection()
@@ -157,7 +163,13 @@ async fn log_filter_actions_are_guarded(cx: &mut TestAppContext) {
     .await;
     view.update(cx, |v, _| v.drag_selecting = false);
     assert!(dispatch(cx, &t, "logs::DragSelection", json!({"line": 1})).is_err());
-    dispatch(cx, &t, "logs::ToggleErrorsOnly", Value::Null).unwrap();
+    dispatch(
+        cx,
+        &t,
+        "logs::ChooseLogLevels",
+        json!({"levels": "All Levels"}),
+    )
+    .unwrap();
     cx.wait_for(t.window, WAIT, |_, cx| !view.read(cx).is_filtered())
         .await;
 
@@ -435,7 +447,7 @@ async fn the_state_reports_the_dock_its_tabs_and_focus(cx: &mut TestAppContext) 
         dispatch(cx, &t, "dock::CloseTab", json!({"tab": tab})).unwrap();
         draw(cx, &t);
         if tab == shell {
-            assert_eq!(state(cx, &t)["dialog"]["title"], "End the shell?");
+            assert_eq!(state(cx, &t)["dialog"]["title"], "Close the shell?");
             dispatch(cx, &t, "ui::Confirm", Value::Null).unwrap();
             draw(cx, &t);
         }
