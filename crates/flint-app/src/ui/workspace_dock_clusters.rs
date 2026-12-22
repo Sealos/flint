@@ -261,7 +261,7 @@ mod tests {
         let t = open_workspace_with(cx, dir.path(), alpha_and_beta).await;
         t.activate(cx, "kind-alpha").await;
         t.stop_core_events(cx);
-        let (shell, fake) = open_fake_shell(cx, &t);
+        let (shell, mut fake) = open_fake_shell(cx, &t);
         draw(cx, &t);
         assert_eq!(t.label(cx, "terminal-elsewhere"), None);
 
