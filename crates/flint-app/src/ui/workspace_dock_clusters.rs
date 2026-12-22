@@ -205,12 +205,13 @@ mod tests {
             ),
         }
         .unwrap();
-        let (model, wanted) = (t.model.clone(), tag.is_some());
+        let (model, wanted) = (t.model.clone(), tag.map(str::to_owned));
         cx.wait_for(t.window, WAIT, move |_, cx| {
             let model = model.read(cx);
             let mut clusters = model.clusters.iter();
             let alpha = clusters.find(|c| c.info.name == "kind-alpha").unwrap();
-            model.cluster_tag(alpha).is_some() == wanted
+            let now = model.cluster_tag(alpha);
+            now.map(|tag| tag.label().to_lowercase()) == wanted
         })
         .await;
         draw(cx, t);

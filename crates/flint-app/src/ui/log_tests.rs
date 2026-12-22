@@ -3653,12 +3653,11 @@ async fn close_ended_leaves_a_workload_tab_that_still_follows(cx: &mut TestAppCo
     let mut failed = source.streaming();
     Arc::make_mut(&mut failed).pods = Some(Arc::new(PodSetStatus {
         pods: 1,
-        streams: vec![StreamStatus {
-            source: Arc::new(LineSource::new("web-1", "app")),
-            uid: "uid-web-1".into(),
-            state: ended("Permission denied"),
-            queued: false,
-        }],
+        streams: vec![StreamStatus::new(
+            Arc::new(LineSource::new("web-1", "app")),
+            "uid-web-1".into(),
+            ended("Permission denied"),
+        )],
         ..Default::default()
     }));
     feed(cx, &view, failed);
