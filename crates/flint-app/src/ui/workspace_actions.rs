@@ -231,10 +231,10 @@ impl Workspace {
         .bind::<SelectCluster>(Self::select_cluster)
         .bind::<ToggleKeepWatching>(Self::toggle_keep_watching)
         .bind::<KeepWatchingCluster>(|ws, a, window, cx| {
-            ws.set_saved_watch(&a.cluster, true, a.endpoint, window, cx);
+            ws.set_saved_watch(&a.cluster, true, a.server.as_deref(), window, cx);
         })
         .bind::<StopWatchingCluster>(|ws, a, window, cx| {
-            ws.set_saved_watch(&a.cluster, false, a.endpoint, window, cx);
+            ws.set_saved_watch(&a.cluster, false, a.server.as_deref(), window, cx);
         })
         .bind::<KeepWatchingForSession>(|ws, a, _, cx| {
             ws.keep_watching_for_session(&a.cluster, cx);
@@ -523,10 +523,20 @@ impl Workspace {
                 ws.check_cluster::<ToggleKeepWatching>(&a.cluster, cx)
             })
             .add::<KeepWatchingCluster>(Self::settings_ok, |ws, a, cx| {
-                ws.check_saved_watch::<KeepWatchingCluster>(&a.cluster, true, a.endpoint, cx)
+                ws.check_saved_watch::<KeepWatchingCluster>(
+                    &a.cluster,
+                    true,
+                    a.server.as_deref(),
+                    cx,
+                )
             })
             .add::<StopWatchingCluster>(Self::settings_ok, |ws, a, cx| {
-                ws.check_saved_watch::<StopWatchingCluster>(&a.cluster, false, a.endpoint, cx)
+                ws.check_saved_watch::<StopWatchingCluster>(
+                    &a.cluster,
+                    false,
+                    a.server.as_deref(),
+                    cx,
+                )
             })
             // Nothing is written: these need no readable settings.
             .add::<KeepWatchingForSession>(
@@ -1215,9 +1225,11 @@ impl Workspace {
                         } else {
                             return true;
                         };
-                        model
-                            .keep_watching(&c.info.name)
-                            .is_some_and(|view| keep_watching::saves_on(view) == on)
+                        // A fallback shown for an unreadable kubeconfig file is not offered.
+                        c.confirmed
+                            && model
+                                .keep_watching(&c.info.name)
+                                .is_some_and(|view| keep_watching::saves_on(view) == on)
                     })
                     .map(|c| {
                         let name = c.info.name.clone();
@@ -1226,7 +1238,9 @@ impl Workspace {
                             // The watch is saved for the server listed, or not at all.
                             bound: (spec.name == KeepWatchingCluster::name_for_type()
                                 || spec.name == StopWatchingCluster::name_for_type())
-                            .then_some(("endpoint", c.endpoint)),
+                            .then(|| c.info.server.clone())
+                            .flatten()
+                            .map(|server| ("server", server)),
                             aliases: Vec::new(),
                             detail: if spec.name == SelectCluster::name_for_type() {
                                 Some(model.picker_detail(c, short != name))
@@ -1957,21 +1971,39 @@ impl Workspace {
         }
     }
 
+    /// Why `cluster` is no longer what was `listed`: it shows another server, or one that no load
+    /// confirmed. Nothing was listed for a menu item, which acts on what is shown now.
+    fn listed_server_changed(
+        &self,
+        cluster: &str,
+        listed: Option<&str>,
+        cx: &App,
+    ) -> Option<String> {
+        let listed = listed?;
+        let summary = self.cluster_summary(cluster, cx)?;
+        if !summary.confirmed {
+            Some(format!(
+                "{cluster} is not confirmed: a kubeconfig file can't be read"
+            ))
+        } else if summary.info.server.as_deref() != Some(listed) {
+            Some(format!("{cluster} now points at a different server"))
+        } else {
+            None
+        }
+    }
+
     /// Whether `cluster` is still on the server it was listed on, and saving `on` for it would
     /// change what its Keep Watching toggle shows.
     fn check_saved_watch<A: Action>(
         &self,
         cluster: &str,
         on: bool,
-        endpoint: Option<u64>,
+        listed: Option<&str>,
         cx: &App,
     ) -> Result<(), ActionError> {
         self.check_cluster::<A>(cluster, cx)?;
-        let summary = self.cluster_summary(cluster, cx).expect("checked");
-        if endpoint.is_some_and(|listed| listed != summary.endpoint) {
-            return Err(ActionError::rejected::<A>(format!(
-                "{cluster} now points at a different server"
-            )));
+        if let Some(why) = self.listed_server_changed(cluster, listed, cx) {
+            return Err(ActionError::rejected::<A>(why));
         }
         match self.model.read(cx).keep_watching(cluster) {
             Some(view) if keep_watching::saves_on(view) != on => Err(ActionError::rejected::<A>(
@@ -1982,20 +2014,20 @@ impl Workspace {
     }
 
     /// [`Self::toggle_keep_watching`] in one direction only: nothing happens if the toggle would
-    /// now do the opposite of what was asked, or the cluster moved since it was listed.
+    /// now do the opposite of what was asked, or the cluster changed since it was listed.
     pub(in crate::ui) fn set_saved_watch(
         &mut self,
         cluster: &str,
         on: bool,
-        endpoint: Option<u64>,
+        listed: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let moved = self
-            .cluster_summary(cluster, cx)
-            .is_none_or(|summary| endpoint.is_some_and(|listed| listed != summary.endpoint));
+        if self.listed_server_changed(cluster, listed, cx).is_some() {
+            return;
+        }
         let view = self.model.read(cx).keep_watching(cluster);
-        if moved || view.is_none_or(|view| keep_watching::saves_on(view) != on) {
+        if view.is_none_or(|view| keep_watching::saves_on(view) != on) {
             return;
         }
         let toggle = ToggleKeepWatching {

@@ -78,7 +78,7 @@ pub struct Choice {
     pub aliases: Vec<String>,
     /// Another argument of the action, as it was when this was first listed: what the choice is
     /// bound to, however the list is refreshed.
-    pub bound: Option<(&'static str, u64)>,
+    pub bound: Option<(&'static str, String)>,
 }
 
 impl Choice {
@@ -295,6 +295,9 @@ pub struct CommandPalette {
     /// The selection was moved with the arrows, so a refreshed list keeps it; else the best
     /// row (row 0) is selected again.
     chosen: bool,
+    /// The choice that was highlighted left the list: nothing is highlighted, and Enter does
+    /// nothing, until a key, a click or the query chooses again.
+    lost: bool,
     /// The switcher's item the user moved to, kept across a rescope until the objects arrive
     /// and it is listed again.
     kept: Option<ItemId>,
@@ -483,6 +486,7 @@ impl CommandPalette {
             rows_version: 0,
             selected: 0,
             chosen: false,
+            lost: false,
             kept: None,
             scope_generation: 0,
             mode,
@@ -622,21 +626,24 @@ impl CommandPalette {
         {
             for item in items {
                 if let Some(listed) = old.iter().find(|o| o.value == item.value) {
-                    item.bound = listed.bound;
+                    item.bound.clone_from(&listed.bound);
                 }
             }
         }
         if fresh == *input {
             return;
         }
-        let selected = self.rows.get(self.selected).filter(|_| self.chosen);
+        // The highlighted row, chosen or by default, stays the highlighted one. What was typed is
+        // kept only if chosen: a match that arrives goes before it.
+        let selected = self.rows.get(self.selected).filter(|_| !self.lost);
         let kept = match (selected, input) {
             (Some(Row::Choice { index, .. }), ArgInput::Choices { items, .. }) => {
                 Some(Ok(items[*index].value.clone()))
             }
-            (Some(Row::Typed(text)), _) => Some(Err(text.clone())),
+            (Some(Row::Typed(text)), _) if self.chosen => Some(Err(text.clone())),
             _ => None,
         };
+        let (was_chosen, was_lost) = (self.chosen, self.lost);
         self.candidates = candidates_of(&fresh, spec, cx);
         if let Step::Argument { input, .. } = &mut self.step {
             *input = fresh;
@@ -656,9 +663,10 @@ impl CommandPalette {
         });
         if let Some(at) = at {
             self.selected = at;
-            self.chosen = true;
+            self.chosen = was_chosen;
             self.scroll.scroll_to_item(at, ScrollStrategy::Nearest);
         }
+        self.lost = was_lost || (at.is_none() && matches!(kept, Some(Ok(_))));
         cx.notify();
     }
 
@@ -744,24 +752,27 @@ impl CommandPalette {
         self.rows_version += 1;
         self.selected = 0;
         self.chosen = false;
+        self.lost = false;
         self.error = None;
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         cx.notify();
     }
 
-    /// Only Quit or Close Window is listed, the query does not clearly name the best row, and no
-    /// key or click chose it: no row is selected, and Enter runs nothing.
+    /// No row is selected, and Enter runs nothing: the highlighted choice left the list
+    /// ([`Self::lost`]), or only Quit or Close Window is listed, the query does not clearly name
+    /// the best row, and no key or click chose it.
     fn nothing_selected(&self) -> bool {
-        !self.chosen
-            && matches!(
-                self.rows.get(self.selected),
-                Some(Row::Action { entry, .. })
-                    if ends_the_app(self.entries[*entry].spec)
-                        && !palette_model::clear_match(
-                            &self.query_text,
-                            self.entries[*entry].spec.label,
-                        )
-            )
+        self.lost
+            || !self.chosen
+                && matches!(
+                    self.rows.get(self.selected),
+                    Some(Row::Action { entry, .. })
+                        if ends_the_app(self.entries[*entry].spec)
+                            && !palette_model::clear_match(
+                                &self.query_text,
+                                self.entries[*entry].spec.label,
+                            )
+                )
     }
 
     fn move_by(&mut self, step: isize, cx: &mut Context<Self>) {
@@ -776,6 +787,7 @@ impl CommandPalette {
             palette_model::step(self.selected, self.rows.len(), step)
         };
         self.chosen = true;
+        self.lost = false;
         self.kept = None;
         self.scroll
             .scroll_to_item(self.selected, ScrollStrategy::Nearest);
@@ -789,6 +801,7 @@ impl CommandPalette {
         }
         if action.row < self.rows.len() {
             self.selected = action.row;
+            self.lost = false;
             // A click on an action is a choice, Quit included.
             self.chosen |= matches!(self.step, Step::Actions);
             self.confirm(window, cx);
@@ -890,7 +903,7 @@ impl CommandPalette {
                         items[index].value.clone(),
                         items[index].label.clone(),
                         false,
-                        items[index].bound,
+                        items[index].bound.clone(),
                     ),
                     (Row::Typed(text), _) => (text.clone(), text, true, None),
                     _ => return,

@@ -286,7 +286,7 @@ pub(super) fn cluster_menu(inputs: &MenuInputs, enabled: Enabled) -> Menu {
             item(
                 StopWatchingCluster {
                     cluster: cluster.clone(),
-                    endpoint: None,
+                    server: None,
                 },
                 enabled,
             )
@@ -294,7 +294,7 @@ pub(super) fn cluster_menu(inputs: &MenuInputs, enabled: Enabled) -> Menu {
             item(
                 KeepWatchingCluster {
                     cluster: cluster.clone(),
-                    endpoint: None,
+                    server: None,
                 },
                 enabled,
             )

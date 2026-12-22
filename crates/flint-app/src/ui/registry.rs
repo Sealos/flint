@@ -616,9 +616,10 @@ pub struct ToggleKeepWatching {
 #[serde(deny_unknown_fields)]
 pub struct KeepWatchingCluster {
     pub cluster: String,
-    /// The server the cluster was listed on ([`SetClusterTag`]); refused if it moved since.
+    /// The server the cluster was listed on: refused if it shows another by now, or one no
+    /// load confirmed.
     #[serde(default)]
-    pub endpoint: Option<u64>,
+    pub server: Option<String>,
 }
 
 /// Save no longer keeping a cluster watched, as [`ToggleKeepWatching`] does, and never turn it
@@ -628,9 +629,10 @@ pub struct KeepWatchingCluster {
 #[serde(deny_unknown_fields)]
 pub struct StopWatchingCluster {
     pub cluster: String,
-    /// The server the cluster was listed on ([`SetClusterTag`]); refused if it moved since.
+    /// The server the cluster was listed on: refused if it shows another by now, or one no
+    /// load confirmed.
     #[serde(default)]
-    pub endpoint: Option<u64>,
+    pub server: Option<String>,
 }
 
 /// Keep watching a cluster until Flint quits, without saving it. Lets no sign-in command run, as

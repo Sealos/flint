@@ -327,6 +327,15 @@ impl ClusterProblems {
         matches!(self.of(kind), KindProblems::Checked(_))
     }
 
+    /// Core's count of `kind`'s problem objects, if it was checked and counted: a kind whose rows
+    /// can be judged may still have none, as ExternalSecrets with an unverified target do.
+    fn tally(&self, kind: ProblemListKind) -> Option<&KindTally> {
+        match self.of(kind) {
+            KindProblems::Unchecked => None,
+            KindProblems::Checked(findings) => findings.tally.as_ref(),
+        }
+    }
+
     /// Whether `row` stays with the toggle on: a problem, of a kind that was not checked, or an
     /// object the feed has not judged yet.
     fn keeps(&self, kind: ProblemListKind, row: &Row) -> bool {
@@ -542,22 +551,19 @@ pub fn nav_badges(
             let mut severity = None;
             let mut unchecked = 0;
             for cluster in clusters {
-                match cluster.of(kind) {
-                    KindProblems::Unchecked => unchecked += 1,
-                    KindProblems::Checked(findings) => match &findings.tally {
-                        Some(tally) => {
-                            let (count, worst) = tally.summary_in_namespaces(namespaces);
-                            found += count as usize;
-                            severity = severity.max(worst);
-                        }
-                        None => unchecked += 1,
-                    },
+                match cluster.tally(kind) {
+                    Some(tally) => {
+                        let (count, worst) = tally.summary_in_namespaces(namespaces);
+                        found += count as usize;
+                        severity = severity.max(worst);
+                    }
+                    None => unchecked += 1,
                 }
             }
             let scoped = !namespaces.is_empty() && kind.namespaced();
             let loading = clusters
                 .iter()
-                .filter(|cluster| !cluster.checked(kind))
+                .filter(|cluster| cluster.tally(kind).is_none())
                 .all(|cluster| cluster.loading);
             let badge =
                 ProblemBadge::new(found, severity, unchecked, clusters.len(), scoped, loading)?;
