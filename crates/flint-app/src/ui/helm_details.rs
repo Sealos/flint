@@ -46,7 +46,7 @@ fn hides(rule: &Suppression, cluster: &str, namespace: &str, name: &str) -> bool
 impl HelmView {
     /// What the problem feed says of the selected release: how long it has been a problem, and
     /// whether a suppression hides it.
-    fn problem_fields(&self, cx: &App) -> Vec<(&'static str, String)> {
+    fn problem_fields(&self) -> Vec<(&'static str, String)> {
         let Some(release) = self.selected_release() else {
             return Vec::new();
         };
@@ -153,7 +153,7 @@ impl HelmView {
                     }),
             )
             .children(
-                self.problem_fields(cx)
+                self.problem_fields()
                     .into_iter()
                     .enumerate()
                     .map(|(ix, (label, value))| {
