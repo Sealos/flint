@@ -8,7 +8,7 @@ use flint_core::cluster::SafeErrorText;
 use flint_core::dashboard::{ProblemSnapshot, ProblemSummariser};
 use flint_core::metrics::{Cpu, Memory, MetricsList, NodeMetrics, POLL_INTERVAL, Usage};
 use flint_core::telemetry::{
-    Allocatable, ClusterCapacity, ClusterTelemetry, NodeCapacity, SideRead,
+    Allocatable, ClusterCapacity, ClusterTelemetry, NodeCapacity, SideRead, UnreadyNode,
 };
 use flint_core::thresholds::ThresholdOverrides;
 use gpui_kit::test::TestWindowExt as _;
@@ -69,6 +69,7 @@ fn snapshot(availability: Availability, metrics: MetricsCheck) -> TelemetrySnaps
         metrics,
         held: Default::default(),
         capacity: None,
+        unready_nodes: Default::default(),
         pods: None,
         inventory: Default::default(),
         rollouts: Default::default(),
@@ -1453,6 +1454,86 @@ async fn draws_capacity_and_inventory_with_usage_unavailable(cx: &mut TestAppCon
     assert_eq!(
         label(cx, window, ("dashboard-count-unknown", 1usize)).as_deref(),
         Some("Pods: unknown")
+    );
+}
+
+#[gpui_kit::test]
+async fn capacity_left_leaves_out_nodes_that_take_no_pods(cx: &mut TestAppContext) {
+    let idle = |name, cpu| NodeCapacity {
+        requests: flint_core::telemetry::Reserved {
+            cpu: Some(Cpu::from_nanos(0)),
+            memory: Some(Memory::from_bytes(0)),
+        },
+        ..node_capacity(name, cpu)
+    };
+    let snapshot = TelemetrySnapshot {
+        capacity: Some(ClusterCapacity {
+            nodes: Arc::from([idle("cordoned", 4_000_000_000), idle("well", 2_000_000_000)]),
+        }),
+        unready_nodes: Arc::from([UnreadyNode {
+            name: "cordoned".into(),
+            cordoned: true,
+            not_ready: false,
+        }]),
+        ..checked()
+    };
+    let model = build(&snapshot, &TrendStore::new(), None, None);
+    let (window, _) = open(cx, model);
+    let card = label(cx, window, ("dashboard-capacity", 0usize)).unwrap();
+    assert!(
+        card.starts_with("CPU: 2.00 cores left of 6.00 cores,"),
+        "{card}"
+    );
+    assert!(
+        card.ends_with("; what is left leaves out 4.00 cores on cordoned or NotReady nodes"),
+        "{card}"
+    );
+    assert_eq!(
+        label(cx, window, "dashboard-unready-note").as_deref(),
+        Some(
+            "What is left excludes 1 cordoned or NotReady node. The other figures count every node."
+        )
+    );
+    let rows: Vec<String> = (0..2usize)
+        .map(|index| label(cx, window, ("dashboard-node", index)).unwrap())
+        .collect();
+    for row in rows {
+        assert_eq!(
+            row.ends_with(", Cordoned"),
+            row.starts_with("cordoned:"),
+            "{row}"
+        );
+    }
+}
+
+#[test]
+fn the_note_says_how_many_left_out_nodes_the_table_does_not_show() {
+    // The busiest nodes fill the table, so the idle cordoned one is not in it.
+    let busy = |index: usize| NodeCapacity {
+        requests: flint_core::telemetry::Reserved {
+            cpu: Some(Cpu::from_nanos(1_000_000_000)),
+            memory: Some(Memory::from_bytes(1 << 30)),
+        },
+        ..node_capacity(&format!("busy-{index:02}"), 2_000_000_000)
+    };
+    let mut nodes: Vec<NodeCapacity> = (0..50).map(busy).collect();
+    nodes.push(node_capacity("idle", 2_000_000_000));
+    let snapshot = TelemetrySnapshot {
+        capacity: Some(ClusterCapacity {
+            nodes: nodes.into(),
+        }),
+        unready_nodes: Arc::from([UnreadyNode {
+            name: "idle".into(),
+            cordoned: true,
+            not_ready: false,
+        }]),
+        ..checked()
+    };
+    let model = build(&snapshot, &TrendStore::new(), None, None);
+    let note = model.unready.note.unwrap();
+    assert!(
+        note.ends_with("1 of them is not among the nodes in the table."),
+        "{note}"
     );
 }
 

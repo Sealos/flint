@@ -62,6 +62,8 @@ mod sparkline;
 mod state;
 #[path = "dashboard_tiles.rs"]
 mod tiles;
+#[path = "dashboard_unready.rs"]
+mod unready;
 
 use feed::DrawnLinks;
 pub(in crate::ui) use feed::{FEED_START_TIMEOUT, FeedId, LastOverview};
@@ -421,6 +423,7 @@ pub struct DashboardModel {
     pub problems: ProblemsPanel,
     pub warnings: WarningsPanel,
     pub capacity: CapacityPanel,
+    pub unready: unready::UnreadyNodes,
     pub metrics: MetricsPanel,
     pub inventory: InventoryPanel,
     /// What is paused, held or protected: no problem, and said apart from them.
@@ -663,6 +666,12 @@ impl DashboardModel {
             snapshot.availability,
             Availability::Checked | Availability::Partial
         );
+        let mut capacity = capacity_panel(snapshot.capacity.as_ref(), input.node_usage);
+        let unready = unready::leave_out(
+            &mut capacity,
+            snapshot.capacity.as_ref(),
+            &snapshot.unready_nodes,
+        );
         Self {
             status: status(&snapshot.availability, snapshot),
             tiles: ProblemCategory::ALL
@@ -678,7 +687,8 @@ impl DashboardModel {
                 input.now,
             ),
             warnings: warnings(input, &scope),
-            capacity: capacity_panel(snapshot.capacity.as_ref(), input.node_usage),
+            capacity,
+            unready,
             metrics: metrics(input),
             inventory: inventory_panel(&snapshot.inventory, &snapshot.version, &scope),
             held: Arc::clone(&snapshot.held),
@@ -1690,6 +1700,7 @@ impl Render for DashboardView {
             ))
             .child(tiles::capacity_section(
                 &self.model.capacity,
+                &self.model.unready,
                 starting,
                 theme,
             ))

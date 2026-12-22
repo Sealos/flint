@@ -797,3 +797,63 @@ fn up_141_groups_behind_stores_and_the_cluster_parent_and_recovers() {
     }
     assert_eq!(classifier.external_secrets(&inventory), (vec![], vec![]));
 }
+
+// covers UP-130: a problem starts when its `Ready` condition turned false, so one that just broke
+// ranks above a problem of the same severity from before.
+#[test]
+fn a_problem_starts_when_the_condition_turned_false() {
+    use crate::problem_list::rank;
+    use crate::problems::Classifier;
+
+    let failing = |minutes| {
+        json!({"conditions": [{"type": "Ready", "status": "False",
+            "reason": "SecretSyncedError", "lastTransitionTime": ago(mins(minutes))}]})
+    };
+    let broken = |name: &str, minutes| {
+        SecretStore::from_object(
+            &json!({"metadata": {"name": name, "namespace": "shop"}, "status": failing(minutes)}),
+            false,
+        )
+        .unwrap()
+    };
+    let inventory = inventory(
+        vec![
+            es(
+                "sync",
+                json!({"secretStoreRef": {"name": "other"}}),
+                failing(30),
+            ),
+            es(
+                "late",
+                json!({"secretStoreRef": {"name": "other"}}),
+                json!({"refreshTime": ago(mins(300))}),
+            ),
+        ],
+        vec![broken("new", 2), broken("old", 90), broken("ahead", -5)],
+    );
+    let (problems, _) = Classifier::new("one", now()).external_secrets(&inventory);
+    let start = |name: &str| {
+        let found = problems.iter().find(|problem| {
+            matches!(&problem.id.subject,
+                crate::problems::ProblemSubject::ExternalSecrets(s) if s.name == name)
+        });
+        found.unwrap().since.map(|at| at.to_string())
+    };
+    assert_eq!(start("new"), Some(ago(mins(2))));
+    assert_eq!(start("old"), Some(ago(mins(90))));
+    assert_eq!(
+        start("ahead"),
+        Some(now().to_string()),
+        "not a time to come"
+    );
+    assert_eq!(start("sync"), Some(ago(mins(30))));
+    assert_eq!(start("late"), Some(ago(mins(300))), "its last sync");
+    let problem = |name: &str| {
+        let at = start(name);
+        problems
+            .iter()
+            .find(|p| p.since.map(|s| s.to_string()) == at)
+            .unwrap()
+    };
+    assert!(rank(problem("new"), now()) < rank(problem("old"), now()));
+}

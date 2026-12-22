@@ -408,6 +408,9 @@ impl Workspace {
         if let Some((overview, _)) = self.dashboard.as_ref().filter(|_| single) {
             panes.push((Pane::Overview, overview.read(cx).focus_handle(cx)));
         }
+        if let Some(screen) = self.external_secrets_focus(cx).filter(|_| single) {
+            panes.push((Pane::List, screen));
+        }
         if let Some(list) = self.list.as_ref().filter(|_| single) {
             panes.push((Pane::List, list.read(cx).focus_handle().clone()));
         }
