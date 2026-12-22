@@ -695,6 +695,12 @@ impl ClusterManager {
     /// Runs `attempt` on the slot: a connection already up counts as its result, and one already
     /// being made is adopted rather than started twice.
     fn start_member_attempt(&mut self, id: &str, attempt: AttemptId, now: Instant) {
+        // Opening a set with it, say, is not connecting it to its moved definition.
+        if let Some(reason) = self.moved.reason(id) {
+            self.schedule.finish(attempt);
+            self.apply_member(id, MemberEvent::Moved { reason }, now);
+            return;
+        }
         let Some(slot) = self.cluster_mut(id) else {
             self.schedule.finish(attempt);
             return;

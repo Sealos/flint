@@ -382,6 +382,9 @@ const SHOWN_CHARS: usize = 200;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SafeErrorText(String);
 
+/// How [`SafeErrorText::moved_to`] starts.
+const MOVED: &str = "Its definition now comes from ";
+
 impl SafeErrorText {
     /// Text Flint wrote itself, with nothing from outside in it.
     #[cfg(test)]
@@ -393,6 +396,17 @@ impl SafeErrorText {
     /// public (the app's tests build failed states with it).
     pub fn reduced(text: &str) -> Self {
         SafeErrorText(redact::safe_error_summary(text))
+    }
+
+    /// Why a context waits to be connected by hand: its definition moved to `file`.
+    pub(crate) fn moved_to(file: &str) -> Self {
+        let file = crate::display::single_line(file);
+        Self::reduced(&format!("{MOVED}{file}. Connect to use it."))
+    }
+
+    /// Whether this says that a context waits to be connected by hand, and nothing failed.
+    pub fn waits_for_connect(&self) -> bool {
+        self.0.starts_with(MOVED)
     }
 
     /// An API server's own text, such as a condition's message, reduced as
