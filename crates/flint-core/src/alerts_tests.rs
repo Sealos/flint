@@ -2343,28 +2343,34 @@ fn pass_times(quarters: usize) -> [std::time::Duration; 5] {
 #[test]
 fn a_pass_over_ten_thousand_unverified_external_secrets_and_problems_is_linear() {
     const RUNS: usize = 4;
+    const MOST_RUNS: usize = 12;
     // Four times the cluster takes about 4 times as long, also under AddressSanitizer. It took 15
     // times as long while each lookup scanned the unverified targets, and 8.6 times in the first
     // pass alone when only that one scanned the problems it had seen.
     const MOST: f64 = 7.0;
 
-    // The sizes take turns and each minute keeps its fastest run, so other load on the machine
-    // does not count against one of them.
+    // The sizes take turns and each minute keeps its fastest run. Other load on the machine can
+    // still slow every run of one size, so growth over the limit is measured again: load passes,
+    // a slow lookup stays.
     let mut fastest = [[std::time::Duration::MAX; 5]; 2];
-    for _ in 0..RUNS {
+    let mut growth = [f64::MAX; 5];
+    let mut runs = 0;
+    while runs < RUNS || (runs < MOST_RUNS && growth.iter().any(|growth| *growth >= MOST)) {
         for (fastest, quarters) in fastest.iter_mut().zip([1, 4]) {
             for (fastest, took) in fastest.iter_mut().zip(pass_times(quarters)) {
                 *fastest = took.min(*fastest);
             }
         }
+        // Each minute on its own: the first passes also start and end the hold-downs, and a slow
+        // lookup there must not hide behind the later ones.
+        let [small, large] = &fastest;
+        growth = std::array::from_fn(|i| large[i].as_secs_f64() / small[i].as_secs_f64());
+        runs += 1;
     }
-    // Each minute on its own: the first passes also start and end the hold-downs, and a slow
-    // lookup there must not hide behind the later ones.
     let [small, large] = fastest;
-    let growth: Vec<f64> = std::iter::zip(small, large)
-        .map(|(small, large)| large.as_secs_f64() / small.as_secs_f64())
-        .collect();
-    eprintln!("a pass: {small:?}, over four times as much: {large:?}, growth {growth:.1?}");
+    eprintln!(
+        "a pass: {small:?}, over four times as much: {large:?}, growth {growth:.1?} in {runs} runs"
+    );
     assert!(
         growth.iter().all(|growth| *growth < MOST),
         "{small:?} grew to {large:?}: {growth:.1?} times"
