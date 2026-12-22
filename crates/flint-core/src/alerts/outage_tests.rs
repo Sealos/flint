@@ -76,6 +76,7 @@ fn a_partial_pass_ends_no_recalled_outage_as_recovered() {
         unchecked: &[ProblemKind::NodeNotReady],
         unverified: &[],
         partial: &[],
+        hidden: &[],
     };
     // Nothing is known of its watch: it stays told and open.
     let told = engine.observe_unsure(&name(), at(1), partial).unwrap();
