@@ -110,10 +110,11 @@ fn script(path: &str, program: &Program, args: &str) -> String {
         Program::Named(name) => {
             // `x`: the first file on `PATH` this user may run, `f`: whether one is there at all.
             // No globbing, and `PATH` split at its colons, an empty entry being the current
-            // directory.
+            // directory. One more colon keeps a last empty entry, which splitting drops, and
+            // adds none otherwise.
             let search = format!(
-                "set\t-f\nc={}\nx=\nf=\nIFS=:\n\
-                 for\td\tin\t$PATH;\tdo\n\
+                "set\t-f\nc={}\nx=\nf=\np=$PATH:\nIFS=:\n\
+                 for\td\tin\t$p;\tdo\n\
                  if\t[\t-z\t\"$d\"\t];\tthen\td=.;\tfi\n\
                  if\t[\t-f\t\"$d/$c\"\t]\t&&\t[\t-x\t\"$d/$c\"\t];\tthen\tx=\"$d/$c\";\tbreak;\tfi\n\
                  if\t[\t-e\t\"$d/$c\"\t];\tthen\tf=1;\tfi\n\
@@ -182,8 +183,14 @@ mod tests {
 
     /// [`run`], the script run by `shell` in place of `/bin/sh`.
     fn run_in(auth: &AuthInfo, shell: &str) -> std::process::Output {
+        run_at(auth, shell, &std::env::current_dir().unwrap())
+    }
+
+    /// [`run_in`], in the working directory `dir`.
+    fn run_at(auth: &AuthInfo, shell: &str, dir: &std::path::Path) -> std::process::Output {
         std::process::Command::new(shell)
             .args(setting(auth, "cmd-args").trim().split(' '))
+            .current_dir(dir)
             .output()
             .unwrap()
     }
@@ -310,6 +317,23 @@ mod tests {
 
         std::fs::remove_file(&first_copy).unwrap();
         assert_eq!(printed(&auth), both("second"), "a copy removed since");
+    }
+
+    // #1166: an empty entry of `PATH` is the working directory, the last one too, as for the
+    // shell's own search; a `PATH` with no other entry as well.
+    #[test]
+    fn an_empty_entry_of_path_is_the_working_directory() {
+        let scratch = tempfile::tempdir().unwrap();
+        tool(scratch.path(), "gcwd", "printf 'here'\n");
+        for path in ["/usr/bin:/bin:", ":/usr/bin:/bin", "/usr/bin::/bin", ""] {
+            let mut auth = provider("gcp", &[("cmd-path", "gcwd"), ("cmd-args", "")]);
+            give_path(&mut auth, path);
+            for shell in shells() {
+                let out = run_at(&auth, shell, scratch.path());
+                let printed = String::from_utf8(out.stdout).unwrap();
+                assert_eq!(printed, "here", "{shell} with PATH {path:?}");
+            }
+        }
     }
 
     // #1166: a command that is not there, or can't be run, is said to be so. A command that
