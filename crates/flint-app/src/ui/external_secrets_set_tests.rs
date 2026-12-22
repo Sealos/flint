@@ -122,6 +122,7 @@ fn screen_of<'a>(
         refused: None,
         targets_pending: false,
         targets_error: None,
+        batches: Box::leak(Box::default()),
         opened: Box::leak(Box::new(Opened::default())),
         connected: true,
         now: now(),
@@ -229,7 +230,10 @@ fn members_that_cannot_be_read_are_shown_as_such_and_never_as_healthy() {
     assert_eq!(model.attention.len(), 3, "two failing syncs and the store");
     // The numbers say how many clusters they cover.
     let externals = count(&model, EsKind::ExternalSecret);
-    assert_eq!(externals.text, "3, 2 failing on 1 of 6 clusters");
+    assert_eq!(
+        externals.text,
+        "3, 2 failing on 1 of 6 clusters; 4 clusters not read"
+    );
     assert_eq!((externals.covered, externals.of), (1, 6));
     assert_eq!(externals.failing, 2);
     // Each excluded member says why.
@@ -645,6 +649,68 @@ fn members_are_listed_worst_first_with_their_failures() {
     assert_eq!(set.attention[0].shown, "bad");
 }
 
+// covers UP-129: a total without a member that may have some does not look healthy, whatever kept
+// the member from being read. One without the operator has none, so it changes nothing.
+#[test]
+fn a_total_without_a_member_does_not_look_healthy() {
+    let tile = |source: Source| {
+        let set = set_model(&[fact("one", read("one", healthy())), fact("two", source)]);
+        count(&set, EsKind::ExternalSecret).tile()
+    };
+    let screen = |loaded: Option<&Loaded>, change: fn(&mut Input)| Source::Screen {
+        model: screen_of("two", loaded, change),
+        down: None,
+    };
+    let denied = Loaded::new(denied(), now());
+    for (state, source) in [
+        ("forbidden", screen(Some(&denied), |_| {})),
+        ("loading", screen(None, |_| {})),
+        ("never read", screen(None, |i| i.read_error = Some("boom"))),
+        ("disconnected", screen(None, |i| i.connected = false)),
+        (
+            "changed",
+            screen(None, |i| i.refused = Some(Refused::Changed)),
+        ),
+        ("waiting", Source::Closed(Closed::Waiting("…".into()))),
+        ("blocked", Source::Closed(Closed::Blocked("…".into()))),
+        (
+            "unconfirmed",
+            Source::Closed(Closed::NotConfirmed(String::new())),
+        ),
+    ] {
+        let tile = tile(source);
+        assert_eq!(tile.tone, Tone::Unsure, "{state}");
+        assert_eq!(
+            tile.coverage.as_deref(),
+            Some("on 1 of 2 clusters; 1 cluster not read"),
+            "{state}"
+        );
+    }
+    let without = tile(Source::Closed(Closed::NoOperator));
+    assert_eq!(without.tone, Tone::Plain);
+    assert_eq!(without.coverage.as_deref(), Some("on 1 of 2 clusters"));
+}
+
+// covers UP-129: a kind a member serves and has not read yet is not folded in as none.
+#[gpui_kit::test]
+async fn a_kind_a_member_has_not_read_yet_does_not_look_healthy(cx: &mut TestAppContext) {
+    let (_, view) = open_screen(
+        cx,
+        vec![
+            readable("alpha", "https://alpha.example", None),
+            readable("beta", "https://beta.example", None),
+        ],
+    );
+    feed(cx, &view, "alpha", healthy());
+    let mut partial = healthy();
+    partial.secret_stores = KindRead::NotServed;
+    feed(cx, &view, "beta", partial);
+    let model = view.read_with(cx, |view, cx| view.model_at(now(), cx));
+    let stores = count(&model, EsKind::SecretStore);
+    assert_eq!(stores.text, "1 on 1 of 2 clusters; 1 cluster not read");
+    assert_eq!(stores.tile().tone, Tone::Unsure);
+}
+
 // covers UP-129: what a total leaves out is apart from its number.
 #[test]
 fn a_total_keeps_its_coverage_apart_from_its_number() {
@@ -876,7 +942,7 @@ async fn the_screen_draws_each_member_and_a_cluster_on_each_row(cx: &mut TestApp
     );
     assert!(state.attention.iter().all(|row| row.cluster == "alpha"));
     assert_eq!(
-        state.counts[0].text, "3, 2 failing on 1 of 4 clusters",
+        state.counts[0].text, "3, 2 failing on 1 of 4 clusters; 2 clusters not read",
         "the count says how many clusters it covers"
     );
     // Each member has its line, and a failing row is a button with its cluster in the label.

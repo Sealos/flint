@@ -127,6 +127,7 @@ fn build_with<'a>(loaded: Option<&'a Loaded>, change: impl FnOnce(&mut Input<'a>
         read_error: None,
         refused: None,
         targets_pending: false,
+        batches: Box::leak(Box::default()),
         targets_error: None,
         opened: &OPENED,
         connected: true,
@@ -1790,13 +1791,14 @@ fn rows_say_since_when_they_fail() {
             "The last sync failed (SecretSyncedError). Failing for 5m.",
         ]
     );
+    // The cluster's clock is ahead: it started now.
     let ahead = model(-300);
-    assert_eq!(ahead.stores[0].status_text(), "Not ready");
+    assert_eq!(ahead.stores[0].status_text(), "Not ready 0s");
     assert!(
         ahead
             .attention
             .iter()
-            .all(|row| !row.message.contains("Failing for"))
+            .all(|row| row.message.ends_with("Failing for 0s."))
     );
 }
 
@@ -1827,4 +1829,81 @@ async fn the_header_names_the_screen_and_no_namespace(cx: &mut TestAppContext) {
     t.workspace.read_with(cx, |ws, _| {
         assert_eq!(ws.saved_namespace_filter("kind-alpha"), ["payments"]);
     });
+}
+
+// covers UP-129: right after a reconnect every count is from before it, also beside a kind that
+// could not be read earlier; once the lists are read again, only what that read did not cover is.
+#[gpui_kit::test]
+async fn after_a_reconnect_every_count_is_old_until_its_kind_is_read(cx: &mut TestAppContext) {
+    let mut partial = mixed();
+    partial.secret_stores = KindRead::Unreadable(ReadGap::Forbidden);
+    let (_, view) = open(cx, Some(Ok(mixed())), true);
+    view.update(cx, |view, cx| view.apply(Ok(partial.clone()), now(), cx));
+    let old = |cx: &mut TestAppContext| {
+        view.read_with(cx, |view, _| {
+            let model = view.model_at(now());
+            assert!(model.stale.is_some());
+            model
+                .counts
+                .iter()
+                .filter(|count| count.out_of_date)
+                .map(|count| count.kind)
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(old(cx), [EsKind::SecretStore]);
+    view.update(cx, |view, cx| view.set_connected(false, cx));
+    view.update(cx, |view, cx| view.set_connected(true, cx));
+    assert_eq!(old(cx).len(), 4, "nothing was read since");
+    view.update(cx, |view, cx| view.apply(Ok(partial), now(), cx));
+    assert!(old(cx).contains(&EsKind::SecretStore));
+    assert!(!old(cx).contains(&EsKind::ClusterSecretStore));
+}
+
+// covers UP-129: that there is nothing is not said from an old answer.
+#[gpui_kit::test]
+async fn an_old_empty_answer_is_said_in_the_past(cx: &mut TestAppContext) {
+    let empty = inventory(Vec::new(), Vec::new());
+    let (window, view) = open(cx, Some(Ok(empty)), true);
+    assert_eq!(
+        label(cx, window, "external-secrets-status").as_deref(),
+        Some(EMPTY)
+    );
+    view.update(cx, |view, cx| view.set_connected(false, cx));
+    cx.run_until_parked();
+    assert_eq!(
+        label(cx, window, "external-secrets-status").as_deref(),
+        Some(WAS_EMPTY)
+    );
+}
+
+// covers UP-129: a target Secret not checked yet, or whose check failed, may be missing: the tile
+// says so, not only the note.
+#[test]
+fn a_tile_says_when_target_secrets_were_not_checked() {
+    let healthy = || inventory(vec![es("db", json!({}), json!({}))], Vec::new());
+    let tile = |model: ScreenModel| {
+        let count = model.counts.into_iter();
+        count
+            .filter(|count| count.kind == EsKind::ExternalSecret)
+            .map(|count| count.tile())
+            .next()
+            .unwrap()
+    };
+    let checked = tile(build(Some(&read(healthy())), None, true));
+    assert_eq!(
+        (checked.targets_unchecked, checked.tone),
+        (false, Tone::Plain)
+    );
+    let mut pending = healthy();
+    pending.secrets = SecretPresence::default();
+    let pending = read(pending);
+    let done = read(healthy());
+    for model in [
+        build_with(Some(&pending), |input| input.targets_pending = true),
+        build_with(Some(&done), |input| input.targets_error = Some("boom")),
+    ] {
+        let tile = tile(model);
+        assert_eq!((tile.targets_unchecked, tile.tone), (true, Tone::Unsure));
+    }
 }

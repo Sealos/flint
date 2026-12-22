@@ -335,6 +335,8 @@ pub struct Workspace {
     dashboard_range: HistoryRange,
     /// The active cluster's External Secrets screen, in place of a list.
     external_secrets: Option<Entity<ExternalSecretsView>>,
+    /// The refreshes behind a store that are running.
+    store_refreshes: Vec<es_refresh::StoreRun>,
     /// The Recordings screen, over the main area while it is open.
     recordings: Option<Entity<RecordingsView>>,
     /// The active cluster when the Recordings screen opened: another one closes it.
@@ -645,6 +647,7 @@ impl Workspace {
             last_overview: None,
             dashboard_range: HistoryRange::default(),
             external_secrets: None,
+            store_refreshes: Vec::new(),
             recordings: None,
             recordings_over: None,
             action_log: None,

@@ -8,6 +8,7 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{Theme, h_flex, v_flex};
 use gpui_kit::*;
 
+pub const TARGETS_UNCHECKED: &str = "Not all target Secrets checked";
 pub const OUT_OF_DATE: &str = "Out of date";
 
 /// How a tile looks.
@@ -40,6 +41,8 @@ pub struct Tile {
     pub value: String,
     pub tone: Tone,
     pub out_of_date: bool,
+    /// Target Secrets were not all checked, so more may be failing than the number says.
+    pub targets_unchecked: bool,
     /// What the number covers, when that is not everything.
     pub coverage: Option<String>,
 }
@@ -75,7 +78,11 @@ fn draw(prefix: &'static str, tile: Tile, theme: &Theme) -> AnyElement {
     };
     v_flex()
         .id((prefix, tile.kind as usize))
-        .aria_label(tile.description)
+        .aria_label(if tile.targets_unchecked {
+            format!("{}. {TARGETS_UNCHECKED}", tile.description)
+        } else {
+            tile.description
+        })
         .min_w(px(150.))
         .max_w(px(320.))
         .gap_1()
@@ -94,6 +101,13 @@ fn draw(prefix: &'static str, tile: Tile, theme: &Theme) -> AnyElement {
             tile.out_of_date
                 .then(|| line("out-of-date", OUT_OF_DATE.to_owned(), theme.warning)),
         )
+        .children(tile.targets_unchecked.then(|| {
+            line(
+                "targets-unchecked",
+                TARGETS_UNCHECKED.to_owned(),
+                theme.warning,
+            )
+        }))
         .children(
             tile.coverage
                 .map(|coverage| line("coverage", coverage, theme.muted_foreground)),

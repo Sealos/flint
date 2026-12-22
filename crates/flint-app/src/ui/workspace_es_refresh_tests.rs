@@ -10,14 +10,19 @@ use flint_core::external_secrets::{
 use flint_core::handle::PinnedReadError;
 use flint_core::write::WriteError;
 use gpui_kit::TestAppContext;
+use gpui_kit::test::TestAppContextExt as _;
 use jiff::Timestamp;
 use serde_json::{Value, json};
 
-use super::{Entry, Place, nothing_to_refresh_text, result_text, results_text, review_text};
+use super::{
+    Entry, Place, StoreRun, nothing_to_refresh_text, result_text, results_text, review_text,
+};
 use crate::ui::detail::protected_reason;
 use crate::ui::external_secrets::{Input, Loaded, OpenScope, Opened, ScreenModel};
 use crate::ui::external_secrets_batches::Batch;
-use crate::ui::support_tests::{TestWorkspace, entry, open_workspace, section, standard_sections};
+use crate::ui::support_tests::{
+    TestWorkspace, WAIT, entry, open_workspace, open_workspace_with, section, standard_sections,
+};
 
 fn now() -> Timestamp {
     "2026-11-30T12:00:00Z".parse().unwrap()
@@ -85,6 +90,7 @@ fn model(change: impl FnOnce(&mut Input)) -> ScreenModel {
         refused: None,
         targets_pending: false,
         targets_error: None,
+        batches: Box::leak(Box::default()),
         opened: &Opened::default(),
         connected: true,
         now: now(),
@@ -119,7 +125,12 @@ fn rows_offer_a_refresh_for_the_screens_cluster() {
     let stores: Vec<(&str, Option<usize>)> = model
         .stores
         .iter()
-        .map(|row| (row.name.as_str(), row.refresh.as_ref().map(|(n, _)| *n)))
+        .map(|row| {
+            (
+                row.name.as_str(),
+                row.refresh.as_ref().map(|(takes, _)| takes.of),
+            )
+        })
         .collect();
     assert_eq!(stores, [("quiet", None), ("vault", Some(2))]);
     let (_, vault) = model.stores[1].refresh.clone().unwrap();
@@ -189,7 +200,7 @@ fn the_confirmation_lists_every_target_and_where() {
         listed("gone", Some("the object no longer exists"), &[]),
         listed("worker", None, &["Managed by Argo CD app shop."]),
     ];
-    let (text, pinned) = review_text(&place(&store), &entries, &batch(0, 0));
+    let (text, pinned) = review_text(&place(&store), &entries, &batch(0, 0, 0));
     assert_eq!(
         text.title,
         "Refresh 2 ExternalSecrets behind vault on prod?"
@@ -217,7 +228,7 @@ fn the_confirmation_lists_every_target_and_where() {
         ]
     );
 
-    let (more, _) = review_text(&place(&store), &entries[..1], &batch(7, 100));
+    let (more, _) = review_text(&place(&store), &entries[..1], &batch(7, 100, 0));
     assert_eq!(more.title, "Refresh 1 ExternalSecret behind vault on prod?");
     assert!(
         more.text.contains(&format!(
@@ -232,14 +243,32 @@ fn the_confirmation_lists_every_target_and_where() {
         "{}",
         more.text
     );
+    assert!(!more.text.contains("an earlier try"), "{}", more.text);
+    // Nothing was refreshed, so nothing says that it was; and one is not "are".
+    let (failed, _) = review_text(&place(&store), &entries[..1], &batch(1, 0, 1));
+    assert!(
+        failed
+            .text
+            .contains("1 is not included: an earlier try from this screen could not refresh it."),
+        "{}",
+        failed.text
+    );
+    assert!(
+        failed
+            .text
+            .contains("1 more behind this store is not included")
+    );
+    assert!(!failed.text.contains("covered"), "{}", failed.text);
 }
 
-/// A batch that leaves out `left_out` and comes after `before`.
-fn batch(left_out: usize, before: usize) -> Batch {
+/// A batch that leaves out `left_out`, after others that refreshed `refreshed` and could not
+/// refresh `not_refreshed`.
+fn batch(left_out: usize, refreshed: usize, not_refreshed: usize) -> Batch {
     Batch {
         targets: Vec::new(),
         left_out,
-        before,
+        refreshed,
+        not_refreshed,
     }
 }
 
@@ -514,11 +543,25 @@ async fn the_next_refresh_behind_a_store_takes_those_left_out(cx: &mut TestAppCo
         .iter()
         .map(|target| (target.clone(), RefreshResult::Failed(WriteError::Conflict)))
         .collect();
+    let run = |on: &str| StoreRun {
+        cluster: on.into(),
+        server: server.clone(),
+        store: vault(),
+    };
     let remember = |cx: &mut TestAppContext, on: &str| {
         t.workspace.update(cx, |ws, cx| {
-            ws.remember_refresh((on, server.as_deref()), &vault(), 50, &results, cx)
+            ws.remember_refresh(&run(on), &first, &results, cx)
         });
     };
+    const BUTTON: &str = "external-secrets-store-secretstores/shop/vault/refresh";
+    let offered = |cx: &mut TestAppContext| {
+        view.read_with(cx, |view, _| {
+            let stores = view.model_at(now()).stores;
+            let vault = stores.into_iter().find(|row| row.name == "vault").unwrap();
+            vault.refresh.unwrap().0.label()
+        })
+    };
+    assert_eq!(offered(cx), "Refresh Next 100 of 150…");
     remember(cx, "elsewhere");
     assert_eq!(
         next(cx),
@@ -527,7 +570,13 @@ async fn the_next_refresh_behind_a_store_takes_those_left_out(cx: &mut TestAppCo
     );
     remember(cx, &cluster);
     let second = next(cx);
-    assert_eq!((second.targets.len(), second.before), (50, 100));
+    assert_eq!((second.targets.len(), second.not_refreshed), (50, 100));
+    assert_eq!(offered(cx), "Refresh Next 50 of 150…");
+    let label = t.label(cx, BUTTON).unwrap();
+    assert!(
+        label.starts_with("Refresh the next 50 of 150 failing or stale"),
+        "{label}"
+    );
     assert!(second.targets.iter().all(|t| !first.targets.contains(t)));
 }
 
@@ -645,4 +694,124 @@ async fn the_screen_is_walked_from_the_keyboard(cx: &mut TestAppContext) {
             .is_none(),
         "the object opens in its list"
     );
+}
+
+// covers UP-131: while writes are paused each Refresh is off and says so, though the cluster is not
+// protected.
+#[gpui_kit::test]
+async fn paused_writes_turn_each_refresh_off(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let (cluster, server) = screen(cx, &t).await;
+    t.model.update(cx, |model, cx| {
+        let alpha = model
+            .clusters
+            .iter_mut()
+            .find(|c| c.info.name == "kind-alpha");
+        alpha.unwrap().provisional = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let why = t
+        .workspace
+        .read_with(cx, |ws, cx| ws.writes_paused_why("kind-alpha", cx))
+        .expect("writes are paused");
+    assert_eq!(
+        t.label(cx, "external-secrets-read-only"),
+        Some(format!("Refresh is off: {why}."))
+    );
+    let button = t.find(
+        cx,
+        "external-secrets-attention-externalsecrets/shop/api/refresh",
+    );
+    assert_eq!(button.unwrap().disabled(), Some(true));
+    let args = json!({"namespace": "shop", "name": "api", "cluster": cluster, "server": server});
+    let refused = t.dispatch(cx, ONE, args).unwrap_err();
+    assert!(format!("{refused:?}").contains(&why), "{refused:?}");
+}
+
+// covers UP-131: a confirmed refresh, over the fake API server. While it runs no other starts
+// behind its store, and once it ran the next takes the target it left out.
+#[gpui_kit::test]
+async fn a_confirmed_refresh_is_remembered_and_runs_alone(cx: &mut TestAppContext) {
+    use flint_core::external_secrets::EsKind;
+    use flint_e2e::fake_api::{CONTEXT, FakeApiServer, Fault, Options, Verb, fixtures};
+
+    let dir = tempfile::tempdir().unwrap();
+    let served = dir.path().join("fixtures");
+    let committed = std::path::Path::new(fixtures::FIXTURES_DIR);
+    fixtures::copy_with_external_secrets(committed, &served, "v1").unwrap();
+    let api = FakeApiServer::start_blocking(Options {
+        fixtures: served,
+        ..Options::default()
+    })
+    .unwrap();
+    let secrets = fixtures::external_secrets_gvr("v1", EsKind::ExternalSecret);
+    let all = MAX_TARGETS + 1;
+    for n in 0..all {
+        let failed = json!({"conditions": [{"type": "Ready", "status": "False",
+                                            "reason": "SecretSyncedError"}]});
+        let name = format!("es{n:03}");
+        let mut object =
+            fixtures::external_secrets_object("v1", EsKind::ExternalSecret, &name, failed);
+        object["spec"] = json!({"secretStoreRef": {"name": "vault"}, "refreshInterval": "1h"});
+        api.set_object(&secrets, object);
+    }
+    api.set_object(
+        &fixtures::external_secrets_gvr("v1", EsKind::SecretStore),
+        fixtures::external_secrets_object(
+            "v1",
+            EsKind::SecretStore,
+            "vault",
+            json!({"conditions": [{"type": "Ready", "status": "True"}]}),
+        ),
+    );
+    let t = open_workspace_with(cx, dir.path(), |dir, _| {
+        let path = dir.join("kubeconfig");
+        api.write_kubeconfig(&path, Some("demo")).unwrap();
+        vec![path]
+    })
+    .await;
+    t.activate(cx, CONTEXT).await;
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        workspace.read(cx).can_open_external_secrets(cx)
+    })
+    .await;
+    t.dispatch(cx, "workspace::OpenExternalSecrets", Value::Null)
+        .unwrap();
+    let button = "external-secrets-store-secretstores/demo/vault/refresh";
+    t.wait_for_element(cx, button).await;
+    let args = json!({"kind": "SecretStore", "namespace": "demo", "name": "vault",
+                      "cluster": CONTEXT, "server": api.url()});
+    let store = StoreKey {
+        scope: StoreScope::Namespaced("demo".into()),
+        name: "vault".into(),
+    };
+
+    t.click(cx, button);
+    t.wait_for_element(cx, "external-secrets-refresh-description")
+        .await;
+    let (hold, held) = Fault::hold();
+    api.inject(hold.on(&secrets).verb(Verb::Patch));
+    t.click(cx, "ok");
+    let refused = t.dispatch(cx, STORE, args.clone()).unwrap_err();
+    assert!(
+        format!("{refused:?}").contains("still running"),
+        "{refused:?}"
+    );
+    held.release();
+    t.wait_for_element(cx, "external-secrets-refresh-results")
+        .await;
+
+    let next = t.workspace.read_with(cx, |ws, cx| {
+        let view = ws.external_secrets_view().unwrap();
+        view.read(cx).behind_store(&store)
+    });
+    assert_eq!((next.targets.len(), next.refreshed), (1, MAX_TARGETS));
+    assert_eq!(next.targets[0].name, format!("es{MAX_TARGETS:03}"));
+    let action = serde_json::from_value(args).unwrap();
+    t.workspace.read_with(cx, |ws, cx| {
+        assert!(ws.refresh_store_targets(&action, cx).is_ok(), "it ended");
+    });
 }

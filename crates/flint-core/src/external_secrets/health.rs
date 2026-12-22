@@ -94,7 +94,7 @@ pub struct Finding {
     pub subject: Subject,
     pub failures: Vec<Failure>,
     /// When it started to fail, where the operator says: when its `Ready` condition turned
-    /// `False`, or for a stale resource its last sync.
+    /// `False`, or for a stale resource its last sync. Never after the time it was judged at.
     pub since: Option<Timestamp>,
     /// What its failures are grouped under: a broken store it reads from, or else the failing
     /// `ClusterExternalSecret` that made it. Its failures are then part of that problem, not a
@@ -195,7 +195,9 @@ impl Inventory {
     pub fn assess(&self, now: Timestamp) -> Assessment {
         let mut findings = Vec::new();
         let mut failing: BTreeMap<EsKind, usize> = BTreeMap::new();
-        let mut found = |finding: Finding| {
+        let mut found = |mut finding: Finding| {
+            // The cluster's clock can be ahead: such a time would rank first until it passed.
+            finding.since = finding.since.map(|since| since.min(now));
             *failing.entry(finding.subject.kind).or_default() += 1;
             findings.push(finding);
         };

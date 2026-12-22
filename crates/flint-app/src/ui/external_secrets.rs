@@ -74,6 +74,8 @@ pub const FORBIDDEN: &str =
     "You are not allowed to list External Secrets resources on this cluster.";
 pub const EMPTY: &str = "The External Secrets operator is installed, but this cluster has no \
                          ExternalSecrets or secret stores yet.";
+/// Said in place of [`EMPTY`] when that is an old answer.
+pub const WAS_EMPTY: &str = "There were no ExternalSecrets or secret stores.";
 pub const NOTHING_TO_ATTEND: &str = "Nothing needs attention.";
 /// Said in place of [`NOTHING_TO_ATTEND`] while something was not read or checked.
 pub const NOTHING_FOUND: &str = "No failures found in what could be checked.";
@@ -247,6 +249,8 @@ pub struct Input<'a> {
     pub connected: bool,
     pub now: Timestamp,
     pub scope: &'a OpenScope,
+    /// What earlier refreshes behind each store went through.
+    pub batches: &'a Batches,
 }
 
 /// One kind's count.
@@ -264,6 +268,9 @@ pub struct CountRow {
     /// The rows counted are from an earlier read: the latest could not list the kind, or nothing
     /// is read from the cluster now.
     pub out_of_date: bool,
+    /// The target Secrets of the `ExternalSecret`s counted were not all checked, so some may be
+    /// failing uncounted.
+    pub targets_unchecked: bool,
 }
 
 impl CountRow {
@@ -284,8 +291,12 @@ impl CountRow {
             label: self.label,
             description: self.description(),
             value: self.value.clone(),
-            tone: Tone::of(self.failing, self.out_of_date || self.total.is_none()),
+            tone: Tone::of(
+                self.failing,
+                self.out_of_date || self.targets_unchecked || self.total.is_none(),
+            ),
             out_of_date: self.out_of_date,
+            targets_unchecked: self.targets_unchecked,
             coverage: None,
         }
     }
@@ -398,9 +409,41 @@ pub struct StoreRow {
     /// How long it has not been ready (`5m`), where the operator says.
     pub not_ready_for: Option<String>,
     pub open: OpenObject,
-    /// While the screen reads and something behind the store fails or is stale: how many, and
-    /// the refresh of them all.
-    pub refresh: Option<(usize, RefreshExternalSecretsBehindStore)>,
+    /// While the screen reads and something behind the store fails or is stale: what the next
+    /// refresh takes, and the refresh.
+    pub refresh: Option<(Takes, RefreshExternalSecretsBehindStore)>,
+}
+
+/// How many of those failing or stale behind a store its next refresh takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Takes {
+    pub next: usize,
+    pub of: usize,
+}
+
+impl Takes {
+    fn is_part(self) -> bool {
+        self.next < self.of
+    }
+
+    /// The button: `Refresh 3…`, or `Refresh Next 50 of 150…`.
+    pub fn label(self) -> String {
+        let Takes { next, of } = self;
+        if self.is_part() {
+            format!("Refresh Next {next} of {of}…")
+        } else {
+            format!("Refresh {of}…")
+        }
+    }
+
+    fn description(self) -> String {
+        let Takes { next, of } = self;
+        if self.is_part() {
+            format!("Refresh the next {next} of {of} failing or stale ExternalSecrets")
+        } else {
+            format!("Refresh the {of} failing or stale ExternalSecrets")
+        }
+    }
 }
 
 impl StoreRow {
@@ -525,12 +568,16 @@ impl ScreenModel {
         if input.refused.is_some() || !input.connected || input.read_error.is_some() {
             model.mark_counts_out_of_date();
         }
+        let secrets = |count: &&mut CountRow| count.kind == EsKind::ExternalSecret;
+        if let Some(count) = model.counts.iter_mut().find(secrets) {
+            count.targets_unchecked = count.total.is_some() && targets_unchecked(loaded, input);
+        }
         if model.status == Status::Empty {
             return model;
         }
         let refreshes = input.refused.is_none() && input.connected;
         model.fill_attention(loaded, input, refreshes);
-        let mut stores = store_rows(loaded, input.scope, input.now, refreshes);
+        let mut stores = store_rows(loaded, input, refreshes);
         model.stores_more = stores.len().saturating_sub(input.opened.stores);
         stores.truncate(input.opened.stores);
         model.stores = stores;
@@ -683,6 +730,7 @@ fn count_row(kind: EsKind, loaded: &Loaded) -> Option<CountRow> {
         text: value.clone(),
         value,
         out_of_date: false,
+        targets_unchecked: false,
     };
     if loaded.kept.contains_key(&kind) {
         row.mark_out_of_date();
@@ -785,10 +833,10 @@ fn attention_row(
     }
 }
 
-/// How long ago `since` was; `None` when it is not known, or ahead of `now` (the clocks disagree).
+/// How long ago `since` was, where it is known. A time ahead of `now` (the clocks disagree) is
+/// now.
 fn age_since(since: Option<Timestamp>, now: Timestamp) -> Option<String> {
-    let seconds = now.duration_since(since?).as_secs();
-    (seconds >= 0).then(|| human_duration(seconds))
+    since.map(|since| human_duration(now.duration_since(since).as_secs().max(0)))
 }
 
 fn failure_label(failure: &Failure) -> &'static str {
@@ -833,15 +881,11 @@ fn failure_message(failure: &Failure, now: Timestamp) -> String {
     }
 }
 
-fn store_rows(
-    loaded: &Loaded,
-    scope: &OpenScope,
-    now: Timestamp,
-    refreshes: bool,
-) -> Vec<StoreRow> {
+fn store_rows(loaded: &Loaded, input: &Input, refreshes: bool) -> Vec<StoreRow> {
+    let (scope, now) = (input.scope, input.now);
     let inventory = &loaded.inventory;
     // One pass for every store, not one per store.
-    let behind = if refreshes {
+    let mut behind = if refreshes {
         refresh::by_store(inventory, &loaded.assessment)
     } else {
         BTreeMap::new()
@@ -877,9 +921,11 @@ fn store_rows(
                 },
                 not_ready_for: age_since(store.ready.not_ready_since(), now),
                 open: open_object(kind, namespace, &store.key.name, scope),
-                refresh: behind
-                    .get(&store.key)
-                    .map(|targets| (targets.len(), refresh_behind(&store.key, scope))),
+                refresh: behind.remove(&store.key).map(|targets| {
+                    let of = targets.len();
+                    let next = input.batches.next(&store.key, targets).targets.len();
+                    (Takes { next, of }, refresh_behind(&store.key, scope))
+                }),
             }
         })
         .collect();
@@ -928,6 +974,31 @@ fn readers(key: &StoreKey, inventory: &Inventory) -> Option<usize> {
     })
 }
 
+/// How many target Secrets were never asked about; one checked again keeps its last answer
+/// meanwhile.
+fn unanswered(loaded: &Loaded) -> usize {
+    let asked: BTreeSet<(&str, &str)> = loaded
+        .assessment
+        .targets_unchecked
+        .iter()
+        .map(|target| (target.namespace.as_str(), target.secret.as_str()))
+        .collect();
+    targets_to_check(&loaded.inventory.external_secrets)
+        .into_iter()
+        .filter(|(namespace, name)| {
+            loaded.inventory.secrets.exists(namespace, name).is_none()
+                && !asked.contains(&(namespace.as_str(), name.as_str()))
+        })
+        .count()
+}
+
+/// Whether some target Secret was not checked, or the latest checks failed: what [`notes`] says.
+fn targets_unchecked(loaded: &Loaded, input: &Input) -> bool {
+    input.targets_error.is_some()
+        || !loaded.assessment.targets_unchecked.is_empty()
+        || unanswered(loaded) > 0
+}
+
 fn notes(unreadable: &[(EsKind, String)], loaded: &Loaded, input: &Input) -> Vec<String> {
     let mut notes: Vec<String> = unreadable
         .iter()
@@ -940,20 +1011,7 @@ fn notes(unreadable: &[(EsKind, String)], loaded: &Loaded, input: &Input) -> Vec
         })
         .collect();
     let unchecked = loaded.assessment.targets_unchecked.len();
-    // A target never asked about; one checked again keeps its last answer meanwhile.
-    let asked: BTreeSet<(&str, &str)> = loaded
-        .assessment
-        .targets_unchecked
-        .iter()
-        .map(|target| (target.namespace.as_str(), target.secret.as_str()))
-        .collect();
-    let unanswered = targets_to_check(&loaded.inventory.external_secrets)
-        .into_iter()
-        .filter(|(namespace, name)| {
-            loaded.inventory.secrets.exists(namespace, name).is_none()
-                && !asked.contains(&(namespace.as_str(), name.as_str()))
-        })
-        .count();
+    let unanswered = unanswered(loaded);
     if let Some(why) = input.targets_error {
         notes.push(format!(
             "Target Secrets could not be checked: {}.",
@@ -1068,8 +1126,10 @@ pub struct ExternalSecretsView {
     opened: Opened,
     /// The root causes drawn open while few were behind them: they stay open as more fail.
     held_open: BTreeSet<String>,
-    /// A disconnect happened since everything was last read.
-    outdated: bool,
+    /// A disconnect happened since the lists were last read: every row is from before it.
+    lists_outdated: bool,
+    /// A disconnect happened since the target Secrets were last checked.
+    targets_outdated: bool,
     /// Discovery added a kind the rows were not read for: read again at once.
     kinds_added: bool,
     connected: bool,
@@ -1131,7 +1191,8 @@ impl ExternalSecretsView {
             targets_error: None,
             opened: Opened::default(),
             held_open: BTreeSet::new(),
-            outdated: false,
+            lists_outdated: false,
+            targets_outdated: false,
             kinds_added: false,
             connected,
             shown: true,
@@ -1258,9 +1319,7 @@ impl ExternalSecretsView {
                 self.targets_error = None;
                 if let Some(loaded) = &mut self.loaded {
                     loaded.set_secrets(secrets);
-                    if loaded.kept.is_empty() {
-                        self.outdated = false;
-                    }
+                    self.targets_outdated = false;
                 }
                 self.hold_open();
             }
@@ -1308,8 +1367,9 @@ impl ExternalSecretsView {
                 let checked = targets.iter().all(|(namespace, name)| {
                     loaded.inventory.secrets.exists(namespace, name).is_some()
                 });
-                if checked && loaded.kept.is_empty() {
-                    self.outdated = false;
+                self.lists_outdated = false;
+                if checked {
+                    self.targets_outdated = false;
                 }
                 self.loaded = Some(loaded);
                 self.read_error = None;
@@ -1367,7 +1427,8 @@ impl ExternalSecretsView {
             return;
         }
         if !connected && self.loaded.is_some() {
-            self.outdated = true;
+            self.lists_outdated = true;
+            self.targets_outdated = true;
         }
         self.connected = connected;
         self.restart(cx);
@@ -1460,10 +1521,10 @@ impl ExternalSecretsView {
     pub(in crate::ui) fn refreshed_behind(
         &mut self,
         store: &StoreKey,
-        left_out: usize,
+        batch: &Batch,
         results: &[(RefreshTarget, RefreshResult)],
     ) {
-        self.batches.went_through(store, left_out, results);
+        self.batches.went_through(store, batch, results);
     }
 
     /// Why nothing may be changed on the cluster now, if so. The workspace tells the screen as it
@@ -1520,14 +1581,24 @@ impl ExternalSecretsView {
             connected: self.connected,
             now,
             scope: &self.scope,
+            batches: &self.batches,
         });
         if let Some(loaded) = &self.loaded {
-            if self.outdated
-                && model.stale.is_none()
-                && matches!(model.status, Status::Ready | Status::Empty)
-            {
-                model.stale = Some(NOT_READ_SINCE.to_owned());
-                model.mark_counts_out_of_date();
+            if matches!(model.status, Status::Ready | Status::Empty) {
+                // Also beside a kind that could not be read earlier, which says so itself.
+                if self.lists_outdated {
+                    model.mark_counts_out_of_date();
+                }
+                if self.targets_outdated {
+                    let secrets = |count: &&mut CountRow| count.kind == EsKind::ExternalSecret;
+                    if let Some(count) = model.counts.iter_mut().find(secrets) {
+                        count.mark_out_of_date();
+                    }
+                }
+                if (self.lists_outdated || self.targets_outdated) && model.stale.is_none() {
+                    model.stale = Some(NOT_READ_SINCE.to_owned());
+                    model.mark_counts_out_of_date();
+                }
             }
             let unread: Vec<EsKind> = self
                 .kinds
@@ -1620,14 +1691,17 @@ pub(super) fn heading(columns: &[Column], theme: &Theme) -> Div {
 /// The width of the column of Refresh buttons, at the end of each table.
 const REFRESH_WIDTH: f32 = 96.;
 
-/// `row` with its Refresh button, or the room for one, after it.
-fn with_refresh(row: impl IntoElement, refresh: Option<AnyElement>) -> Div {
+/// As [`REFRESH_WIDTH`], for the stores table while a button says it takes only part.
+const REFRESH_PART_WIDTH: f32 = 170.;
+
+/// `row` with its Refresh button, or the room for one, `width` wide after it.
+fn with_refresh(row: impl IntoElement, refresh: Option<AnyElement>, width: f32) -> Div {
     h_flex()
         .w_full()
         .min_w_0()
         .gap_2()
         .child(div().flex_1().min_w_0().child(row))
-        .child(div().flex_none().w(px(REFRESH_WIDTH)).children(refresh))
+        .child(div().flex_none().w(px(width)).children(refresh))
 }
 
 /// A row's Refresh button: `label` drawn, `description` read out. Off while `read_only` says why
@@ -1692,7 +1766,11 @@ fn attention_section(model: &ScreenModel, on: &mut Drawing<'_, '_>) -> impl Into
             .w_full()
             .min_w_0()
             .gap_px()
-            .child(with_refresh(heading(&ATTENTION_COLUMNS, theme), None));
+            .child(with_refresh(
+                heading(&ATTENTION_COLUMNS, theme),
+                None,
+                REFRESH_WIDTH,
+            ));
         // The group whose "show more" comes after its last child.
         let mut open_group: Option<(&str, usize)> = None;
         let mut rows = model.attention.iter().peekable();
@@ -1811,7 +1889,8 @@ fn attention_row_view(
             read_only,
         )
     });
-    with_refresh(attention_row_button(row, theme), refresh).when(row.child, |el| el.pl_4())
+    with_refresh(attention_row_button(row, theme), refresh, REFRESH_WIDTH)
+        .when(row.child, |el| el.pl_4())
 }
 
 fn attention_row_button(row: &AttentionRow, theme: &Theme) -> impl IntoElement + use<> {
@@ -1860,14 +1939,24 @@ fn stores_section(model: &ScreenModel, on: &mut Drawing<'_, '_>) -> impl IntoEle
         )
         .into_any_element()
     } else {
+        let part = |row: &StoreRow| {
+            row.refresh
+                .as_ref()
+                .is_some_and(|(takes, _)| takes.is_part())
+        };
+        let width = if model.stores.iter().any(part) {
+            REFRESH_PART_WIDTH
+        } else {
+            REFRESH_WIDTH
+        };
         let mut list = v_flex()
             .id("external-secrets-stores")
             .w_full()
             .min_w_0()
             .gap_px()
-            .child(with_refresh(heading(&STORE_COLUMNS, theme), None));
+            .child(with_refresh(heading(&STORE_COLUMNS, theme), None, width));
         for row in &model.stores {
-            let drawn = store_row_view(row, on.read_only, theme);
+            let drawn = store_row_view(row, on.read_only, width, theme);
             list = list.child(on.block(row.id.clone(), drawn));
         }
         if model.stores_more > 0 {
@@ -1888,14 +1977,16 @@ fn stores_section(model: &ScreenModel, on: &mut Drawing<'_, '_>) -> impl IntoEle
 fn store_row_view(
     row: &StoreRow,
     read_only: Option<&str>,
+    width: f32,
     theme: &Theme,
 ) -> impl IntoElement + use<> {
-    let refresh = row.refresh.clone().map(|(count, action)| {
+    let refresh = row.refresh.clone().map(|(takes, action)| {
         refresh_button(
             format!("{}/refresh", row.id),
-            format!("Refresh {count}…"),
+            takes.label(),
             format!(
-                "Refresh the {count} failing or stale ExternalSecrets behind {} {}…",
+                "{} behind {} {}…",
+                takes.description(),
                 row.kind.kind(),
                 row.name
             ),
@@ -1903,7 +1994,7 @@ fn store_row_view(
             read_only,
         )
     });
-    with_refresh(store_row_button(row, theme), refresh)
+    with_refresh(store_row_button(row, theme), refresh, width)
 }
 
 fn store_row_button(row: &StoreRow, theme: &Theme) -> impl IntoElement + use<> {
@@ -1954,6 +2045,9 @@ impl Render for ExternalSecretsView {
                 format!("External Secrets could not be read: {why}."),
                 theme.danger,
             )),
+            Status::Empty if model.stale.is_some() => {
+                Some((WAS_EMPTY.to_owned(), theme.muted_foreground))
+            }
             Status::Empty => Some((EMPTY.to_owned(), theme.muted_foreground)),
             Status::Ready => None,
         };

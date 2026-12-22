@@ -829,7 +829,7 @@ fn a_problem_starts_when_the_condition_turned_false() {
                 json!({"refreshTime": ago(mins(300))}),
             ),
         ],
-        vec![broken("new", 2), broken("old", 90)],
+        vec![broken("new", 2), broken("old", 90), broken("ahead", -5)],
     );
     let (problems, _) = Classifier::new("one", now()).external_secrets(&inventory);
     let start = |name: &str| {
@@ -841,6 +841,11 @@ fn a_problem_starts_when_the_condition_turned_false() {
     };
     assert_eq!(start("new"), Some(ago(mins(2))));
     assert_eq!(start("old"), Some(ago(mins(90))));
+    assert_eq!(
+        start("ahead"),
+        Some(now().to_string()),
+        "not a time to come"
+    );
     assert_eq!(start("sync"), Some(ago(mins(30))));
     assert_eq!(start("late"), Some(ago(mins(300))), "its last sync");
     let problem = |name: &str| {

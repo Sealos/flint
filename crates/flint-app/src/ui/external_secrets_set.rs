@@ -32,7 +32,8 @@ use jiff::Timestamp;
 use super::cluster_tag::tag_mark;
 use super::external_secrets::{
     AGE_EVERY, AttentionRow, Column, ExternalSecretsView, Group, MAX_ROWS, NO_VALUE, NOTHING_FOUND,
-    Opened, Reads, ScreenModel, Status, StoreRow, cell, column, heading, kind_label, sized,
+    Opened, Reads, ScreenModel, Status, StoreRow, WAS_EMPTY, cell, column, heading, kind_label,
+    sized,
 };
 use super::external_secrets_rows::{ATTENTION_LIST, STORES_LIST, kind_rank};
 use super::external_secrets_tiles::{OUT_OF_DATE, Tile, Tone, tiles};
@@ -50,7 +51,6 @@ pub const LOADING: &str = "Reading External Secrets…";
 pub const NOT_CONNECTED: &str = "Not connected.";
 pub const EMPTY: &str = "The operator is installed, but there are no ExternalSecrets or secret \
                          stores yet.";
-pub const WAS_EMPTY: &str = "There were no ExternalSecrets or secret stores.";
 
 /// How the screen reads one member.
 pub(in crate::ui) type MakeReads = Rc<dyn Fn(&ClusterId, &ReadPin) -> Rc<dyn Reads>>;
@@ -225,6 +225,13 @@ pub struct SetCount {
     pub of: usize,
     /// Members that serve the kind and could not list it.
     pub unreadable: usize,
+    /// Members not read at all, or not yet for this kind, though they may have some. One without
+    /// the operator has none.
+    pub not_read: usize,
+    /// As [`CountRow::targets_unchecked`], for some member.
+    ///
+    /// [`CountRow::targets_unchecked`]: super::external_secrets::CountRow::targets_unchecked
+    pub targets_unchecked: bool,
     /// Part of the number is from an earlier read.
     pub out_of_date: bool,
     /// The number alone (`14, 3 failing`, `Cannot be read`).
@@ -246,8 +253,12 @@ impl SetCount {
             label: self.label,
             description: self.description(),
             value: self.value.clone(),
-            tone: Tone::of(self.failing, self.out_of_date || self.unreadable > 0),
+            tone: Tone::of(
+                self.failing,
+                self.out_of_date || self.targets_unchecked || self.unreadable + self.not_read > 0,
+            ),
             out_of_date: self.out_of_date,
+            targets_unchecked: self.targets_unchecked,
             coverage: self.coverage.clone(),
         }
     }
@@ -608,11 +619,21 @@ fn count_of(
 ) -> Option<SetCount> {
     let (mut total, mut failing, mut covered) = (0usize, 0usize, 0usize);
     let (mut unreadable, mut out_of_date, mut seen) = (0usize, false, false);
-    for (_, model) in members {
-        let Some(model) = model else { continue };
-        let Some(row) = model.counts.iter().find(|row| row.kind == kind) else {
+    let (mut not_read, mut targets_unchecked) = (0usize, false);
+    for (line, model) in members {
+        let Some(model) = model else {
+            not_read += usize::from(line.state != MemberState::NoOperator);
             continue;
         };
+        let Some(row) = model.counts.iter().find(|row| row.kind == kind) else {
+            // Served, and not read yet: a kind the member does not serve is not named.
+            if model.unreadable.iter().any(|(unread, _)| *unread == kind) {
+                not_read += 1;
+                seen = true;
+            }
+            continue;
+        };
+        targets_unchecked |= row.targets_unchecked;
         seen = true;
         match row.total {
             Some(count) => {
@@ -627,21 +648,24 @@ fn count_of(
     if !seen {
         return None;
     }
-    let value = if covered == 0 {
+    let value = if covered == 0 && unreadable == 0 {
+        "Not read yet".to_owned()
+    } else if covered == 0 {
         "Cannot be read".to_owned()
     } else if failing == 0 {
         total.to_string()
     } else {
         format!("{total}, {failing} failing")
     };
-    // A member that cannot list the kind is not covered, so it is always named with the coverage.
+    // A member that cannot list the kind, or was not read, is not covered, so it is always named
+    // with the coverage.
     let coverage = (covered < of && covered > 0).then(|| {
         let mut text = format!("on {covered} of {of} clusters");
-        if unreadable > 0 {
-            text.push_str(&format!(
-                "; {unreadable} cluster{} cannot be read",
-                if unreadable == 1 { "" } else { "s" }
-            ));
+        for (count, why) in [(unreadable, "cannot be read"), (not_read, "not read")] {
+            if count > 0 {
+                let plural = if count == 1 { "" } else { "s" };
+                text.push_str(&format!("; {count} cluster{plural} {why}"));
+            }
         }
         text
     });
@@ -657,6 +681,8 @@ fn count_of(
         covered,
         of,
         unreadable,
+        not_read,
+        targets_unchecked,
         out_of_date,
         value,
         coverage,
