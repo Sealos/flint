@@ -911,6 +911,15 @@ async fn shells_open_in_the_dock_and_outlive_a_cluster_switch(cx: &mut TestAppCo
     let first = t.workspace.read_with(cx, |ws, cx| {
         ws.dock.read(cx).active_terminal().unwrap().downgrade()
     });
+    // It notes what it was opened on, for its logs.
+    let (on, uid) = first
+        .upgrade()
+        .unwrap()
+        .read_with(cx, |shell, _| shell.opened_on().cloned())
+        .expect("the connection and the pod");
+    assert_eq!(on.server, t.server);
+    let shown = t.detail(cx).unwrap();
+    assert_eq!(shown.read_with(cx, |d, _| d.forward_uid()), Some(uid));
     // `kind-alpha` never connects, so the shell fails at once and says why; the tab stays.
     let failed = first.upgrade().unwrap();
     cx.wait_for(t.window, WAIT, move |_, cx| {
@@ -1083,6 +1092,14 @@ async fn a_container_without_a_shell_offers_its_logs(cx: &mut TestAppContext) {
     let (id, mut fake) = open_fake_shell(cx, &t);
     let logs = "dock::OpenShellLogs";
     let unavailable = |action: &str| Err(ActionError::NotAvailable(action.into()));
+    let shell = t.workspace.read_with(cx, |ws, cx| {
+        ws.dock.read(cx).active_terminal().unwrap().clone()
+    });
+    let read_on = t.model.read_with(cx, |model, _| {
+        let mut clusters = model.clusters.iter();
+        let alpha = clusters.find(|c| c.info.name == "kind-alpha").unwrap();
+        alpha.read_on().expect("a whole definition")
+    });
     assert_eq!(t.dispatch(cx, logs, Value::Null), unavailable(logs));
     fake.set_state(failed_shell(flint_core::ExecFailureKind::MissingShell));
     draw_now(cx, &t);
@@ -1090,6 +1107,15 @@ async fn a_container_without_a_shell_offers_its_logs(cx: &mut TestAppContext) {
         t.dispatch(cx, "dock::RestartShell", Value::Null),
         unavailable("dock::RestartShell")
     );
+    assert_eq!(
+        t.dispatch(cx, logs, Value::Null),
+        unavailable(logs),
+        "which pod it was is not known"
+    );
+    shell.update(cx, |shell, cx| {
+        shell.set_opened_on(Some((read_on, "uid-web".into())));
+        cx.notify();
+    });
     draw_now(cx, &t);
     t.click(cx, "terminal-logs");
     let refused = t
@@ -1106,15 +1132,22 @@ async fn a_container_without_a_shell_offers_its_logs(cx: &mut TestAppContext) {
 
     t.dispatch(cx, "dock::ActivateTab", json!({ "tab": id }))
         .unwrap();
+    // Another user or certificate authority, at the same URL.
     change_cluster(cx, &t, "kind-alpha", |c| {
-        c.info.server = Some("https://127.0.0.1:7443".into());
+        c.fingerprint = c.fingerprint.map(|f| f.wrapping_add(1));
     });
     t.dispatch(cx, logs, Value::Null).unwrap();
     assert_eq!(dock_tabs(cx, &t).1.len(), 2, "no new tab");
     let why = t
         .workspace
         .read_with(cx, |ws, _| ws.action_error().map(str::to_owned));
-    assert!(why.unwrap().starts_with("Can't open the logs: "));
+    assert_eq!(
+        why.as_deref(),
+        Some(
+            "Can't open the logs: kind-alpha has changed since this shell was opened. Open the \
+             logs from the pod."
+        )
+    );
 }
 
 // covers UP-42: the tab list opens from the keyboard (Shift-Cmd-J) and the palette, wherever

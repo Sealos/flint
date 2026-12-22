@@ -34,6 +34,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use flint_core::exec::InputRefused;
+use flint_core::handle::ReadOn;
 use flint_core::terminal::{Cell, CursorShape, SelectionKind, Side, TermMode, TerminalSize};
 use flint_core::{ExecFailure, ExecSession, ExecSnapshot};
 use gpui_kit::base::TestSupportExt as _;
@@ -162,6 +163,8 @@ pub struct TerminalView {
     dock_shown: Rc<StdCell<bool>>,
     /// Why the tab ended the session itself, and how its banner says it ([`TerminalView::end`]).
     ended: Option<(ShellEnd, String)>,
+    /// The connection and the pod it was opened in, when both are known ([`Self::set_opened_on`]).
+    opened_on: Option<(ReadOn, String)>,
     /// When the state shown began: when a failed shell failed, for its copied error.
     state_since: Timestamp,
     /// Why Restart Shell cannot run, as the workspace says it: the tab's cluster is protected
@@ -231,6 +234,7 @@ impl TerminalView {
             focus_stint: 0,
             dock_shown: Rc::new(StdCell::new(true)),
             ended: None,
+            opened_on: None,
             state_since: Timestamp::now(),
             protected: None,
             chip,
@@ -352,10 +356,21 @@ impl TerminalView {
         }
     }
 
+    /// Notes the connection the shell was opened on and the uid of its pod: what its logs are held
+    /// to.
+    pub(super) fn set_opened_on(&mut self, opened_on: Option<(ReadOn, String)>) {
+        self.opened_on = opened_on;
+    }
+
+    /// What [`Self::set_opened_on`] was told.
+    pub(super) fn opened_on(&self) -> Option<&(ReadOn, String)> {
+        self.opened_on.as_ref()
+    }
+
     /// Whether the tab offers its container's logs in place of another try: no shell, or not the
-    /// chosen command, is in it.
+    /// chosen command, is in it. Not when Flint cannot tell that pod from a replacement.
     pub(super) fn offers_logs(&self) -> bool {
-        self.failure().is_some_and(terminal_model::is_missing)
+        self.opened_on.is_some() && self.failure().is_some_and(terminal_model::is_missing)
     }
 
     pub fn has_selection(&self) -> bool {
@@ -829,15 +844,11 @@ impl TerminalView {
                 (tone_color(tone, theme), why)
             }),
             flint_core::ExecState::Exited { code } => Some((
-                theme.muted_foreground,
                 match code {
-                    Some(code) => format!(
-                        "The shell exited with code {code}. Its output stays here until you \
-                         close the tab."
-                    ),
-                    None => "The shell exited. Its output stays here until you close the tab."
-                        .to_owned(),
+                    Some(_) => theme.muted_foreground,
+                    None => theme.warning,
                 },
+                terminal_model::exited_words(*code),
             )),
             flint_core::ExecState::Failed(failure) => {
                 let (headline, detail) =

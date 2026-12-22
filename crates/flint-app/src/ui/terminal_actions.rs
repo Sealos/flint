@@ -63,8 +63,16 @@ impl TerminalView {
                 cx.notify();
             }
             PasteCheck::Controls => {
-                let attempt = self.session.shell_attempt();
-                self.ask_to_paste(text, attempt, window, cx);
+                let focus_stint = self.focus_stint;
+                let asking = self.session.ask_paste();
+                cx.spawn_in(window, async move |this, cx| {
+                    if let Some(attempt) = asking.await {
+                        let _ = this.update_in(cx, |view, window, cx| {
+                            view.ask_if_still_there(text, attempt, focus_stint, window, cx);
+                        });
+                    }
+                })
+                .detach();
             }
             PasteCheck::Lines => {
                 let refusal_sequence = self.refusal_sequence;
@@ -85,23 +93,34 @@ impl TerminalView {
                     }
                     BracketedPaste::Unbracketed(attempt) => {
                         let _ = this.update_in(cx, |view, window, cx| {
-                            if view.focus_stint == focus_stint && view.holds_focus(window, cx) {
-                                view.ask_to_paste(text, attempt, window, cx);
-                            } else if view.is_live() {
-                                view.set_shell_input_note(
-                                    NoteKind::PasteDiscarded,
-                                    "Focus left the shell and your paste was not sent. Paste it \
-                                     again."
-                                        .into(),
-                                );
-                                cx.notify();
-                            }
+                            view.ask_if_still_there(text, attempt, focus_stint, window, cx);
                         });
                     }
                     BracketedPaste::Discarded => {}
                 })
                 .detach();
             }
+        }
+    }
+
+    /// [`Self::ask_to_paste`] once the shell said how it takes pastes, unless focus left the tab
+    /// since the paste (`focus_stint`): then it is dropped, saying so.
+    fn ask_if_still_there(
+        &mut self,
+        text: String,
+        attempt: ShellAttempt,
+        focus_stint: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.focus_stint == focus_stint && self.holds_focus(window, cx) {
+            self.ask_to_paste(text, attempt, window, cx);
+        } else if self.is_live() {
+            self.set_shell_input_note(
+                NoteKind::PasteDiscarded,
+                "Focus left the shell and your paste was not sent. Paste it again.".into(),
+            );
+            cx.notify();
         }
     }
 
@@ -117,7 +136,7 @@ impl TerminalView {
         if !self.is_live() {
             return;
         }
-        let question = terminal_model::paste_question(&text, &self.request);
+        let question = terminal_model::paste_question(&text, attempt.bracketed(), &self.request);
         let dialog = DialogText {
             title: question.title,
             text: question.text,

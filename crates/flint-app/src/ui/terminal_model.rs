@@ -335,48 +335,57 @@ struct PastePreview {
 
 /// `text` as a paste question shows it: every line in full, up to [`PREVIEW_LINES`] and
 /// [`PREVIEW_CHARS`], with control characters drawn as their symbols (an escape as `␛`) and
-/// invisible or reordering ones as `\u{...}` escapes, so what would run reads as it is. Only the
-/// preview changes: the paste is sent as it is.
+/// invisible or reordering ones as `\u{...}` escapes, so what would run reads as it is.
 fn paste_preview(text: &str) -> PastePreview {
     let mut shown = Vec::new();
-    let mut hidden = 0;
+    // Characters of `text` up to the end of what is shown, and of all before the current line.
+    let (mut read, mut before) = (0, 0);
     let mut room = PREVIEW_CHARS;
-    for (ix, line) in paste_lines(text).into_iter().enumerate() {
+    let mut rest = text;
+    for line in paste_lines(text).into_iter().take(PREVIEW_LINES) {
+        if room == 0 {
+            break;
+        }
         let chars = line.chars().count();
-        if ix >= PREVIEW_LINES || room == 0 {
-            // With the line break before it.
-            hidden += chars + 1;
-            continue;
-        }
-        if line.is_empty() {
-            shown.push("│ (empty line)".to_owned());
-            continue;
-        }
         let taken = chars.min(room);
         let mut out = String::from("│ ");
+        if line.is_empty() {
+            out.push_str("(empty line)");
+        }
         for c in line.chars().take(taken) {
             push_visible(&mut out, c);
         }
         if taken < chars {
             out.push('…');
         }
-        hidden += chars - taken;
         room -= taken;
         shown.push(out);
+        // `\r\n` is one line break and two characters.
+        rest = &rest[line.len()..];
+        let break_len = match rest.as_bytes() {
+            [b'\r', b'\n', ..] => 2,
+            [_, ..] => 1,
+            [] => 0,
+        };
+        rest = &rest[break_len..];
+        read = before + taken + if taken == chars { break_len } else { 0 };
+        before += chars + break_len;
     }
     PastePreview {
         text: shown.join("\n"),
-        hidden,
+        hidden: text.chars().count() - read,
     }
 }
 
 /// Pushes `c` as it reads: a C0 control or DEL as its symbol (Unicode's Control Pictures), any
-/// other control, invisible, reordering or line-breaking character as a `\u{...}` escape.
+/// other control, invisible, reordering or line-breaking character as a `\u{...}` escape. So is a
+/// printed symbol, which would pass for the control it pictures.
 pub(super) fn push_visible(out: &mut String, c: char) {
     match u32::from(c) {
         code @ 0..=0x1f => out.push(char::from_u32(0x2400 + code).unwrap_or('?')),
         0x7f => out.push('\u{2421}'),
         _ if c.is_control()
+            || matches!(c, '\u{2400}'..='\u{2426}')
             || flint_core::display::is_invisible(c)
             || (c.is_whitespace() && c != ' ') =>
         {
@@ -398,36 +407,50 @@ pub struct PasteQuestion {
     pub ok: &'static str,
 }
 
-/// What pasting `text` into `request`'s shell asks. A last line with no line break after it is
-/// typed and waits; every other one runs.
-pub fn paste_question(text: &str, request: &ShellRequest) -> PasteQuestion {
+/// What pasting `text` into `request`'s shell asks. The shell takes it as one paste
+/// (`bracketed`), without its escape characters, or line by line as if typed: then a last line with
+/// no line break after it waits, and every other one runs. The text shown is what arrives.
+pub fn paste_question(text: &str, bracketed: bool, request: &ShellRequest) -> PasteQuestion {
     let breaks = text.contains(['\r', '\n']);
     let last_runs = text.ends_with(['\r', '\n']);
-    let (title, runs) = match (breaks, paste_lines(text).len()) {
-        (false, _) => ("Paste control characters?".to_owned(), None),
-        (true, 1) => (
-            "Paste and run 1 line?".to_owned(),
-            Some("The line runs as soon as it arrives, as if typed."),
-        ),
-        (true, n) => (
-            format!("Paste {n} lines?"),
-            Some(if last_runs {
-                "Each line runs as soon as it arrives, as if typed."
-            } else {
+    let runs = breaks && !bracketed;
+    let title = match (breaks, paste_lines(text).len()) {
+        (false, _) => "Paste control characters?".to_owned(),
+        (true, 1) if runs => "Paste and run 1 line?".to_owned(),
+        (true, 1) => "Paste 1 line?".to_owned(),
+        (true, n) => format!("Paste {n} lines?"),
+    };
+    let mut parts = Vec::new();
+    if breaks {
+        parts.push(match (bracketed, paste_lines(text).len(), last_runs) {
+            (true, ..) => {
+                "The shell takes this as one paste: its line breaks do not run it as it arrives."
+            }
+            (false, 1, _) => "The line runs as soon as it arrives, as if typed.",
+            (false, _, true) => "Each line runs as soon as it arrives, as if typed.",
+            (false, _, false) => {
                 "Each line but the last runs as soon as it arrives, as if typed. The last line \
                  is typed but not run."
-            }),
-        ),
+            }
+        }
+        .to_owned());
+    }
+    // As the core sends it (`TerminalModel::paste_bytes`).
+    let arrives = match bracketed {
+        true => text.replace('\x1b', ""),
+        false => text.to_owned(),
     };
-    let preview = paste_preview(text);
-    let mut parts: Vec<String> = runs.map(str::to_owned).into_iter().collect();
-    if text.contains(acts_as_key) {
+    if arrives.len() != text.len() {
+        parts.push("Its escape characters are left out.".to_owned());
+    }
+    if arrives.contains(acts_as_key) {
         parts.push(
             "It holds control characters, shown here as symbols or codes. The shell can take \
              them as keys pressed, such as Ctrl-C."
                 .to_owned(),
         );
     }
+    let preview = paste_preview(&arrives);
     // Before the text, where it is read without scrolling to the end.
     if preview.hidden > 0 {
         parts.push(format!(
@@ -443,7 +466,7 @@ pub fn paste_question(text: &str, request: &ShellRequest) -> PasteQuestion {
         title,
         text: parts.join("\n\n"),
         pinned: target.len(),
-        ok: if breaks { "Paste and Run" } else { "Paste" },
+        ok: if runs { "Paste and Run" } else { "Paste" },
     }
 }
 
@@ -543,7 +566,7 @@ pub fn state_text(state: &ExecState) -> (Tone, String) {
         ),
         ExecState::Exited { code: Some(0) } => (Tone::Muted, "Exited (code 0)".to_owned()),
         ExecState::Exited { code: Some(code) } => (Tone::Warning, format!("Exited (code {code})")),
-        ExecState::Exited { code: None } => (Tone::Muted, "Exited".to_owned()),
+        ExecState::Exited { code: None } => (Tone::Warning, "Ended, no exit status".to_owned()),
         // Core ended it as the tab does ([`toolbar_state`]).
         ExecState::Failed(f)
             if matches!(
@@ -571,6 +594,18 @@ pub fn state_text(state: &ExecState) -> (Tone, String) {
         ExecState::Failed(_) => (Tone::Danger, "Failed".to_owned()),
         ExecState::Closed => (Tone::Muted, "Closed".to_owned()),
     }
+}
+
+/// What an ended shell's banner says of how it ended. Without a status Flint knows only that the
+/// connection closed.
+pub fn exited_words(code: Option<i32>) -> String {
+    let how = match code {
+        Some(code) => format!("The shell exited with code {code}."),
+        None => "The shell ended with no exit status. Anything you started may still be running \
+                 in the pod."
+            .to_owned(),
+    };
+    format!("{how} Its output stays here until you close the tab.")
 }
 
 /// Why the app ended a shell itself, whatever its session says.
@@ -602,7 +637,7 @@ pub fn tab_status_text(state: &ExecState, ended: Option<ShellEnd>) -> String {
         (None, ExecState::Failed(failure)) => failure,
         (None, ExecState::Connecting) => return "starting".to_owned(),
         (None, ExecState::Running { .. }) => return "live".to_owned(),
-        (None, ExecState::Exited { code: None }) => return "exited".to_owned(),
+        (None, ExecState::Exited { code: None }) => return "ended, no exit status".to_owned(),
         (None, ExecState::Closed) => return "closed".to_owned(),
     };
     use ExecFailureKind as K;
@@ -749,7 +784,8 @@ fn failure_detail(failure: &ExecFailure) -> String {
 enum Refusal {
     Forbidden,
     NotRunning,
-    /// The container has no such program.
+    /// The container has no such program: the container runtime says so, naming it (`exec: "nu":
+    /// executable file not found in $PATH`). A missing file on the way to the pod is not this.
     Missing,
     NotFound,
     Unknown,
@@ -768,7 +804,9 @@ impl Refusal {
             || has("containercreating")
         {
             Self::NotRunning
-        } else if has("executable file not found") || has("no such file or directory") {
+        } else if has("exec: \"")
+            && (has("executable file not found") || has("no such file or directory"))
+        {
             Self::Missing
         } else if lower.starts_with("notfound") || has("not found") {
             Self::NotFound
@@ -1385,7 +1423,7 @@ mod tests {
             (ExecFailureKind::MissingShell, "missing"),
             (
                 ExecFailureKind::Server,
-                "executable file not found in $PATH",
+                "exec: \"nu\": executable file not found in $PATH",
             ),
         ] {
             let missing = ExecFailure::new(kind, said);
@@ -1412,7 +1450,7 @@ mod tests {
             assert_eq!(paste_check(text), PasteCheck::Controls, "{text:?}");
         }
         assert_eq!(paste_check("\tif x:\n\t\ty\n"), PasteCheck::Lines);
-        let question = paste_question("ls\u{3}\u{9b}", &shell("bash"));
+        let question = paste_question("ls\u{3}\u{9b}", false, &shell("bash"));
         assert_eq!(question.title, "Paste control characters?");
         assert_eq!(question.ok, "Paste", "nothing in it runs by itself");
         assert_eq!(
@@ -1421,7 +1459,7 @@ mod tests {
              as keys pressed, such as Ctrl-C.\n\n│ ls␃\\u{9b}\n\nContext: main\nNamespace: \
              demo\nPod: web-1\nContainer: app\nCommand: bash"
         );
-        let both = paste_question("ls\u{3}\n", &shell("bash"));
+        let both = paste_question("ls\u{3}\n", false, &shell("bash"));
         assert_eq!(both.title, "Paste and run 1 line?");
         assert!(both.text.starts_with("The line runs as soon as it arrives"));
         assert!(both.text.contains("control characters"));
@@ -1434,7 +1472,7 @@ mod tests {
             command: ShellCommand::default(),
             ..shell("sh")
         };
-        let one = paste_question("rm -rf /data\n", &request);
+        let one = paste_question("rm -rf /data\n", false, &request);
         assert_eq!(
             one,
             PasteQuestion {
@@ -1446,8 +1484,8 @@ mod tests {
                 ok: "Paste and Run",
             }
         );
-        let all = paste_question("a\nb\n", &request);
-        let waits = paste_question("a\nb", &request);
+        let all = paste_question("a\nb\n", false, &request);
+        let waits = paste_question("a\nb", false, &request);
         assert_eq!(
             (&*all.title, &*waits.title),
             ("Paste 2 lines?", "Paste 2 lines?")
@@ -1489,11 +1527,17 @@ mod tests {
 
         let over = paste_preview(&format!("{}\nrm\n", "x".repeat(PREVIEW_CHARS + 5)));
         assert_eq!(over.text, format!("│ {}…", "x".repeat(PREVIEW_CHARS)));
-        assert_eq!(over.hidden, 5 + "\nrm".len());
+        assert_eq!(over.hidden, 5 + "\nrm\n".len());
+        // The last characters of the text, each half of a Windows line break among them.
+        let windows = paste_preview(&"a\r\n".repeat(PREVIEW_LINES + 2));
+        assert_eq!(windows.hidden, 2 * "a\r\n".len());
+        assert_eq!(shown("a\r\nb\r\n"), "│ a\n│ b");
+        // A printed symbol does not pass for the control it pictures.
+        assert_eq!(shown("␃\u{3}"), "│ \\u{2403}␃");
         let lines = paste_preview(&"a\n".repeat(PREVIEW_LINES + 2));
         assert_eq!(lines.text.lines().count(), PREVIEW_LINES);
-        assert_eq!(lines.hidden, 2 * "\na".len());
-        let question = paste_question(&"a\n".repeat(PREVIEW_LINES + 2), &shell("sh")).text;
+        assert_eq!(lines.hidden, 2 * "a\n".len());
+        let question = paste_question(&"a\n".repeat(PREVIEW_LINES + 2), false, &shell("sh")).text;
         let said = question
             .find("its last 4 characters are not shown")
             .unwrap();
@@ -1514,6 +1558,64 @@ mod tests {
         for kind in [K::Unreachable, K::SignIn, K::Upgrade, K::Server, K::Other] {
             assert!(!warns(kind), "{kind:?}");
         }
+    }
+
+    // covers UP-41: a missing file on the way to the pod says nothing of the container: Restart
+    // stays, and no logs take its place.
+    #[test]
+    fn a_missing_file_elsewhere_is_no_missing_shell() {
+        for said in [
+            "error dialing backend: dial unix /run/tunnel.sock: connect: no such file or directory",
+            "Internal error: open /etc/kubernetes/pki/ca.crt: no such file or directory",
+        ] {
+            let failure = ExecFailure::new(ExecFailureKind::Server, said);
+            assert!(!is_missing(&failure), "{said}");
+            assert!(!restart_is_pointless(&failure), "{said}");
+            let words = failure_words(&failure, &ShellCommand::default()).0;
+            assert_eq!(words, "The shell could not start.");
+        }
+    }
+
+    // covers UP-41: without a status Flint does not know that the shell exited, or that what ran in
+    // it stopped.
+    #[test]
+    fn an_end_without_a_status_is_no_exit() {
+        let ended = ExecState::Exited { code: None };
+        assert_eq!(
+            state_text(&ended),
+            (Tone::Warning, "Ended, no exit status".into())
+        );
+        let banner = exited_words(None);
+        assert!(banner.starts_with("The shell ended with no exit status. Anything you started"));
+        assert!(banner.contains("may still be running in the pod"));
+        assert!(!exited_words(Some(3)).contains("still be running"));
+    }
+
+    // covers UP-41: in a shell that takes pastes as one text nothing runs as it arrives, and the
+    // question shows the text without the escape characters that are left out.
+    #[test]
+    fn a_paste_question_says_what_a_bracketed_paste_does() {
+        let question = paste_question("a\u{1b}[A\nb\u{3}\n", true, &shell("sh"));
+        assert_eq!(question.title, "Paste 2 lines?");
+        assert_eq!(question.ok, "Paste");
+        assert!(!question.text.contains("runs as soon"), "{}", question.text);
+        assert!(
+            question
+                .text
+                .starts_with("The shell takes this as one paste")
+        );
+        assert!(
+            question
+                .text
+                .contains("Its escape characters are left out.")
+        );
+        assert!(question.text.contains("│ a[A\n│ b␃\n"), "{}", question.text);
+        let one = paste_question("a\u{3}\n", true, &shell("sh"));
+        assert_eq!(one.title, "Paste 1 line?");
+        let typed = paste_question("a\u{1b}[A\nb\u{3}\n", false, &shell("sh"));
+        assert_eq!(typed.ok, "Paste and Run");
+        assert!(typed.text.contains("│ a␛[A\n│ b␃\n"), "{}", typed.text);
+        assert!(!typed.text.contains("left out"));
     }
 
     // covers UP-41: a shell the app ended says which of the two reasons it was.
@@ -1546,7 +1648,10 @@ mod tests {
         let said = |state| tab_status_text(&state, None);
         assert_eq!(said(ExecState::Connecting), "starting");
         assert_eq!(said(ExecState::Exited { code: Some(3) }), "exited, code 3");
-        assert_eq!(said(ExecState::Exited { code: None }), "exited");
+        assert_eq!(
+            said(ExecState::Exited { code: None }),
+            "ended, no exit status"
+        );
         let failed = |kind, message: &str| said(ExecState::Failed(ExecFailure::new(kind, message)));
         let server = |message: &str| failed(ExecFailureKind::Server, message);
         assert_eq!(server("pods \"web\" is forbidden: no"), "no permission");

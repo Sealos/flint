@@ -333,13 +333,19 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   opened on: if the context points at another server since, Restart Shell is refused, naming both. It is not offered,
   by button, key or palette, after a failure that would only repeat: no permission, no shell (or not the command I
   chose) in the image, or a pod or connection that is no longer there. With no shell in the image the tab offers the
-  container's logs instead. The tab, the tab
+  container's logs instead, on the connection the shell was opened on and of the same pod: if the context's server,
+  user or certificate authority changed since, that is refused, and a pod that took the name is not read. When a shell
+  ends without a status, the tab says "Ended, no exit status" and that what I started may still be running. The tab, the tab
   list and the toolbar name the cluster and the namespace the shell runs in, and two clusters never read the same.
   Pasting anything with a line break (one line ending in Return too) into a shell that would run it as it arrives
   asks first. The question shows the whole text, which scrolls and wraps under the context, namespace, pod and
-  container, and says that each line runs as it arrives and whether the last one waits for Return. Of a text over
+  container. It says what the shell does with it: each line runs as it arrives, and whether the last one waits for
+  Return; or, in a shell that takes pastes as one text, that no line runs as it arrives. If the shell changes how it
+  takes pastes before I answer, nothing is sent and the tab says so. Of a text over
   20,000 characters or 1,000 lines it says how much it does not show. Text with a control character (such as Ctrl-C;
-  tabs aside) asks in every shell, with the character drawn as a symbol or code. Enter cancels, and only the paste
+  tabs aside) asks in every shell, with the character drawn as a symbol or code, and a printed symbol of that kind as
+  its code. The text is shown as it arrives: escape characters that are left out are not drawn, and the question says
+  so. Enter cancels, and only the paste
   button sends it. A huge clipboard is refused. If the context is re-pointed at another API server, Flint ends its connection to the shell and says why;
   what runs in it may go on in the pod. A command I choose runs as
   typed, with no shell around it: spaces separate its arguments, quotes keep words together, and `$`, `*`, `|` and the

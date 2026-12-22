@@ -746,7 +746,62 @@ async fn a_paste_with_a_control_character_asks_first(cx: &mut TestAppContext) {
     .await;
     commit(cx, &shell, "make\x03");
     assert_eq!(shell.sent(cx), b"", "nothing before the answer");
-    assert!(shell.has_dialog(cx));
+    cx.wait_for(shell.window, WAIT, |window, cx| {
+        window.has_active_dialog(cx)
+    })
+    .await;
+}
+
+// covers UP-41: the question draws the text as it arrives: a shell that takes pastes as one text
+// gets it without its escape characters, and the question says that they are left out.
+#[gpui_kit::test]
+async fn a_paste_question_shows_what_arrives(cx: &mut TestAppContext) {
+    let mut shell = open(cx);
+    shell.print(cx, b"\x1b[?2004h");
+    assert_eq!(paste(cx, &mut shell, "a\x1b[Ab").await, b"");
+    let text = cx
+        .update_window(shell.window, |_, window, cx| {
+            crate::ui::confirm::shown(window, cx)
+        })
+        .unwrap()
+        .expect("the paste question")
+        .text;
+    assert!(text.contains("│ a[Ab\n"), "{text}");
+    assert!(text.contains("escape characters are left out"), "{text}");
+    shell.dispatch(cx, "ui::Confirm", json!(null)).unwrap();
+    assert_eq!(shell.sent(cx), b"\x1b[200~a[Ab\x1b[201~");
+}
+
+// covers UP-41: the question describes how the shell takes pastes; once that changes, confirming
+// sends nothing and says so, whichever way it changed.
+#[gpui_kit::test]
+async fn a_paste_question_holds_only_in_its_mode(cx: &mut TestAppContext) {
+    let (on, off) = (b"\x1b[?2004h", b"\x1b[?2004l");
+    for (asked_in, then, ok) in [(on, off, "Paste"), (off, on, "Paste and Run")] {
+        let mut shell = open(cx);
+        shell.print(cx, asked_in);
+        assert_eq!(paste(cx, &mut shell, "a\x1b[A\nb\x03\n").await, b"");
+        let dialog = cx
+            .update_window(shell.window, |_, window, cx| {
+                crate::ui::confirm::shown(window, cx)
+            })
+            .unwrap()
+            .expect("the paste question");
+        assert_eq!(dialog.ok, ok, "{}", dialog.text);
+        assert_eq!(dialog.text.contains("runs as soon"), asked_in == off);
+        assert_eq!(
+            dialog.text.contains('␛'),
+            asked_in == off,
+            "{}",
+            dialog.text
+        );
+        // The answer may come before the tab has drawn the change.
+        shell.fake.print(then);
+        shell.dispatch(cx, "ui::Confirm", json!(null)).unwrap();
+        assert_eq!(shell.sent(cx), b"");
+        let kind = shell.view.read_with(cx, |v, _| v.note_kind);
+        assert!(kind == NoteKind::PasteDiscarded, "it says so");
+    }
 }
 
 // covers UP-41: a paste asked about for its control characters goes to no shell started since.

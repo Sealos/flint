@@ -362,6 +362,20 @@ impl LogView {
         Self::with_session(core, session, request, window, cx)
     }
 
+    /// As [`Self::read_on`], for a tab on one pod: it reads only the pod with `uid`.
+    pub fn read_on_pod(
+        core: CoreHandle,
+        request: LogRequest,
+        target: flint_core::LogTarget,
+        (read_on, uid): (flint_core::handle::ReadOn, String),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let session =
+            core.open_pod_logs_read(&request.cluster, read_on, target, uid, request.options());
+        Self::with_session(core, session, request, window, cx)
+    }
+
     fn with_session(
         core: CoreHandle,
         session: LogSession,

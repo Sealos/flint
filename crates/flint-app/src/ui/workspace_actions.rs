@@ -1713,22 +1713,35 @@ impl Workspace {
         self.open_logs_bound(request, member, server, true, window, cx);
     }
 
-    /// Opens the logs of the container the shown shell tab found no shell in, on the server that
-    /// tab was opened on. Refused when its context points at another since.
+    /// Opens the logs of the container the shown shell tab found no shell in: on the connection
+    /// that shell was opened on, and of the pod it was opened in. Refused when the context changed
+    /// since, its user or certificate authority at the same server too. The session checks both
+    /// again, and reads nothing of a pod that took the name.
     fn open_shell_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dock = self.dock.read(cx);
         let Some((id, view)) = dock.shown_tab().zip(dock.active_terminal()) else {
             return;
         };
         let view = view.read(cx);
-        if !view.offers_logs() {
+        let Some(opened_on) = view.opened_on().filter(|_| view.offers_logs()).cloned() else {
             return;
-        }
+        };
         let shell = view.request().clone();
         let member = self.sets.tab_pin(id).cloned();
+        let now = self
+            .cluster_summary(&shell.cluster, cx)
+            .and_then(|cluster| cluster.read_on());
         let refusal = self
             .sessions_blocked(&shell.cluster, cx)
-            .or_else(|| self.restart_server_changed(id, &shell.cluster, cx))
+            .or_else(|| {
+                (now.as_ref() != Some(&opened_on.0)).then(|| {
+                    let shown = self.cluster_names(cx).exact(&shell.cluster);
+                    format!(
+                        "{shown} has changed since this shell was opened. Open the logs from the \
+                         pod"
+                    )
+                })
+            })
             .or_else(|| {
                 member.as_ref()?;
                 self.set_row_refusal(&shell.cluster, cx)
@@ -1737,20 +1750,12 @@ impl Workspace {
             self.refuse(refused(Opening::Logs, &why), cx);
             return;
         }
-        let server = match &member {
-            Some(member) => Some(member.server().to_owned()),
-            None => self.shown_server(&shell.cluster, cx),
+        let target = flint_core::LogTarget {
+            namespace: shell.namespace,
+            pod: shell.pod,
+            container: shell.container,
         };
-        let request = LogRequest {
-            cluster: shell.cluster,
-            subject: LogSubject::Pod(flint_core::LogTarget {
-                namespace: shell.namespace,
-                pod: shell.pod,
-                container: shell.container,
-            }),
-            previous: false,
-        };
-        self.open_logs_bound(request, member, server, true, window, cx);
+        self.open_pod_logs_read(shell.cluster, target, member, opened_on, window, cx);
     }
 
     /// Reads one failed stream of the shown workload tab again, in that tab's own session: so on
