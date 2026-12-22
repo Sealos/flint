@@ -283,6 +283,10 @@ pub(super) struct MemberHelp {
     pub(super) signed_out: HashSet<ClusterId>,
     /// Members whose connection failed, with why.
     pub(super) failed: HashMap<ClusterId, String>,
+    /// Why each member that cannot show current rows cannot.
+    pub(super) causes: HashMap<ClusterId, MemberCause>,
+    /// Members whose discovery cannot say whether they serve the kind shown.
+    pub(super) unconfirmed: HashSet<ClusterId>,
     /// What brings each of them back.
     pub(super) actions: HashMap<ClusterId, MemberAction>,
     /// Members whose Sign In click waits for the sign-in slot, with what it waits for.
@@ -297,6 +301,8 @@ impl MemberHelp {
     pub(super) fn shows_same(&self, other: &Self) -> bool {
         self.signed_out == other.signed_out
             && self.failed == other.failed
+            && self.causes == other.causes
+            && self.unconfirmed == other.unconfirmed
             && self.actions == other.actions
             && self.waits == other.waits
     }
