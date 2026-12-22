@@ -62,6 +62,10 @@ pub enum HelmError {
     NotConnected,
     #[error("This cluster's kubeconfig changed. Reopen Helm releases.")]
     Changed,
+    /// The view's pin was ended by a disconnect, and nothing else about it changed: a person may
+    /// ask for another one ([`crate::handle::CoreHandle::helm_pin_again`]).
+    #[error("This cluster was disconnected.")]
+    Ended,
     #[error(
         "This cluster's kubeconfig can't be confirmed right now, so Helm releases were not read."
     )]

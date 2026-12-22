@@ -39,6 +39,24 @@ Behaviour that is accepted for now. Each entry says what happens and what stays 
 - **A credential-only change on a proxy ends sessions and background sign-in consent.** Saved trust and
   keep-watching for a cluster with a static credential stay.
 
+## Kubeconfig folders
+
+- **A folder in `kubeconfig_paths` holds at most 500 files and 32 MiB together.** Past either, none of it is read and
+  the sidebar says why; clusters it gave before stay, held, and writes to them and to clusters from paths after it wait.
+  Subfolders count as entries; names left out (hidden, leftovers, Markdown) do not.
+- **A file in a folder may be at most 4 MiB.** A larger one counts as a file that can't be read. List it by itself
+  instead: a path to a single file has no limit.
+- **A note that quotes a kubeconfig can hold clusters back.** A file that does not parse but has a line such as
+  `contexts:` counts as a broken kubeconfig, since it may be one. Keep such notes as Markdown, or outside the folder.
+- **An emptied folder is a folder without clusters.** If a volume unmounts and leaves an empty folder in its place, the
+  clusters are taken as removed. They come back with the volume, and writes reviewed before that are refused.
+- **Some changes are only seen at the next one.** If a symbolic link higher in the folder's path is moved, or another
+  machine changes a folder on a network share, the system may report nothing, and the list stays as it was until the next
+  change Flint hears of. A write still reads the files first, and is refused if its cluster changed.
+- **That a cluster waits to be connected is not saved.** After a restart, a cluster kept watching with a static token on
+  the same server is watched again on the definition it has then.
+- **On Linux, Add… picks files only.** Add a folder to `kubeconfig_paths` in `settings.toml` by hand.
+
 ## Alerts and confirmations
 
 - **Alerts need system permission.** Desktop alerts are on by default once a cluster is kept watching, unless you turned

@@ -41,7 +41,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::cluster_chip::{ClusterChip, TabMark, cluster_chip};
-use super::cluster_tag::{tag_mark, tag_text};
+use super::cluster_tag::{ClusterMark, tag_mark, tag_text};
 use super::compare::CompareView;
 use super::confirm::{self, DialogText};
 pub use super::dock_model::TabStatus;
@@ -160,6 +160,16 @@ pub trait DockItem {
     /// cluster ended or was not read does not, so opening it again tries that cluster again.
     fn answers_again(&self) -> bool {
         true
+    }
+    /// Whether the tab, though it failed, tries again for the same key when asked: opening it
+    /// again shows it instead of adding another.
+    fn retries_when_opened(&self) -> bool {
+        false
+    }
+    /// Whether the tab holds nothing of the connection it opened on, so opening its key again
+    /// shows it on the connection of now, at the same server.
+    fn is_as_good_as_new(&self) -> bool {
+        false
     }
     /// Whether Reconnect Logs or Restart Shell can start its session again: once it ended or
     /// failed.
@@ -498,6 +508,14 @@ impl Dock {
         })
     }
 
+    /// Every Helm tab, shown or not.
+    pub fn helm_tabs(&self) -> impl Iterator<Item = &Entity<HelmView>> {
+        self.tabs.iter().filter_map(|t| match &t.tab {
+            DockTab::Helm(view) => Some(view),
+            _ => None,
+        })
+    }
+
     pub fn active_terminal(&self) -> Option<&Entity<TerminalView>> {
         match self.active_tab().filter(|_| self.visible)? {
             DockTab::Shell(view) => Some(view),
@@ -678,13 +696,16 @@ impl Dock {
         self.tabs
             .iter()
             .find(|t| {
-                if t.cluster != *cluster || t.repointed {
+                let item = t.tab.item(cx);
+                let as_new = item.is_as_good_as_new() && t.cluster.differs_only_in_binding(cluster);
+                if t.repointed || (t.cluster != *cluster && !as_new) {
                     return false;
                 }
-                let item = t.tab.item(cx);
                 let reads_to_end = matches!(key, TabKey::Logs(request) if request.previous);
                 item.tab_key() == *key
-                    && dock_model::reopens(item.tab_status(), reads_to_end)
+                    && (dock_model::reopens(item.tab_status(), reads_to_end)
+                        || item.retries_when_opened()
+                        || as_new)
                     && item.answers_again()
             })
             .map(|t| t.id)
@@ -1009,6 +1030,11 @@ impl Dock {
         self.tabs.iter().find(|t| t.id == id)?.mark.tag()
     }
 
+    /// What the cluster of tab `id` shows now, for a question about its session.
+    pub fn tab_mark(&self, id: u64) -> Option<ClusterMark> {
+        self.tabs.iter().find(|t| t.id == id)?.mark.mark.clone()
+    }
+
     /// Whether [`Self::set_marks`] with `marks` would change nothing.
     pub fn has_marks(&self, marks: &[(u64, TabMark)]) -> bool {
         marks
@@ -1097,6 +1123,13 @@ impl Dock {
         cx: &mut Context<Self>,
     ) -> u64 {
         if let Some(id) = self.find(&key, &cluster, cx) {
+            if let Some(tab) = self
+                .tabs
+                .iter_mut()
+                .find(|t| t.id == id && t.names_a_cluster())
+            {
+                tab.cluster = cluster;
+            }
             return id;
         }
         let tab = build(window, cx);

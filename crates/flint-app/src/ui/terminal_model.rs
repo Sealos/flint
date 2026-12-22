@@ -3,7 +3,9 @@
 //! splits into runs of text to shape, and the state's wording. No GPUI types, so all of it is
 //! testable without a window; the view (`terminal_view.rs`) draws with them.
 
+use flint_core::compare::SideRead;
 use flint_core::exec::InputRefused;
+use flint_core::handle::ReadOn;
 use flint_core::terminal::{Cell, CellFlags, CursorShape, SelectionKind, Side, TerminalSize};
 use flint_core::{ClusterId, ExecFailure, ExecFailureKind, ExecRequest, ExecState, SlotBinding};
 
@@ -178,6 +180,104 @@ impl ShellRequest {
         text.push_str(&format!("\non {}", self.cluster));
         text
     }
+}
+
+/// What a shell tab was opened on: what starting it again, and its container's logs, are held to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellOrigin {
+    /// Its context's server and whole definition.
+    pub read_on: ReadOn,
+    /// The uid of its pod, when Flint knew it.
+    pub pod: Option<String>,
+}
+
+/// What reading the pod of an ended shell says of starting another in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PodSeen {
+    /// The pod the shell was in, by its uid.
+    Same(String),
+    /// Another pod that has the name since, and when it was made.
+    Other {
+        uid: String,
+        created: Option<String>,
+    },
+    /// There is such a pod, but Flint never knew which one the shell was in.
+    Unsure { uid: String },
+    /// The pod may not be read, with why.
+    Unread { why: String },
+}
+
+impl PodSeen {
+    /// What `read`, of pod `pod` by name, says of a shell that was in the pod with uid `was`.
+    /// `Err` says why no shell can start: there is no such pod, or it could not be read for
+    /// another reason than a missing permission.
+    pub fn of(pod: &str, was: Option<&str>, read: SideRead) -> Result<Self, String> {
+        let detail = match read {
+            SideRead::Present(detail) => detail,
+            SideRead::Missing => return Err(format!("there is no pod {pod} any more")),
+            SideRead::Unavailable(why) if why.starts_with("Forbidden: ") => {
+                return Ok(Self::Unread { why });
+            }
+            SideRead::Unavailable(why) => {
+                return Err(format!("pod {pod} could not be read: {why}"));
+            }
+            SideRead::Reading => return Err(format!("pod {pod} was not read")),
+        };
+        let field = |name: &str| {
+            let value = detail.object.pointer(name)?.as_str()?;
+            (!value.is_empty()).then(|| value.to_owned())
+        };
+        let Some(uid) = field("/metadata/uid") else {
+            return Err(uid_unknown(pod));
+        };
+        Ok(match was {
+            Some(was) if was == uid => Self::Same(uid),
+            Some(_) => Self::Other {
+                uid,
+                created: field("/metadata/creationTimestamp"),
+            },
+            None => Self::Unsure { uid },
+        })
+    }
+}
+
+/// What Restart Shell asks before it starts a shell in a pod that is not, or may not be, the one
+/// `request`'s shell was in: a title and the text.
+pub fn new_pod_question(request: &ShellRequest, seen: &PodSeen) -> (String, String) {
+    let pod = &request.pod;
+    let (title, why) = match seen {
+        PodSeen::Other { created, .. } => {
+            let made = match created {
+                Some(at) => format!(", created {at}"),
+                None => String::new(),
+            };
+            (
+                "Open a shell in the new pod?",
+                format!(
+                    "Pod {pod} was replaced: this is another pod with the same name{made}. Its \
+                     files and processes are not those of the pod this shell was in."
+                ),
+            )
+        }
+        PodSeen::Same(_) | PodSeen::Unsure { .. } => (
+            "Open a shell in this pod?",
+            format!(
+                "Flint does not know which pod this shell was in, so pod {pod} may be another one \
+                 with the same name."
+            ),
+        ),
+        PodSeen::Unread { why } => (
+            "Open a shell without checking the pod?",
+            format!(
+                "You may not read pod {pod}, so Flint cannot tell whether it was replaced by \
+                 another one with the same name. {why}"
+            ),
+        ),
+    };
+    (
+        title.to_owned(),
+        format!("{why}\n\nThe shell opens in {}.", request.target()),
+    )
 }
 
 /// One cell's size in pixels.
@@ -1684,6 +1784,44 @@ mod tests {
         assert_eq!(
             failed(ExecFailureKind::MissingShell, "x"),
             "no shell in image"
+        );
+    }
+
+    // covers UP-41: only the pod with the same uid is the same; an unknown uid on either side is
+    // never taken for it.
+    #[test]
+    fn a_pod_read_tells_the_same_pod_from_another() {
+        let read = |uid: &str| {
+            SideRead::Present(std::sync::Arc::new(flint_core::ObjectDetail {
+                object: serde_json::json!({"metadata": {"uid": uid}}),
+                yaml: String::new(),
+                managed_fields: None,
+                events: Vec::new(),
+                events_truncated: false,
+                events_error: None,
+            }))
+        };
+        let of = |was, read| PodSeen::of("web", was, read);
+        assert_eq!(of(Some("a"), read("a")), Ok(PodSeen::Same("a".into())));
+        let other = PodSeen::Other {
+            uid: "b".into(),
+            created: None,
+        };
+        assert_eq!(of(Some("a"), read("b")), Ok(other.clone()));
+        let unsure = PodSeen::Unsure { uid: "b".into() };
+        assert_eq!(of(None, read("b")), Ok(unsure.clone()));
+        assert!(of(Some("a"), read("")).is_err());
+        assert!(of(Some("a"), SideRead::Missing).is_err());
+        let request = shell("sh");
+        assert!(
+            new_pod_question(&request, &other)
+                .1
+                .contains("was replaced")
+        );
+        assert!(
+            !new_pod_question(&request, &unsure)
+                .1
+                .contains("was replaced")
         );
     }
 
