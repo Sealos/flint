@@ -23,11 +23,15 @@ use super::{
     cell_text, side_name,
 };
 
-/// The most characters of one value drawn in full. A longer one starts shortly before the first
-/// difference, and Copy Value takes all of it.
+/// The most characters of one value drawn. A longer one, or one of more than
+/// [`EXPANDED_LINES`], starts shortly before the first difference; Copy Value takes all of it.
 pub(in crate::ui) const EXPANDED_CHARS: usize = 20_000;
 /// How much of a longer value is drawn before its first difference.
 const BEFORE_DIFFERENCE: usize = 200;
+/// The most lines of one value drawn: each is an element, on every draw and for every cluster.
+pub(in crate::ui) const EXPANDED_LINES: usize = 1_000;
+/// How many lines of a value with more are drawn before its first difference.
+const LINES_BEFORE_DIFFERENCE: usize = 20;
 /// The most characters and lines of a value a tooltip holds.
 const TOOLTIP_CHARS: usize = 600;
 const TOOLTIP_LINES: usize = 12;
@@ -144,10 +148,33 @@ fn lines(text: &str, at: Option<usize>) -> (Vec<DetailLine>, usize, usize) {
         _ => 0,
     };
     let window: String = text.chars().skip(before).take(EXPANDED_CHARS).collect();
-    let after = total - before - window.chars().count();
+    let mut after = total - before - window.chars().count();
+    let mut before = before;
+    let mut pieces: Vec<&str> = window.split_inclusive('\n').collect();
+    if pieces.len() > EXPANDED_LINES {
+        // The line holding the difference, or the last when the value ends before it.
+        let mut end = before;
+        let differs = at.map_or(0, |at| {
+            pieces
+                .iter()
+                .position(|piece| {
+                    end += piece.chars().count();
+                    at < end
+                })
+                .unwrap_or(pieces.len() - 1)
+        });
+        let first = differs
+            .saturating_sub(LINES_BEFORE_DIFFERENCE)
+            .min(pieces.len() - EXPANDED_LINES);
+        let length = |pieces: &[&str]| pieces.iter().map(|p| p.chars().count()).sum::<usize>();
+        before += length(&pieces[..first]);
+        after += length(&pieces[first + EXPANDED_LINES..]);
+        pieces.truncate(first + EXPANDED_LINES);
+        pieces.drain(..first);
+    }
     let mut position = before;
     let mut lines = Vec::new();
-    for piece in window.split_inclusive('\n') {
+    for piece in pieces {
         let body = piece.strip_suffix('\n');
         let ends = body.is_some();
         let body = body.unwrap_or(piece);
@@ -389,13 +416,26 @@ impl CompareView {
         }
     }
 
-    /// Puts the cursor row's whole value on cluster `side` on the clipboard. A hidden value is
-    /// not there to copy.
-    pub(super) fn copy_value(&self, side: usize, cx: &mut Context<Self>) {
-        let value = self
-            .cursor_row()
-            .and_then(|row| row.values.get(side))
-            .and_then(value_text);
+    /// The cursor row's whole value on `cluster`, when it is a column with one to copy. A
+    /// hidden value is not there.
+    fn value_of(&self, cluster: &str) -> Option<Cow<'_, str>> {
+        let side = self.clusters.iter().position(|c| c == cluster)?;
+        value_text(self.cursor_row()?.values.get(side)?)
+    }
+
+    /// Whether a field is open in full.
+    pub(in crate::ui) fn has_open_field(&self) -> bool {
+        self.detail.is_some() && self.has_cursor_row()
+    }
+
+    /// Whether [`Self::copy_value`] has something to copy from `cluster`.
+    pub(in crate::ui) fn can_copy_value(&self, cluster: &str) -> bool {
+        self.value_of(cluster).is_some()
+    }
+
+    /// Puts the cursor row's whole value on `cluster` on the clipboard.
+    pub(super) fn copy_value(&self, cluster: &str, cx: &mut Context<Self>) {
+        let value = self.value_of(cluster);
         if let Some(value) = value {
             cx.write_to_clipboard(ClipboardItem::new_string(value.into_owned()));
         }
@@ -446,7 +486,9 @@ impl CompareView {
                                 .xsmall()
                                 .ghost()
                                 .label("Copy Value")
-                                .on_click(registry::on_click(CopyCompareValue { side: ix }))
+                                .on_click(registry::on_click(CopyCompareValue {
+                                    cluster: self.clusters[ix].clone(),
+                                }))
                         })),
                 )
                 .children(left_out(side.before, "before this"))

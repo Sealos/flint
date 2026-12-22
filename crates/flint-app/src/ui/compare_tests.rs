@@ -871,7 +871,7 @@ fn a_field_opens_from_the_keyboard_and_copies_in_full(cx: &mut TestAppContext) {
         assert!(opened.size.height > px(200.), "{opened:?}");
     })
     .unwrap();
-    view.update(cx, |view, cx| view.copy_value(0, cx));
+    view.update(cx, |view, cx| view.copy_value(EU, cx));
     assert_eq!(
         cx.read_from_clipboard().and_then(|item| item.text()),
         Some(long.clone())
@@ -901,8 +901,8 @@ fn a_secret_value_cannot_be_copied(cx: &mut TestAppContext) {
     view.update(cx, |view, cx| {
         view.select_row("data.password", cx);
         assert!(view.detail().is_some());
-        view.copy_value(0, cx);
-        view.copy_value(1, cx);
+        view.copy_value(EU, cx);
+        view.copy_value(US, cx);
     });
     assert_eq!(
         cx.read_from_clipboard().and_then(|item| item.text()),
@@ -992,7 +992,7 @@ fn a_re_pointed_cluster_loses_its_values_at_once(cx: &mut TestAppContext) {
         let row = view.model().rows.iter().find(|r| r.path == "data.mode");
         assert_eq!(row.unwrap().cells, ["here", UNAVAILABLE]);
         assert_ne!(view.model().headers[1].status, "Read");
-        view.copy_value(1, cx);
+        view.copy_value(US, cx);
         let shown = format!(
             "{:?}{}",
             view.detail(),
@@ -1171,4 +1171,53 @@ async fn comparing_again_through_the_workspace_reuses_the_tab(cx: &mut TestAppCo
     t.dispatch(cx, "compare::CompareObject", web).unwrap();
     assert_eq!(shown(cx), first);
     view.read_with(cx, |view, _| assert_eq!(view.tab_status(), TabStatus::Read));
+}
+
+#[gpui_kit::test]
+fn a_disconnect_while_reading_still_marks_the_column(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let kind = KindId::new("", "configmaps");
+    let (_, source, view) = open_view(cx, dir.path(), kind, &[EU, US], &[EU, US]);
+    source.update(cx, |model, cx| {
+        model.clusters[1].state = ConnectionState::Disconnected;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    answer(cx, &view, &["a", "a"]);
+    view.read_with(cx, |view, _| {
+        assert_eq!(
+            view.model().headers[1].status,
+            "Read before its cluster disconnected"
+        );
+        assert_eq!(
+            view.model().read.as_deref(),
+            Some("Read just now · 1 cluster paused, disconnected or removed since")
+        );
+    });
+}
+
+#[test]
+fn a_value_of_many_lines_is_drawn_around_its_difference() {
+    let target = target(KindId::new("", "configmaps"));
+    let value = |at_2000: &str| {
+        let mut lines = vec!["x"; 5_000];
+        lines[2_000] = at_2000;
+        present(config(&lines.join("\n")))
+    };
+    let opened = detail_model(&[value("a"), value("b")], &target, "data.mode");
+    for (side, changed) in opened.sides.iter().zip(["a⏎", "b⏎"]) {
+        assert_eq!(side.lines.len(), detail::EXPANDED_LINES);
+        assert!(side.before > 0 && side.after > 0, "{side:?}");
+        let marked = side.lines.iter().find(|line| line.mark.is_some());
+        assert_eq!(marked.unwrap().text, changed);
+    }
+    let newlines = "\n".repeat(20_000);
+    let opened = detail_model(
+        &[present(config(&newlines)), present(config("b"))],
+        &target,
+        "data.mode",
+    );
+    let side = &opened.sides[0];
+    assert_eq!(side.lines.len(), detail::EXPANDED_LINES);
+    assert_eq!(side.after, 20_000 - detail::EXPANDED_LINES);
 }

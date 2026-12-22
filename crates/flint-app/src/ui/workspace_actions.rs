@@ -869,7 +869,22 @@ impl Workspace {
                     }
                 },
             )
-            .add::<CopyCompareValue>(|ws, cx| ws.compare_row_selected(cx), |_, _, _| Ok(()))
+            .add::<CopyCompareValue>(
+                |ws, cx| {
+                    let shown = ws.dock.read(cx).active_compare();
+                    shown.is_some_and(|view| view.read(cx).has_open_field())
+                },
+                |ws, a, cx| {
+                    let shown = ws.dock.read(cx).active_compare();
+                    match shown.is_some_and(|view| view.read(cx).can_copy_value(&a.cluster)) {
+                        true => Ok(()),
+                        false => Err(ActionError::rejected::<CopyCompareValue>(format!(
+                            "no value to copy from {:?} in the opened field",
+                            a.cluster
+                        ))),
+                    }
+                },
+            )
             .add::<OpenSelectorLogs>(
                 |ws, cx| ws.cluster.is_some() && ws.sessions_open_here(cx),
                 |_, a, _| check_selector(a),

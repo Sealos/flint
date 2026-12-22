@@ -3322,7 +3322,6 @@ const ROW: &[Arg] = &[
 ];
 const RECORDING: &[Arg] = &[arg("id", "the recording's number", ArgKind::Number)];
 const COMPARE_ROW: &[Arg] = &[arg("path", "the field's path", ArgKind::Text)];
-const COMPARE_SIDE: &[Arg] = &[arg("side", "the cluster's column, from 0", ArgKind::Number)];
 const ACTION_LOG_ENTRY: &[Arg] = &[arg("id", "the entry's id", ArgKind::Text)];
 const RECORD_OBJECT: &[Arg] = &[
     arg("cluster", "kubeconfig context name", ArgKind::Cluster),
@@ -5462,11 +5461,10 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             .of(C::Detail, S::Compare),
         Spec::with_args::<CopyCompareValue>(
             "Copy Field Value…",
-            "Copy the selected field's full value on one cluster. A hidden value is not copied.",
-            COMPARE_SIDE,
+            "Copy the opened field's full value on one cluster. A hidden value is not copied.",
+            CLUSTER,
         )
-        .of(C::Detail, S::Compare)
-        .hidden(),
+        .of(C::Detail, S::Compare),
         Spec::with_args::<ToggleFleetTarget>(
             "Toggle Fleet Target…",
             "In a fleet action's target list, take a cluster out of the run or put it back.",

@@ -85,12 +85,12 @@ pub struct SelectCompareRow {
     pub path: String,
 }
 
-/// Copy the selected field's full value on the cluster in column `side`.
+/// Copy the selected field's full value on one cluster.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Action)]
 #[action(namespace = compare, no_json)]
 #[serde(deny_unknown_fields)]
 pub struct CopyCompareValue {
-    pub side: usize,
+    pub cluster: String,
 }
 
 /// Compare one exact object across the connected clusters: what a row's menu opens, so it stays
@@ -507,6 +507,9 @@ pub struct CompareView {
     marked: Vec<Option<&'static str>>,
     /// When each column's object, or its absence, was read.
     read_at: Vec<Option<ReadAt>>,
+    /// Whether each column's own cluster was connected when its read was sent. `false` for a
+    /// kept feed's, which answers for a cluster that isn't.
+    asked_connected: Vec<bool>,
     /// One per cluster, replaced on each refresh, which drops the reads still running.
     fetches: Vec<Task<()>>,
     rebuild: Option<Task<()>>,
@@ -518,7 +521,7 @@ pub struct CompareView {
 /// and the wall clock can be set back.
 #[derive(Debug, Clone, Copy)]
 struct ReadAt {
-    /// The cluster was connected when it answered. A kept feed answers for one that isn't.
+    /// The cluster was connected when it was asked ([`CompareView::asked_connected`]).
     connected: bool,
     ran: Instant,
     wall: Timestamp,
@@ -580,6 +583,7 @@ impl CompareView {
             detail_scroll: ScrollHandle::new(),
             marked: Vec::new(),
             read_at: Vec::new(),
+            asked_connected: Vec::new(),
             fetches: Vec::new(),
             rebuild: None,
             _ages: cx.spawn(async move |this, cx| {
@@ -657,7 +661,7 @@ impl CompareView {
             .bind::<ScrollToCompareFieldStart>(|view, _, _, cx| view.page(-f32::MAX, cx))
             .bind::<ScrollToCompareFieldEnd>(|view, _, _, cx| view.page(f32::MAX, cx))
             .bind::<CopyComparePath>(|view, _, _, cx| view.copy_path(cx))
-            .bind::<CopyCompareValue>(|view, action, _, cx| view.copy_value(action.side, cx))
+            .bind::<CopyCompareValue>(|view, action, _, cx| view.copy_value(&action.cluster, cx))
     }
 
     /// Scrolls the opened field; with none open the key is not the tab's.
@@ -694,6 +698,18 @@ impl CompareView {
                 })
             })
             .collect();
+        self.asked_connected = {
+            let known = &self.source.read(cx).clusters;
+            self.clusters
+                .iter()
+                .map(|cluster| {
+                    self.read_through(cluster) != ReadThrough::Kept
+                        && known
+                            .iter()
+                            .any(|c| c.info.name == *cluster && is_connected(c))
+                })
+                .collect()
+        };
         let fetches = self
             .clusters
             .iter()
@@ -702,11 +718,7 @@ impl CompareView {
                 let Some(pin) = self.pins[side].as_ref().filter(|_| held[side].is_none()) else {
                     return Task::ready(());
                 };
-                let through = match (self.problem_pair, *cluster == self.origin) {
-                    (false, _) => ReadThrough::Slot,
-                    (true, true) => ReadThrough::KeptOrSlot,
-                    (true, false) => ReadThrough::Kept,
-                };
+                let through = self.read_through(cluster);
                 let fetch =
                     (self.core).fetch_compare_object(cluster, pin, self.target.clone(), through);
                 cx.spawn(async move |this, cx| {
@@ -719,6 +731,15 @@ impl CompareView {
         self.recompare(cx);
     }
 
+    /// Which of its clients `cluster` is read through.
+    fn read_through(&self, cluster: &str) -> ReadThrough {
+        match (self.problem_pair, cluster == self.origin) {
+            (false, _) => ReadThrough::Slot,
+            (true, true) => ReadThrough::KeptOrSlot,
+            (true, false) => ReadThrough::Kept,
+        }
+    }
+
     /// The cluster in column `side` answered its read, or could not.
     fn answered(
         &mut self,
@@ -728,19 +749,14 @@ impl CompareView {
     ) {
         self.reads[side] = SideRead::from_fetch(&self.target, fetched);
         if matches!(self.reads[side], SideRead::Present(_) | SideRead::Missing) {
-            let cluster = &self.clusters[side];
-            let connected = self
-                .source
-                .read(cx)
-                .clusters
-                .iter()
-                .any(|c| c.info.name == *cluster && is_connected(c));
             self.read_at[side] = Some(ReadAt {
-                connected,
+                connected: self.asked_connected[side],
                 ran: cx.background_executor().now(),
                 wall: Timestamp::now(),
             });
         }
+        // Its cluster may have disconnected while the answer was on its way.
+        self.marked = self.marks(cx);
         self.recompare(cx);
     }
 
