@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use flint_core::display::ClusterNames;
 use flint_core::recordings::{
-    Contents, EventKind, Gap, GapReason, MAX_READ_ROWS, RecordingSummary, RecordingTarget,
-    StoredEvent, StoredLine, UsageSlot,
+    Contents, EventKind, Gap, GapReason, MAX_READ_ROWS, ReadWhole, RecordingSummary,
+    RecordingTarget, StoredEvent, StoredLine, UsageSlot,
 };
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -451,6 +451,9 @@ pub struct Timeline {
     pub memory: Vec<Option<u64>>,
     /// The stretch holds more events than one read: zooming in shows the rest.
     pub events_cut: bool,
+    /// Which tracks were read over the whole stretch, so that nothing there means there was
+    /// nothing. Neither, until the store says so.
+    pub whole: ReadWhole,
 }
 
 impl Timeline {
@@ -463,7 +466,14 @@ impl Timeline {
             gaps: contents.gaps,
             cpu,
             memory,
+            whole: ReadWhole::default(),
         }
+    }
+
+    /// [`Self::whole`], as the store said.
+    pub fn read(mut self, whole: ReadWhole) -> Self {
+        self.whole = whole;
+        self
     }
 
     /// Whether no pod's usage was sampled in the stretch.

@@ -56,6 +56,9 @@ pub(crate) const MAX_RECORDINGS: usize = 8;
 const START_TRIES: usize = 3;
 /// How long quitting waits for the recordings to end and the store to close.
 pub(crate) const CLOSE_WAIT: Duration = Duration::from_secs(5);
+/// Most failed instances whose earlier logs a recording made by hand reads: each is a request of
+/// its own. An automatic one reads at most its pod limit.
+const MAX_EARLIER_LOGS: usize = 100;
 /// How often automatic recording looks at the clusters that opted in.
 pub(super) const AUTO_RECORD_EVERY: Duration = Duration::from_secs(15);
 
@@ -101,6 +104,8 @@ pub(crate) struct RecordingsShared {
     /// still open in the file, though nothing records them. Listed as interrupted, never as
     /// running.
     unstored: Arc<Mutex<HashSet<RecordingId>>>,
+    /// Counts the changes to what recordings did not capture ([`Recorder::open_telling`]).
+    losses: Arc<watch::Sender<u64>>,
     /// How automatic recording stands, published after every pass and every start.
     auto: Arc<watch::Sender<AutoRecordings>>,
 }
@@ -240,6 +245,11 @@ impl RecordingsShared {
         self.auto.subscribe()
     }
 
+    /// Counts up whenever what a recording did not capture has changed.
+    pub(crate) fn watch_losses(&self) -> watch::Receiver<u64> {
+        self.losses.subscribe()
+    }
+
     fn publish_auto(&self, now: AutoRecordings) {
         self.auto.send_if_modified(|published| {
             let changed = *published != now;
@@ -271,7 +281,10 @@ impl RecordingsShared {
         retention: Retention,
     ) -> Result<Arc<Recorder>, String> {
         self.recorder
-            .get_or_try_init(|| Recorder::open(config_dir, retention).map(|r| r.map(Arc::new)))
+            .get_or_try_init(|| {
+                Recorder::open_telling(config_dir, retention, self.losses.clone())
+                    .map(|r| r.map(Arc::new))
+            })
             .await
             .cloned()
             .map_err(|e| e.to_string())
@@ -446,7 +459,10 @@ impl ClusterManager {
             max_pods: usize::MAX,
             previous: Vec::new(),
         };
-        let object = Expected { uid: read.uid };
+        let object = Expected {
+            uid: read.uid,
+            must_bind: true,
+        };
         self.begin_recording(cluster, namespace, target, (reading, object), started);
         tokio::spawn(async move {
             let answer = answer
@@ -460,7 +476,7 @@ impl ClusterManager {
     /// ([`crate::recordings::Unrecorded`]), as a recording made by hand: without its pod limit,
     /// and never ended by it. As an automatic start it reads the lead-up and the failed
     /// instances' logs, and is bound to the object found under the name now. Refused unless it is
-    /// still told, on the same connection definition.
+    /// still told, on the same connection definition, and when that object can't be read.
     pub(super) fn record_unrecorded(
         &mut self,
         cluster: String,
@@ -485,7 +501,11 @@ impl ClusterManager {
             previous,
         };
         let (started, answer) = oneshot::channel();
-        let object = Expected { uid: None };
+        // Never by name alone: it could then follow a replacement that takes the name.
+        let object = Expected {
+            uid: None,
+            must_bind: true,
+        };
         self.begin_recording(cluster, namespace, target, (reading, object), started);
         tokio::spawn(async move {
             let answer = answer
@@ -529,7 +549,7 @@ impl ClusterManager {
         cluster: String,
         namespace: String,
         target: RecordingTarget,
-        (reading, mut expected): (Reading, Expected),
+        (mut reading, mut expected): (Reading, Expected),
         reply: StartReply,
     ) {
         if let Err(error) = check_target(&namespace, &target) {
@@ -569,6 +589,13 @@ impl ClusterManager {
                 return;
             }
         };
+        // What one recording does not read of the failed instances' logs, its timeline says.
+        let most = match reading.max_pods {
+            usize::MAX => MAX_EARLIER_LOGS,
+            pods => pods,
+        };
+        let earlier_left_out = reading.previous.len().saturating_sub(most);
+        reading.previous.truncate(most);
         let opening = Opening {
             shared: self.recordings.shared.clone(),
             config_dir: self.config.config_dir.clone(),
@@ -659,6 +686,7 @@ impl ClusterManager {
                 every: capture::SAMPLE_EVERY,
                 max_pods,
                 pod_pin,
+                earlier_left_out,
             };
             shared.run(id, capture, logs, stopped, ended).await;
         });
@@ -958,7 +986,10 @@ impl ClusterManager {
             max_pods: MAX_AUTO_PODS,
             previous: culprits,
         };
-        let expected = Expected { uid: None };
+        let expected = Expected {
+            uid: None,
+            must_bind: false,
+        };
         self.begin_recording(
             cluster.clone(),
             namespace,
@@ -1218,6 +1249,8 @@ fn read_uid_missing(target: &RecordingTarget, uid: Option<&str>) -> Option<Strin
 /// bound to the object found under the name when it starts.
 pub(super) struct Expected {
     pub uid: Option<String>,
+    /// Whether a start that can't be bound to a uid is refused, rather than recorded by name.
+    pub must_bind: bool,
 }
 
 impl Expected {
@@ -1235,6 +1268,7 @@ impl Expected {
             Some(_) => {}
             None => self.uid.clone_from(&found),
         }
+        self.bound(name)?;
         if let Some(uid) = &self.uid {
             let _ = pin.set(Some(uid.clone()));
         }
@@ -1259,7 +1293,7 @@ impl Expected {
         let (kind, name) = (*kind, name.clone());
         let object = match workload_object(client, &target.namespace, kind, &name).await {
             Ok(object) => object,
-            Err(error) if self.uid.is_some() => return Err(error),
+            Err(error) if self.must_bind || self.uid.is_some() => return Err(error),
             Err(error) => {
                 tracing::debug!(%error, "an automatic recording's workload was not read");
                 return Ok(());
@@ -1271,7 +1305,16 @@ impl Expected {
             Some(_) => {}
             None => self.uid = found.map(str::to_owned),
         }
+        self.bound(&name)?;
         target.pods = PodSet::of_workload(kind, &name, &object);
+        Ok(())
+    }
+
+    /// Refuses a start of `name` that must be bound to a uid and has none.
+    fn bound(&self, name: &str) -> Result<(), String> {
+        if self.must_bind && self.uid.as_deref().is_none_or(str::is_empty) {
+            return Err(format!("\"{name}\" was read without its uid"));
+        }
         Ok(())
     }
 

@@ -103,7 +103,8 @@ impl Workspace {
             return;
         }
         let gates = Arc::new(gates);
-        let mut updates = self.model.read(cx).core().telemetry_updates();
+        let core = self.model.read(cx).core();
+        let mut updates = core.telemetry_updates_of(gates.keys().map(String::as_str));
         let followed = gates.clone();
         let follow = cx.spawn(async move |this, cx| {
             while updates.changed().await {

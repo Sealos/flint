@@ -18,12 +18,10 @@ use super::registry::RecordUnrecorded;
 /// The state of a starred recording that reached its size limit while it runs.
 pub const FULL: &str = "Full: no longer recording";
 pub const NO_EVENTS: &str = "No events";
-/// The events of a recording whose reads are not known, or that lost rows: some may be missing.
+/// None are stored, but part of the stretch was not read, or not kept: there may have been some.
 pub const NO_EVENTS_KEPT: &str = "No events recorded";
 pub const NO_SAMPLES: &str = "No samples";
-const NO_SAMPLES_KEPT: &str = "No samples recorded";
-/// The usage of a recording that does not say how its reads went.
-const NO_SAMPLES_UNKNOWN: &str = "No samples (is metrics-server installed?)";
+pub const NO_SAMPLES_KEPT: &str = "No samples recorded";
 
 /// Most failing workloads the screen names; the rest are counted.
 pub const MAX_NAMED: usize = 50;
@@ -71,6 +69,10 @@ fn why(missed: Missed) -> &'static str {
         Missed::Denied => ": access denied",
         Missed::NotInstalled => ": metrics-server is not installed",
         Missed::TooMany => ": the namespace has more than one check reads",
+        Missed::PodsDenied => ": access to its pods denied",
+        Missed::PodsFailed => ": its pods could not be listed",
+        Missed::WorkloadDenied => ": access to the workload denied",
+        Missed::WorkloadFailed => ": the workload could not be read",
         Missed::Failed => "",
     }
 }
@@ -84,28 +86,30 @@ fn never_read(track: Track, reads: &TrackReads) -> String {
     format!("{} {verb}{}", track.name(), why(missed))
 }
 
-/// What the Events track says when the stretch shown has none.
-pub fn no_events_text(summary: &RecordingSummary) -> String {
-    let missing = &summary.uncaptured;
-    match &missing.events {
-        None => NO_EVENTS_KEPT.to_owned(),
-        Some(reads) if reads.read == 0 => never_read(Track::Events, reads),
-        Some(reads) if reads.missed > 0 => "No events in the checks that read them".to_owned(),
-        // A row lost may have been an event.
-        Some(_) if missing.dropped_rows > 0 => NO_EVENTS_KEPT.to_owned(),
-        Some(_) => NO_EVENTS.to_owned(),
-    }
+/// What the Events track says when the stretch shown has none. `whole` says every moment of the
+/// stretch was read and kept: only then were there none.
+pub fn no_events_text(summary: &RecordingSummary, whole: bool) -> String {
+    let reads = summary.uncaptured.events.as_ref();
+    empty_text(Track::Events, reads, whole, NO_EVENTS, NO_EVENTS_KEPT)
 }
 
 /// What the CPU and Memory tracks say when the stretch shown has no sample.
-pub fn no_samples_text(summary: &RecordingSummary) -> String {
-    let missing = &summary.uncaptured;
-    match &missing.usage {
-        None => NO_SAMPLES_UNKNOWN.to_owned(),
-        Some(reads) if reads.read == 0 => never_read(Track::Usage, reads),
-        Some(reads) if reads.missed > 0 => "No samples in the checks that read them".to_owned(),
-        Some(_) if missing.dropped_rows > 0 => NO_SAMPLES_KEPT.to_owned(),
-        Some(_) => NO_SAMPLES.to_owned(),
+pub fn no_samples_text(summary: &RecordingSummary, whole: bool) -> String {
+    let reads = summary.uncaptured.usage.as_ref();
+    empty_text(Track::Usage, reads, whole, NO_SAMPLES, NO_SAMPLES_KEPT)
+}
+
+fn empty_text(
+    track: Track,
+    reads: Option<&TrackReads>,
+    whole: bool,
+    none: &str,
+    none_kept: &str,
+) -> String {
+    match reads {
+        _ if whole => none.to_owned(),
+        Some(reads) if reads.read == 0 && reads.missed > 0 => never_read(track, reads),
+        _ => none_kept.to_owned(),
     }
 }
 
@@ -124,11 +128,15 @@ pub fn notes(
         let at = clock(at, today, zone);
         notes.push(if summary.running() {
             format!(
-                "Full since {at}: it reached its size limit, and nothing after that is kept. \
-                 Unstar it to record again in place of its oldest data."
+                "Full since {at}: it reached its size limit, and nothing after that is kept from \
+                 any container, nor events or usage. Unstar it to record again in place of its \
+                 oldest data."
             )
         } else {
-            format!("It reached its size limit at {at}: nothing after that was kept.")
+            format!(
+                "It reached its size limit at {at}: nothing after that was kept from any \
+                 container, nor events or usage."
+            )
         });
     }
     if missing.pods_left_out > 0 {
@@ -284,41 +292,38 @@ mod tests {
     }
 
     #[test]
-    fn no_events_is_said_only_when_every_check_read_them() {
-        let text = |events| no_events_text(&with_events(events));
-        assert_eq!(text(reads(5, None)), NO_EVENTS);
-        assert_eq!(text(None), NO_EVENTS_KEPT, "an older recording");
+    fn no_events_is_said_only_of_a_stretch_read_whole() {
+        let text = |events, whole| no_events_text(&with_events(events), whole);
+        assert_eq!(text(reads(5, None), true), NO_EVENTS);
+        assert_eq!(text(reads(5, None), false), NO_EVENTS_KEPT);
+        assert_eq!(text(None, false), NO_EVENTS_KEPT, "an older recording");
+        let missed = |why| text(reads(0, Some((5, why))), false);
         assert_eq!(
-            text(reads(0, Some((5, Missed::Denied)))),
+            missed(Missed::Denied),
             "Events could not be read: access denied"
         );
-        let failed = reads(0, Some((5, Missed::Failed)));
-        assert_eq!(text(failed), "Events could not be read");
-        assert_ne!(text(reads(4, Some((1, Missed::Failed)))), NO_EVENTS);
-        assert_ne!(text(reads(0, Some((1, Missed::TooMany)))), NO_EVENTS);
-        let lossy = summary(Uncaptured {
-            dropped_rows: 1,
-            events: reads(5, None),
-            ..Uncaptured::default()
-        });
-        assert_eq!(no_events_text(&lossy), NO_EVENTS_KEPT);
+        assert_eq!(missed(Missed::Failed), "Events could not be read");
+        assert_eq!(
+            missed(Missed::PodsDenied),
+            "Events could not be read: access to its pods denied"
+        );
+        let some = reads(4, Some((1, Missed::Failed)));
+        assert_eq!(text(some, false), NO_EVENTS_KEPT);
     }
 
     #[test]
     fn denied_usage_is_told_from_a_missing_metrics_server() {
-        let text = |usage| no_samples_text(&with_usage(usage));
-        assert_eq!(text(reads(5, None)), NO_SAMPLES);
-        assert_eq!(text(None), NO_SAMPLES_UNKNOWN);
+        let text = |usage, whole| no_samples_text(&with_usage(usage), whole);
+        assert_eq!(text(reads(5, None), true), NO_SAMPLES);
+        assert_eq!(text(None, false), NO_SAMPLES_KEPT, "no guess at why");
         assert_eq!(
-            text(reads(0, Some((5, Missed::NotInstalled)))),
+            text(reads(0, Some((5, Missed::NotInstalled))), false),
             "Usage could not be read: metrics-server is not installed"
         );
         assert_eq!(
-            text(reads(0, Some((5, Missed::Denied)))),
+            text(reads(0, Some((5, Missed::Denied))), false),
             "Usage could not be read: access denied"
         );
-        let failed = reads(0, Some((5, Missed::Failed)));
-        assert_eq!(text(failed), "Usage could not be read");
     }
 
     #[test]

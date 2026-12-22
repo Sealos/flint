@@ -18,7 +18,7 @@ use rusqlite::{
 use super::identity::ConnectionIdentity;
 use super::schema::{self, ROW_TABLES};
 use super::scrub::{CUT_MARKER, LogSource, gap_text, scrub};
-use super::uncaptured::{CheckReads, save_reads};
+use super::uncaptured::{CheckReads, note_evicted, save_reads};
 
 /// The database, in Flint's data directory.
 pub const DATABASE_FILE: &str = "recordings.sqlite";
@@ -58,9 +58,12 @@ const MIN_RECORDING_BYTES: u64 = 16 * 1024;
 /// that its oldest closed gaps go. At most half a recording's budget goes to gaps.
 const GAP_COST: u64 = ROW_OVERHEAD;
 const MAX_GAPS: u64 = 1024;
-/// What of its budget a recording's rows leave free, for the gap marker that says where a starred
-/// one stopped storing: a marker with the usual pod and container names.
+/// What of its budget a recording's rows leave free, for the markers that say where a starred one
+/// stopped storing: [`FULL_TEXT`] always, then its streams' own as far as they fit.
 const MARKER_RESERVE: u64 = 1024;
+/// The line that ends a full starred recording, once for all its streams.
+pub(super) const FULL_TEXT: &str = "[flint] The recording reached its size limit here: nothing \
+                                    after this is kept from any container, nor events or usage";
 /// How long SQLite waits for a lock, and how many times a write tries before giving up.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_ATTEMPTS: u32 = 3;
@@ -392,6 +395,8 @@ pub struct Store {
     deferred_drops: BTreeMap<i64, u64>,
     /// Dropped rows there was no room to keep a count for.
     lost_counts: u64,
+    /// Counts the changes to what its recordings did not capture, to tell those who show it.
+    losses: u64,
     /// What the running eviction pass still has to free. A pass runs in steps of one small
     /// transaction each, so the writer answers what is queued between them.
     evict_left: u64,
@@ -642,6 +647,7 @@ impl Store {
             busy_timeout: BUSY_TIMEOUT,
             deferred_drops: BTreeMap::new(),
             lost_counts: 0,
+            losses: 0,
             evict_left: 0,
             evict_floor: NO_FLOOR,
             owners_dir,
@@ -912,6 +918,7 @@ impl Store {
         if changed == 0 {
             return Err(RecordingError::UnknownRecording);
         }
+        self.losses += 1;
         Ok(())
     }
 
@@ -996,14 +1003,25 @@ impl Store {
         current: &ConnectionIdentity,
         batch: Batch,
     ) -> Result<(Appended, Option<RecordingError>), RecordingError> {
-        if let Err(refused) = self.check(id, current) {
-            // Rows that are not stored are a loss in their streams, whatever the reason.
-            close_lines(&batch.lines);
-            return Err(refused);
-        }
+        let accepting = match check_on(&self.conn, id, current) {
+            Ok(accepting) => accepting,
+            Err(refused) => {
+                // Rows that are not stored are a loss in their streams, whatever the reason.
+                close_lines(&batch.lines);
+                return Err(refused);
+            }
+        };
         self.flush_dropped_counts();
         let at_ms = batch.lines.iter().map(|l| l.at_ms).max().unwrap_or(0);
+        let from_ms = batch.lines.iter().map(|l| l.at_ms).min().unwrap_or(0);
         let (clean, sources, withheld) = self.scrubbed(batch);
+        if !accepting.full {
+            // A stream that goes on after the recording was full says first what is missing.
+            for source in sources.iter().filter(|source| !source.has_loss()) {
+                self.write_marker(id, source, from_ms);
+                source.end_marker();
+            }
+        }
         let mut total = Appended {
             dropped: withheld,
             ..Appended::default()
@@ -1037,7 +1055,7 @@ impl Store {
                 }
             }
         }
-        for source in sources.iter().filter(|source| source.has_loss()) {
+        for source in &sources {
             self.write_marker(id, source, at_ms);
         }
         self.room_after_append();
@@ -1185,9 +1203,30 @@ impl Store {
         if rows == 0 {
             return;
         }
+        self.losses += 1;
         if !self.wal_has_room(self.small_write_bytes()) || self.save_dropped(id.0, rows).is_err() {
             self.defer_dropped(id.0, rows);
         }
+    }
+
+    /// Notes checks none of whose rows could be kept.
+    pub(crate) fn note_checks(
+        &mut self,
+        id: RecordingId,
+        checks: &[CheckReads],
+    ) -> Result<(), RecordingError> {
+        self.ensure_wal_room()?;
+        let tx = self.conn.transaction()?;
+        for reads in checks {
+            save_reads(&tx, id, reads, true)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// How often what the recordings did not capture has changed.
+    pub(super) fn losses(&self) -> u64 {
+        self.losses
     }
 
     /// Adds the dropped rows not saved yet to a list of recordings.
@@ -1287,7 +1326,7 @@ impl Store {
         total: u64,
         at_ms: i64,
     ) -> Result<Option<i64>, RecordingError> {
-        let text = gap_text(total);
+        let text = gap_text(total, source.has_loss());
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1391,6 +1430,9 @@ impl Store {
             "UPDATE recordings SET bytes = MAX(bytes - ?2, 0) WHERE id = ?1",
             params![id, freed],
         )?;
+        if deleted > 0 {
+            note_evicted(&tx, id, table, cutoff.saturating_sub(1))?;
+        }
         tx.commit()?;
         Ok(deleted)
     }
@@ -1504,13 +1546,15 @@ impl Store {
         let mut added = 0u64;
         let mut outcome = Appended::default();
         let mut refused: Vec<&LogSource> = Vec::new();
-        let mut out_of_room = 0u64;
+        // Where a starred recording ran out of room: the first line refused, if it was one.
+        let mut out_of_room = false;
+        let mut ended_at: Option<(i64, &LogSource)> = None;
         let mut admit = |cost: u64| {
             if cost > room {
                 if starred {
                     // From here on nothing fits, so what is kept has no hole before its end.
                     room = 0;
-                    out_of_room += 1;
+                    out_of_room = true;
                 }
                 outcome.dropped += 1;
                 return false;
@@ -1541,7 +1585,13 @@ impl Store {
                         cost as i64
                     ])?;
                 } else {
-                    l.source.close_at(l.seq);
+                    // A line with no room in a starred recording was still redacted in its
+                    // place, so its stream can store text again once there is room.
+                    if !starred || l.source.is_closed_at(l.seq) {
+                        l.source.close_at(l.seq);
+                    } else if !full {
+                        ended_at.get_or_insert((l.at_ms, &l.source));
+                    }
                     refused.push(&l.source);
                 }
             }
@@ -1592,14 +1642,27 @@ impl Store {
         // Lines skipped for an earlier refusal in this part are dropped rows too.
         let dropped = outcome.stored + outcome.dropped;
         outcome.dropped += batch.rows().saturating_sub(dropped);
-        if out_of_room > 0 && !full {
+        let mut told = outcome.dropped > 0;
+        if out_of_room && !full {
             tx.execute(
                 "UPDATE recordings SET full_ms = ?2 WHERE id = ?1",
                 params![id.0, now_ms()],
             )?;
+            let (at_ms, pod, container) = ended_at.map_or_else(
+                || (now_ms(), "recording", "flint"),
+                |(at_ms, source)| (at_ms, source.pod(), source.container()),
+            );
+            let cost = stored_cost(pod.len() + container.len() + FULL_TEXT.len());
+            tx.execute(
+                "INSERT INTO log_lines (recording_id, at_ms, pod, container, text, truncated, bytes)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
+                params![id.0, at_ms, pod, container, FULL_TEXT, cost as i64],
+            )?;
+            total += cost;
         }
         if let Some(reads) = batch.reads {
-            save_reads(&tx, id, reads)?;
+            // Rows of the check that did not fit leave its time unread.
+            told |= save_reads(&tx, id, reads, outcome.dropped == 0 && !(starred && full))?;
         }
         tx.execute(
             "UPDATE recordings SET bytes = ?2, dropped_rows = dropped_rows + ?3 WHERE id = ?1",
@@ -1607,6 +1670,7 @@ impl Store {
         )?;
         tx.commit()?;
         refused.iter().for_each(|source| source.count_lost(1));
+        self.losses += u64::from(told);
         Ok(outcome)
     }
 
@@ -1940,6 +2004,7 @@ fn evict_oldest(
             only = e.only,
         ))?
         .execute(params![recording, time, id, below])?;
+        note_evicted(conn, recording, e.table, time)?;
     }
     Ok(freed)
 }

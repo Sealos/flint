@@ -353,7 +353,7 @@ pub(crate) enum Eligibility {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Decision {
     /// Start recording `trouble`, then report with [`AutoRecorder::started`]. `culprits` are
-    /// the containers whose failed instance's logs to read as well.
+    /// all the containers whose failed instance's logs to read as well, as many as fit.
     Start {
         cluster: String,
         trouble: Trouble,
@@ -595,7 +595,7 @@ impl AutoRecorder {
             troubles.troubled.iter().partition(|t| t.is_job());
         for trouble in others.into_iter().chain(jobs) {
             let culprits = troubles.culprits.get(trouble).into_iter().flatten();
-            let culprits: Vec<Culprit> = culprits.take(MAX_AUTO_PODS).cloned().collect();
+            let culprits: Vec<Culprit> = culprits.cloned().collect();
             let no_room = if room == 0 {
                 Some(NotRecorded::AllInUse)
             } else if trouble.is_job() && job_room == 0 {
