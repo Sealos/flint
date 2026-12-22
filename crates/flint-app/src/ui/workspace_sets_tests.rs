@@ -2675,7 +2675,7 @@ async fn a_fleet_write_clears_its_objects_notices(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 async fn a_failed_fleet_write_keeps_the_notices(cx: &mut TestAppContext) {
     // Alpha takes its dry run, then refuses the write.
-    let left = notices_after_a_fleet_restart(cx, &[200, 403], "Stopped").await;
+    let left = notices_after_a_fleet_restart(cx, &[200, 403], "Finished: 1 failed").await;
     assert_eq!(left, 2);
 }
 

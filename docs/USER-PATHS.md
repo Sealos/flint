@@ -486,7 +486,7 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - **When** I delete, scale, rollout-restart, cordon, uncordon or drain from a row's context menu.
 - **Then** a confirmation names the cluster, server, namespace and object, after any GitOps warning. Where the
   answer can't be taken back, or the question can open by itself for several clusters, its button must be used and
-  Enter cancels: so for Delete, Drain, every change to 0 replicas (a scale to 0, a KEDA hold at 0, an apply whose
+  Enter cancels, as for Delete, Drain, every change to 0 replicas (a scale to 0, a KEDA hold at 0, an apply whose
   reviewed object sets a workload's replicas to 0 from another count or holds a KEDA target at 0, an apply to a kind
   whose replica count can't be located) and every fleet plan (UP-100). Where Enter confirms, the confirmation opens
   with the focus ring on that button, on its text where the button can be disabled, or in its field; with the ring on
