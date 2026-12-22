@@ -61,7 +61,16 @@ fn up_70_forwards_of_two_clusters_and_a_failure() -> Result<()> {
     add_web(&two.a);
     add_web(&two.b);
     // Kept watching, so its forward survives the switch.
-    let app = App::launch(AppOptions::new(two.kubeconfig()).kept_watching(TwoClusters::A))?;
+    let settings = format!(
+        "[[watched_clusters]]\ncontext = \"{}\"\nserver = \"{}\"\n",
+        TwoClusters::A,
+        two.a.url()
+    );
+    let app = App::launch(
+        AppOptions::new(two.kubeconfig())
+            .settings(&settings)
+            .kept_watching(TwoClusters::A),
+    )?;
     forward_web(&app, TwoClusters::A)?;
     app.dispatch(
         "workspace::SetClusterTag",
