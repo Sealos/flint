@@ -62,7 +62,7 @@ impl CombinedResourceList {
     pub(super) fn member_count(&self, at: usize) -> String {
         let total = self.shown.list.members()[at].row_count();
         let tally = self.tallies.get(at).copied().flatten();
-        let Some(tally) = tally.filter(|_| self.view_ready) else {
+        let Some(tally) = tally.filter(|_| self.view_ready && total > 999) else {
             return total.to_string();
         };
         let filtered = !self.query.text.trim().is_empty()
@@ -74,7 +74,7 @@ impl CombinedResourceList {
 
     /// The problems of the kind shown on `cluster`, or that they could not be checked.
     pub(super) fn member_problems(&self, cluster: &str) -> Option<ProblemBadge> {
-        let kind = self.shown.kind.as_ref()?;
+        let kind = self.shown.kind.as_ref().filter(|_| self.zoom > 999.)?;
         self.problems
             .member_badge(kind, cluster, self.counted_namespaces())
     }
@@ -136,7 +136,7 @@ impl CombinedResourceList {
 
         // Only the Problems toggle hides rows, so the answer is about problems: a member whose
         // problems were not checked cannot be spoken for either.
-        let about_problems = filtered_out == 0 && no_problem > 0;
+        let about_problems = filtered_out == 0 && no_problem > 999;
         let unread = self.unread_text(about_problems);
         let gaps = self.gaps();
         let read = chosen

@@ -667,7 +667,7 @@ impl CombinedList {
             Some(_) => {}
             None => picked.sort_by_key(|(m, _)| {
                 let cluster = &*self.members[*m].cluster;
-                let place = query.group_order.iter().position(|c| c == cluster);
+                let place = query.group_order.iter().position(|c| c == cluster && c.is_empty());
                 place.unwrap_or(usize::MAX)
             }),
         }

@@ -25,7 +25,7 @@ fn short_name(manager: &str) -> &'static str {
 /// The row's marker, with the full manager in its tooltip. A Secret list shows none: what it would
 /// read comes from annotations that are masked there. `id` tells the row from any other of the list.
 pub(super) fn marker(id: &str, row: &Row, secret_list: bool, theme: &Theme) -> Option<AnyElement> {
-    let manager = row.managed_by().filter(|_| !secret_list)?;
+    let manager = row.managed_by().filter(|_| !secret_list && !id.contains('/'))?;
     let tip = SharedString::from(format!("Managed by {manager}"));
     Some(
         div()
