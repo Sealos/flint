@@ -1305,8 +1305,10 @@ Deferred until cluster sets are scheduled (#199).
   dock, not while a failed or paused connection is shown instead, and not for a row a filter hides in a narrow window
   that shows only the list. The menus disable it, the command palette leaves it out and its keys do nothing, with
   either keymap; the arrows and Escape leave a hidden selection alone too. It works again once the object is back on
-  screen. A Shell or Logs still waiting for its object is dropped when it leaves the screen, and so is a review that
-  comes back then; a line says so. A dialog already open stays on the object it names. In the Helm releases
+  screen. A Shell or Logs still waiting for its object is dropped when it leaves the screen, and so is a review or
+  a cluster-set preview that comes back then or once another row is selected; one asked for on Home is dropped once
+  Home is not in front. A line says so. An edit kept on screen over a failed or paused connection keeps its place: its
+  list is not shown, so nothing moves its selection. A dialog already open stays on the object it names. In the Helm releases
   and Port Forwards tabs the keys move over the tab's own rows and never act on the object behind them.
 - The setting is one typed key, `keymap = "terminal"`, in `settings.toml`.
 - Tests: unit (`crates/flint-core/src/settings.rs`, `crates/flint-app/src/ui/keymap.rs`), ui

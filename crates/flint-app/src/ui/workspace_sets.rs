@@ -2227,6 +2227,9 @@ impl Workspace {
                         let focus = takes_focus(focus, window, cx);
                         this.open_shell(request.clone(), focus, window, cx)
                     }
+                    DetailEvent::WaitEnded(opened, focus) => {
+                        this.open_after_wait(opened, focus, window, cx)
+                    }
                     DetailEvent::Refused(why) => this.refuse(why.clone(), cx),
                     DetailEvent::ConfirmWrite(review, reviewed_on) => {
                         this.confirm_detail_write(review, reviewed_on.clone(), window, cx)

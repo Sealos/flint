@@ -2795,6 +2795,12 @@ async fn a_set_preview_is_dropped_once_its_row_left_the_screen(cx: &mut TestAppC
     })
     .await;
     row.hold_alpha.store(false, Ordering::SeqCst);
+    dropped(cx, t).await;
+    assert_eq!(row.alpha_writes.load(Ordering::SeqCst), 1, "its dry run");
+}
+
+/// Waits until the window says a review was dropped, and checks that no question opened.
+async fn dropped(cx: &mut TestAppContext, t: &TestWorkspace) {
     let workspace = t.workspace.clone();
     cx.wait_for(t.window, WAIT, move |_, cx| {
         let why = workspace.read(cx).action_error();
@@ -2802,7 +2808,76 @@ async fn a_set_preview_is_dropped_once_its_row_left_the_screen(cx: &mut TestAppC
     })
     .await;
     assert!(!t.has_confirmation(cx));
-    assert_eq!(row.alpha_writes.load(Ordering::SeqCst), 1, "its dry run");
+}
+
+// covers UP-102: a set's preview that comes back once another row is selected opens no question
+// about the one it was asked for on.
+#[gpui_kit::test]
+async fn a_set_preview_is_dropped_once_another_row_is_selected(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let row = open_beta_row(cx, dir.path()).await;
+    let t = &row.t;
+    row.hold_alpha.store(true, Ordering::SeqCst);
+    t.dispatch(cx, "cluster_sets::RestartAcrossSet", Value::Null)
+        .unwrap();
+    let alpha = row.alpha_writes.clone();
+    cx.wait_for(t.window, WAIT, move |_, _| {
+        alpha.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    select_row(cx, t, "kind-alpha");
+    assert_eq!(detail_cluster(cx, t).as_deref(), Some("kind-alpha"));
+    row.hold_alpha.store(false, Ordering::SeqCst);
+    dropped(cx, t).await;
+}
+
+// covers UP-103: a preview asked for on Home opens its question only while Home is in front: not
+// over Settings, nor once Home was left.
+#[gpui_kit::test]
+async fn a_home_preview_is_dropped_once_home_is_not_in_front(cx: &mut TestAppContext) {
+    for settings in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let home = home_with_problem(cx, dir.path(), &["kind-alpha", "kind-beta"]).await;
+        let t = &home.t;
+        home.hold_alpha.store(true, Ordering::SeqCst);
+        perform_home_restart(cx, t);
+        let alpha = home.alpha_writes.clone();
+        cx.wait_for(t.window, WAIT, move |_, _| {
+            alpha.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        if settings {
+            t.dispatch(cx, "flint::OpenSettings", Value::Null).unwrap();
+        } else {
+            leave_home(cx, t);
+        }
+        home.hold_alpha.store(false, Ordering::SeqCst);
+        dropped(cx, t).await;
+    }
+}
+
+/// Opens the Alerts inbox in Home's place.
+fn leave_home(cx: &mut TestAppContext, t: &TestWorkspace) {
+    t.workspace.update(cx, |ws, cx| {
+        assert!(ws.home_in_front(cx), "Home is in front at first");
+        ws.home.alerts = Some(Default::default());
+        assert!(!ws.home_in_front(cx));
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
+// covers UP-103: the plan after the target list opens only while Home is still in front.
+#[gpui_kit::test]
+async fn a_home_plan_is_dropped_once_home_was_left_behind_its_targets(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_with_problem(cx, dir.path(), &["kind-alpha", "kind-beta"]).await;
+    let t = &home.t;
+    perform_home_restart(cx, t);
+    wait_for_dialog(cx, t, "Restart web: choose the clusters").await;
+    leave_home(cx, t);
+    press_only_ok(cx, t).await;
+    dropped(cx, t).await;
 }
 
 // covers UP-102: Continue is offered by the run's strip over any view, so its review opens there
@@ -4683,6 +4758,11 @@ async fn wait_for_plan(cx: &mut TestAppContext, t: &TestWorkspace) -> confirm::D
 /// target list offers, and waits for the plan.
 /// The entry sits under the problem list, below the test window's fold.
 async fn offer_home_restart(cx: &mut TestAppContext, t: &TestWorkspace) -> confirm::DialogText {
+    perform_home_restart(cx, t);
+    keep_restart_targets(cx, t).await
+}
+
+fn perform_home_restart(cx: &mut TestAppContext, t: &TestWorkspace) {
     cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
         .unwrap();
     assert!(t.find(cx, HOME_RESTART).is_some(), "Home draws it");
@@ -4695,7 +4775,6 @@ async fn offer_home_restart(cx: &mut TestAppContext, t: &TestWorkspace) -> confi
     })
     .unwrap()
     .unwrap();
-    keep_restart_targets(cx, t).await
 }
 
 // covers UP-103: a workload whose problem Home shows on two connected clusters is restarted on

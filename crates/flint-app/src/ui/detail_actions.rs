@@ -42,12 +42,27 @@ pub(in crate::ui) enum Plan<T> {
 }
 
 /// A tab to open.
-enum Opened {
+#[derive(Debug, Clone)]
+pub enum Opened {
     Logs(LogRequest),
     Shell(ShellRequest),
 }
 
 impl Opened {
+    /// Whether a dialog named the pod it opens in and the connection: it is about that pod,
+    /// whatever the pane shows since.
+    pub(in crate::ui) fn is_bound(&self) -> bool {
+        matches!(self, Opened::Shell(request) if request.on.is_some())
+    }
+
+    pub(in crate::ui) fn opening(&self) -> Opening {
+        match self {
+            Opened::Logs(request) if request.previous => Opening::PreviousLogs,
+            Opened::Logs(_) => Opening::Logs,
+            Opened::Shell(_) => Opening::Shell,
+        }
+    }
+
     fn event(self, focus: TakeFocus) -> DetailEvent {
         match self {
             Opened::Logs(request) => DetailEvent::OpenLogs(request, focus),
@@ -424,7 +439,7 @@ impl DetailView {
             Ok(Plan::Wait) => {}
             Ok(Plan::Open(opened)) => {
                 let waiting = self.pending.take().expect("checked above");
-                cx.emit(opened.event(waiting.focus));
+                cx.emit(DetailEvent::WaitEnded(opened, waiting.focus));
             }
             Err(e) => {
                 let waiting = self.pending.take().expect("checked above");

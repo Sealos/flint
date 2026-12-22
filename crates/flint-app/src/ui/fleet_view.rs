@@ -637,11 +637,7 @@ fn previewed(
         ws.refuse_held(connection_changed_text(), cx);
         return;
     }
-    // Nor once the row it was asked for on left the screen, as for one cluster's review. A run
-    // from Home is about no row, nor is a Continue, which its strip offers over any view.
-    let from_row = matches!(planned.origin, Origin::Set(_)) && planned.continues.is_none();
-    if from_row && ws.shown_detail(cx).is_err() {
-        ws.refuse(review_dropped(&object.name), cx);
+    if dropped_out_of_sight(ws, &planned, &object, cx) {
         return;
     }
     if lists_targets(&planned, &preview) {
@@ -649,6 +645,42 @@ fn previewed(
         return;
     }
     confirm_plan(ws, planned, object, preview, window, cx);
+}
+
+/// Whether what `planned` was asked for on left the screen, so no question opens about it: says
+/// so then. From a set's row, that row must still be the one shown, as for one cluster's review;
+/// from Home, Home must be in front. A Continue is about no row: its strip offers it over any
+/// view, but not from behind Settings.
+fn dropped_out_of_sight(
+    ws: &mut Workspace,
+    planned: &Planned,
+    object: &FleetObject,
+    cx: &mut Context<Workspace>,
+) -> bool {
+    let in_sight = match &planned.origin {
+        _ if planned.continues.is_some() => !ws.settings_open(),
+        Origin::Set(_) => row_in_sight(ws, planned, object, cx),
+        Origin::Home(_) => ws.home_in_front(cx),
+    };
+    if !in_sight {
+        ws.refuse(review_dropped(&object.name), cx);
+    }
+    !in_sight
+}
+
+/// Whether the row a set's action was asked for on is on screen, and still the one selected.
+fn row_in_sight(ws: &Workspace, planned: &Planned, object: &FleetObject, cx: &App) -> bool {
+    let Ok(detail) = ws.shown_detail(cx) else {
+        return false;
+    };
+    let shown = detail.read(cx).object();
+    shown.kind == object.kind
+        && shown.namespace == object.namespace
+        && shown.name == object.name
+        && planned
+            .shown
+            .iter()
+            .all(|(cluster, uid)| *shown.cluster == **cluster && *shown.uid == **uid)
 }
 
 /// Whether the members are listed before the plan, to leave more out: not when they were chosen
@@ -939,6 +971,10 @@ fn confirm_plan(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
+    // The target list before it was open a while.
+    if dropped_out_of_sight(ws, &planned, &object, cx) {
+        return;
+    }
     let names = ws.cluster_names(cx);
     let lines = plan_lines(&planned.order, &planned.refused, Some(&preview), |c| {
         names.exact(c)

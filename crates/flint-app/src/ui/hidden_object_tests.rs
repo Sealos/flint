@@ -625,3 +625,67 @@ async fn narrow_keys_show_what_they_act_on(cx: &mut TestAppContext) {
     draw(cx, &t);
     assert!(open(cx));
 }
+
+// The answer a Shell or Logs waits for may land after the object was covered and before the next
+// draw: it opens nothing then either.
+#[gpui_kit::test]
+async fn an_answer_before_the_next_draw_opens_nothing_over_home(cx: &mut TestAppContext) {
+    use super::row_actions_tests::show_loading;
+    for action in ["detail::OpenShell", "detail::OpenLogs"] {
+        let dir = tempfile::tempdir().unwrap();
+        let t = web_shown(cx, dir.path()).await;
+        show_loading(cx, &t);
+        t.dispatch(cx, action, Value::Null).unwrap();
+        let detail = t.detail(cx).unwrap();
+        // One update: nothing is drawn between Home opening and the answer.
+        cx.update_window(t.window, |_, window, cx| {
+            t.workspace.update(cx, |ws, cx| {
+                ws.home.open = true;
+                assert!(ws.shown_detail(cx).is_err());
+                detail.update(cx, |detail, cx| {
+                    assert!(detail.waiting().is_some(), "{action} still waits");
+                    detail.show_fetched(pod_detail("web"), window, cx);
+                    assert!(detail.waiting().is_none(), "{action} was answered");
+                });
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(dock_tabs(cx, &t).0.is_empty(), "{action} opened over Home");
+        let why = t
+            .workspace
+            .read_with(cx, |ws, _| ws.action_error().map(str::to_owned))
+            .unwrap_or_default();
+        assert!(
+            why.contains("it left the screen before it could open"),
+            "{why}"
+        );
+    }
+}
+
+// covers UP-155: an unapplied edit kept on screen over a stopped connection stands alone: its list
+// is not drawn, so no key or action moves the selection and takes the edit's place.
+#[gpui_kit::test]
+async fn an_edit_alone_over_a_stopped_connection_keeps_its_place(cx: &mut TestAppContext) {
+    use super::super::unapplied_tests::{has_edit, type_edit};
+    for stop in [fail_alpha, pause_alpha] {
+        let dir = tempfile::tempdir().unwrap();
+        let t = web_shown(cx, dir.path()).await;
+        let detail = t.detail(cx).unwrap();
+        type_edit(cx, &t, &detail, "demo", "web");
+        stop(cx, &t);
+        assert!(t.find(cx, "detail").is_some(), "the edit stays on screen");
+        assert!(t.find(cx, "list-filter").is_none(), "its list does not");
+        assert_eq!(enabled(cx, &MOVES), [""; 0]);
+        assert_eq!(enabled(cx, &["resource_list::FocusFilter"]), [""; 0]);
+        t.focus_workspace(cx);
+        for key in ["up", "home", "down", "end", "j", "k", "g", "shift-g", "/"] {
+            t.press(cx, key);
+        }
+        draw(cx, &t);
+        assert!(!t.has_dialog(cx), "nothing asks about the edit");
+        assert_eq!(selected(cx, &t).as_deref(), Some("web"));
+        assert_eq!(t.detail(cx).as_ref(), Some(&detail));
+        assert!(has_edit(cx, &detail));
+    }
+}
