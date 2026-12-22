@@ -51,7 +51,9 @@ pub(super) fn note(skipped: &[PathBuf], theme: &Theme) -> Option<impl IntoElemen
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::path::PathBuf;
+
+    use super::line;
 
     #[test]
     fn the_line_names_a_few_files_and_counts_the_rest() {
