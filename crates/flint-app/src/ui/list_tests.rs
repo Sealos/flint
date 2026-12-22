@@ -3254,6 +3254,58 @@ async fn hovering_the_status_header_explains_its_sort_order(cx: &mut TestAppCont
     );
 }
 
+// A count opens the objects it counted, whatever the list it reuses was left with: a search and
+// the Problems toggle would each hide them.
+#[gpui_kit::test]
+async fn a_count_takes_off_what_hides_its_rows(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = super::super::support_tests::open_workspace(cx, dir.path()).await;
+    t.connect_alpha(cx, super::super::support_tests::standard_sections())
+        .await;
+    t.dispatch(
+        cx,
+        "workspace::OpenView",
+        serde_json::json!({ "kind": "pods" }),
+    )
+    .unwrap();
+    t.feed_list(
+        cx,
+        super::super::support_tests::pods(&[("demo", "web", 0), ("demo", "api", 0)]),
+    )
+    .await;
+    t.press_key_of(cx, "resource_list::FocusFilter");
+    t.type_text(cx, "api");
+    t.dispatch(
+        cx,
+        "resource_list::ToggleProblemsOnly",
+        serde_json::Value::Null,
+    )
+    .unwrap();
+    let list = t.list(cx).expect("a list is open");
+    let mut counted = super::CountedObjects::default();
+    counted.insert(Some("demo"), "web", Some("uid-web"));
+    let counted = super::ObjectFilter {
+        found_by: Default::default(),
+        label: "held pods".to_owned(),
+        objects: Arc::new(counted),
+    };
+    cx.update_window(t.window, |_, window, cx| {
+        list.update(cx, |list, cx| list.show_counted(counted, window, cx));
+    })
+    .unwrap();
+    let shown = list.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        let state = shown.read(cx).view_state();
+        state.rows.len() == 1 && state.rows[0].name == "web"
+    })
+    .await;
+    let state = list.read_with(cx, |list, _| list.view_state());
+    assert_eq!(state.filter, "");
+    assert!(!state.problems_only);
+    let typed = list.read_with(cx, |list, cx| list.filter.read(cx).value().to_string());
+    assert_eq!(typed, "", "the field says what applies");
+}
+
 // A namespace chosen while the metrics read fails measures the columns again. The room for bars
 // is as the last good read left it, so CPU and Memory are not squeezed below their headers.
 #[gpui_kit::test]

@@ -114,6 +114,7 @@ pub(super) fn snapshot(cluster: &str, problems: Vec<Problem>, now: Timestamp) ->
         objects: Arc::default(),
         counts,
         metrics: MetricsCheck::Waiting,
+        held: Default::default(),
         capacity: None,
         pods: None,
         inventory: Default::default(),
