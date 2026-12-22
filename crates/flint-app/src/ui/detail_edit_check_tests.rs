@@ -434,7 +434,17 @@ async fn the_edit_bar_says_when_only_the_syntax_is_checked(cx: &mut TestAppConte
     });
     assert_eq!(note(cx, &t, &view), Some(SCHEMA_READING));
 
-    give_schema(cx, &t, &view, secret_schemas()).await;
+    view.update(cx, |v, cx| {
+        v.edit
+            .as_mut()
+            .unwrap()
+            .check
+            .schema_read(Ok(secret_schemas()));
+        v.recheck_edit(cx);
+    });
+    // Read and not yet checked with: still not claimed.
+    assert_eq!(note(cx, &t, &view), Some(SCHEMA_READING));
+    checked_now(cx, &t, &view).await;
     assert_eq!(note(cx, &t, &view), None);
     for (from, to, expected) in [
         ("kind: Secret", "kind: [Secret", NOT_PARSED),
