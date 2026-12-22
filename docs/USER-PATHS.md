@@ -381,7 +381,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   With something else to end, or started between the two presses, the question opens instead and names them. Quit from
   the app menu, the palette or the tray asks even when only watching stops, and
   closing the last window leaves Flint running with no window (UP-159). Cmd-J shows and hides the
-  dock, and its height is remembered. Every tab names its cluster beside its title, and two clusters never read the
+  dock, and its height is remembered. Every tab names its cluster beside its title, except Port Forwards, which holds
+  every cluster's and names each over its forwards (UP-70), and two clusters never read the
   same. The cluster's name leads with its colour tag, if it has one, also in the tab list, a shell's toolbar and the
   port-forward form; an open shell has the tag's strip along its top. The questions before a paste, closing a running
   shell, stopping forwards, disconnecting and a move that ends forwards show the marks of the clusters whose sessions
@@ -664,7 +665,9 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
 
 ### UP-61 See resource usage
 - **Then** pod and node lists show CPU and memory from metrics-server, refreshed about every 15 s. If metrics-server is
-  missing, the columns are hidden and a hint is shown.
+  missing, the columns are hidden and a hint is shown. When the metrics cannot be read, the columns stay with every
+  value unknown, and the list and each cell say why: no permission, a failed read with its error, too many metrics, or
+  a feed that stopped. A cluster set's list names the clusters behind each reason.
 - Tests: e2e (fake API server: `flint-e2e/tests/dashboard_usage.rs`, `telemetry.rs`, with and without metrics-server), e2e (`tests/app/m4.rs`, the hint), ui (`ui/list_usage.rs`).
 
 ### UP-62 See how a namespace's workloads fit together
@@ -762,7 +765,23 @@ M4 used every number in the 6x block, so its later paths continue at UP-120.
 - **When** I forward a port and open it.
 - **Then** the local address works in the browser. The forwards panel lists it, and Stop ends it. A local port that is
   already in use, or a pod that dies, gives a clear error.
-- Tests: cluster, ui.
+- One **Port Forwards** tab lists every forward of the window, grouped by cluster: over each group stand the cluster's
+  name, its colour tag and how its forwards are doing. **Show Port Forwards** opens it from anywhere, also on Home with
+  no cluster selected. Showing the list connects to nothing, starts nothing and runs no sign-in command. Stop, Restart
+  and Forward are checked against the forward's own cluster, whichever one is selected. Forward and Restart are refused
+  for a cluster that is neither selected, nor in the open set, nor kept watching, as the forward would end at the next
+  change of cluster: the refusal says to select it or keep watching it.
+- The tab's dot shows its worst forward: red once one failed, amber while one drops connections, green only when all
+  is well. The tab list counts them ("2 listening, 1 failed").
+- A forward that fails by itself is announced over the dock, also with the dock hidden and another cluster selected.
+  The notice names the cluster with its colour tag, the target, the local port and the reason. It takes no focus, and
+  stays until I press **Show**, which opens the forward's row, or **Dismiss**, or until I select the row or it goes. Tab
+  reaches both buttons, and the palette has Show Failed Port Forward and Dismiss Port Forward Failures. The sidebar
+  counts it on its cluster ("1 live, 1 failed"), for the server the context is on now. **Lock Again** ends the
+  cluster's forwards and is announced this way, and so is a forward that ends because Flint stopped watching its
+  cluster by itself (a sign-in is needed, or keep watching must be confirmed again). What I asked for raises no
+  notice (Stop, Stop All, switching, leaving a set, turning keep watching off, disconnecting), nor does a passing warning, nor a start refused while I look at the panel.
+- Tests: unit (states and counts), cluster, ui (two clusters, Home, a failure behind a hidden dock).
 
 ### UP-71 Inspect Helm releases
 - **Then** I can see all releases with their status, history, values and manifest.
@@ -895,7 +914,12 @@ M5.5 was added after M5 and M6 were numbered, so it shares the 7x block with M5 
   cluster under the cursor to the choice or takes it out, as a click does, and Enter does not connect. Open Together
   takes at most five. A 33rd cluster is refused with a notice, whether the sidebar is open or collapsed. Space on a
   focused sidebar button (Open Together) presses that button.
-- Tests: unit (merging, union columns), ui, e2e (two kind clusters).
+- Each cluster's chip shows how many of its rows match while a filter is on (`2 of 17`), and how many problems it has
+  of the kind shown, coloured by the worst one, or `?` when they could not be checked. The group headers show the same
+  problem count. Worst First puts the groups with the worst problems first, then the clusters that could not be
+  checked, then the rest; turned off, the groups are in name order, and a sort by the Cluster column always wins.
+- A row carries the Argo, Flux, Helm and Hold markers of a single cluster's list, from its own cluster.
+- Tests: unit (merging, union columns, group order), ui, e2e (two kind clusters).
 
 ### UP-83 Save and reopen a cluster set
 - **When** I save a selection as a named set, quit, and open the set again.
@@ -922,6 +946,12 @@ M5.5 was added after M5 and M6 were numbered, so it shares the 7x block with M5 
   note and doesn't block the others' rows. Its chip has a Retry that connects it again at once, in the open set and
   without selecting it; a refused permission has none. A Retry never runs a sign-in command I have not let run in the
   background: such a member has its Sign In instead. One whose connection was ended until I select it has Select.
+- A short or empty list never looks complete when it is not. A chip whose rows are from an older read says "older
+  rows", and a group header says why its cluster was not read in full. When no row matches, the message says on how
+  many of the clusters that holds and names each other one with its reason: still loading, no access, not confirmed to
+  serve the kind, could not be listed, sign-in needed, reconnecting, or only some namespaces listed. A cluster that
+  does not serve the kind holds no match, so it is not one of them. With Problems on, a cluster whose problems were
+  counted before their rows arrived is named too.
 - While the set is open, Cmd-P lists the kinds any member serves and the objects in every member's memory, each
   object naming its cluster, and Enter on one shows it selected in the set's list of its kind (with Show All to see
   the rest). Open Kind… offers the same kinds, with the `2/3` count where not all serve one. A member that was
@@ -980,6 +1010,9 @@ Deferred until cluster sets are scheduled (#199).
   NodePools or NodeClaims, ExternalSecrets, ClusterExternalSecrets, SecretStores or ClusterSecretStores, or in a combined list.
 - **Then** the list shows only rows with problems, by the same rules as the overview and the alerts, and keeps
   following the cluster. Turning it off shows every row again. A selected row the filter hides is closed.
+- A row too new to have been checked stays and carries a **New** marker ("Not checked for problems yet"). A combined
+  list says both how many such rows it has and which clusters could not be checked. "No problems found" is said only of
+  the clusters whose rows and problems were read; the others are named.
 - Tests: ui (`ui/list_problems_tests.rs`).
 
 ### UP-123 Keep a cluster watched in the background
@@ -1183,9 +1216,15 @@ Deferred until cluster sets are scheduled (#199).
 - In a cluster set, a member without the operator, still connecting, signed out, forbidden, changed or whose
   discovery cannot say is listed with its reason and adds nothing to the counts, which say how many clusters they
   cover. No member is shown as healthy for want of data.
-- In a cluster set, a member without the operator, still connecting, signed out, forbidden, changed or whose
-  discovery cannot say is listed with its reason and adds nothing to the counts, which say how many clusters they
-  cover. No member is shown as healthy for want of data.
+- In a cluster set, the clusters are listed worst first, each with its colour tag, its stores that are not ready and its
+  failing secrets. Rows carry the tag too.
+- A count that is not current, leaves out a cluster or kind that was not read, or whose target Secrets were not all
+  checked says so below its number and does not look healthy. A cluster without the operator changes nothing. After
+  a disconnect every count, and in a set every total with that cluster in it, is out of date until it is read again. A
+  cluster that had nothing when it was last read says when that was, not that it has nothing.
+- The screen shows every namespace: the header names it, and the namespace filter is off, reads All namespaces and
+  keeps its value for the lists.
+- Tab reaches the screen, Up and Down walk its rows and their Refresh buttons, scrolling to each, and Enter opens a row.
 - A resource is failing when a sync failed, a store is not ready, a `ClusterExternalSecret` has failing namespaces,
   or its target Secret is missing. A periodically refreshed `ExternalSecret` is also failing when it is stale: two
   refresh intervals missed and at least 5 minutes late. Create-once and on-change resources are never stale.
@@ -1205,6 +1244,10 @@ Deferred until cluster sets are scheduled (#199).
   and notifications.
 - Everything behind one broken store is one problem and one alert for the store, with the affected count. The
   screen still lists each affected resource, under the store. Alerts never contain Secret values.
+- A problem starts when its `Ready` condition turned false, and the screen says how long each has been failing. Home,
+  the set dashboard and the cluster's Overview order problems of one severity as they do for every kind: those that
+  started within a day, the newest first, then those of unknown age, then older ones. Where the operator gives no
+  time, as for a missing target Secret, the age stays unknown.
 - Tests: unit, ui, e2e.
 
 ### UP-131 Refresh an External Secret
@@ -1220,6 +1263,11 @@ Deferred until cluster sets are scheduled (#199).
   context, server and store. It runs one target at a time and says what became of each. A target that fails does not
   stop the others; a refusal of the write gate (the cluster locked, the connection changed) stops the rest. Nothing is
   retried.
+- One refresh covers at most 100. With more behind a store, the next refresh from the open screen takes those left out,
+  as its button says ("Refresh Next 50 of 150…"), and its confirmation says how many an earlier one covered or could
+  not refresh. Once all had their turn it starts over. While one runs, no
+  other starts behind the same store, and none of its `ExternalSecret`s is refreshed alone.
+- On a protected cluster, or one whose writes are paused, every Refresh is off and the screen says why.
 - Tests: unit, ui, e2e (fake API).
 
 ### UP-132 See what syncs a Secret
@@ -1843,8 +1891,10 @@ Deferred until cluster sets are scheduled (#199).
 
 ### UP-116 Export a recording
 - **When** I export the last 30 minutes of a recording.
-- **Then** I get the logs as text and the events and metrics as CSV, after a warning that they are not redacted.
-- Tests: unit, ui.
+- **Then** I get a folder with the logs as text, the events and metrics as CSV, and a README with the time range and
+  everything Flint knows to be missing from it, after a warning that redaction is best effort: credentials Flint
+  recognizes are replaced, and others can remain. A cluster name that can be the server's address is hidden.
+- Tests: unit (`recordings/export_tests.rs`), ui.
 
 ## Always true
 

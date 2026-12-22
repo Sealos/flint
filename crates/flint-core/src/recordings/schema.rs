@@ -9,7 +9,7 @@ pub(super) const VERSION: i64 = MIGRATIONS.len() as i64;
 
 /// Each schema change, in order. Version `n` is the database after the first `n`. Only ever
 /// append: a database already at some version has had every step up to it.
-const MIGRATIONS: &[&str] = &[TABLES, OWNERS, INTERRUPTED, UNCAPTURED];
+const MIGRATIONS: &[&str] = &[TABLES, OWNERS, INTERRUPTED, UNCAPTURED, LOSSES];
 
 /// The first version whose recordings name their writer ([`OWNERS`]).
 pub(super) const OWNERS_VERSION: i64 = 2;
@@ -19,6 +19,9 @@ pub(super) const INTERRUPTED_VERSION: i64 = 3;
 
 /// The first version that says what a recording did not capture ([`UNCAPTURED`]).
 pub(super) const UNCAPTURED_VERSION: i64 = 4;
+
+/// The first version that says which logs are missing ([`LOSSES`]).
+pub(super) const LOSSES_VERSION: i64 = 5;
 
 /// The tables holding a recording's rows, each with `id`, `recording_id`, `at_ms` and `bytes`.
 pub(super) const ROW_TABLES: [&str; 3] = ["log_lines", "events", "metric_samples"];
@@ -154,6 +157,18 @@ CREATE TABLE track_reads (
     unread_ms INTEGER,
     PRIMARY KEY (recording_id, track)
 ) STRICT, WITHOUT ROWID;
+";
+
+/// What tells which logs are missing:
+///
+/// - `logs_evicted_ms`: lines up to here made room for newer ones or passed their age.
+/// - indexes that find the marks of lost logs without reading a whole recording: the gap markers,
+///   the only lines stored as truncated, and the events that say a failed container's log could
+///   not be read.
+const LOSSES: &str = "
+ALTER TABLE recordings ADD COLUMN logs_evicted_ms INTEGER;
+CREATE INDEX log_lines_lost ON log_lines (recording_id, at_ms) WHERE truncated = 1;
+CREATE INDEX events_lost ON events (recording_id, at_ms) WHERE reason = 'FailedLogsMissing';
 ";
 
 /// Brings a database up to the newest version, each step in a savepoint of its own with its

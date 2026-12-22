@@ -14,12 +14,14 @@
 
 // module-tests: external_secrets_set_tests.rs
 
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use flint_core::ClusterId;
 use flint_core::external_secrets::{EsKind, EsoKinds};
 use flint_core::handle::ReadPin;
+use flint_core::settings::ClusterTag;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, Theme, h_flex, v_flex};
@@ -27,11 +29,14 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jiff::Timestamp;
 
+use super::cluster_tag::tag_mark;
 use super::external_secrets::{
     AGE_EVERY, AttentionRow, Column, ExternalSecretsView, Group, MAX_ROWS, NO_VALUE, NOTHING_FOUND,
-    Opened, Reads, ScreenModel, Status, StoreRow, cell, column, heading, kind_label,
+    Opened, Reads, ScreenModel, Status, StoreRow, WAS_EMPTY, cell, column, heading, kind_label,
+    sized,
 };
 use super::external_secrets_rows::{ATTENTION_LIST, STORES_LIST, kind_rank};
+use super::external_secrets_tiles::{OUT_OF_DATE, Tile, Tone, tiles};
 use super::focus::{RevealBlocks, Reveals, link_focus_then};
 use super::registry::{self, ShowMoreExternalSecrets, ToggleExternalSecretsGroup};
 
@@ -82,6 +87,8 @@ pub struct MemberInput {
     pub cluster: ClusterId,
     /// The name on screen.
     pub shown: String,
+    /// The cluster's colour tag.
+    pub tag: Option<ClusterTag>,
     pub access: Access,
 }
 
@@ -92,6 +99,8 @@ pub enum MemberState {
     Counted,
     /// Read, except for the kinds its line names.
     PartlyRead,
+    /// Read before, and not (or not in full) since: its rows are in the counts and lists, marked.
+    OutOfDate,
     /// The operator is installed and there is nothing in it.
     Empty,
     /// The first read has not finished.
@@ -114,6 +123,7 @@ impl MemberState {
         match self {
             MemberState::Counted => "counted",
             MemberState::PartlyRead => "partly_read",
+            MemberState::OutOfDate => "out_of_date",
             MemberState::Empty => "empty",
             MemberState::Loading => "loading",
             MemberState::Forbidden => "forbidden",
@@ -130,14 +140,23 @@ impl MemberState {
     pub fn counts(self) -> bool {
         matches!(
             self,
-            MemberState::Counted | MemberState::PartlyRead | MemberState::Empty
+            MemberState::Counted
+                | MemberState::PartlyRead
+                | MemberState::OutOfDate
+                | MemberState::Empty
         )
+    }
+
+    /// Whether everything the member has was read, and is current.
+    fn is_current(self) -> bool {
+        matches!(self, MemberState::Counted | MemberState::Empty)
     }
 
     fn label(self) -> &'static str {
         match self {
             MemberState::Counted => "Read",
             MemberState::PartlyRead => "Partly read",
+            MemberState::OutOfDate => OUT_OF_DATE,
             MemberState::Empty => "Nothing yet",
             MemberState::Loading => "Reading",
             MemberState::Forbidden => "No access",
@@ -157,18 +176,40 @@ pub struct MemberLine {
     pub id: String,
     pub cluster: ClusterId,
     pub shown: String,
+    pub tag: Option<ClusterTag>,
     pub state: MemberState,
+    /// Stores that are not ready, of those read.
+    pub stores_failing: usize,
+    /// `ExternalSecret`s and `ClusterExternalSecret`s failing, of those read.
+    pub secrets_failing: usize,
     /// What the line says besides its state (why, or how old the data is).
     pub detail: String,
 }
 
 impl MemberLine {
     pub fn description(&self) -> String {
-        if self.detail.is_empty() {
-            format!("{}: {}", self.shown, self.state.label())
-        } else {
-            format!("{}: {}. {}", self.shown, self.state.label(), self.detail)
+        let mut text = format!("{}: {}", self.shown, self.state.label());
+        for more in [self.failures().unwrap_or_default(), self.detail.clone()] {
+            if !more.is_empty() {
+                text.push_str(&format!(". {more}"));
+            }
         }
+        text
+    }
+
+    /// `1 store not ready, 2 External Secrets failing`; `None` when nothing read is failing.
+    pub fn failures(&self) -> Option<String> {
+        let plural = |n: usize| if n == 1 { "" } else { "s" };
+        let stores = (self.stores_failing > 0).then(|| {
+            let n = self.stores_failing;
+            format!("{n} store{} not ready", plural(n))
+        });
+        let secrets = (self.secrets_failing > 0).then(|| {
+            let n = self.secrets_failing;
+            format!("{n} External Secret{} failing", plural(n))
+        });
+        let parts: Vec<String> = stores.into_iter().chain(secrets).collect();
+        (!parts.is_empty()).then(|| parts.join(", "))
     }
 }
 
@@ -182,13 +223,44 @@ pub struct SetCount {
     pub covered: usize,
     /// The members of the set.
     pub of: usize,
-    /// The count as shown (`14, 3 failing on 2 of 3 clusters`, `Cannot be read`).
+    /// Members that serve the kind and could not list it.
+    pub unreadable: usize,
+    /// Members not read at all, or not yet for this kind, though they may have some. One without
+    /// the operator has none.
+    pub not_read: usize,
+    /// As [`CountRow::targets_unchecked`], for some member.
+    ///
+    /// [`CountRow::targets_unchecked`]: super::external_secrets::CountRow::targets_unchecked
+    pub targets_unchecked: bool,
+    /// Part of the number is from an earlier read.
+    pub out_of_date: bool,
+    /// The number alone (`14, 3 failing`, `Cannot be read`).
+    pub value: String,
+    /// What the number covers, when not every member (`on 2 of 3 clusters`).
+    pub coverage: Option<String>,
+    /// The count as said in one line (`14, 3 failing on 2 of 3 clusters`).
     pub text: String,
 }
 
 impl SetCount {
     pub fn description(&self) -> String {
         format!("{}: {}", self.label, self.text)
+    }
+
+    fn tile(&self) -> Tile {
+        Tile {
+            kind: self.kind,
+            label: self.label,
+            description: self.description(),
+            value: self.value.clone(),
+            tone: Tone::of(
+                self.failing,
+                self.out_of_date || self.targets_unchecked || self.unreadable + self.not_read > 0,
+            ),
+            out_of_date: self.out_of_date,
+            targets_unchecked: self.targets_unchecked,
+            coverage: self.coverage.clone(),
+        }
     }
 }
 
@@ -199,6 +271,7 @@ pub struct SetAttention {
     pub id: String,
     pub cluster: ClusterId,
     pub shown: String,
+    pub tag: Option<ClusterTag>,
     /// The member's rows are from an earlier read.
     pub out_of_date: bool,
     pub row: AttentionRow,
@@ -206,7 +279,8 @@ pub struct SetAttention {
 
 impl SetAttention {
     pub fn description(&self) -> String {
-        format!("{}: {}", self.shown, self.row.description())
+        let shown = cluster_text(&self.shown, self.out_of_date);
+        format!("{shown}: {}", self.row.description())
     }
 }
 
@@ -217,13 +291,15 @@ pub struct SetStore {
     pub id: String,
     pub cluster: ClusterId,
     pub shown: String,
+    pub tag: Option<ClusterTag>,
     pub out_of_date: bool,
     pub row: StoreRow,
 }
 
 impl SetStore {
     pub fn description(&self) -> String {
-        format!("{}: {}", self.shown, self.row.description())
+        let shown = cluster_text(&self.shown, self.out_of_date);
+        format!("{shown}: {}", self.row.description())
     }
 }
 
@@ -232,6 +308,7 @@ impl SetStore {
 pub struct MemberFacts {
     pub cluster: ClusterId,
     pub shown: String,
+    pub tag: Option<ClusterTag>,
     pub source: Source,
 }
 
@@ -251,6 +328,8 @@ pub enum Source {
 /// Everything the screen draws.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SetModel {
+    /// Those with the most stores not ready first, then the most failing; the rest in the set's
+    /// order.
     pub members: Vec<MemberLine>,
     pub counts: Vec<SetCount>,
     pub attention: Vec<SetAttention>,
@@ -287,16 +366,28 @@ impl SetModel {
             .enumerate()
             .map(|(index, fact)| {
                 let (state, detail) = classify(&fact.source);
+                let model = match &fact.source {
+                    Source::Screen { model, .. } if state.counts() => Some(model),
+                    _ => None,
+                };
+                let failing = |stores: bool| {
+                    model.map_or(0, |model| {
+                        let counts = model.counts.iter();
+                        counts
+                            .filter(|count| (kind_rank(count.kind) == 0) == stores)
+                            .map(|count| count.failing)
+                            .sum()
+                    })
+                };
                 let line = MemberLine {
                     id: format!("external-secrets-set-member-{index}"),
                     cluster: fact.cluster.clone(),
                     shown: fact.shown.clone(),
+                    tag: fact.tag,
                     state,
+                    stores_failing: failing(true),
+                    secrets_failing: failing(false),
                     detail,
-                };
-                let model = match &fact.source {
-                    Source::Screen { model, .. } if state.counts() => Some(model),
-                    _ => None,
                 };
                 (line, model)
             })
@@ -332,6 +423,7 @@ impl SetModel {
                     ),
                     cluster: line.cluster.clone(),
                     shown: line.shown.clone(),
+                    tag: line.tag,
                     out_of_date,
                     row: row.clone(),
                 };
@@ -353,6 +445,7 @@ impl SetModel {
                     ),
                     cluster: line.cluster.clone(),
                     shown: line.shown.clone(),
+                    tag: line.tag,
                     out_of_date,
                     row: row.clone(),
                 };
@@ -382,6 +475,8 @@ impl SetModel {
         };
         let attention_left_out = named(&attention_hidden);
         let stores_left_out = named(&stores_hidden);
+        let mut members: Vec<MemberLine> = members.into_iter().map(|(line, _)| line).collect();
+        members.sort_by_key(|line| Reverse((line.stores_failing, line.secrets_failing)));
         SetModel {
             counts,
             attention: roots.into_iter().flatten().collect(),
@@ -391,7 +486,7 @@ impl SetModel {
             stores_more: stores_hidden.values().sum(),
             stores_left_out,
             notes,
-            members: members.into_iter().map(|(line, _)| line).collect(),
+            members,
         }
     }
 }
@@ -487,11 +582,14 @@ fn classify(source: &Source) -> (MemberState, String) {
                 MemberState::Unreadable,
                 format!("External Secrets could not be read: {why}."),
             ),
-            Status::Empty => (MemberState::Empty, EMPTY.to_owned()),
-            Status::Ready if model.unreadable.is_empty() => (
-                MemberState::Counted,
-                model.stale.clone().unwrap_or_default(),
-            ),
+            Status::Empty => match &model.stale {
+                Some(stale) => (MemberState::OutOfDate, format!("{WAS_EMPTY} {stale}")),
+                None => (MemberState::Empty, EMPTY.to_owned()),
+            },
+            Status::Ready if model.unreadable.is_empty() => match &model.stale {
+                Some(stale) => (MemberState::OutOfDate, stale.clone()),
+                None => (MemberState::Counted, String::new()),
+            },
             Status::Ready => (MemberState::PartlyRead, partly_read(model)),
         },
     }
@@ -521,11 +619,21 @@ fn count_of(
 ) -> Option<SetCount> {
     let (mut total, mut failing, mut covered) = (0usize, 0usize, 0usize);
     let (mut unreadable, mut out_of_date, mut seen) = (0usize, false, false);
-    for (_, model) in members {
-        let Some(model) = model else { continue };
-        let Some(row) = model.counts.iter().find(|row| row.kind == kind) else {
+    let (mut not_read, mut targets_unchecked) = (0usize, false);
+    for (line, model) in members {
+        let Some(model) = model else {
+            not_read += usize::from(line.state != MemberState::NoOperator);
             continue;
         };
+        let Some(row) = model.counts.iter().find(|row| row.kind == kind) else {
+            // Served, and not read yet: a kind the member does not serve is not named.
+            if model.unreadable.iter().any(|(unread, _)| *unread == kind) {
+                not_read += 1;
+                seen = true;
+            }
+            continue;
+        };
+        targets_unchecked |= row.targets_unchecked;
         seen = true;
         match row.total {
             Some(count) => {
@@ -540,24 +648,31 @@ fn count_of(
     if !seen {
         return None;
     }
-    let mut text = if covered == 0 {
+    let value = if covered == 0 && unreadable == 0 {
+        "Not read yet".to_owned()
+    } else if covered == 0 {
         "Cannot be read".to_owned()
     } else if failing == 0 {
         total.to_string()
     } else {
         format!("{total}, {failing} failing")
     };
-    if out_of_date {
-        text.push_str(" (out of date)");
-    }
-    if covered < of && covered > 0 {
-        text.push_str(&format!(" on {covered} of {of} clusters"));
-    }
-    if unreadable > 0 && covered > 0 {
-        text.push_str(&format!(
-            "; {unreadable} cluster{} cannot be read",
-            if unreadable == 1 { "" } else { "s" }
-        ));
+    // A member that cannot list the kind, or was not read, is not covered, so it is always named
+    // with the coverage.
+    let coverage = (covered < of && covered > 0).then(|| {
+        let mut text = format!("on {covered} of {of} clusters");
+        for (count, why) in [(unreadable, "cannot be read"), (not_read, "not read")] {
+            if count > 0 {
+                let plural = if count == 1 { "" } else { "s" };
+                text.push_str(&format!("; {count} cluster{plural} {why}"));
+            }
+        }
+        text
+    });
+    let mut text = cluster_text(&value, out_of_date);
+    if let Some(coverage) = &coverage {
+        text.push(' ');
+        text.push_str(coverage);
     }
     Some(SetCount {
         kind,
@@ -565,6 +680,12 @@ fn count_of(
         failing,
         covered,
         of,
+        unreadable,
+        not_read,
+        targets_unchecked,
+        out_of_date,
+        value,
+        coverage,
         text,
     })
 }
@@ -573,6 +694,7 @@ fn count_of(
 struct Member {
     cluster: ClusterId,
     shown: String,
+    tag: Option<ClusterTag>,
     access: MemberAccess,
     /// Redraws the screen as the member's own screen changes.
     _watch: Option<Subscription>,
@@ -650,11 +772,13 @@ impl ExternalSecretsSetView {
                 Access::Closed(why) => Member {
                     cluster: input.cluster,
                     shown: input.shown,
+                    tag: input.tag,
                     access: MemberAccess::Closed(why),
                     _watch: None,
                 },
                 Access::Readable { pin, kinds, down } => {
-                    self.reading((input.cluster, input.shown), (pin, kinds, down), before, cx)
+                    let named = (input.cluster, input.shown, input.tag);
+                    self.reading(named, (pin, kinds, down), before, cx)
                 }
             };
             self.members.push(member);
@@ -664,7 +788,7 @@ impl ExternalSecretsSetView {
 
     fn reading(
         &self,
-        (cluster, shown): (ClusterId, String),
+        (cluster, shown, tag): (ClusterId, String, Option<ClusterTag>),
         (pin, kinds, down): (ReadPin, EsoKinds, Option<String>),
         before: Option<Member>,
         cx: &mut Context<Self>,
@@ -684,6 +808,7 @@ impl ExternalSecretsSetView {
             return Member {
                 cluster,
                 shown,
+                tag,
                 access: MemberAccess::Reading { pin, down, view },
                 _watch,
             };
@@ -699,6 +824,7 @@ impl ExternalSecretsSetView {
         Member {
             cluster,
             shown,
+            tag,
             access: MemberAccess::Reading { pin, down, view },
             _watch: Some(watch),
         }
@@ -761,6 +887,7 @@ impl ExternalSecretsSetView {
             .map(|member| MemberFacts {
                 cluster: member.cluster.clone(),
                 shown: member.shown.clone(),
+                tag: member.tag,
                 source: match &member.access {
                     MemberAccess::Closed(why) => Source::Closed(why.clone()),
                     MemberAccess::Reading { view, down, .. } => {
@@ -810,13 +937,52 @@ fn note(id: impl Into<ElementId>, text: String, color: Hsla) -> impl IntoElement
         .test_support()
 }
 
-/// The Cluster cell: the member's name, and that its rows are out of date.
+/// `shown`, saying so when it is out of date.
 fn cluster_text(shown: &str, out_of_date: bool) -> String {
     if out_of_date {
         format!("{shown} (out of date)")
     } else {
         shown.to_owned()
     }
+}
+
+/// The Cluster cell of `row`: the member's colour tag and name, and that its rows are out of
+/// date, which a long name does not push out.
+fn cluster_cell(
+    row: &str,
+    shown: &str,
+    tag: Option<ClusterTag>,
+    out_of_date: bool,
+    theme: &Theme,
+) -> impl IntoElement + use<> {
+    sized(h_flex(), CLUSTER_COLUMN)
+        .gap_1()
+        .when_some(tag, |el, tag| el.child(member_tag(row, tag, theme)))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_color(theme.foreground)
+                .child(shown.to_owned()),
+        )
+        .when(out_of_date, |el| {
+            el.child(
+                div()
+                    .id(SharedString::from(format!("{row}/out-of-date")))
+                    .aria_label(OUT_OF_DATE)
+                    .flex_none()
+                    .text_color(theme.warning)
+                    .child(OUT_OF_DATE)
+                    .test_support(),
+            )
+        })
+        .id(SharedString::from(format!("{row}/cluster")))
+        .test_support()
+}
+
+/// A member's colour tag on the line or row `id`.
+fn member_tag(id: &str, tag: ClusterTag, theme: &Theme) -> impl IntoElement + use<> {
+    tag_mark(SharedString::from(format!("{id}/tag")), tag, theme)
 }
 
 fn members_section(model: &SetModel, theme: &Theme) -> impl IntoElement {
@@ -836,25 +1002,36 @@ fn members_section(model: &SetModel, theme: &Theme) -> impl IntoElement {
                     .px_2()
                     .text_xs()
                     .child(
-                        div()
+                        h_flex()
                             .w(px(180.))
                             .flex_none()
-                            .truncate()
-                            .text_color(theme.foreground)
-                            .child(line.shown.clone()),
+                            .gap_1()
+                            .when_some(line.tag, |el, tag| {
+                                el.child(member_tag(&line.id, tag, theme))
+                            })
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(theme.foreground)
+                                    .child(line.shown.clone()),
+                            ),
                     )
                     .child(
                         div()
                             .w(px(110.))
                             .flex_none()
-                            .text_color(
-                                if line.state.counts() && line.state != MemberState::PartlyRead {
-                                    theme.foreground
-                                } else {
-                                    theme.warning
-                                },
-                            )
+                            .text_color(if line.state.is_current() {
+                                theme.foreground
+                            } else {
+                                theme.warning
+                            })
                             .child(line.state.label()),
+                    )
+                    .children(
+                        line.failures().map(|failures| {
+                            div().flex_none().text_color(theme.danger).child(failures)
+                        }),
                     )
                     .child(
                         div()
@@ -869,44 +1046,11 @@ fn members_section(model: &SetModel, theme: &Theme) -> impl IntoElement {
     )
 }
 
-fn counts_section(counts: &[SetCount], theme: &Theme) -> impl IntoElement + use<> {
-    h_flex()
-        .id("external-secrets-set-counts")
-        .flex_wrap()
-        .gap_2()
-        .w_full()
-        .children(counts.iter().map(|count| {
-            v_flex()
-                .id(("external-secrets-set-count", count.kind as usize))
-                .aria_label(count.description())
-                .min_w(px(150.))
-                .gap_1()
-                .p_3()
-                .rounded(theme.radius)
-                .border_1()
-                .border_color(if count.failing > 0 {
-                    theme.danger
-                } else {
-                    theme.border
-                })
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(count.label),
-                )
-                .child(
-                    div()
-                        .text_lg()
-                        .when(count.failing > 0, |el| el.text_color(theme.danger))
-                        .child(count.text.clone()),
-                )
-                .test_support()
-        }))
-}
+/// Wide enough, at its narrowest, for a colour tag and "Out of date".
+const CLUSTER_COLUMN: Column = column("Cluster", Some(170.), 90.);
 
 const ATTENTION_COLUMNS: [Column; 7] = [
-    column("Cluster", Some(150.), 60.),
+    CLUSTER_COLUMN,
     column("Kind", Some(150.), 0.),
     column("Name", None, 40.),
     column("Namespace", Some(130.), 0.),
@@ -1032,7 +1176,7 @@ fn more_rows(
 }
 
 fn attention_row(row: &SetAttention, theme: &Theme) -> impl IntoElement {
-    let [cluster, kind, name, namespace, failure, message, synced] = ATTENTION_COLUMNS;
+    let [_, kind, name, namespace, failure, message, synced] = ATTENTION_COLUMNS;
     let inner = &row.row;
     Button::new(SharedString::from(row.id.clone()))
         .accessibility_label(format!("Open {}", row.description()))
@@ -1045,9 +1189,11 @@ fn attention_row(row: &SetAttention, theme: &Theme) -> impl IntoElement {
                 .min_w_0()
                 .gap_3()
                 .text_xs()
-                .child(cell(
-                    cluster,
-                    cluster_text(&row.shown, row.out_of_date),
+                .child(cluster_cell(
+                    &row.id,
+                    &row.shown,
+                    row.tag,
+                    row.out_of_date,
                     theme,
                 ))
                 .child(cell(kind, inner.kind.kind(), theme))
@@ -1070,12 +1216,12 @@ fn attention_row(row: &SetAttention, theme: &Theme) -> impl IntoElement {
 }
 
 const STORE_COLUMNS: [Column; 7] = [
-    column("Cluster", Some(150.), 60.),
+    CLUSTER_COLUMN,
     column("Kind", Some(150.), 0.),
     column("Name", None, 40.),
     column("Namespace", Some(130.), 0.),
     column("Provider", Some(110.), 0.),
-    column("Status", Some(90.), 70.),
+    column("Status", Some(115.), 80.),
     column("Read by", Some(100.), 60.),
 ];
 
@@ -1122,7 +1268,7 @@ fn stores_section(
 }
 
 fn store_row(row: &SetStore, theme: &Theme) -> impl IntoElement {
-    let [cluster, kind, name, namespace, provider, status, readers] = STORE_COLUMNS;
+    let [_, kind, name, namespace, provider, status, readers] = STORE_COLUMNS;
     let inner = &row.row;
     Button::new(SharedString::from(row.id.clone()))
         .accessibility_label(format!("Open {}", row.description()))
@@ -1135,9 +1281,11 @@ fn store_row(row: &SetStore, theme: &Theme) -> impl IntoElement {
                 .min_w_0()
                 .gap_3()
                 .text_xs()
-                .child(cell(
-                    cluster,
-                    cluster_text(&row.shown, row.out_of_date),
+                .child(cluster_cell(
+                    &row.id,
+                    &row.shown,
+                    row.tag,
+                    row.out_of_date,
                     theme,
                 ))
                 .child(cell(kind, inner.kind.kind(), theme))
@@ -1153,8 +1301,7 @@ fn store_row(row: &SetStore, theme: &Theme) -> impl IntoElement {
                 .child(cell(provider, inner.provider.clone(), theme))
                 .child(
                     inner
-                        .ready
-                        .cell(status, theme)
+                        .status_cell(status, theme)
                         .id(SharedString::from(format!("{}/status", row.id)))
                         .test_support(),
                 )
@@ -1175,7 +1322,11 @@ impl Render for ExternalSecretsSetView {
         let mut reveals = Reveals::new(&self.blocks, &self.scroll);
         let read = (!reading_none).then(|| {
             (
-                counts_section(&model.counts, theme),
+                tiles(
+                    "external-secrets-set-count",
+                    model.counts.iter().map(SetCount::tile).collect(),
+                    theme,
+                ),
                 attention_section(&model, theme, &mut reveals, cx),
                 stores_section(&model, theme, &mut reveals, cx),
             )
@@ -1244,6 +1395,7 @@ impl SetModel {
                     cluster: line.cluster.clone(),
                     shown: line.shown.clone(),
                     state: line.state.name(),
+                    failures: line.failures(),
                     detail: line.detail.clone(),
                 })
                 .collect(),
