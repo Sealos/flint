@@ -719,7 +719,8 @@ opens in a tab in the bottom dock.
   loaded); one replaced, gone or without a uid is refused. The uid goes on in the tab's `ShellRequest` and in
   `ExecRequest::in_pod`: the session reads the pod after the write gate's first answer, asks the gate again, and sends
   the exec only for the same uid. Read and gate together may take 2 s, counted from before the read is sent; a check
-  that takes longer starts over, three times at most. A pod that is replaced, gone or unreadable gets no exec, and the
+  that takes longer starts over, three times at most. Time the computer sleeps counts (`sleep_clock.rs`), and changing
+  the date or time changes nothing. A pod that is replaced, gone or unreadable gets no exec, and the
   core refuses a command that comes without a uid. The exec API takes no uid, so a pod replaced after that read, at
   most 2 s before the exec is started, is not caught. The command is also bound to the slot and definition
   (`SlotBinding`, as a port-forward's restart) its dialog was confirmed on: the UI compares them on Open and Restart
