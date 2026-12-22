@@ -4,10 +4,11 @@
 use std::os::unix::fs::PermissionsExt as _;
 use std::time::Duration;
 
+use flint_core::RecordingNews;
 use flint_core::handle::{Command, Event, RecordingRead};
 use flint_core::recordings::{
-    Answer, Contents, EventKind, MAX_AUTO_RECORDINGS, Missed, NotRecorded, Query, RecordingId,
-    RecordingTarget, Uncaptured,
+    Answer, Contents, EventKind, GapReason, MAX_AUTO_RECORDINGS, Missed, NotRecorded, Query,
+    RecordingId, RecordingTarget, Uncaptured,
 };
 use flint_e2e::fake_api::{
     CONTEXT, ContainerLog, FakeApiServer, FakePod, Fault, MetricsTarget, Verb,
@@ -124,6 +125,48 @@ fn texts(contents: &Contents) -> Vec<String> {
         .iter()
         .map(|l| format!("{}/{} {}", l.pod, l.container, l.text))
         .collect()
+}
+
+// covers UP-114: a refused credential pauses a recording. The running list says why, and it is
+// announced once, however many checks find it still paused; nothing signs in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recording_that_waits_for_a_sign_in_says_so_once() {
+    let server = FakeApiServer::start().await.unwrap();
+    let core = Core::start_with(&server, Some("demo"), Default::default()).await;
+    let read = web_read(&core, &server).await;
+    let events = core.handle.events();
+    server.inject(Fault::status(401).on(&server.gvr("events")));
+    let id = core
+        .handle
+        .start_recording(CONTEXT, read, "demo", web())
+        .await
+        .expect("recording starts");
+    let mut running = core.handle.running_recordings();
+    tokio::time::timeout(WAIT, async {
+        while running.borrow_and_update().first().and_then(|r| r.paused)
+            != Some(GapReason::SignInNeeded)
+        {
+            running.changed().await.expect("core running");
+        }
+    })
+    .await
+    .expect("the pause is published");
+    let listed = core.handle.list_recordings().await.unwrap();
+    let open = listed[0].uncaptured.open_gap.expect("an open gap");
+    assert_eq!((listed[0].id, open.reason), (id, GapReason::SignInNeeded));
+
+    // Past the next check too, which finds the same.
+    let mut news = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(20), async {
+        while let Ok(event) = events.recv().await {
+            if let Event::RecordingStarted(told) = event {
+                news.push((told.id, told.news));
+            }
+        }
+    })
+    .await;
+    assert_eq!(news, [(id, RecordingNews::SignInNeeded)]);
+    assert!(server.writes().is_empty());
 }
 
 // covers UP-110: a recording keeps a workload's logs, its pods' events and their usage, with no

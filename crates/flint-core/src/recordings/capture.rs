@@ -101,6 +101,9 @@ pub(crate) enum Ending {
 pub(crate) type Clients =
     Arc<dyn Fn() -> BoxFuture<'static, Result<kube::Client, Unavailable>> + Send + Sync>;
 
+/// Told why a recording is paused, or `None` once it goes on.
+pub(crate) type OnPause = Arc<dyn Fn(Option<GapReason>) + Send + Sync>;
+
 /// Whose events belong to the recording, besides its pods'.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Watched {
@@ -132,6 +135,8 @@ pub(crate) struct Capture {
     /// How many failed instances' logs are not read: past the most one recording reads, or of
     /// pods not told to be the recorded object's. The timeline says so.
     pub earlier_left_out: usize,
+    /// Told whenever the recording pauses, with why, and when it goes on.
+    pub on_pause: OnPause,
 }
 
 /// What a recording lost that the writer had no room to be told: it goes with the next call.
@@ -823,9 +828,11 @@ impl Capture {
         }
     }
 
-    /// Opens a gap, unless one is open.
+    /// Opens a gap, unless one is open. One opened while the cluster was disconnected becomes one
+    /// for a sign-in once that is what it waits for, and stays so until the recording goes on:
+    /// trying to connect does not make it another pause.
     async fn pause(&self, gap: &mut Option<GapReason>, reason: GapReason) {
-        if gap.is_some() {
+        if *gap == Some(GapReason::SignInNeeded) || *gap == Some(reason) {
             return;
         }
         let id = self.id;
@@ -834,7 +841,10 @@ impl Capture {
             .call(move |s| s.pause(id, reason, now_ms()))
             .await
         {
-            Ok(Ok(())) => *gap = Some(reason),
+            Ok(Ok(())) => {
+                *gap = Some(reason);
+                (self.on_pause)(*gap);
+            }
             Ok(Err(error)) => tracing::warn!(%error, "a recording could not be paused"),
             Err(error) => tracing::warn!(%error, "a recording could not be paused"),
         }
@@ -847,7 +857,10 @@ impl Capture {
         }
         let id = self.id;
         match self.recorder.call(move |s| s.resume(id, now_ms())).await {
-            Ok(Ok(())) => *gap = None,
+            Ok(Ok(())) => {
+                *gap = None;
+                (self.on_pause)(None);
+            }
             Ok(Err(error)) => tracing::warn!(%error, "a recording could not be resumed"),
             Err(error) => tracing::warn!(%error, "a recording could not be resumed"),
         }

@@ -207,7 +207,11 @@ impl Workspace {
             )
             .add::<StopRecordingById>(
                 |_, _| true,
-                |ws, a, _| match ws.is_running(RecordingId(a.id)) {
+                // One another Flint runs, or whose end was not stored, is listed as running too:
+                // its Stop says so, or ends it there.
+                |ws, a, cx| match ws.is_running(RecordingId(a.id))
+                    || ws.listed_recording(a.id, cx) == Some(true)
+                {
                     true => Ok(()),
                     false => Err(ActionError::rejected::<StopRecordingById>(
                         "it is not running",
@@ -357,6 +361,11 @@ impl Workspace {
             .map(|running| running.id)
     }
 
+    /// The recordings this Flint runs now, and which of them are paused.
+    pub(super) fn running_recordings(&self) -> &[RunningRecording] {
+        &self.recording_actions.running
+    }
+
     fn is_running(&self, id: RecordingId) -> bool {
         self.recording_actions.running.iter().any(|r| r.id == id)
     }
@@ -403,7 +412,19 @@ impl Workspace {
             namespace: at.namespace,
             target: at.target,
             object: Some(bound.map_or(at.uid, str::to_owned)),
+            paused: None,
         }]);
+    }
+
+    /// Takes `running` as the core would publish it, without reading the store again.
+    #[cfg(test)]
+    pub(in crate::ui) fn pretend_running(
+        &mut self,
+        running: Vec<RunningRecording>,
+        cx: &mut Context<Self>,
+    ) {
+        self.recording_actions.running = Arc::from(running);
+        cx.notify();
     }
 
     /// Whether the detail pane's object was read on the connection its cluster is defined

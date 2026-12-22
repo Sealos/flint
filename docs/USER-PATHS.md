@@ -1840,13 +1840,18 @@ Deferred until cluster sets are scheduled (#199).
 - **Then** the logs jump to that moment, with the lines leading up to it above and the CPU and memory tracks showing
   usage around it. The timeline starts on the whole recording; Zoom In, Zoom Out, Earlier and Later (`=`, `-`, the left
   and right arrows) move the stretch shown, so every event, sample and line of a long recording can be reached. A
-  running recording opens on its newest lines and keeps up with its end. The list marks recordings still running, and
-  changes as soon as one starts or ends. Tab and the up and down arrows move through recordings and events, Return opens or jumps, and Esc goes back.
+  running recording opens on its newest lines and keeps up with its end. Moved to an event, zoomed in elsewhere or
+  scrolled up it does not, and offers Jump to Newest (`End`). A zoom or a move shows its stretch, with its times, once
+  that is read; when it can't be, or a refresh fails, what is shown stays, with why and when it was read, and Live
+  becomes "Live at" that time. The list has the clusters with a running recording first, then by their newest one. It
+  marks recordings still running, and changes as soon as one starts or ends. A search (`/`) and filters for state,
+  cluster and cluster set narrow it. The header names the recording's cluster whole, and which connection of it when
+  its context was re-pointed since; the sidebar says how many recordings run here, and how many of those are paused. Tab and the up and down arrows move through recordings and events, Return opens or jumps, and Esc goes back.
   Everything is read from this computer's store, so it works with every cluster offline, and browsing leaves another
   Flint's running recordings alone. Opening Recordings closes the cluster's list, detail and overview behind it
   (asking first about an unapplied edit or an unsaved set); it gives way once another view opens. The selected
   recording (the one open, or the one the keys are on) has Stop while it runs, Star or Unstar, and Delete, which asks
-  first (Enter cancels) and is refused while it runs. A recording a Flint that crashed or was force-quit left open
+  first (Enter cancels) and is refused while it runs. They name it, and act on that one even when the list moves. A recording a Flint that crashed or was force-quit left open
   lists as Interrupted, not running, as soon as that Flint is gone, so Delete is offered at once; listing never
   ends or changes it. Its timeline ends at the last it stored or paused, not now; once another Flint writes to the
   store it is ended there, and still lists as Interrupted. So does one whose end this Flint could not store (a
@@ -1872,9 +1877,13 @@ Deferred until cluster sets are scheduled (#199).
 
 ### UP-114 Credentials expire while recording
 - **When** a recorded cluster's token expires and its exec plugin would need to run.
-- **Then** the recording pauses with a "sign-in needed" badge and a notification, no plugin runs in the background, and
-  signing in resumes it with the gap marked.
-- Tests: unit, ui.
+- **Then** the recording pauses: its row and header say "Paused: sign-in needed" (or "Paused: disconnected"), the
+  timeline lists the pause it is in first, and the sidebar counts it as paused. A pause for a sign-in sends one
+  notification, when alerts are on for its cluster; a click on it opens Recordings. No plugin runs in the background.
+  Recordings offers that cluster's Sign In Once, the same as on Home and with the same rules, or Open Cluster where it
+  signs in elsewhere. Signing in resumes the recording with the gap marked.
+- Tests: unit (`recordings/capture_tests.rs`, `notifications.rs`), view (`ui/recordings_tests.rs`), e2e
+  (`tests/recordings.rs`: told once), app e2e (`tests/app/recordings.rs`).
 
 ### UP-116 Export a recording
 - **When** I export the last 30 minutes of a recording.

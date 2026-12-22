@@ -3934,7 +3934,7 @@ impl Workspace {
     }
 
     fn render_main(&self, window_width: f32, theme: &Theme, cx: &Context<Self>) -> AnyElement {
-        if let Some(recordings) = self.render_recordings() {
+        if let Some(recordings) = self.render_recordings(cx) {
             return recordings;
         }
         if let Some(action_log) = self.render_action_log() {
@@ -5288,7 +5288,11 @@ impl Render for Workspace {
         let names = self.cluster_names(cx);
         self.sync_menus(&names, cx);
         if let Some(view) = &self.recordings {
-            view.update(cx, |view, cx| view.set_names(names.clone(), cx));
+            let settings = self.model.read(cx).settings.clone();
+            view.update(cx, |view, cx| {
+                view.set_names(names.clone(), cx);
+                view.set_sets(&settings.cluster_sets, cx);
+            });
         }
         if let Some(view) = &self.action_log {
             view.update(cx, |view, cx| view.set_names(names, cx));

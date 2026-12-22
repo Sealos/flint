@@ -497,3 +497,41 @@ fn up_113_a_recording_that_fills_shows_on_the_open_list() -> Result<()> {
     app.quit()?;
     Ok(())
 }
+
+// covers UP-112, UP-114: a recording whose credential is refused says that it waits for a
+// sign-in, on the list, the timeline and the sidebar, and offers the way to one; the list can be
+// narrowed to it.
+#[test]
+#[ignore = "app e2e: needs a GUI session (see docs/TESTING.md)"]
+fn up_114_a_paused_recording_says_why() -> Result<()> {
+    let cluster = TestCluster::fake(Options::default())?;
+    let fake = cluster.fake_server().expect("a fake server");
+    let app = App::launch(AppOptions::new(&cluster.kubeconfig))?;
+    connect(&app, &cluster.context)?;
+    app.dispatch("workspace::SetNamespaces", json!({"namespaces": ["demo"]}))?;
+    open_live(&app, "deployments.apps", 1)?;
+    show(&app, "web")?;
+    app.wait_for("/detail/record", Equals("record".into()))?;
+    app.click("detail-record")?;
+    app.wait_for("/detail/record", Equals("stop".into()))?;
+    fake.inject(Fault::status(401).on(&fake.gvr("events")));
+
+    app.dispatch("recordings::ShowRecordings", Value::Null)?;
+    let state = app.wait_for_within(
+        "/main/listed",
+        Any(json!({"target": "Deployment web", "state": "Paused: sign-in needed"})),
+        std::time::Duration::from_secs(45),
+    )?;
+    let id = recording_id(&state, "Deployment web")?;
+    app.dispatch(
+        "recordings::SetRecordingFilter",
+        json!({"field": "State", "value": "Paused"}),
+    )?;
+    app.wait_for("/main/selected", Equals(id.into()))?;
+    app.screenshot("up114-paused-list")?;
+    app.dispatch("recordings::OpenRecording", json!({ "id": id }))?;
+    app.wait_for("/main/recording", Equals(id.into()))?;
+    app.screenshot("up114-paused-timeline")?;
+    app.quit()?;
+    Ok(())
+}

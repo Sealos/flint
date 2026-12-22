@@ -483,6 +483,7 @@ async fn capture(dir: &std::path::Path, answer: &Arc<Mutex<Result<(), Unavailabl
         max_pods: usize::MAX,
         pod_pin: PodPin::default(),
         earlier_left_out: 0,
+        on_pause: Arc::new(|_| {}),
     }
 }
 
@@ -492,7 +493,10 @@ async fn capture(dir: &std::path::Path, answer: &Arc<Mutex<Result<(), Unavailabl
 async fn a_sign_in_gap_holds_lines_until_the_recording_resumes() {
     let dir = tempfile::tempdir().unwrap();
     let answer = Arc::new(Mutex::new(Ok(())));
-    let capture = capture(dir.path(), &answer).await;
+    let mut capture = capture(dir.path(), &answer).await;
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let telling = told.clone();
+    capture.on_pause = Arc::new(move |reason| telling.lock().unwrap().push(reason));
     let (id, recorder) = (capture.id, capture.recorder.clone());
     let feed = FakeFeed::default();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -535,11 +539,56 @@ async fn a_sign_in_gap_holds_lines_until_the_recording_resumes() {
     assert_eq!(resumed.gaps.len(), 1);
     assert_eq!(resumed.gaps[0].reason, GapReason::SignInNeeded);
     assert!(resumed.gaps[0].to_ms.is_some(), "the gap is closed");
+    // Told once for the pause, however many checks found it still paused.
+    assert_eq!(*told.lock().unwrap(), [Some(GapReason::SignInNeeded), None]);
 
     stop.send(()).unwrap();
     assert!(task.await.unwrap(), "the end is recorded");
     let info = recorder.call(move |s| s.info(id)).await.unwrap().unwrap();
     assert!(info.ended_ms.is_some(), "stopping ends the recording");
+}
+
+// A cluster found disconnected, and then to need a sign-in, says so: the pause turns into one for
+// a sign-in, once, and trying to connect does not turn it back.
+#[tokio::test]
+async fn a_disconnected_pause_becomes_one_for_a_sign_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let answer = Arc::new(Mutex::new(Err(Unavailable::Disconnected)));
+    let mut capture = capture(dir.path(), &answer).await;
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let telling = told.clone();
+    capture.on_pause = Arc::new(move |reason| telling.lock().unwrap().push(reason));
+    let (id, recorder) = (capture.id, capture.recorder.clone());
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(run(capture, Vec::new(), async {
+        let _ = stopped.await;
+        Ending::Stop
+    }));
+    let until = async |count: usize| {
+        eventually("told", async || {
+            (told.lock().unwrap().len() >= count).then_some(())
+        })
+        .await;
+    };
+    until(1).await;
+    *answer.lock().unwrap() = Err(Unavailable::SignInNeeded);
+    until(2).await;
+    *answer.lock().unwrap() = Err(Unavailable::Disconnected);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        *told.lock().unwrap(),
+        [Some(GapReason::Disconnected), Some(GapReason::SignInNeeded)]
+    );
+    let listed = recorder.call(|s| s.recordings()).await.unwrap().unwrap();
+    let paused = listed.into_iter().find(|s| s.id == id).unwrap();
+    let open = paused.uncaptured.open_gap.expect("it is paused");
+    assert_eq!(open.reason, GapReason::SignInNeeded);
+    assert!(paused.paused);
+    let gaps = contents(&recorder, id).await.gaps;
+    assert_eq!(gaps.len(), 2);
+    assert_eq!(gaps[0].to_ms, Some(gaps[1].from_ms), "no time between them");
+    stop.send(()).unwrap();
+    task.await.unwrap();
 }
 
 // A context that changed ends the recording: it never reads from another definition.

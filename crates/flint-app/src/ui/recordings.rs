@@ -8,11 +8,13 @@
 
 // module-tests: recordings_tests.rs
 
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
-use flint_core::display::ClusterNames;
+use flint_core::cluster_sets::ClusterSet;
+use flint_core::display::{ClusterNames, middle_truncate};
 use flint_core::handle::CoreHandle;
 use flint_core::recordings::{
     Answer, AutoRecordings, Contents, MAX_LISTED, MAX_READ_ROWS, Query, RecordingId,
@@ -20,6 +22,9 @@ use flint_core::recordings::{
 };
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, Theme, h_flex, v_flex,
 };
@@ -30,19 +35,26 @@ use jiff::tz::TimeZone;
 
 use super::confirm::{self, DialogText};
 use super::list_usage::{cpu_amount, memory_amount};
+use super::menu_fit;
+use super::recordings_list::{
+    ListField, ListFilter, ListRow, PAUSED, RUNNING, STARRED, cluster_label, connections,
+    full_label, list_rows,
+};
 use super::recordings_model::{
-    LinesRead, ListRow, MAX_GAP_NOTES, TimeAxis, Timeline, bars, clock, event_text, gap_text,
-    header_detail, line_at, line_text, list_rows, row_label, shown_name, state_text, target_label,
+    LinesRead, MAX_GAP_NOTES, TimeAxis, Timeline, bars, clock, event_text, gap_text, header_detail,
+    line_at, line_text, named_gaps, row_label, shown_name, state_text, target_label,
     time_range_text,
 };
 use super::recordings_uncaptured::{
     self as uncaptured, incomplete_text, no_events_text, no_samples_text,
 };
 use super::registry::{
-    self, ActivateRecordingItem, BackToRecordings, Bind, CloseRecordings, DeleteSelectedRecording,
+    self, ActivateRecordingItem, BackToRecordings, Bind, ClearRecordingFilters, CloseRecordings,
+    DeleteRecordingById, DeleteSelectedRecording, FocusRecordingFilter, JumpToNewestInRecording,
     OpenHome, OpenRecording, RefreshRecordings, SelectNextRecordingItem,
-    SelectPreviousRecordingItem, ShowEarlierInRecording, ShowLaterInRecording, ShowRecordingEvent,
-    StarSelectedRecording, StopSelectedRecording, ZoomInRecording, ZoomOutRecording,
+    SelectPreviousRecordingItem, SetRecordingFilter, ShowEarlierInRecording, ShowLaterInRecording,
+    ShowRecordingEvent, StarRecordingById, StarSelectedRecording, StopRecordingById,
+    ZoomInRecording, ZoomOutRecording,
 };
 use super::settings_view::{Section, ShowSettingsSection};
 
@@ -79,6 +91,11 @@ pub const TITLE: &str = "Recordings";
 pub const EMPTY: &str = "No recordings yet. To keep a workload's or pod's logs, events and usage \
      here, right-click it in a list and choose Record, or use Record in its detail pane or on a \
      problem on Home. Automatic recording on trouble is turned on per cluster in Settings.";
+/// Said in place of the rows when the search and filters leave none.
+pub const NO_MATCH: &str = "No recordings match this search and these filters.";
+const FILTER_HINT: &str = "Filter by workload, namespace or cluster…";
+/// The most of a filter's value its button shows.
+const FILTER_CHARS: usize = 22;
 pub const NO_LINES: &str = "No log lines in this stretch.";
 pub const LINES_CUT: &str =
     "Showing the first lines of this stretch: zoom in, or pick a later event, for the rest.";
@@ -127,6 +144,12 @@ struct Opened {
     span: Option<TimeAxis>,
     /// The stretch shown when zoomed in; `None` shows the whole run.
     view: Option<TimeAxis>,
+    /// The stretch asked for by a zoom or a move, until it is read: what is shown changes only
+    /// once its data is here.
+    asked: Option<TimeAxis>,
+    /// When the stretch shown was read, and why it could not be read since.
+    read_ms: i64,
+    unread: Option<String>,
     timeline: Load<Timeline>,
     /// The log lines read, and the time they were read over.
     lines: Load<LinesRead>,
@@ -137,6 +160,8 @@ struct Opened {
     /// The moment the logs were moved to, and the line it found.
     moment: Option<i64>,
     moment_line: Option<usize>,
+    /// The next read moves the logs to their newest line.
+    to_newest: bool,
     log_scroll: UniformListScrollHandle,
     /// Dropped to end the read in flight.
     read_task: Option<Task<()>>,
@@ -150,6 +175,19 @@ pub struct RecordingsView {
     names: ClusterNames,
     focus: FocusHandle,
     list: Load<Vec<RecordingSummary>>,
+    /// When the list was read, and why it could not be read since.
+    read_ms: i64,
+    unread: Option<String>,
+    filter: ListFilter,
+    /// Made at the first draw: it needs the window.
+    filter_input: Option<(Entity<InputState>, Subscription)>,
+    /// The field is to be emptied, or focused, at the next draw.
+    clear_input: bool,
+    focus_input: bool,
+    /// The saved cluster sets, for their filter.
+    sets: Vec<ClusterSet>,
+    /// [`connections`] of the recordings listed.
+    connections: HashMap<RecordingId, usize>,
     rows: Vec<ListRow>,
     /// The recording the keys are on in the list.
     cursor: Option<RecordingId>,
@@ -206,6 +244,14 @@ impl RecordingsView {
             names,
             focus: cx.focus_handle(),
             list: Load::Loading,
+            read_ms: 0,
+            unread: None,
+            filter: ListFilter::default(),
+            filter_input: None,
+            clear_input: false,
+            focus_input: false,
+            sets: Vec::new(),
+            connections: HashMap::new(),
             rows: Vec::new(),
             cursor: None,
             list_scroll: UniformListScrollHandle::new(),
@@ -227,11 +273,41 @@ impl RecordingsView {
     pub fn set_names(&mut self, names: ClusterNames, cx: &mut Context<Self>) {
         if self.names != names {
             self.names = names;
-            if let Load::Ready(recordings) = &self.list {
-                self.rows = list_rows(recordings, &self.names);
-            }
+            self.fill_rows();
             cx.notify();
         }
+    }
+
+    /// Takes the saved cluster sets, for the list's filter.
+    pub fn set_sets(&mut self, sets: &[ClusterSet], cx: &mut Context<Self>) {
+        if self.sets != sets {
+            self.sets = sets.to_vec();
+            self.fill_rows();
+            cx.notify();
+        }
+    }
+
+    /// Fills the rows from the list as last read. The cursor stays on its recording while that
+    /// is still shown.
+    fn fill_rows(&mut self) {
+        let Load::Ready(recordings) = &self.list else {
+            self.rows.clear();
+            self.cursor = None;
+            return;
+        };
+        self.connections = connections(recordings);
+        self.rows = list_rows(recordings, &self.names, &self.filter, &self.sets);
+        self.cursor = self
+            .cursor
+            .filter(|id| self.row_of(*id).is_some())
+            .or_else(|| self.recording_ids().next());
+    }
+
+    /// Narrows the list to what `change` leaves chosen.
+    pub fn change_filter(&mut self, change: impl FnOnce(&mut ListFilter), cx: &mut Context<Self>) {
+        change(&mut self.filter);
+        self.fill_rows();
+        cx.notify();
     }
 
     pub fn focus_handle(&self) -> FocusHandle {
@@ -260,6 +336,32 @@ impl RecordingsView {
             .bind::<ZoomOutRecording>(|view, _, _, cx| view.zoom(2., cx))
             .bind::<ShowEarlierInRecording>(|view, _, _, cx| view.pan(-1, cx))
             .bind::<ShowLaterInRecording>(|view, _, _, cx| view.pan(1, cx))
+            .bind::<JumpToNewestInRecording>(|view, _, _, cx| view.jump_to_newest(cx))
+            .bind::<SetRecordingFilter>(|view, action, _, cx| {
+                view.change_filter(
+                    |filter| {
+                        match action.value.clone() {
+                            Some(value) => filter.choices.insert(action.field, value),
+                            None => filter.choices.remove(&action.field),
+                        };
+                    },
+                    cx,
+                )
+            })
+            .bind::<ClearRecordingFilters>(|view, _, _, cx| {
+                view.clear_input = true;
+                view.change_filter(|filter| *filter = ListFilter::default(), cx)
+            })
+            .bind::<FocusRecordingFilter>(|view, _, _, cx| {
+                view.focus_input = view.opened.is_none();
+                cx.notify();
+            })
+            .bind::<StarRecordingById>(|view, action, _, cx| {
+                view.star(RecordingId(action.id), action.starred, cx)
+            })
+            .bind::<DeleteRecordingById>(|view, action, window, cx| {
+                view.ask_delete(RecordingId(action.id), window, cx)
+            })
             .bind::<StarSelectedRecording>(|view, _, _, cx| view.star_selected(cx))
             .bind::<DeleteSelectedRecording>(|view, _, window, cx| {
                 view.ask_delete_selected(window, cx)
@@ -279,19 +381,41 @@ impl RecordingsView {
         recordings.iter().find(|r| r.id == id)
     }
 
+    /// The recording `id`, as last read, wherever it is in the list or hidden by a filter.
+    pub fn recording(&self, id: RecordingId) -> Option<&RecordingSummary> {
+        if let Some(opened) = self.opened.as_ref().filter(|o| o.summary.id == id) {
+            return Some(&opened.summary);
+        }
+        match &self.list {
+            Load::Ready(recordings) => recordings.iter().find(|r| r.id == id),
+            _ => None,
+        }
+    }
+
+    /// "Deployment web in shop on prod".
+    fn full_label(&self, recording: &RecordingSummary) -> String {
+        full_label(recording, &self.names, &self.connections)
+    }
+
     /// Stars the selected recording, or unstars it.
     pub fn star_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(selected) = self.selected() else {
-            return;
-        };
-        let (id, starred) = (selected.id, !selected.starred);
+        if let Some(selected) = self.selected() {
+            self.star(selected.id, !selected.starred, cx);
+        }
+    }
+
+    /// Stars recording `id`, or unstars it.
+    fn star(&mut self, id: RecordingId, starred: bool, cx: &mut Context<Self>) {
+        let named = self.recording(id).map(|r| self.full_label(r));
         let call = self.core.star_recording(id, starred);
         self.keep_call(cx.spawn(async move |this, cx| {
             let done = call.await;
             let _ = this.update(cx, |view, cx| {
-                view.failed = done
-                    .err()
-                    .map(|why| format!("The recording could not be starred: {why}"));
+                view.failed = done.err().map(|why| {
+                    let of = named.map_or(String::new(), |named| format!(" of {named}"));
+                    let what = if starred { "starred" } else { "unstarred" };
+                    format!("The recording{of} could not be {what}: {why}")
+                });
                 view.refresh(cx);
             });
         }));
@@ -299,10 +423,17 @@ impl RecordingsView {
 
     /// Asks before deleting the selected recording. A running one is stopped first.
     fn ask_delete_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(selected) = self.selected() else {
+        if let Some(id) = self.selected().map(|selected| selected.id) {
+            self.ask_delete(id, window, cx);
+        }
+    }
+
+    /// Asks before deleting recording `id`: the answer is about that one, wherever the list has
+    /// moved it meanwhile.
+    fn ask_delete(&mut self, id: RecordingId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(selected) = self.recording(id) else {
             return;
         };
-        let id = selected.id;
         if selected.running() {
             self.failed = Some("Stop the recording before deleting it.".into());
             cx.notify();
@@ -314,7 +445,8 @@ impl RecordingsView {
             text: format!(
                 "Its logs, events and usage in {} on {} are removed from this computer. This \
                  can't be undone.",
-                selected.namespace, selected.context
+                selected.namespace,
+                cluster_label(selected, &self.names, &self.connections)
             ),
             ok: "Delete".into(),
             cancel: "Cancel".into(),
@@ -456,6 +588,12 @@ impl RecordingsView {
         self.opened.as_ref()?.view
     }
 
+    /// The stretch a zoom or a move asked for, until it is read.
+    #[cfg(test)]
+    pub fn asked(&self) -> Option<TimeAxis> {
+        self.opened.as_ref()?.asked
+    }
+
     /// The open timeline's log lines, once read.
     #[cfg(test)]
     pub fn lines(&self) -> Option<&[StoredLine]> {
@@ -563,9 +701,11 @@ impl RecordingsView {
         result: Result<Vec<RecordingSummary>, String>,
         cx: &mut Context<Self>,
     ) {
+        self.list_task = None;
         match result {
             Ok(recordings) => {
-                self.rows = list_rows(&recordings, &self.names);
+                self.read_ms = Timestamp::now().as_millisecond();
+                self.unread = None;
                 let only_if_changed = std::mem::take(&mut self.reread_if_changed);
                 if let Some(opened) = &mut self.opened
                     && let Some(now) = recordings.iter().find(|r| r.id == opened.summary.id)
@@ -577,17 +717,11 @@ impl RecordingsView {
                 }
                 self.list = Load::Ready(recordings);
             }
-            // The last list stays: say why only when there is none.
-            Err(_) if matches!(self.list, Load::Ready(_)) => {}
-            Err(error) => {
-                self.rows.clear();
-                self.list = Load::Failed(error);
-            }
+            // The last list stays, said to be as it was then.
+            Err(error) if matches!(self.list, Load::Ready(_)) => self.unread = Some(error),
+            Err(error) => self.list = Load::Failed(error),
         }
-        self.cursor = self
-            .cursor
-            .filter(|id| self.row_of(*id).is_some())
-            .or_else(|| self.recording_ids().next());
+        self.fill_rows();
         if let Some((id, moment)) = self.pending.take() {
             self.open_at(id, moment, cx);
         }
@@ -633,6 +767,9 @@ impl RecordingsView {
             summary,
             span: None,
             view: None,
+            asked: None,
+            read_ms: 0,
+            unread: None,
             timeline: Load::Loading,
             lines: Load::Loading,
             tail: None,
@@ -640,6 +777,7 @@ impl RecordingsView {
             event_cursor: None,
             moment,
             moment_line: None,
+            to_newest: false,
             log_scroll: UniformListScrollHandle::new(),
             read_task: None,
             lines_task: None,
@@ -708,13 +846,17 @@ impl RecordingsView {
             run: TimeAxis::of(&opened.summary, Timestamp::now().as_millisecond()),
             live: opened.summary.running(),
             span: opened.span,
-            view: opened.view,
+            // Asked back to the whole recording, it is that however far it has run by then.
+            view: match opened.asked {
+                Some(asked) => Some(asked).filter(|_| opened.asked != opened.span),
+                None => opened.view,
+            },
             moment: opened.moment,
-            // Zoom and pan change the requested view before its read starts.
             // Only reuse a page on refresh of the same view.
             previous: match (&opened.timeline, &opened.lines) {
                 (Load::Ready(timeline), Load::Ready(_))
-                    if Some(timeline.axis) == opened.view.or(opened.span) =>
+                    if opened.asked.is_none()
+                        && Some(timeline.axis) == opened.view.or(opened.span) =>
                 {
                     Some(timeline.axis)
                 }
@@ -740,8 +882,18 @@ impl RecordingsView {
         let Some(opened) = self.opened.as_mut().filter(|o| o.summary.id == id) else {
             return;
         };
+        opened.read_task = None;
+        let asked = opened.asked.take();
+        let mut around = None;
         match result {
             Ok(stretch) => {
+                opened.read_ms = Timestamp::now().as_millisecond();
+                opened.unread = None;
+                if asked.is_some() {
+                    // Lines on their way for a moment are of the stretch shown before.
+                    opened.lines_task = None;
+                }
+                let to_newest = std::mem::take(&mut opened.to_newest);
                 let first = !matches!(opened.timeline, Load::Ready(_));
                 opened.span = Some(stretch.span);
                 opened.view = stretch.view;
@@ -767,7 +919,7 @@ impl RecordingsView {
                     // the logs are at their end: not once scrolled up, or moved to a moment.
                     let follows = opened.summary.running()
                         && opened.moment.is_none()
-                        && (first || opened.logs_at_end());
+                        && (first || to_newest || opened.logs_at_end());
                     // A refresh of the view keeps the reader's place, on the same line even when
                     // the read dropped or added lines in front. A first read, zoom or pan has
                     // the moment shown again.
@@ -791,13 +943,29 @@ impl RecordingsView {
                             .log_scroll
                             .scroll_to_item(last, ScrollStrategy::Bottom);
                     }
+                    // Picked after this read was asked for: its lines are read on their own.
+                    if let (Some(at), Load::Ready(read)) = (opened.moment, &opened.lines)
+                        && asked.is_some()
+                        && !read.holds(at)
+                    {
+                        around = Some((at, shown));
+                    }
                 }
             }
-            Err(_) if matches!(opened.timeline, Load::Ready(_)) => {}
+            // What is shown stays, whole, and says that it is as it was then.
+            Err(error) if matches!(opened.timeline, Load::Ready(_)) => {
+                opened.unread = Some(match asked {
+                    Some(_) => format!("Could not show that stretch: {error}"),
+                    None => format!("Could not refresh: {error}"),
+                });
+            }
             Err(error) => {
                 opened.timeline = Load::Failed(error.clone());
                 opened.lines = Load::Failed(error);
             }
+        }
+        if let Some((at_ms, shown)) = around {
+            self.read_around(at_ms, shown, cx);
         }
         cx.notify();
     }
@@ -825,6 +993,15 @@ impl RecordingsView {
             opened.place_moment(cx);
             return;
         }
+        self.read_around(at_ms, shown, cx);
+        cx.notify();
+    }
+
+    /// Reads the lines around moment `at_ms` of the stretch `shown`.
+    fn read_around(&mut self, at_ms: i64, shown: TimeAxis, cx: &mut Context<Self>) {
+        let Some(opened) = &mut self.opened else {
+            return;
+        };
         let id = opened.summary.id;
         let core = self.core.clone();
         opened.lines = Load::Loading;
@@ -832,6 +1009,30 @@ impl RecordingsView {
             let result = read_around(&core, id, at_ms, shown).await;
             let _ = this.update(cx, |view, cx| view.set_lines(id, result, cx));
         }));
+    }
+
+    /// Shows the newest lines of a running recording again, and follows them.
+    pub fn jump_to_newest(&mut self, cx: &mut Context<Self>) {
+        let Some(opened) = self.opened.as_mut().filter(|o| o.summary.running()) else {
+            return;
+        };
+        let Some(span) = opened.span else {
+            return;
+        };
+        opened.moment = None;
+        opened.moment_line = None;
+        opened.event_cursor = None;
+        opened.lines_task = None;
+        opened.tail = None;
+        opened.to_newest = true;
+        // A stretch zoomed in to keeps its length, and moves to the end.
+        if let Some(view) = opened.asked.or(opened.view) {
+            opened.asked = Some(TimeAxis {
+                from_ms: span.to_ms - view.span_ms(),
+                to_ms: span.to_ms,
+            });
+        }
+        self.read_timeline(cx);
         cx.notify();
     }
 
@@ -865,7 +1066,7 @@ impl RecordingsView {
         let Some(span) = opened.span else {
             return;
         };
-        let shown = opened.view.unwrap_or(span);
+        let shown = opened.asked.or(opened.view).unwrap_or(span);
         let center = opened
             .moment
             .filter(|at| shown.contains(*at))
@@ -881,7 +1082,8 @@ impl RecordingsView {
         let Some(span) = opened.span else {
             return;
         };
-        self.show_stretch(opened.view.unwrap_or(span).panned(by, span), cx);
+        let shown = opened.asked.or(opened.view).unwrap_or(span);
+        self.show_stretch(shown.panned(by, span), cx);
     }
 
     fn show_stretch(&mut self, next: TimeAxis, cx: &mut Context<Self>) {
@@ -891,13 +1093,10 @@ impl RecordingsView {
         let Some(span) = opened.span else {
             return;
         };
-        if next == opened.view.unwrap_or(span) {
+        if next == opened.asked.or(opened.view).unwrap_or(span) {
             return;
         }
-        opened.view = (next != span).then_some(next);
-        // Any in-flight line read is for the previous stretch; `read_timeline` reloads lines for
-        // `next`, so drop the stale task before it can overwrite them.
-        opened.lines_task = None;
+        opened.asked = Some(next);
         self.read_timeline(cx);
         cx.notify();
     }
@@ -948,6 +1147,40 @@ impl RecordingsView {
         if let Some(id) = self.cursor {
             self.open(id, cx);
         }
+    }
+
+    /// A recording's state as shown, in its color. Once the list, or the open stretch, could not be
+    /// read again, whether it still runs is not known: it says when it did.
+    fn shown_state(&self, recording: &RecordingSummary, theme: &Theme) -> Option<(String, Hsla)> {
+        let state = state_text(recording)?;
+        let stretch = self
+            .opened
+            .as_ref()
+            .filter(|o| o.unread.is_some())
+            .map(|o| o.read_ms);
+        let list = self.unread.as_ref().map(|_| self.read_ms);
+        match stretch.into_iter().chain(list).min() {
+            Some(read_ms) if recording.running() => {
+                let at = clock(read_ms, Timestamp::now(), &TimeZone::system());
+                Some((format!("{state} at {at}"), theme.muted_foreground))
+            }
+            _ => Some((state.to_owned(), state_color(state, theme))),
+        }
+    }
+
+    /// Why what is shown could not be read again, and when it was.
+    fn unread_text(&self) -> Option<String> {
+        let opened = self
+            .opened
+            .as_ref()
+            .and_then(|o| Some((o.unread.clone()?, o.read_ms)));
+        let list = self
+            .unread
+            .as_ref()
+            .map(|why| (format!("Could not refresh: {why}"), self.read_ms));
+        let (why, read_ms) = opened.or(list)?;
+        let at = clock(read_ms, Timestamp::now(), &TimeZone::system());
+        Some(format!("{why}. Showing what was read at {at}."))
     }
 
     fn message(id: &'static str, text: String, theme: &Theme) -> AnyElement {
@@ -1007,12 +1240,8 @@ impl RecordingsView {
                                 id: recording.id.0,
                                 at_ms: None,
                             }))
-                            .children(state_text(recording).map(|state| {
-                                div()
-                                    .flex_none()
-                                    .text_xs()
-                                    .text_color(state_color(state, &theme))
-                                    .child(state)
+                            .children(self.shown_state(recording, &theme).map(|(state, color)| {
+                                div().flex_none().text_xs().text_color(color).child(state)
                             }))
                             .child(
                                 div()
@@ -1055,6 +1284,9 @@ impl RecordingsView {
             Load::Loading => Self::message("recordings-loading", "Loading…".into(), theme),
             Load::Failed(error) => Self::message("recordings-error", error.clone(), theme),
             Load::Ready(recordings) if recordings.is_empty() => Self::render_empty(theme),
+            Load::Ready(_) if self.rows.is_empty() => {
+                Self::message("recordings-no-match", NO_MATCH.into(), theme)
+            }
             Load::Ready(_) => uniform_list(
                 "recordings-rows",
                 self.rows.len(),
@@ -1063,6 +1295,128 @@ impl RecordingsView {
             .track_scroll(&self.list_scroll)
             .size_full()
             .into_any_element(),
+        }
+    }
+
+    /// The search and filters over the list, once there is something to narrow.
+    fn render_filters(&self, theme: &Theme) -> Option<AnyElement> {
+        let Load::Ready(recordings) = &self.list else {
+            return None;
+        };
+        let (input, _) = self.filter_input.as_ref()?;
+        if recordings.is_empty() {
+            return None;
+        }
+        let states = [RUNNING, PAUSED, STARRED].map(|s| (s.to_owned(), s.to_owned()));
+        let clusters: BTreeSet<(String, String)> = recordings
+            .iter()
+            .map(|r| (shown_name(&self.names, &r.context), r.context.clone()))
+            .collect();
+        let sets = self.sets.iter().map(|s| (s.name.clone(), s.id.clone()));
+        Some(
+            h_flex()
+                .id("recordings-filters")
+                .flex_none()
+                .flex_wrap()
+                .px_3()
+                .py_1()
+                .gap_2()
+                .border_b_1()
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .w(crate::ui::text_size::at_base(260.))
+                        .child(Input::new(input).xsmall().cleanable(true)),
+                )
+                .child(self.picker(ListField::State, states.into()))
+                .child(self.picker(ListField::Cluster, clusters.into_iter().collect()))
+                .when(!self.sets.is_empty(), |el| {
+                    el.child(self.picker(ListField::Set, sets.collect()))
+                })
+                .when(!self.filter.is_empty(), |el| {
+                    el.child(
+                        Button::new("recordings-clear-filters")
+                            .ghost()
+                            .xsmall()
+                            .label("Clear Filters")
+                            .on_click(registry::on_click(ClearRecordingFilters)),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
+    /// A filter's menu: `options` as shown and as chosen.
+    fn picker(&self, field: ListField, options: Vec<(String, String)>) -> impl IntoElement + use<> {
+        let current = self.filter.choices.get(&field).cloned();
+        let title = field.label();
+        let shown = current.as_ref().map_or("All", |current| {
+            options
+                .iter()
+                .find(|(_, value)| value == current)
+                .map_or(current.as_str(), |(shown, _)| shown)
+        });
+        let label = format!("{title}: {}", middle_truncate(shown, FILTER_CHARS));
+        Button::new(SharedString::from(format!("recordings-filter-{title}")))
+            .xsmall()
+            .tab_stop(true)
+            .label(label)
+            .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, window, cx| {
+                menu_fit::dismiss_when_shrunk(window, cx);
+                let mut menu = menu_fit::fit_menu(menu, window);
+                let chars = menu_fit::submenu_chars(window);
+                let all = std::iter::once(("All".to_owned(), None));
+                let options = options.iter().cloned();
+                for (shown, value) in all.chain(options.map(|(shown, value)| (shown, Some(value))))
+                {
+                    menu = menu.item(
+                        PopupMenuItem::new(menu_fit::shorten(&shown, chars))
+                            .checked(current == value)
+                            .on_click(registry::on_click(SetRecordingFilter { field, value })),
+                    );
+                }
+                menu
+            })
+    }
+
+    /// Makes the search field at the first draw, and does what was asked of it since the last.
+    fn sync_filter_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.filter_input.is_none() {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder(FILTER_HINT));
+            let changes =
+                cx.subscribe_in(
+                    &input,
+                    window,
+                    |view, input, event, window, cx| match event {
+                        InputEvent::Change => {
+                            let text = input.read(cx).value().to_string();
+                            view.change_filter(|filter| filter.text = text, cx);
+                        }
+                        // To the rows, keeping the search.
+                        InputEvent::PressEnter { .. } => window.focus(&view.focus, cx),
+                        _ => {}
+                    },
+                );
+            self.filter_input = Some((input, changes));
+        }
+        let (clear, focus) = (
+            std::mem::take(&mut self.clear_input),
+            std::mem::take(&mut self.focus_input),
+        );
+        let Some((input, _)) = &self.filter_input else {
+            return;
+        };
+        if clear {
+            input.update(cx, |input, cx| input.replace_all("", window, cx));
+        }
+        if focus {
+            window.focus(&input.focus_handle(cx), cx);
+        }
+        // A timeline, or an empty list, draws no search field: focus goes back to the screen.
+        let drawn = self.opened.is_none()
+            && matches!(&self.list, Load::Ready(recordings) if !recordings.is_empty());
+        if !drawn && input.focus_handle(cx).is_focused(window) {
+            window.focus(&self.focus, cx);
         }
     }
 
@@ -1256,7 +1610,7 @@ impl RecordingsView {
                             theme,
                         ),
                     ))
-                    .children(timeline.gaps.iter().take(MAX_GAP_NOTES).map(|gap| {
+                    .children(named_gaps(&timeline.gaps).enumerate().map(|(ix, gap)| {
                         // A pause still open on an interrupted recording ended with it, not now.
                         let to = match gap.to_ms {
                             Some(to) => format!("to {}", clock(to, today, &zone)),
@@ -1265,11 +1619,18 @@ impl RecordingsView {
                             }
                             None => "to now".to_owned(),
                         };
-                        div().text_xs().text_color(theme.warning).child(format!(
+                        let note = format!(
                             "{} from {} {to}",
                             gap_text(gap),
                             clock(gap.from_ms, today, &zone)
-                        ))
+                        );
+                        div()
+                            .id(("recording-gap", ix))
+                            .text_xs()
+                            .text_color(theme.warning)
+                            .aria_label(note.clone())
+                            .child(note)
+                            .test_support()
                     }))
                     .when(timeline.gaps.len() > MAX_GAP_NOTES, |el| {
                         let more = timeline.gaps.len() - MAX_GAP_NOTES;
@@ -1357,15 +1718,28 @@ impl RecordingsView {
             .min_h_0()
             .child(tracks)
             .child(
-                div()
+                h_flex()
                     .px_3()
                     .py_1()
+                    .gap_2()
                     .text_xs()
                     .font_semibold()
                     .text_color(theme.muted_foreground)
                     .border_b_1()
                     .border_color(theme.border)
-                    .child("Logs"),
+                    .child("Logs")
+                    .when(opened.behind(), |el| {
+                        el.child(
+                            Button::new("recording-newest")
+                                .xsmall()
+                                .label("Jump to Newest")
+                                .tooltip(
+                                    "These are not the newest lines, and new ones do not show. \
+                                     Go to the newest and follow them (End)",
+                                )
+                                .on_click(registry::on_click(JumpToNewestInRecording)),
+                        )
+                    }),
             )
             .child(div().id("recording-logs").flex_1().min_h_0().child(logs))
             .into_any_element()
@@ -1433,12 +1807,11 @@ impl RecordingsView {
             .into_any_element()
     }
 
-    /// Stop, Star and Delete for the selected recording.
-    fn render_selected_actions(&self) -> Vec<AnyElement> {
-        let Some(selected) = self.selected() else {
-            return Vec::new();
-        };
-        let running = selected.running();
+    /// Stop, Star and Delete for recording `selected`. Each names it, and acts on it by its id:
+    /// the list may move another into its place before the click.
+    fn recording_actions(&self, selected: &RecordingSummary) -> Vec<AnyElement> {
+        let (id, running) = (selected.id.0, selected.running());
+        let named = self.full_label(selected);
         let mut buttons = Vec::new();
         if running {
             buttons.push(
@@ -1446,30 +1819,42 @@ impl RecordingsView {
                     .ghost()
                     .xsmall()
                     .label("Stop")
-                    .tooltip("End this recording. What was recorded stays.")
-                    .on_click(registry::on_click(StopSelectedRecording))
+                    .accessibility_label(format!("Stop recording {named}"))
+                    .tooltip(format!("Stop recording {named}. What was recorded stays."))
+                    .on_click(registry::on_click(StopRecordingById { id }))
                     .into_any_element(),
             );
         }
+        let star = if selected.starred { "Unstar" } else { "Star" };
         buttons.push(
             Button::new("recording-star")
                 .ghost()
                 .xsmall()
-                .label(if selected.starred { "Unstar" } else { "Star" })
+                .label(star)
+                .accessibility_label(format!("{star} the recording of {named}"))
                 .tooltip(if selected.starred {
-                    "Let retention remove this recording as it does the others. At its size \
-                     limit it then drops its oldest data to keep recording."
+                    format!(
+                        "{named}: let retention remove this recording as it does the others. At \
+                         its size limit it then drops its oldest data to keep recording."
+                    )
                 } else {
-                    "Keep this recording until it is deleted, whatever retention says. At its \
-                     size limit a starred recording stops: nothing after that is kept."
+                    format!(
+                        "{named}: keep this recording until it is deleted, whatever retention \
+                         says. At its size limit a starred recording stops: nothing after that \
+                         is kept."
+                    )
                 })
-                .on_click(registry::on_click(StarSelectedRecording))
+                .on_click(registry::on_click(StarRecordingById {
+                    id,
+                    starred: !selected.starred,
+                }))
                 .into_any_element(),
         );
         let delete = Button::new("recording-delete")
             .ghost()
             .xsmall()
-            .label("Delete…");
+            .label("Delete…")
+            .accessibility_label(format!("Delete the recording of {named}"));
         buttons.push(if running {
             delete
                 .disabled(true)
@@ -1477,8 +1862,10 @@ impl RecordingsView {
                 .into_any_element()
         } else {
             delete
-                .tooltip("Delete this recording from this computer, after asking")
-                .on_click(registry::on_click(DeleteSelectedRecording))
+                .tooltip(format!(
+                    "Delete the recording of {named} from this computer, after asking"
+                ))
+                .on_click(registry::on_click(DeleteRecordingById { id }))
                 .into_any_element()
         });
         buttons
@@ -1521,42 +1908,16 @@ impl RecordingsView {
             .into_any_element()
     }
 
+    /// Two rows: what is shown, its state and what can be done; then where and when it ran, or in
+    /// the list the recording the keys are on with its own actions.
     fn render_header(&self, theme: &Theme) -> AnyElement {
-        let zone = TimeZone::system();
-        let today = Timestamp::now();
-        let missing = self
-            .opened
-            .as_ref()
-            .and_then(|o| incomplete_text(&o.summary));
-        let (title, detail, state) = match &self.opened {
-            Some(opened) => {
-                let s = &opened.summary;
-                (
-                    target_label(&s.target),
-                    header_detail(s, &self.names, today, &zone),
-                    state_text(s),
-                )
-            }
-            None => {
-                let count = match &self.list {
-                    Load::Ready(r) if r.len() == 1 => "1 recording".to_owned(),
-                    Load::Ready(r) if r.len() >= MAX_LISTED => {
-                        format!("the newest {MAX_LISTED} recordings")
-                    }
-                    Load::Ready(r) => format!("{} recordings", r.len()),
-                    _ => String::new(),
-                };
-                (TITLE.to_owned(), count, None)
-            }
+        let title = match &self.opened {
+            Some(opened) => target_label(&opened.summary.target),
+            None => TITLE.to_owned(),
         };
-        h_flex()
-            .id("recordings-header")
-            .flex_none()
-            .px_3()
-            .py_1()
+        let first = h_flex()
+            .flex_wrap()
             .gap_2()
-            .border_b_1()
-            .border_color(theme.border)
             .when(self.opened.is_some(), |el| {
                 el.child(
                     Button::new("recording-back")
@@ -1570,45 +1931,24 @@ impl RecordingsView {
             .child(
                 div()
                     .id("recordings-title")
-                    .flex_none()
+                    .min_w_0()
+                    .truncate()
                     .font_semibold()
                     .aria_label(title.clone())
                     .child(title)
                     .test_support(),
             )
-            .children(state.map(|state| {
-                div()
-                    .flex_none()
-                    .text_xs()
-                    .text_color(state_color(state, theme))
-                    .id("recordings-state")
-                    .aria_label(state)
-                    .child(state)
-                    .test_support()
-            }))
-            .children(missing.map(|missing| {
-                div()
-                    .id("recordings-incomplete")
-                    .flex_none()
-                    .text_xs()
-                    .text_color(theme.warning)
-                    .aria_label(missing.clone())
-                    .child(missing)
-                    .test_support()
-            }))
-            .child(
-                div()
-                    .id("recordings-detail")
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .aria_label(detail.clone())
-                    .child(detail)
-                    .test_support(),
+            .children(
+                self.opened
+                    .iter()
+                    .flat_map(|o| self.state_labels(&o.summary, theme)),
             )
-            .children(self.render_selected_actions())
+            .child(div().flex_1())
+            .children(
+                self.opened
+                    .iter()
+                    .flat_map(|o| self.recording_actions(&o.summary)),
+            )
             .child(
                 Button::new("recordings-refresh")
                     .ghost()
@@ -1623,8 +1963,118 @@ impl RecordingsView {
                     .xsmall()
                     .label("Close")
                     .on_click(registry::on_click(CloseRecordings)),
-            )
+            );
+        v_flex()
+            .id("recordings-header")
+            .flex_none()
+            .px_3()
+            .py_1()
+            .gap_1()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(first)
+            .child(self.render_header_detail(theme))
             .into_any_element()
+    }
+
+    /// What a header says of the open recording's state, and of what it misses.
+    fn state_labels(&self, summary: &RecordingSummary, theme: &Theme) -> Vec<AnyElement> {
+        let state = self
+            .shown_state(summary, theme)
+            .map(|(state, color)| ("recordings-state", state, color));
+        let missing = incomplete_text(summary)
+            .map(|missing| ("recordings-incomplete", missing, theme.warning));
+        state
+            .into_iter()
+            .chain(missing)
+            .map(|(id, text, color)| {
+                div()
+                    .id(id)
+                    .flex_none()
+                    .text_xs()
+                    .text_color(color)
+                    .aria_label(text.clone())
+                    .child(text)
+                    .test_support()
+                    .into_any_element()
+            })
+            .collect()
+    }
+
+    fn render_header_detail(&self, theme: &Theme) -> AnyElement {
+        let row = h_flex()
+            .flex_wrap()
+            .gap_2()
+            .text_xs()
+            .text_color(theme.muted_foreground);
+        if let Some(opened) = &self.opened {
+            let s = &opened.summary;
+            let cluster = cluster_label(s, &self.names, &self.connections);
+            let detail = header_detail(s, &cluster, Timestamp::now(), &TimeZone::system());
+            // The name it is called by, and the context itself where that is another.
+            let tip = match cluster == s.context {
+                true => detail.clone(),
+                false => format!("{detail}\nContext: {}", self.names.exact(&s.context)),
+            };
+            return row
+                .child(
+                    div()
+                        .id("recordings-detail")
+                        .min_w_0()
+                        .truncate()
+                        .aria_label(detail.clone())
+                        .child(detail)
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .test_support(),
+                )
+                .into_any_element();
+        }
+        let count = match &self.list {
+            Load::Ready(all) => {
+                let shown = self.recording_ids().count();
+                let of = match all.len() {
+                    1 => "1 recording".to_owned(),
+                    n if n >= MAX_LISTED => format!(
+                        "{MAX_LISTED} recordings: the newest, starred \
+                                                     and running ones"
+                    ),
+                    n => format!("{n} recordings"),
+                };
+                if self.filter.is_empty() {
+                    of
+                } else {
+                    format!("{shown} of {of}")
+                }
+            }
+            _ => String::new(),
+        };
+        row.child(
+            div()
+                .id("recordings-detail")
+                .flex_none()
+                .aria_label(count.clone())
+                .child(count)
+                .test_support(),
+        )
+        .child(div().flex_1())
+        .children(self.selected().map(|selected| {
+            let named = self.full_label(selected);
+            div()
+                .id("recordings-selected")
+                .min_w_0()
+                .truncate()
+                .text_color(theme.foreground)
+                .aria_label(format!("Selected: {named}"))
+                .child(named.clone())
+                .tooltip(move |window, cx| Tooltip::new(named.clone()).build(window, cx))
+                .test_support()
+        }))
+        .children(
+            self.selected()
+                .into_iter()
+                .flat_map(|selected| self.recording_actions(selected)),
+        )
+        .into_any_element()
     }
 }
 
@@ -1673,6 +2123,20 @@ impl Opened {
                 self.lines = Load::Ready(LinesRead::newest(shown.from_ms, shown.to_ms + 1, lines));
             }
         }
+    }
+
+    /// Whether a running recording shows other lines than its newest, so new ones do not show:
+    /// moved to a moment, zoomed in elsewhere, or scrolled up.
+    fn behind(&self) -> bool {
+        let Load::Ready(timeline) = &self.timeline else {
+            return false;
+        };
+        self.summary.running()
+            && (self.moment.is_some()
+                || self
+                    .span
+                    .is_some_and(|span| timeline.axis.to_ms < span.to_ms)
+                || !self.logs_at_end())
     }
 
     fn selected_event(&self) -> Option<&StoredEvent> {
@@ -2152,6 +2616,7 @@ impl Focusable for RecordingsView {
 
 impl Render for RecordingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_filter_input(window, cx);
         let theme = cx.theme().clone();
         let body = match &self.opened {
             Some(opened) => self.render_timeline(opened, &theme, cx),
@@ -2159,6 +2624,7 @@ impl Render for RecordingsView {
                 .flex_1()
                 .min_h_0()
                 .children(self.render_not_recorded(&theme))
+                .children(self.render_filters(&theme))
                 .child(div().flex_1().min_h_0().child(self.render_list(&theme, cx)))
                 .into_any_element(),
         };
@@ -2174,6 +2640,10 @@ impl Render for RecordingsView {
                 self.failed
                     .clone()
                     .map(|why| Self::message("recordings-failed", why, &theme)),
+            )
+            .children(
+                self.unread_text()
+                    .map(|why| Self::message("recordings-unread", why, &theme)),
             )
             .child(body)
             .when(self.focus.is_focused(window), |el| {

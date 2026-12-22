@@ -7,20 +7,28 @@
 
 // module-tests: recordings_tests.rs
 
+use std::rc::Rc;
+
 use flint_core::ClusterId;
-use flint_core::recordings::RecordingId;
+use flint_core::recordings::{GapReason, RecordingId};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Selectable as _, Sizable as _, Theme};
+use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _, Theme, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::super::focus::release_unfocused_input;
+use super::super::home::{OnSignIn, disabled_sign_in_button, sign_in_button};
 use super::super::recordings::{RecordingsView, TITLE};
+use super::super::recordings_list::entry_label;
+use super::super::recordings_model::target_label;
 use super::super::registry::{
-    self, ActivateRecordingItem, BackToRecordings, Bind, CloseRecordings, DeleteSelectedRecording,
-    Forward, Guards, OnView, OpenRecording, RefreshRecordings, SelectNextRecordingItem,
-    SelectPreviousRecordingItem, ShowEarlierInRecording, ShowLaterInRecording, ShowRecordingEvent,
-    ShowRecordings, StarSelectedRecording, ZoomInRecording, ZoomOutRecording,
+    self, ActionError, ActivateRecordingItem, BackToRecordings, Bind, ClearRecordingFilters,
+    CloseRecordings, DeleteRecordingById, DeleteSelectedRecording, FocusRecordingFilter, Forward,
+    Guards, JumpToNewestInRecording, OnView, OpenRecording, RefreshRecordings, SelectCluster,
+    SelectNextRecordingItem, SelectPreviousRecordingItem, SetRecordingFilter,
+    ShowEarlierInRecording, ShowLaterInRecording, ShowRecordingEvent, ShowRecordings,
+    StarRecordingById, StarSelectedRecording, ZoomInRecording, ZoomOutRecording,
 };
 use super::Workspace;
 
@@ -59,8 +67,44 @@ impl Workspace {
             .when::<ZoomOutRecording>(timeline)
             .when::<ShowEarlierInRecording>(timeline)
             .when::<ShowLaterInRecording>(timeline)
+            .when::<JumpToNewestInRecording>(|ws, cx| {
+                timeline(ws, cx) && ws.recordings_selected_runs(cx)
+            })
+            .when::<FocusRecordingFilter>(|ws, cx| open(ws, cx) && !timeline(ws, cx))
+            .when::<ClearRecordingFilters>(open)
+            .when::<SetRecordingFilter>(open)
+            .add::<StarRecordingById>(open, |ws, a, cx| {
+                match ws.listed_recording(a.id, cx).is_some() {
+                    true => Ok(()),
+                    false => Err(ActionError::rejected::<StarRecordingById>(
+                        "it is no longer listed",
+                    )),
+                }
+            })
+            .add::<DeleteRecordingById>(open, |ws, a, cx| match ws.listed_recording(a.id, cx) {
+                Some(running) if !running => Ok(()),
+                Some(_) => Err(ActionError::rejected::<DeleteRecordingById>(
+                    "stop it before deleting it",
+                )),
+                None => Err(ActionError::rejected::<DeleteRecordingById>(
+                    "it is no longer listed",
+                )),
+            })
             .when::<StarSelectedRecording>(selected)
             .when::<DeleteSelectedRecording>(ended)
+    }
+
+    /// Whether the open screen lists recording `id`, and if so whether it runs.
+    pub(super) fn listed_recording(&self, id: i64, cx: &App) -> Option<bool> {
+        let view = self.recordings.as_ref()?.read(cx);
+        view.recording(RecordingId(id)).map(|r| r.running())
+    }
+
+    fn recordings_selected_runs(&self, cx: &App) -> bool {
+        self.recordings
+            .as_ref()
+            .and_then(|view| view.read(cx).selected())
+            .is_some_and(|summary| summary.running())
     }
 
     /// The workspace's own Recordings actions: opening and closing the screen.
@@ -218,6 +262,9 @@ impl Workspace {
     /// The sidebar's Recordings entry, under Home: there with or without a cluster, its
     /// discovery or a set.
     pub(super) fn render_recordings_entry(&self, theme: &Theme) -> impl IntoElement {
+        let running = self.running_recordings();
+        let paused = running.iter().any(|r| r.paused.is_some());
+        let label = entry_label(TITLE, running);
         div()
             .id("recordings-entry")
             .key_context(registry::SIDEBAR_BUTTON)
@@ -232,25 +279,110 @@ impl Workspace {
                     .xsmall()
                     .ghost()
                     .w_full()
-                    .label(TITLE)
+                    .label(label)
+                    .when(paused, |el| el.text_color(theme.warning))
                     .selected(self.recordings.is_some())
-                    .tooltip("Workload recordings kept on this computer, for every cluster.")
+                    .tooltip(if paused {
+                        "Workload recordings kept on this computer, for every cluster. A paused \
+                         one records nothing until its cluster is connected again."
+                    } else {
+                        "Workload recordings kept on this computer, for every cluster."
+                    })
                     .on_click(registry::on_click(ShowRecordings)),
             )
             .test_support()
     }
 
     /// The screen, drawn over the main area while it is open.
-    pub(super) fn render_recordings(&self) -> Option<AnyElement> {
+    pub(super) fn render_recordings(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let view = self.recordings.clone()?;
         Some(
-            div()
+            v_flex()
                 .id("recordings-main")
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
                 .size_full()
-                .child(view)
+                .children(self.render_paused_recording(cx))
+                .child(div().flex_1().min_h_0().child(view))
+                .into_any_element(),
+        )
+    }
+
+    /// Over the screen while the selected recording waits for a sign-in: what is lost meanwhile,
+    /// and its cluster's own Sign In Once as Home's card has it ([`Self::sign_in_home_card`]),
+    /// with the same rules and the same consent for one run. A cluster that signs in elsewhere
+    /// (the selected one, a member of the open set, one with an auth provider) offers Open, as
+    /// its card does. Only for a recording this Flint runs: a sign-in here goes on with no other.
+    fn render_paused_recording(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let theme = cx.theme();
+        let view = self.recordings.as_ref()?.read(cx);
+        let id = view.selected()?.id;
+        let recording = self.running_recordings().iter().find(|r| r.id == id)?;
+        if recording.paused != Some(GapReason::SignInNeeded) {
+            return None;
+        }
+        let cluster = recording.context.clone();
+        let shown = self.cluster_names(cx).exact(&cluster);
+        let waits = self.model.read(cx).sign_in_waits_for(&cluster).is_some();
+        let text = format!(
+            "{} in {} is paused: nothing is recorded until {shown} is signed in to.{}",
+            target_label(&recording.target),
+            recording.namespace,
+            if waits {
+                " Its sign-in waits for another one."
+            } else {
+                ""
+            }
+        );
+        let button = match self.home_sign_in(&cluster, cx) {
+            Some(Ok(target)) => {
+                let ws = cx.entity().downgrade();
+                let sign_in: OnSignIn = Rc::new(move |target, cx| {
+                    let _ = ws.update(cx, |ws, cx| ws.sign_in_home_card(target, cx));
+                });
+                Some(sign_in_button(&target, &shown, &sign_in))
+            }
+            Some(Err(why)) => Some(disabled_sign_in_button(&cluster, &shown, why)),
+            None if waits => None,
+            None => {
+                let open = Button::new("recording-open-cluster")
+                    .xsmall()
+                    .outline()
+                    .label("Open Cluster")
+                    .accessibility_label(format!("Open {shown}"))
+                    .tooltip(format!("Go to {shown}, and sign in to it there."));
+                // The selected cluster is behind this screen already.
+                Some(if self.cluster.as_deref() == Some(cluster.as_str()) {
+                    open.on_click(registry::on_click(CloseRecordings))
+                } else {
+                    open.on_click(registry::on_click(SelectCluster { cluster }))
+                })
+            }
+        };
+        Some(
+            h_flex()
+                .id("recording-paused")
+                .flex_none()
+                .flex_wrap()
+                .px_3()
+                .py_1()
+                .gap_2()
+                .text_xs()
+                .text_color(theme.warning)
+                .border_b_1()
+                .border_color(theme.border)
+                .aria_label(text.clone())
+                .child(div().min_w_0().child(text))
+                .children(button)
+                .children(self.home.sign_in_error.clone().map(|why| {
+                    div()
+                        .id("recording-sign-in-error")
+                        .aria_label(why.clone())
+                        .child(why)
+                        .test_support()
+                }))
+                .test_support()
                 .into_any_element(),
         )
     }

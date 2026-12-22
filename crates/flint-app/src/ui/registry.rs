@@ -790,6 +790,34 @@ pub struct StopRecordingById {
     pub id: i64,
 }
 
+/// Star one recording, so retention keeps it, or unstar it: the button of that recording, which
+/// stays its own while the list moves.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Action)]
+#[action(namespace = recordings, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct StarRecordingById {
+    pub id: i64,
+    pub starred: bool,
+}
+
+/// Delete one ended recording and everything it holds, after asking.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Action)]
+#[action(namespace = recordings, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteRecordingById {
+    pub id: i64,
+}
+
+/// Narrow the list of recordings by state (Running, Paused, Starred), by cluster (a kubeconfig
+/// context) or by cluster set (its id); no value shows them all again.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Action)]
+#[action(namespace = recordings, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct SetRecordingFilter {
+    pub field: super::recordings_list::ListField,
+    pub value: Option<String>,
+}
+
 /// Move the open timeline's logs to the moment of one of its events, as clicking it does.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
 #[action(namespace = recordings, no_json)]
@@ -823,6 +851,12 @@ actions!(
         ShowEarlierInRecording,
         /// Move the open timeline's stretch later.
         ShowLaterInRecording,
+        /// Show a running recording's newest lines again, and follow them.
+        JumpToNewestInRecording,
+        /// Move focus to the search over the list of recordings.
+        FocusRecordingFilter,
+        /// Show every recording again: no search and no filters.
+        ClearRecordingFilters,
         /// Start recording the workload or pod the detail pane shows.
         RecordSelected,
         /// End the selected recording, or the recording of the workload or pod the detail pane
@@ -3410,6 +3444,22 @@ const ROW: &[Arg] = &[
     arg("name", "object name", ArgKind::Text),
 ];
 const RECORDING: &[Arg] = &[arg("id", "the recording's number", ArgKind::Number)];
+const STAR_RECORDING: &[Arg] = &[
+    arg("id", "the recording's number", ArgKind::Number),
+    arg("starred", "whether to keep it", ArgKind::Bool),
+];
+const RECORDING_FILTER: &[Arg] = &[
+    arg(
+        "field",
+        "what to narrow by",
+        ArgKind::Choice(&["State", "Cluster", "Set"]),
+    ),
+    arg(
+        "value",
+        "a state's word, a kubeconfig context or a cluster set's id; none shows all",
+        ArgKind::Text,
+    ),
+];
 const COMPARE_ROW: &[Arg] = &[arg("path", "the field's path", ArgKind::Text)];
 const ACTION_LOG_ENTRY: &[Arg] = &[arg("id", "the entry's id", ArgKind::Text)];
 const RECORD_OBJECT: &[Arg] = &[
@@ -4534,6 +4584,44 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::View, S::Recordings)
         .keys(&["right"], Some(RECORDINGS_PLAIN)),
+        Spec::unit::<JumpToNewestInRecording>(
+            "Jump to Newest in Recording",
+            "Show a running recording's newest lines again, and follow them.",
+        )
+        .of(C::View, S::Recordings)
+        .keys(&["end"], Some(RECORDINGS_PLAIN)),
+        Spec::unit::<FocusRecordingFilter>(
+            "Filter Recordings",
+            "Move focus to the search over the list of recordings.",
+        )
+        .of(C::View, S::Recordings)
+        .keys(&["/"], Some(RECORDINGS_PLAIN)),
+        Spec::unit::<ClearRecordingFilters>(
+            "Clear Recording Filters",
+            "Show every recording again: no search and no filters.",
+        )
+        .of(C::View, S::Recordings),
+        Spec::with_args::<SetRecordingFilter>(
+            "Set Recording Filter…",
+            "Narrow the list of recordings by state, cluster or cluster set.",
+            RECORDING_FILTER,
+        )
+        .of(C::View, S::Recordings)
+        .hidden(),
+        Spec::with_args::<StarRecordingById>(
+            "Star Recording…",
+            "Star one recording, so retention keeps it until it is deleted, or unstar it.",
+            STAR_RECORDING,
+        )
+        .of(C::View, S::Recordings)
+        .hidden(),
+        Spec::with_args::<DeleteRecordingById>(
+            "Delete Recording…",
+            "Delete one ended recording and everything it holds from this computer, after asking.",
+            RECORDING,
+        )
+        .of(C::View, S::Recordings)
+        .hidden(),
         Spec::unit::<ShowActionLog>(
             "Show Action Log",
             "See what Flint changed on clusters from this computer, and how each change ended.",

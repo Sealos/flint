@@ -1127,8 +1127,8 @@ pub struct ClustersSnapshot {
 #[derive(Debug, Clone)]
 pub enum Event {
     ClustersChanged(Arc<ClustersSnapshot>),
-    /// A recording started by itself on a cluster in trouble (ADR-0018): announced once, through
-    /// the alert center.
+    /// A recording started by itself on a cluster in trouble, or one waits for a sign-in
+    /// (ADR-0018): announced once, through the alert center.
     RecordingStarted(Arc<AutoRecording>),
     /// Each cluster's keep-watching toggle, when any of them changed.
     KeepWatchingChanged(
@@ -1179,13 +1179,23 @@ pub enum Event {
     Error(String),
 }
 
-/// A recording automatic recording started ([`Event::RecordingStarted`]).
+/// What is told of a recording ([`AutoRecording`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RecordingNews {
+    /// Automatic recording started it.
+    Started,
+    /// It pauses until its cluster is signed in to. Told once for each pause.
+    SignInNeeded,
+}
+
+/// What happened by itself to a recording ([`Event::RecordingStarted`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutoRecording {
     pub cluster: ClusterId,
     pub namespace: String,
     pub target: crate::recordings::RecordingTarget,
     pub id: crate::recordings::RecordingId,
+    pub news: RecordingNews,
 }
 
 /// What [`CoreHandle::store_for_tests`] returns: keep it while the test reads the stores.

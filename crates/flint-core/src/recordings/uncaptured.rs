@@ -4,8 +4,9 @@
 
 use rusqlite::{Connection, OptionalExtension as _, params};
 
+use super::read::Gap;
 use super::schema;
-use super::store::{RecordingError, RecordingId};
+use super::store::{GapReason, RecordingError, RecordingId};
 use crate::api_error::{ApiError, ApiErrorKind};
 use crate::metrics::MetricsError;
 
@@ -157,6 +158,8 @@ pub struct Uncaptured {
     pub pods_left_out: u64,
     /// Log lines up to here were removed since, for their age or to make room.
     pub logs_evicted_ms: Option<i64>,
+    /// The pause it is in now: nothing is recorded until it ends.
+    pub open_gap: Option<Gap>,
     /// How reading its events went; `None` when that is not known, as before the first check or
     /// in a recording an older Flint made.
     pub events: Option<TrackReads>,
@@ -392,6 +395,19 @@ pub(super) fn uncaptured(
         })
         .optional()?
         .unwrap_or_default();
+    found.open_gap = conn
+        .prepare_cached(
+            "SELECT from_ms, reason FROM gaps WHERE recording_id = ?1 AND to_ms IS NULL",
+        )?
+        .query_row([id.0], |row| {
+            let reason: String = row.get(1)?;
+            Ok(Gap {
+                from_ms: row.get(0)?,
+                to_ms: None,
+                reason: GapReason::of_column(&reason),
+            })
+        })
+        .optional()?;
     if known {
         found.events = track(conn, id, "events")?;
         found.usage = track(conn, id, "usage")?;

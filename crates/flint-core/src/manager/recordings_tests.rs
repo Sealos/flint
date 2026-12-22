@@ -859,6 +859,7 @@ fn running_of(id: RecordingId) -> crate::recordings::RunningRecording {
         namespace: "demo".into(),
         target: RecordingTarget::Pod { name: "p".into() },
         object: None,
+        paused: None,
     }
 }
 
@@ -1053,6 +1054,7 @@ fn a_start_refused_for_capacity_leaves_no_row() {
             ..running_of(RecordingId(0))
         },
         object: Default::default(),
+        paused: None,
     };
     let mut kept = Vec::new();
     for n in 0..recordings::MAX_RECORDINGS {
@@ -1093,6 +1095,7 @@ fn a_refused_start_whose_row_cannot_be_ended_is_left_unstored() {
             ..running_of(RecordingId(0))
         },
         object: Default::default(),
+        paused: None,
     };
     let _kept: Vec<_> = (0..recordings::MAX_RECORDINGS)
         .map(|n| {

@@ -38,8 +38,9 @@ use crate::recordings::trigger::{
     self, AutoRecorder, Culprit, Decision, Eligibility, MAX_AUTO_PODS, Trouble, troubles_of,
 };
 use crate::recordings::{
-    Answer, AutoRecordings, ConnectionIdentity, Contents, IdentityMaterial, Query, Reader,
-    Recorder, RecordingError, RecordingId, RecordingTarget, Retention, RunningRecording, Store,
+    Answer, AutoRecordings, ConnectionIdentity, Contents, GapReason, IdentityMaterial, Query,
+    Reader, Recorder, RecordingError, RecordingId, RecordingTarget, Retention, RunningRecording,
+    Store,
 };
 
 /// The key a recording's connection identity is made with.
@@ -259,6 +260,15 @@ impl RecordingsShared {
             }
             changed
         });
+    }
+
+    /// Publishes why running recording `id` is paused, or that it goes on.
+    fn set_paused(&self, id: RecordingId, reason: Option<GapReason>) {
+        let mut running = self.running();
+        if let Some(entry) = running.get_mut(&id) {
+            entry.recording.paused = reason;
+            self.publish(&running);
+        }
     }
 
     /// Publishes `running`, if it changed.
@@ -611,6 +621,7 @@ impl ClusterManager {
         };
         let routes = self.route_changes.subscribe();
         let shared = self.recordings.shared.clone();
+        let paused = self.internal_tx.clone();
         let task = tokio::spawn(async move {
             // A pod's containers are read first: each is a stream of its own. The object a start
             // was read on must still be there under its uid.
@@ -693,6 +704,15 @@ impl ClusterManager {
                 max_pods,
                 pod_pin,
                 earlier_left_out,
+                on_pause: {
+                    let shared = shared.clone();
+                    Arc::new(move |reason| {
+                        shared.set_paused(id, reason);
+                        if reason == Some(GapReason::SignInNeeded) {
+                            let _ = paused.send(Internal::RecordingNeedsSignIn(id));
+                        }
+                    })
+                },
             };
             shared.run(id, capture, logs, stopped, ended).await;
         });
@@ -1068,6 +1088,24 @@ impl ClusterManager {
                 namespace: trouble.namespace.clone(),
                 target: trouble.target(),
                 id,
+                news: crate::handle::RecordingNews::Started,
+            },
+        )));
+    }
+
+    /// Announces that recording `id` waits for a sign-in, if it still runs. It asks for none.
+    pub(super) fn recording_needs_sign_in(&self, id: RecordingId) {
+        let recording = match self.recordings.shared.running().get(&id) {
+            Some(entry) => entry.recording.clone(),
+            None => return,
+        };
+        self.emit(crate::handle::Event::RecordingStarted(Arc::new(
+            crate::handle::AutoRecording {
+                cluster: recording.context,
+                namespace: recording.namespace,
+                target: recording.target,
+                id,
+                news: crate::handle::RecordingNews::SignInNeeded,
             },
         )));
     }
@@ -1640,6 +1678,7 @@ impl Opening {
                 namespace: self.namespace.clone(),
                 target: self.target.clone(),
                 object: None,
+                paused: None,
             },
             object: self.object.clone(),
         });

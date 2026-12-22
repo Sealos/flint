@@ -827,7 +827,7 @@ impl Workspace {
     }
 
     /// Use the same route and sign-in eligibility for the card note and its button.
-    fn home_sign_in(
+    pub(super) fn home_sign_in(
         &self,
         cluster: &str,
         cx: &App,
