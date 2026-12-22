@@ -764,6 +764,37 @@ async fn a_paste_with_a_control_character_asks_first(cx: &mut TestAppContext) {
     .await;
 }
 
+// covers UP-41: the question opens by itself once the shell answered, so a key pressed before it
+// could be read does not send the paste, even on its button; a later press does.
+#[gpui_kit::test]
+async fn an_early_key_does_not_send_a_paste(cx: &mut TestAppContext) {
+    let mut shell = open(cx);
+    assert_eq!(paste(cx, &mut shell, "make\x03\n").await, b"");
+    shell.settle(cx);
+    let on_ok = |cx: &mut TestAppContext| {
+        cx.update_window(shell.window, |_, window, _| {
+            window.find("ok").focused() == Some(true)
+        })
+        .unwrap()
+    };
+    for _ in 0..4 {
+        if on_ok(cx) {
+            break;
+        }
+        shell.press(cx, "tab");
+        cx.update_window(shell.window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+    }
+    assert!(on_ok(cx), "Tab reaches the button");
+    shell.press(cx, "space");
+    assert!(shell.has_dialog(cx), "too early");
+    assert_eq!(shell.sent(cx), b"");
+    crate::ui::confirm_keys::settle(cx, shell.window);
+    shell.press(cx, "space");
+    assert_eq!(shell.sent(cx), b"make\x03\r");
+    assert!(!shell.has_dialog(cx));
+}
+
 // covers UP-41: the question draws the text as it arrives: a shell that takes pastes as one text
 // gets it without its escape characters, and the question says that they are left out.
 #[gpui_kit::test]

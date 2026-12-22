@@ -373,7 +373,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   20,000 characters or 1,000 lines it says how much it does not show. Text with a control character (such as Ctrl-C;
   tabs aside) asks in every shell, with the character drawn as a symbol or code, and a printed symbol of that kind as
   its code. The text is shown as it arrives: escape characters that are left out are not drawn, and the question says
-  so. Enter cancels, and only the paste
+  so. The question opens by itself, so a key held or pressed before it could be read does not send the paste, as for a
+  write (UP-53). Enter cancels, and only the paste
   button sends it. A huge clipboard is refused. If the context is re-pointed at another API server, Flint ends its connection to the shell and says why;
   what runs in it may go on in the pod. A command I choose runs as
   typed, with no shell around it: spaces separate its arguments, quotes keep words together, and `$`, `*`, `|` and the

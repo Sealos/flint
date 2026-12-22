@@ -164,15 +164,10 @@ pub async fn open_workspace_with(
         "https://127.0.0.1:{}",
         listener.local_addr().unwrap().port()
     );
-    // A port the OS just handed out, released again: nothing listens there.
-    let refused_port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
     let servers = Servers {
         silent: server.clone(),
-        refused: format!("https://127.0.0.1:{refused_port}"),
+        // The system never hands out a port this low, so no other test's server gets it.
+        refused: "https://127.0.0.1:2".into(),
     };
     let kubeconfig_base = kubeconfigs(dir, &servers);
     test_workspace(cx, dir, kubeconfig_base, servers, Some(listener)).await
