@@ -1298,7 +1298,7 @@ fn a_problem(cluster: Arc<str>) -> Found {
         summary: problem.summary(),
     });
     Found {
-        events: vec![(cluster, event, Timestamp::now())],
+        changes: vec![(cluster, super::Change::Tell(event), Timestamp::now())],
         ..Found::default()
     }
 }

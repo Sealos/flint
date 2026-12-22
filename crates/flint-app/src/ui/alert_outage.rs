@@ -72,7 +72,7 @@ fn is_availability(event: &AlertEvent) -> bool {
 
 impl RecentAlert {
     /// It is an outage that is not over.
-    fn is_open_outage(&self) -> bool {
+    pub(super) fn is_open_outage(&self) -> bool {
         matches!(self.event, AlertEvent::ClusterUnavailable { .. })
             && self.history.resolved_at.is_none()
     }
