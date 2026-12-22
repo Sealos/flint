@@ -377,7 +377,7 @@ fn a_problem_count_stands_out_and_an_unknown_value_recedes() {
     let tone = |name: &str, text: &str| {
         let column = namespace_columns()
             .into_iter()
-            .find(|column| column.name == name)
+            .find(|column| &*column.name == name)
             .unwrap();
         let flags = RowFlags {
             health: true,

@@ -480,7 +480,7 @@ impl ClusterCapacity {
             .map(|at| &self.nodes[at])
     }
 
-    /// Only the nodes not in `unready`, which is sorted by name as [`unready_of`] gives it: the
+    /// Only the nodes not in `unready`, which is sorted by name, as a snapshot gives it: the
     /// ones whose free capacity a new pod can use.
     pub fn without(&self, unready: &[UnreadyNode]) -> Self {
         let takes_pods = |node: &&NodeCapacity| {
