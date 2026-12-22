@@ -116,14 +116,64 @@ impl ClusterTelemetry {
     }
 }
 
-/// Wakes when any cluster's telemetry changes or a feed starts or stops.
+/// Wakes when the telemetry it follows changes, or a feed of it starts or stops: every cluster's,
+/// or that of the clusters it was asked for.
 #[derive(Clone, Debug)]
-pub struct TelemetryUpdates(watch::Receiver<u64>);
+pub struct TelemetryUpdates {
+    signals: Vec<watch::Receiver<u64>>,
+    /// Nobody has waited yet.
+    first: bool,
+}
 
 impl TelemetryUpdates {
-    /// Waits for the next change. The first call resolves at once. `false` once the core stopped.
+    fn of<'a>(signals: impl IntoIterator<Item = &'a watch::Sender<u64>>) -> Self {
+        TelemetryUpdates {
+            signals: signals.into_iter().map(watch::Sender::subscribe).collect(),
+            first: true,
+        }
+    }
+
+    /// Waits for the next change. The first call resolves at once, and changes since the last
+    /// call count as one. `false` once the core stopped. Cancel-safe. Following no cluster, it
+    /// waits for good after the first call.
     pub async fn changed(&mut self) -> bool {
-        self.0.changed().await.is_ok()
+        if !std::mem::take(&mut self.first) {
+            if self.signals.is_empty() {
+                return std::future::pending().await;
+            }
+            let next = self.signals.iter_mut().map(|s| Box::pin(s.changed()));
+            if futures::future::select_all(next).await.0.is_err() {
+                return false;
+            }
+        }
+        // The caller reads all of them next, so what has changed by now wakes it no second time.
+        for signal in &mut self.signals {
+            signal.borrow_and_update();
+        }
+        true
+    }
+}
+
+/// Counts one cluster's changes, for who follows that cluster and for who follows them all.
+#[derive(Clone, Debug)]
+pub(super) struct ClusterSignal {
+    own: watch::Sender<u64>,
+    all: watch::Sender<u64>,
+}
+
+impl ClusterSignal {
+    pub(super) fn bump(&self) {
+        for signal in [&self.own, &self.all] {
+            signal.send_modify(|count| *count += 1);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_tests() -> Self {
+        ClusterSignal {
+            own: watch::channel(0).0,
+            all: watch::channel(0).0,
+        }
     }
 }
 
@@ -290,7 +340,10 @@ pub(crate) struct TelemetryBoard {
     feeds: Arc<Mutex<BTreeMap<ClusterId, Entry>>>,
     /// Each cluster's last values from a feed that was replaced or stopped (#1261).
     carried: Arc<Mutex<BTreeMap<ClusterId, Carried>>>,
+    /// Counts the changes of every cluster.
     version: watch::Sender<u64>,
+    /// Counts each cluster's own, from when someone first followed it or its first feed.
+    signals: Arc<Mutex<BTreeMap<ClusterId, watch::Sender<u64>>>>,
     /// Shared by every feed of this core whose credential is a token file.
     token_file_requests: RequestGate,
     /// Who reads each cluster's side reads, whether or not its feed runs.
@@ -304,6 +357,7 @@ impl Default for TelemetryBoard {
             feeds: Arc::default(),
             carried: Arc::default(),
             version: watch::channel(0).0,
+            signals: Arc::default(),
             token_file_requests: RequestGate::token_file_limit(),
             demands: SideDemands::default(),
         }
@@ -358,7 +412,7 @@ impl TelemetryBoard {
     ) {
         // A channel per feed: a result of an earlier connection has nowhere to land.
         let (found, kept) = watch::channel(KeptCoverage::NONE);
-        feed.follow_discovery(discovery, found, self.version.clone());
+        feed.follow_discovery(discovery, found, self.signal(cluster));
         self.list(cluster, generation, pin, feed, trends, Some(kept));
     }
 
@@ -372,7 +426,7 @@ impl TelemetryBoard {
         kept: Option<watch::Receiver<KeptCoverage>>,
     ) {
         let last_good = Arc::default();
-        feed.notify_changes(self.version.clone(), Arc::clone(&last_good));
+        feed.notify_changes(self.signal(cluster), Arc::clone(&last_good));
         let entry = Entry {
             latest: feed.latest.clone(),
             side: feed.side.clone(),
@@ -386,7 +440,7 @@ impl TelemetryBoard {
         if let Some(before) = self.feeds().insert(cluster.to_owned(), entry) {
             self.carry(cluster, &before);
         }
-        self.bump();
+        self.signal(cluster).bump();
     }
 
     /// Keeps `cluster`'s last values after its feed stops, or removes it if it read nothing yet.
@@ -405,26 +459,21 @@ impl TelemetryBoard {
                 }
             }
         }
-        self.bump();
+        self.signal(cluster).bump();
     }
 
     /// Keeps only the clusters `keep` accepts.
     pub(crate) fn retain(&self, keep: impl Fn(&str) -> bool) {
-        let removed = {
-            let mut feeds = self.feeds();
-            let before = feeds.len();
-            feeds.retain(|cluster, entry| {
-                let kept = keep(cluster);
-                if !kept {
-                    self.carry(cluster, entry);
-                }
-                kept
-            });
-            feeds.len() != before
-        };
-        if removed {
-            self.bump();
-        }
+        let mut removed = Vec::new();
+        self.feeds().retain(|cluster, entry| {
+            let kept = keep(cluster);
+            if !kept {
+                self.carry(cluster, entry);
+                removed.push(cluster.clone());
+            }
+            kept
+        });
+        self.bump_each(&removed);
     }
 
     /// Records `cluster`'s latest values as read, as a feed's pass that reached it would.
@@ -439,8 +488,23 @@ impl TelemetryBoard {
         }
     }
 
-    fn bump(&self) {
-        self.version.send_modify(|version| *version += 1);
+    /// What counts `cluster`'s changes.
+    fn signal(&self, cluster: &str) -> ClusterSignal {
+        let mut signals = self.signals.lock().unwrap_or_else(PoisonError::into_inner);
+        let own = signals
+            .entry(cluster.to_owned())
+            .or_insert_with(|| watch::channel(0).0)
+            .clone();
+        ClusterSignal {
+            own,
+            all: self.version.clone(),
+        }
+    }
+
+    fn bump_each(&self, clusters: &[ClusterId]) {
+        for cluster in clusters {
+            self.signal(cluster).bump();
+        }
     }
 
     /// Keeps what `entry` last read for the cluster's next feed.
@@ -458,29 +522,29 @@ impl TelemetryBoard {
     /// and shows the others as it says. Also forgets those a feed of the same slot has replaced
     /// by a pass of its own.
     pub(crate) fn retain_carried(&self, keep: impl Fn(&str, u64) -> Option<CarryAs>) {
-        let removed = {
+        let mut changed = Vec::new();
+        {
             let feeds = self.feeds();
-            let mut carried = self.carried_values();
-            let before = carried.len();
-            let mut changed = false;
-            carried.retain(|cluster, carried| {
+            self.carried_values().retain(|cluster, carried| {
                 let replaced = feeds.get(cluster).is_some_and(|entry| {
                     entry.generation == carried.generation && entry.has_tried()
                 });
                 match keep(cluster, carried.generation) {
                     Some(carry) if !replaced => {
-                        changed |= carried.carry != carry;
+                        if carried.carry != carry {
+                            changed.push(cluster.clone());
+                        }
                         carried.carry = carry;
                         true
                     }
-                    _ => false,
+                    _ => {
+                        changed.push(cluster.clone());
+                        false
+                    }
                 }
             });
-            changed || carried.len() != before
-        };
-        if removed {
-            self.bump();
         }
+        self.bump_each(&changed);
     }
 
     /// `cluster`'s values: its feed's once a pass of its own ended, else the last values an
@@ -537,17 +601,123 @@ impl TelemetryBoard {
             .collect()
     }
 
+    /// How many follow `cluster` alone, and how many follow every cluster.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn followers(&self, cluster: &str) -> (usize, usize) {
+        let signal = self.signal(cluster);
+        (signal.own.receiver_count(), signal.all.receiver_count())
+    }
+
+    /// Follows every cluster.
     pub(crate) fn updates(&self) -> TelemetryUpdates {
-        let mut updates = self.version.subscribe();
-        updates.mark_changed();
-        TelemetryUpdates(updates)
+        TelemetryUpdates::of([&self.version])
+    }
+
+    /// Follows `clusters` alone, whether or not they have a feed yet.
+    pub(crate) fn updates_of<'a>(
+        &self,
+        clusters: impl IntoIterator<Item = &'a str>,
+    ) -> TelemetryUpdates {
+        let signals: Vec<_> = clusters
+            .into_iter()
+            .map(|cluster| self.signal(cluster).own)
+            .collect();
+        TelemetryUpdates::of(&signals)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use futures::FutureExt as _;
+
     use super::*;
     use crate::telemetry::WatchedKind;
+
+    /// Whether `updates` wakes now.
+    fn woken(updates: &mut TelemetryUpdates) -> bool {
+        updates.changed().now_or_never().is_some()
+    }
+
+    /// Lists a feed of `cluster` that read it, as a running one is listed.
+    fn list_read(board: &TelemetryBoard, cluster: &str) {
+        let mut good = TelemetrySnapshot::starting(cluster.into(), Timestamp::now());
+        good.availability = Availability::Checked;
+        let good = Arc::new(good);
+        // The sender may go: what the feed last read is kept apart.
+        let latest = watch::channel(Arc::clone(&good)).1;
+        board.feeds().insert(
+            cluster.into(),
+            Entry {
+                latest,
+                side: watch::channel(SideReads::default()).1,
+                trends: Arc::default(),
+                last_good: Arc::new(Mutex::new(Some(good))),
+                held: None,
+                pin: ContextPin::stale(),
+                kept: None,
+                generation: 1,
+            },
+        );
+    }
+
+    // #1166: a view of one cluster sleeps through the others' changes, whatever they are.
+    #[test]
+    fn a_change_wakes_only_who_follows_its_cluster() {
+        let board = TelemetryBoard::default();
+        let mut one = board.updates_of(["a"]);
+        let mut two = board.updates_of(["a", "b"]);
+        let mut all = board.updates();
+        let mut none = board.updates_of([]);
+        let mut wakes = || [&mut one, &mut two, &mut all, &mut none].map(woken);
+        assert_eq!(wakes(), [true; 4], "the first read comes at once");
+        assert_eq!(wakes(), [false; 4]);
+
+        // What a feed of the cluster reads.
+        board.signal("a").bump();
+        assert_eq!(wakes(), [true, true, true, false]);
+        board.signal("b").bump();
+        assert_eq!(wakes(), [false, true, true, false]);
+        board.signal("c").bump();
+        assert_eq!(wakes(), [false, false, true, false]);
+
+        // A feed that stops, goes, or leaves values that are dropped or shown another way.
+        list_read(&board, "a");
+        list_read(&board, "b");
+        board.hold("b");
+        assert_eq!(wakes(), [false, true, true, false]);
+        board.retain(|cluster| cluster != "b");
+        assert_eq!(wakes(), [false, true, true, false]);
+        board.retain_carried(|_, _| Some(CarryAs::Stopped));
+        assert_eq!(wakes(), [false, true, true, false]);
+        board.retain_carried(|_, _| Some(CarryAs::Stopped));
+        assert_eq!(wakes(), [false; 4], "nothing changed");
+        board.retain_carried(|_, _| None);
+        assert_eq!(wakes(), [false, true, true, false]);
+        board.retain(|_| false);
+        assert_eq!(wakes(), [true, true, true, false]);
+    }
+
+    #[test]
+    fn changes_of_several_clusters_wake_a_set_once() {
+        let board = TelemetryBoard::default();
+        let mut set = board.updates_of(["a", "b"]);
+        assert!(woken(&mut set));
+        for cluster in ["a", "b", "a"] {
+            board.signal(cluster).bump();
+        }
+        assert!(woken(&mut set));
+        assert!(!woken(&mut set));
+    }
+
+    #[test]
+    fn following_ends_with_the_core() {
+        let board = TelemetryBoard::default();
+        let (mut one, mut all) = (board.updates_of(["a"]), board.updates());
+        assert!(woken(&mut one) && woken(&mut all));
+        drop(board);
+        assert_eq!(one.changed().now_or_never(), Some(false));
+        assert_eq!(all.changed().now_or_never(), Some(false));
+    }
 
     #[test]
     fn last_values_keep_the_cause_of_the_failed_pass() {
