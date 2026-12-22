@@ -189,6 +189,21 @@ pub enum AlertSubject {
 }
 
 impl AlertSubject {
+    /// The namespace of what it names, unless that is cluster-scoped.
+    pub fn namespace(&self) -> Option<&str> {
+        match self {
+            Self::Workload { namespace, .. }
+            | Self::Pod { namespace, .. }
+            | Self::Job { namespace, .. }
+            | Self::Scaler { namespace, .. }
+            | Self::GitOps { namespace, .. }
+            | Self::HelmRelease { namespace, .. } => Some(namespace.as_str()),
+            Self::ExternalSecrets { namespace, .. } => namespace.as_deref(),
+            Self::Node { .. } => None,
+        }
+        .filter(|namespace| !namespace.is_empty())
+    }
+
     pub(crate) fn is_bounded(&self) -> bool {
         self.borrowed().is_bounded()
     }
@@ -810,10 +825,10 @@ struct Tracked {
     status: Status,
     /// Whether this group raised its own alert, and so reports its own resolution.
     raised: bool,
-    /// A person was told of it, by its own alert or in a summary.
-    told: bool,
     /// A suppression hides all of it: see [`hidden`].
     hidden: bool,
+    /// While hidden: a person ended the suppression, so it goes on in silence once it shows.
+    ended: bool,
     affected: u32,
     summary: &'static str,
 }
@@ -1478,7 +1493,8 @@ impl AlertEngine {
             config.cooldown,
         );
         for (key, entry) in resolved {
-            if entry.hidden {
+            // One a person stopped hiding recovers like any other.
+            if entry.hidden && !entry.ended {
                 state.changes.push(HiddenChange::Recovered(key));
                 continue;
             }
@@ -1517,7 +1533,7 @@ impl AlertEngine {
                 over_capacity.insert(key.kind);
                 if due {
                     let key = key.to_key();
-                    let change = HiddenChange::Returned { key, told: false };
+                    let change = HiddenChange::Summarised(key);
                     state.changes.push(change);
                 }
                 continue;
@@ -1546,18 +1562,15 @@ impl AlertEngine {
             let entry = Tracked {
                 status: Status::Open,
                 raised,
-                told: !baseline,
                 hidden: false,
+                ended: false,
                 affected: group.affected,
                 summary: group.summary,
             };
             if raised {
                 events.push(AlertEvent::Raised(alert(cluster, key.clone(), &entry)));
             } else if due {
-                let change = HiddenChange::Returned {
-                    key: key.clone(),
-                    told: false,
-                };
+                let change = HiddenChange::Summarised(key.clone());
                 state.changes.push(change);
             }
             state.tracked.insert(Arc::new(key), entry);

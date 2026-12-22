@@ -337,15 +337,18 @@ impl Workspace {
         let Some(alerts) = cx.try_global::<super::super::Alerts>() else {
             return;
         };
-        let core = alerts.0.read(cx).model.read(cx).core().clone();
-        let id = action.suppression.clone();
-        let end = cx.background_spawn(async move { core.end_suppression(&id) });
+        let center = alerts.0.clone();
+        let rules = center.read(cx).model.read(cx).core().problem_suppressions();
+        // One that ended already, or was replaced, is off the list once it is drawn again.
+        let Some(rule) = rules.into_iter().find(|r| r.id() == action.suppression) else {
+            cx.notify();
+            return;
+        };
+        let saved = center.update(cx, |center, cx| center.end_suppression(rule, cx));
         cx.spawn(async move |ws, cx| {
-            let ended = end.await;
+            let saved = saved.recv().await.unwrap_or(false);
             let _ = ws.update(cx, |ws, cx| {
-                // One that had already ended, or was replaced, needs no word: the list is drawn
-                // again with what is in force.
-                if ended.is_err() {
+                if !saved {
                     ws.refuse(SAVE_FAILED.into(), cx);
                 }
                 cx.notify();

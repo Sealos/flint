@@ -106,6 +106,14 @@ impl Run {
         self.tracker.observe(&now, at(second))
     }
 
+    /// A person ends the suppression: its rule is gone at the next check. `seen`: its cluster's
+    /// last reading still shows what it hid.
+    fn end(&mut self, seen: bool) {
+        let rule = self.rule();
+        let hidden: Vec<Problem> = seen.then(|| self.n1.clone()).into_iter().collect();
+        self.tracker.open_again(&rule, &[], &hidden, at(630));
+    }
+
     /// The app is closed and started again: only what is saved is left.
     fn restart(&mut self) {
         let saved = self.tracker.incidents();
@@ -133,11 +141,13 @@ impl Run {
 const WAYS: [bool; 2] = [false, true];
 
 #[test]
-fn a_told_problem_is_open_again_once_nothing_hides_it() {
+fn ending_a_suppression_opens_the_alert_at_once_and_sends_nothing() {
     for repeated in WAYS {
         for (first, last) in [(N1::Hidden, N1::Shown), (N1::Lagging, N1::Ending)] {
             let mut run = Run::told(repeated);
             assert_eq!((run.check(first, 620), run.open()), (0, 0));
+            run.end(true);
+            assert_eq!(run.open(), 1, "before any check");
             assert_eq!((run.check(last, 700), run.open()), (0, 1));
             assert_eq!(run.listed(), 1, "the same entry");
             assert_eq!(
@@ -149,29 +159,102 @@ fn a_told_problem_is_open_again_once_nothing_hides_it() {
 }
 
 #[test]
-fn a_told_problem_survives_a_restart_and_an_outage() {
+fn ended_while_unreachable_and_checked_after_the_expiry_is_silent() {
     for repeated in WAYS {
-        // Ended while the app was closed, or before the first check that could read it.
         let mut run = Run::told(repeated);
         run.check(N1::Hidden, 620);
-        run.restart();
-        assert_eq!((run.check(N1::Unreachable, 700), run.open()), (0, 0));
-        assert_eq!((run.check(N1::Shown, 710), run.open()), (0, 1));
+        run.check(N1::Unreachable, 625);
+        run.end(false);
+        // Far past the time the rule was set to expire.
+        assert_eq!(run.check(N1::Shown, 2_000_000), 0);
+        assert_eq!((run.open(), run.listed()), (1, 1));
+    }
+}
 
-        // Still suppressed after it.
-        let mut run = Run::told(repeated);
-        run.check(N1::Hidden, 620);
-        run.restart();
-        assert_eq!((run.check(N1::Hidden, 700), run.open()), (0, 0));
-        assert_eq!((run.check(N1::Shown, 710), run.open()), (0, 1));
+#[test]
+fn ended_and_restarted_before_the_first_check_is_silent() {
+    for repeated in WAYS {
+        for again in WAYS {
+            // Ended before the restart, or after it and before a check could read the cluster.
+            let mut run = Run::told(repeated);
+            run.check(N1::Hidden, 620);
+            if again {
+                run.restart();
+                run.check(N1::Unreachable, 625);
+                run.end(false);
+            } else {
+                run.end(true);
+                run.restart();
+            }
+            assert_eq!(run.check(N1::Unreachable, 640), 0);
+            assert_eq!((run.check(N1::Shown, 700), run.open()), (0, 1));
+            assert_eq!(run.listed(), 1);
+        }
+    }
+}
 
-        // Ended while it could not be reached.
-        let mut run = Run::told(repeated);
+#[test]
+fn a_problem_that_outlasts_its_suppression_is_told_again_once() {
+    for repeated in WAYS {
+        // Expired while the app ran, or while it was closed.
+        for restart in WAYS {
+            // As it was left: new, snoozed, or acknowledged before or while hidden.
+            for left in 0..4 {
+                let mut run = Run::told(repeated);
+                let tag = run.tag();
+                match left {
+                    1 => assert!(run.tracker.snooze(&tag, at(610), 24)),
+                    2 => assert!(run.tracker.acknowledge(&tag)),
+                    _ => {}
+                }
+                run.check(N1::Hidden, 620);
+                assert!(left != 3 || run.tracker.acknowledge(&tag));
+                if restart {
+                    run.restart();
+                }
+                assert_eq!((run.check(N1::Shown, 700), run.open()), (1, 1), "{left}");
+                assert_eq!((run.check(N1::Shown, 720), run.listed()), (0, 2));
+                let old = run.tracker.recent().last().unwrap();
+                assert!(old.acknowledged && !old.suppressed);
+            }
+        }
+    }
+}
+
+#[test]
+fn ending_a_suppression_opens_only_what_it_alone_hid() {
+    let hidden = || {
+        let mut run = Run::told(false);
         run.check(N1::Hidden, 620);
-        run.check(N1::Unreachable, 640);
-        run.sent(N1::Shown, 9000);
+        run
+    };
+    for seen in WAYS {
+        let mut run = hidden();
+        let problems: Vec<Problem> = seen.then(|| run.n1.clone()).into_iter().collect();
+        let rule = run.rule();
+        // A second rule hides it too.
+        let other = Suppression {
+            reason: "another".into(),
+            ..rule.clone()
+        };
+        run.tracker.open_again(&rule, &[other], &problems, at(630));
+        assert_eq!(run.open(), 0);
+        // The rule is about another object, or another server.
+        for unrelated in [
+            Suppression {
+                scope: Scope::Object(bad_node(PROD, "n2").id.subject),
+                ..rule.clone()
+            },
+            Suppression {
+                server: "https://elsewhere".into(),
+                ..rule.clone()
+            },
+        ] {
+            run.tracker.open_again(&unrelated, &[], &problems, at(630));
+            assert_eq!(run.open(), 0);
+        }
+        run.end(seen);
         assert_eq!(run.open(), 1);
-        assert_eq!(run.listed(), 1, "told once");
     }
 }
 
@@ -220,13 +303,14 @@ fn a_problem_that_recovered_while_hidden_is_told_when_it_comes_back() {
 }
 
 #[test]
-fn a_snooze_and_an_acknowledgement_stay_through_a_suppression() {
+fn a_snooze_and_an_acknowledgement_stay_when_a_person_ends_the_suppression() {
     for repeated in WAYS {
         for restart in WAYS {
             let mut run = Run::told(repeated);
             let tag = run.tag();
             assert!(run.tracker.snooze(&tag, at(610), 4));
             run.check(N1::Hidden, 620);
+            run.end(true);
             if restart {
                 run.restart();
             }
@@ -241,6 +325,7 @@ fn a_snooze_and_an_acknowledgement_stay_through_a_suppression() {
                 assert!(!before || run.tracker.acknowledge(&tag));
                 run.check(N1::Hidden, 620);
                 assert!(before || run.tracker.acknowledge(&tag));
+                run.end(true);
                 if restart {
                     run.restart();
                 }
@@ -276,6 +361,7 @@ fn acknowledging_every_alert_leaves_out_the_suppressed_ones() {
     run.check(N1::Hidden, 620);
     let all = run.tracker.bulk_action();
     run.tracker.acknowledge_all(&all);
+    run.end(true);
     run.check(N1::Shown, 700);
     assert_eq!(run.open(), 1);
 }

@@ -43,6 +43,7 @@ use flint_core::incident_history::{
 };
 use flint_core::keep_watching::{KeepWatchView, KeepWatching};
 use flint_core::problems::ProblemKind;
+use flint_core::suppressions::Suppression;
 use flint_core::telemetry::{
     Availability, ClusterTelemetry, FailureCause, FeedDiscovery, KeptCoverage, KindCheck,
     TelemetrySnapshot,
@@ -1198,6 +1199,9 @@ pub struct AlertCenter {
     pass_again: bool,
     /// The last pass ended less than [`PASS_GAP`] ago, or failed less than [`PASS_EVERY`] ago.
     resting: bool,
+    /// Suppressions being ended. No pass starts until their marks are cleared, or it would take
+    /// one that is gone for one that expired.
+    ending: usize,
     /// What the passes dropped in a row read, for the next one to judge first. Empty while one is
     /// under way, which holds it.
     earlier: Vec<Seen>,
@@ -1482,6 +1486,7 @@ impl AlertCenter {
             running: None,
             pass_again: false,
             resting: false,
+            ending: 0,
             earlier: Vec::new(),
             failing_since: None,
             enabled: false,
@@ -1809,14 +1814,51 @@ impl AlertCenter {
         if self.tracker.expire_snoozes(now) || rules_changed {
             cx.notify();
         }
-        if self.running.is_some() || self.resting {
+        if self.running.is_some() || self.resting || self.ending > 0 {
             self.pass_again = true;
             return;
         }
         self.start_pass(cx);
     }
 
+    /// Ends `rule` on disk and then clears its marks in the inbox, with no check in between.
+    /// Returns whether it could be saved.
+    pub(super) fn end_suppression(
+        &mut self,
+        rule: Suppression,
+        cx: &mut Context<Self>,
+    ) -> async_channel::Receiver<bool> {
+        self.ending += 1;
+        let (done, saved) = async_channel::bounded(1);
+        let core = self.model.read(cx).core().clone();
+        let (end, id) = (core.clone(), rule.id());
+        let ended = cx.background_spawn(async move { end.end_suppression(&id) });
+        cx.spawn(async move |this, cx| {
+            let ended = ended.await;
+            let _ = this.update(cx, |this, cx| {
+                this.ending -= 1;
+                if matches!(ended, Ok(true)) {
+                    let hidden = core.telemetry(&rule.cluster);
+                    let hidden = hidden.map(|feed| Arc::clone(&feed.snapshot.hidden));
+                    let others = core.problem_suppressions();
+                    let hidden = hidden.unwrap_or_default();
+                    (this.tracker).open_again(&rule, &others, &hidden, Timestamp::now());
+                }
+                cx.notify();
+                this.pass(cx);
+            });
+            let _ = done.try_send(ended.is_ok());
+        })
+        // Checks wait for this, whoever asked for it.
+        .detach();
+        saved
+    }
+
     fn start_pass(&mut self, cx: &mut Context<Self>) {
+        if self.ending > 0 {
+            self.pass_again = true;
+            return;
+        }
         self.pass_again = false;
         let (view, held) = self.view(cx);
         let before = self.tracker.inbox_version();

@@ -2,23 +2,27 @@
 //!
 //! A hidden group is an ordinary tracked group with the same hold-down, cooldown, unknown and
 //! recovery rules. It is only marked hidden, and what happens to it is a [`HiddenChange`] for the
-//! inbox and never an [`AlertEvent`](super::AlertEvent). Whether a person was told of it lives
-//! with its inbox entry, which is saved and handed back by [`AlertEngine::recall`], so a restart
-//! gives the same answer. Neither the expiry of a suppression nor how it ended matters.
+//! inbox and never an [`AlertEvent`](super::AlertEvent).
 //!
-//! | The group | While hidden | Once nothing hides it |
-//! |---|---|---|
-//! | was told, and goes on | its entry is suppressed | the entry is open again, nothing is sent |
-//! | was told, and a problem not hidden before joins while others stay hidden | | raised |
-//! | was not told: it started while hidden, waited for permission to notify, or was there at the first check | its entry says it was not sent | raised |
-//! | recovered for the whole cooldown | its entry is over, nothing is sent | a later one is raised |
-//! | cannot be checked | unknown, no cooldown runs | as above, from the first check that can |
-//! | is within its hold-down | not listed | the hold-down goes on, then raised |
+//! The inbox marks the entry of a hidden group as suppressed, and saves that. A person who ends
+//! the suppression clears the mark at once; one that expires clears nothing. So the first check
+//! that shows the group again finds in the mark how it ended, however late it comes and also after
+//! a restart: [`AlertEngine::recall`] hands it over.
 //!
-//! A snooze and a person's acknowledgement stay with the entry throughout.
+//! | The group | While hidden | Shows again: ended by a person | Shows again: expired |
+//! |---|---|---|---|
+//! | had its own alert, and goes on | its entry is marked | the entry is open again as it was left, nothing is sent | raised as a new alert |
+//! | the same, snoozed | the snooze runs on | snoozed until its time | raised as a new alert, not snoozed |
+//! | the same, acknowledged before or while hidden | stays acknowledged | stays acknowledged | raised as a new alert, not acknowledged |
+//! | had its own alert, and a problem not hidden before joins while others stay hidden | | raised | raised |
+//! | had no alert of its own: it started while hidden, waited for permission to notify, was there at the first check, or only a summary told it | its entry says it was not sent | raised | raised |
+//! | recovered for the whole cooldown | its entry is over, nothing is sent | a later one is raised | a later one is raised |
+//! | cannot be checked | unknown, no cooldown runs | as above, from the first check that can | as above |
+//! | is within its hold-down | not listed | the hold-down goes on, then raised | the same |
 
 // module-tests: hidden_tests.rs
 
+use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::sync::Arc;
 
@@ -36,17 +40,13 @@ pub enum HiddenChange {
     /// It is hidden from now on.
     Hid {
         alert: Alert,
-        /// A person was told of it, on its own or in a summary.
+        /// It had an alert of its own.
         told: bool,
     },
     /// It stayed clear for the whole cooldown while hidden.
     Recovered(AlertKey),
-    /// Nothing hides it any more. It is open and has no alert of its own from this pass.
-    Returned {
-        key: AlertKey,
-        /// It was told before. Otherwise only a summary counts it.
-        told: bool,
-    },
+    /// Nothing hides it any more and it is due, but only a summary counts it.
+    Summarised(AlertKey),
 }
 
 /// How a hidden group met a pass that shows it.
@@ -58,43 +58,42 @@ pub(super) enum Met {
 }
 
 impl AlertEngine {
-    /// Goes on with the groups of `cluster` the inbox lists as suppressed, each with whether a
-    /// person was told of it. Call before a pass that can read the cluster is observed.
+    /// Hands over what the inbox marks as suppressed on `cluster`, each with whether it had an
+    /// alert of its own. Call before a pass that can read the cluster is observed. A group hidden
+    /// here that is not `marked` had its suppression ended by a person.
     pub fn recall<'a>(
         &mut self,
         cluster: &Arc<str>,
         now: Timestamp,
-        listed: impl IntoIterator<Item = (&'a AlertKey, bool)>,
+        marked: impl IntoIterator<Item = (&'a AlertKey, bool)>,
     ) {
-        let mut listed = listed.into_iter().peekable();
+        let marked: HashMap<&AlertKey, bool> = marked.into_iter().collect();
         // Past the cluster limit, the pass itself reports it.
-        if listed.peek().is_none() || self.admit(cluster, now).is_err() {
+        if !marked.is_empty() && self.admit(cluster, now).is_err() {
             return;
         }
         let Some(state) = self.clusters.get_mut(cluster) else {
             return;
         };
-        for (key, told) in listed {
-            let has_room = state.has_room_to_hide();
-            match state.tracked.get_mut(key) {
-                Some(entry) if entry.hidden => entry.told = told,
-                Some(_) => state.changes.push(HiddenChange::Returned {
-                    key: key.clone(),
-                    told: true,
-                }),
-                None if has_room => {
-                    let entry = Tracked {
-                        status: Status::Unknown,
-                        raised: told,
-                        told,
-                        hidden: true,
-                        affected: 1,
-                        summary: summary_of(key.kind, None),
-                    };
-                    state.tracked.insert(Arc::new(key.clone()), entry);
-                }
-                None => {}
+        let hidden = state.tracked.iter_mut().filter(|(_, entry)| entry.hidden);
+        for (key, entry) in hidden {
+            let told = marked.get(&**key);
+            entry.ended = told.is_none();
+            entry.raised = told.copied().unwrap_or(entry.raised);
+        }
+        for (key, told) in marked {
+            if state.tracked.contains_key(key) || !state.has_room_to_hide() {
+                continue;
             }
+            let entry = Tracked {
+                status: Status::Unknown,
+                raised: told,
+                hidden: true,
+                ended: false,
+                affected: 1,
+                summary: summary_of(key.kind, None),
+            };
+            state.tracked.insert(Arc::new(key.clone()), entry);
         }
     }
 
@@ -126,8 +125,8 @@ impl ClusterState {
         let entry = Tracked {
             status: Status::Open,
             raised: false,
-            told: false,
             hidden: true,
+            ended: false,
             affected: group.affected,
             summary: group.summary,
         };
@@ -150,19 +149,16 @@ pub(super) fn meet(
     if group.visible && entry.hidden {
         // Part of it is still hidden, and what shows was not: another problem joined.
         let joined = group.partly_hidden && group.stranger;
-        if !entry.told || joined {
+        if !entry.raised || !entry.ended || joined {
             return Met::Raise;
         }
         entry.hidden = false;
-        changes.push(HiddenChange::Returned {
-            key: key.clone(),
-            told: true,
-        });
-    } else if !group.visible && !entry.hidden {
-        entry.hidden = true;
+    } else if !group.visible && (!entry.hidden || entry.ended) {
+        // Also when another suppression hides what a person just stopped hiding.
+        (entry.hidden, entry.ended) = (true, false);
         changes.push(HiddenChange::Hid {
             alert: alert(cluster, key.clone(), entry),
-            told: entry.told,
+            told: entry.raised,
         });
     }
     Met::Known

@@ -351,7 +351,16 @@ fn a_group_hidden_in_two_ways_at_once_is_not_told_again() {
     }];
     assert!(tracker.observe(&with_rules, at(620)).is_empty());
     assert_eq!(tracker.unacknowledged_count(), 0);
-    assert!(feed(&mut tracker, &prod, pods.to_vec(), at(700)).is_empty());
+    let hidden = pods.to_vec();
+    for pod in &pods {
+        let others: Vec<_> = pods
+            .iter()
+            .filter(|other| *other != pod)
+            .map(rule)
+            .collect();
+        tracker.open_again(&rule(pod), &others, &hidden, at(650));
+    }
+    assert!(feed(&mut tracker, &prod, hidden, at(700)).is_empty());
     assert_eq!((raises(&tracker), tracker.unacknowledged_count()), (1, 1));
 }
 
@@ -1285,6 +1294,36 @@ fn a_problem(cluster: Arc<str>) -> Found {
         changes: vec![(cluster, Change::Tell(event), Timestamp::now())],
         ..Found::default()
     }
+}
+
+/// A check that ran between the rule going and its marks being cleared would tell again what a
+/// person just stopped hiding.
+#[gpui_kit::test]
+async fn no_check_starts_while_a_suppression_is_being_ended(cx: &mut TestAppContext) {
+    let (_dir, center) = center(cx, None).await;
+    let (saved, rule) = center.update(cx, |center, cx| {
+        center.running = None;
+        center.resting = false;
+        let rule = Suppression {
+            expires_at: Timestamp::now() + SignedDuration::from_hours(1),
+            ..rule(&bad_node(PROD, "n1"))
+        };
+        let core = center.model.read(cx).core().clone();
+        core.suppress_problem(rule.clone()).unwrap();
+        let saved = center.end_suppression(rule.clone(), cx);
+        center.pass(cx);
+        assert!(center.running.is_none() && center.pass_again);
+        center.start_pass(cx);
+        assert!(center.running.is_none() && center.pass_again);
+        (saved, rule)
+    });
+    assert!(saved.recv().await.unwrap());
+    center.read_with(cx, |center, cx| {
+        assert_eq!(center.ending, 0);
+        assert!(center.running.is_some(), "the one asked for follows");
+        let left = center.model.read(cx).core().problem_suppressions();
+        assert!(!left.contains(&rule));
+    });
 }
 
 #[gpui_kit::test]

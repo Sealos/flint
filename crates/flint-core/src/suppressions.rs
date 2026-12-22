@@ -6,8 +6,9 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use tokio::sync::watch;
 
+use crate::alerts::{AlertKey, AlertSubject, alert_kind};
 use crate::problem_list::known_owner;
-use crate::problems::{Problem, ProblemKind, ProblemOwner, ProblemSubject};
+use crate::problems::{Problem, ProblemKind, ProblemOwner, ProblemSubject, Scaler};
 use crate::settings::{SettingsError, lock_file, write_private_atomic};
 
 const FILE: &str = "suppressions.toml";
@@ -74,6 +75,52 @@ impl Suppression {
                 Scope::Owner { owner, .. } => !owner.name.trim().is_empty(),
                 Scope::Namespace(ns) => !ns.trim().is_empty(),
             }
+    }
+
+    /// Whether this rule hides the problems of the alert `key`, for when they cannot be looked at.
+    /// `None` when only they can say: an alert names the controller, and a rule can name one pod.
+    pub fn covers(&self, key: &AlertKey) -> Option<bool> {
+        let alike = alert_kind(self.kind);
+        let subject = &key.subject;
+        let covered = match &self.scope {
+            _ if alike != key.kind => Some(false),
+            Scope::Namespace(ns) => Some(subject.namespace() == Some(ns.as_str())),
+            Scope::Owner {
+                namespace: ns,
+                owner,
+            } => Some(match subject {
+                AlertSubject::Workload {
+                    namespace,
+                    owner: of,
+                } => namespace == ns && of == owner,
+                // NodeClaims raise the alert of their NodePool.
+                AlertSubject::Scaler { name, .. } => *name == owner.name,
+                _ => false,
+            }),
+            Scope::Object(object) => {
+                let own = AlertKey::of(self.kind, object, None);
+                let through_owner = match object {
+                    ProblemSubject::Scaler {
+                        scaler: Scaler::NodeClaim,
+                        ..
+                    } => matches!(subject, AlertSubject::Scaler { .. }),
+                    _ => {
+                        matches!(subject, AlertSubject::Workload { .. })
+                            && subject.namespace() == namespace(object)
+                    }
+                };
+                if own.subject == *subject {
+                    Some(true)
+                } else if through_owner {
+                    None
+                } else {
+                    Some(false)
+                }
+            }
+        };
+        // Several kinds of problem share this alert, and the rule hides one of them.
+        let shared = alike != self.kind || matches!(self.kind, ProblemKind::HelmRelease(_));
+        covered.filter(|covered| !(*covered && shared))
     }
 
     pub fn matches(&self, server: &str, problem: &Problem, now: Timestamp) -> bool {
@@ -351,6 +398,55 @@ mod tests {
         let id = store.active(now)[0].id();
         assert!(store.remove(dir.path(), &id).is_err());
         assert_eq!(store.active(now).len(), 1);
+    }
+
+    #[test]
+    fn a_rule_says_which_alerts_it_hides_as_far_as_it_can_know() {
+        let web = ProblemOwner::workload(WorkloadKind::Deployment, "web");
+        let pod = ProblemSubject::Pod {
+            namespace: "apps".into(),
+            name: "web-1".into(),
+            uid: None,
+        };
+        let covers = |kind, scope, key: &AlertKey| {
+            let rule = Suppression {
+                cluster: "dev".into(),
+                server: "https://one".into(),
+                kind,
+                scope,
+                who: "operator".into(),
+                reason: "maintenance".into(),
+                expires_at: Timestamp::UNIX_EPOCH,
+            };
+            rule.covers(key)
+        };
+        let kind = ProblemKind::PodPending;
+        let alert = AlertKey::of(kind, &pod, Some(&web));
+        let owner = |name: &str| Scope::Owner {
+            namespace: "apps".into(),
+            owner: ProblemOwner::workload(WorkloadKind::Deployment, name),
+        };
+        let ns = |ns: &str| Scope::Namespace(ns.into());
+        assert_eq!(covers(kind, ns("apps"), &alert), Some(true));
+        assert_eq!(covers(kind, ns("other"), &alert), Some(false));
+        assert_eq!(
+            covers(ProblemKind::CrashLoop, ns("apps"), &alert),
+            Some(false)
+        );
+        assert_eq!(covers(kind, owner("web"), &alert), Some(true));
+        assert_eq!(covers(kind, owner("api"), &alert), Some(false));
+        // The rule names the pod, the alert its controller.
+        assert_eq!(covers(kind, Scope::Object(pod.clone()), &alert), None);
+        let own = AlertKey::of(kind, &pod, None);
+        assert_eq!(covers(kind, Scope::Object(pod), &own), Some(true));
+        // One of the two issues that share a release's alert.
+        let release = ProblemSubject::HelmRelease {
+            namespace: "apps".into(),
+            name: "web".into(),
+        };
+        let stuck = ProblemKind::HelmRelease(HelmIssue::StuckPending);
+        let alert = AlertKey::of(stuck, &release, None);
+        assert_eq!(covers(stuck, Scope::Object(release), &alert), None);
     }
 
     #[test]

@@ -41,9 +41,12 @@ fn web() -> AlertKey {
     key_of(&crash("any"))
 }
 
+/// The engine, with the inbox's mark on the entry of [`web`].
 struct Run {
     engine: AlertEngine,
     cluster: Arc<str>,
+    /// It is marked suppressed, and whether it had an alert of its own.
+    marked: Option<bool>,
 }
 
 impl Run {
@@ -56,7 +59,20 @@ impl Run {
         Self {
             engine: AlertEngine::new(config),
             cluster: "prod".into(),
+            marked: None,
         }
+    }
+
+    /// A person ends every suppression: the inbox clears the mark of an alert that was told.
+    fn end(&mut self) {
+        self.marked = self.marked.filter(|told| !told);
+    }
+
+    /// The app is started again. Only the mark is left.
+    fn restart(&mut self) {
+        let marked = self.marked;
+        *self = Self::new();
+        self.marked = marked;
     }
 
     /// One that had a first check with nothing wrong.
@@ -84,16 +100,29 @@ impl Run {
     }
 
     fn observe(&mut self, minute: i64, snapshot: ClusterSnapshot<'_>) -> Vec<&'static str> {
+        if !matches!(snapshot, ClusterSnapshot::Unavailable) {
+            let key = web();
+            let marked = self.marked.map(|told| (&key, told));
+            self.engine.recall(&self.cluster, at(minute), marked);
+        }
         let events = (self.engine)
             .observe(&self.cluster, at(minute), snapshot)
             .unwrap();
         let hidden = self.engine.take_hidden_changes("prod");
+        for change in &hidden {
+            self.marked = match change {
+                HiddenChange::Hid { told, .. } => Some(*told),
+                HiddenChange::Recovered(_) | HiddenChange::Summarised(_) => None,
+            };
+        }
+        if events.iter().any(|e| matches!(e, AlertEvent::Raised(_))) {
+            self.marked = None;
+        }
         let hidden = hidden.iter().map(|change| match change {
             HiddenChange::Hid { told: true, .. } => "hid told",
             HiddenChange::Hid { told: false, .. } => "hid untold",
             HiddenChange::Recovered(_) => "recovered",
-            HiddenChange::Returned { told: true, .. } => "returned",
-            HiddenChange::Returned { told: false, .. } => "returned in a summary",
+            HiddenChange::Summarised(_) => "summarised",
         });
         let events = events.iter().map(|event| match event {
             AlertEvent::Raised(_) => "raised",
@@ -107,29 +136,57 @@ impl Run {
 const NOTHING: [&str; 0] = [];
 
 #[test]
-fn a_told_group_is_open_again_and_its_recovery_is_told() {
+fn a_told_group_goes_on_in_silence_once_a_person_ends_its_suppression() {
     let mut run = Run::calm();
     assert_eq!(run.pass(1, &["a", "b"], &[]), ["raised"]);
     assert_eq!(run.pass(2, &[], &["a", "b"]), ["hid told"]);
     assert!(run.engine.open("prod").is_empty());
     // However long it was hidden.
     assert_eq!(run.pass(5000, &[], &["a", "b"]), NOTHING);
-    assert_eq!(run.pass(5001, &["a", "b"], &[]), ["returned"]);
+    run.end();
+    assert_eq!(run.pass(5001, &["a", "b"], &[]), NOTHING);
     assert_eq!(run.engine.open("prod")[0].affected, 2);
     assert_eq!(run.pass(5002, &[], &[]), NOTHING);
     assert_eq!(run.pass(5012, &[], &[]), ["resolved"]);
+
+    // Gone by the first check after that: its recovery is told all the same.
+    let mut run = Run::calm();
+    run.pass(1, &["a"], &[]);
+    run.pass(2, &[], &["a"]);
+    run.end();
+    assert_eq!(run.pass(3, &[], &[]), NOTHING);
+    assert_eq!(run.pass(13, &[], &[]), ["resolved"]);
+
+    // Another suppression hides it after all, and then expires.
+    let mut run = Run::calm();
+    run.pass(1, &["a"], &[]);
+    run.pass(2, &[], &["a"]);
+    run.end();
+    assert_eq!(run.pass(3, &[], &["a"]), ["hid told"]);
+    assert_eq!(run.pass(4, &["a"], &[]), ["raised"]);
 }
 
 #[test]
-fn ending_one_of_two_suppressions_of_a_group_opens_it_and_another_pod_raises_it() {
+fn a_problem_still_there_when_its_suppression_expires_is_raised() {
+    let mut run = Run::calm();
+    run.pass(1, &["a"], &[]);
+    run.pass(2, &[], &["a"]);
+    assert_eq!(run.pass(100, &["a"], &[]), ["raised"]);
+    assert_eq!(run.pass(101, &["a"], &[]), NOTHING, "once");
+}
+
+#[test]
+fn ending_one_of_two_suppressions_of_a_group_is_silent_and_another_pod_raises_it() {
     let mut run = Run::calm();
     run.pass(1, &["a", "b"], &[]);
     run.pass(2, &[], &["a", "b"]);
-    assert_eq!(run.pass(3, &["a"], &["b"]), ["returned"]);
+    run.end();
+    assert_eq!(run.pass(3, &["a"], &["b"]), NOTHING);
 
     let mut run = Run::calm();
     run.pass(1, &["a"], &[]);
     run.pass(2, &[], &["a"]);
+    run.end();
     assert_eq!(run.pass(3, &["b"], &["a"]), ["raised"]);
 }
 
@@ -156,11 +213,13 @@ fn a_group_that_recovered_while_hidden_is_over() {
     run.pass(2, &[], &["a"]);
     // A crash loop between two restarts: the same occurrence.
     assert_eq!(run.pass(3, &[], &[]), NOTHING);
-    assert_eq!(run.pass(4, &["a"], &[]), ["returned"]);
+    run.end();
+    assert_eq!(run.pass(4, &["a"], &[]), NOTHING);
 
     run.pass(5, &[], &["a"]);
     assert_eq!(run.pass(6, &[], &[]), NOTHING);
     assert_eq!(run.pass(16, &[], &[]), ["recovered"]);
+    run.end();
     assert_eq!(run.pass(17, &["a"], &[]), ["raised"]);
 
     // Also when it is back at the check that ends the cooldown.
@@ -170,44 +229,57 @@ fn a_group_that_recovered_while_hidden_is_over() {
 }
 
 #[test]
-fn a_group_hidden_while_the_cluster_was_away_answers_from_the_first_check() {
-    let mut run = Run::calm();
-    run.pass(1, &["a"], &[]);
-    run.pass(2, &[], &["a"]);
-    for minute in 3..60 {
-        run.observe(minute, ClusterSnapshot::Unavailable);
+fn how_it_ended_counts_and_not_when_it_is_checked() {
+    for (by_person, answer) in [(true, None), (false, Some("raised"))] {
+        for restart in [false, true] {
+            let mut run = Run::calm();
+            run.pass(1, &["a"], &[]);
+            run.pass(2, &[], &["a"]);
+            run.observe(3, ClusterSnapshot::Unavailable);
+            if by_person {
+                run.end();
+            }
+            if restart {
+                run.restart();
+            }
+            // Long after any expiry.
+            for minute in 4..60 {
+                run.observe(minute, ClusterSnapshot::Unavailable);
+            }
+            let first = run.pass(60, &["a"], &[]);
+            let told = first.into_iter().find(|word| *word == "raised");
+            assert_eq!(told, answer, "by a person: {by_person}, restart: {restart}");
+            assert_eq!(run.pass(61, &["a"], &[]), NOTHING);
+        }
     }
-    let back = run.pass(60, &["a"], &[]);
-    assert!(
-        back.contains(&"returned") && !back.contains(&"raised"),
-        "{back:?}"
-    );
 }
 
 #[test]
-fn what_the_inbox_lists_answers_as_before_a_restart() {
-    let recalled = |told| {
-        let mut run = Run::new();
-        let cluster = Arc::clone(&run.cluster);
-        run.engine.recall(&cluster, at(0), [(&web(), told)]);
-        run
-    };
-    // Nothing hides it any more at the first check.
-    assert_eq!(recalled(true).pass(0, &["a"], &[]), ["returned"]);
-    assert_eq!(recalled(false).pass(0, &["a"], &[]), ["raised"]);
-    // It is still hidden then.
-    for (told, answer) in [(true, "returned"), (false, "raised")] {
-        let mut run = recalled(told);
-        assert_eq!(run.pass(0, &[], &["a"]), NOTHING);
-        assert_eq!(run.pass(1, &["a"], &[]), [answer]);
+fn what_the_inbox_marks_answers_as_before_a_restart() {
+    let mut untold = Run::calm();
+    untold.pass(1, &[], &["a"]);
+    untold.end();
+    untold.restart();
+    assert_eq!(untold.pass(2, &["a"], &[]), ["raised"]);
+    // Still hidden after it, and then ended by a person or expired.
+    for (by_person, answer) in [(true, &[][..]), (false, &["raised"])] {
+        let mut run = Run::calm();
+        run.pass(1, &["a"], &[]);
+        run.pass(2, &[], &["a"]);
+        run.restart();
+        assert_eq!(run.pass(3, &[], &["a"]), NOTHING);
+        if by_person {
+            run.end();
+        }
+        assert_eq!(run.pass(4, &["a"], &[]), answer);
     }
     // It recovered meanwhile.
-    let mut run = recalled(true);
-    assert_eq!(run.pass(0, &[], &[]), NOTHING);
-    assert_eq!(run.pass(10, &[], &[]), ["recovered"]);
-    // The others of a first check are still what was there before.
-    let mut run = Run::new();
-    assert_eq!(run.pass(0, &["a"], &[]), NOTHING);
+    let mut run = Run::calm();
+    run.pass(1, &["a"], &[]);
+    run.pass(2, &[], &["a"]);
+    run.restart();
+    assert_eq!(run.pass(3, &[], &[]), NOTHING);
+    assert_eq!(run.pass(13, &[], &[]), ["recovered"]);
 }
 
 #[test]

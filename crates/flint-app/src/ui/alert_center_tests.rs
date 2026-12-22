@@ -407,7 +407,8 @@ fn suppressing_an_open_group_clears_the_badge_without_notifying_recovery() {
     };
     assert!(tracker.observe(&[with_rule], at(615)).is_empty());
     assert_eq!(tracker.unacknowledged_count(), 0);
-    assert!(feed(&mut tracker, &prod, vec![n1], at(630)).is_empty());
+    // It expired.
+    assert_eq!(feed(&mut tracker, &prod, vec![n1], at(630)).len(), 1);
     assert_eq!(tracker.unacknowledged_count(), 1);
 }
 

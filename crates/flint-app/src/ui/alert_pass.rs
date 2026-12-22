@@ -153,7 +153,7 @@ impl Held {
 pub(super) struct Suppressed {
     pub(super) server: Option<String>,
     pub(super) key: AlertKey,
-    /// A person was told of it.
+    /// It had an alert of its own, and that was not held back.
     pub(super) told: bool,
 }
 
@@ -415,12 +415,15 @@ impl AlertJudge {
                         self.engine_of(&input.cluster).mark_unknown(&input.cluster);
                         continue;
                     }
-                    if let Some(listed) = suppressed.get(&input.cluster)
-                        && snapshot_is_read(snapshot)
+                    if snapshot_is_read(snapshot)
                         && found.recalled.insert(Arc::clone(&input.cluster))
                     {
                         let server = input.origin.pin.server.as_deref();
-                        let listed = listed.iter().filter(|s| s.server.as_deref() == server);
+                        let listed = suppressed.get(&input.cluster);
+                        let listed = listed
+                            .into_iter()
+                            .flatten()
+                            .filter(|s| s.server.as_deref() == server);
                         self.engine_of(&input.cluster).recall(
                             &input.cluster,
                             now,
@@ -649,7 +652,7 @@ impl AlertTracker {
                     sent.extend(of.deliver.then_some(notification));
                 }
                 Change::Hidden(change) => {
-                    sent.extend(self.follow_hidden(change, &cluster, of, now));
+                    self.follow_hidden(change, &cluster, of, now);
                 }
             }
         }
