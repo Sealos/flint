@@ -1277,6 +1277,16 @@ fn problems_on(
         };
     }
     snapshot.recount_problems();
+    // Every category read, so only `blind` is unchecked.
+    snapshot.counts = flint_core::dashboard::ProblemSummariser::default().summarise(
+        &flint_core::dashboard::ProblemSnapshot {
+            problems: &snapshot.problems,
+            unchecked: &[],
+            warning_events: 0,
+            pending_claims: 0,
+        },
+        snapshot.at,
+    );
     crate::ui::list::problems::ClusterProblems::read(Some(snapshot))
 }
 
@@ -1346,6 +1356,15 @@ async fn a_collapsed_section_says_the_problems_of_the_kinds_inside_it(cx: &mut T
     let nav = nav(cx, &t);
     assert_eq!(collapsed(cx, &t, "Cluster"), Some(true));
     let header = ("nav-section", 3_usize);
+    // Nothing has read the cluster yet, which is not a clean section.
+    assert_eq!(
+        drawn(cx, &t, header).as_deref(),
+        Some("Cluster, Problems cannot be checked: Nodes")
+    );
+    nav.update(cx, |nav, cx| {
+        let healthy = problems_on(vec![], None);
+        nav.set_problem_badges(nav_badges(&[healthy], &[]), cx);
+    });
     assert_eq!(drawn(cx, &t, header).as_deref(), Some("Cluster"));
 
     nav.update(cx, |nav, cx| {
