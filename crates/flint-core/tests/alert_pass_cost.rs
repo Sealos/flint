@@ -132,6 +132,7 @@ fn a_pass_over_unchanged_problems_allocates_nothing_per_problem() {
             unchecked: &[],
             unverified: &unverified,
             partial: &[],
+            hidden: &[],
         };
         let before = ALLOCATIONS.load(Ordering::Relaxed);
         let started = std::time::Instant::now();

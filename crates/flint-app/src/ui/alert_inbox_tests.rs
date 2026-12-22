@@ -32,6 +32,7 @@ fn row(tag: &str, level: Level) -> Row {
         text: format!("alert {tag}"),
         level,
         acknowledged: false,
+        suppressed: false,
         snoozed: false,
         when: "Raised 10:00".to_owned(),
         unsent: None,

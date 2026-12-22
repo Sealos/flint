@@ -56,6 +56,10 @@ pub enum IncidentDelivery {
     Failed,
     /// Never sent: too many waited for the permission to notify.
     Dropped,
+    /// Never sent: a suppression hid its problem.
+    Suppressed,
+    /// Not sent on its own: a summary counted it.
+    Summarised,
 }
 
 /// Snapshot for an object and problem on one pinned cluster. A recurrence is a
@@ -99,6 +103,8 @@ pub struct Incident {
     pub body: String,
     pub delivery: IncidentDelivery,
     pub acknowledged: bool,
+    /// A suppression hides its problem. It is open again once nothing does.
+    pub suppressed: bool,
     pub snoozed_until: Option<Timestamp>,
     /// Its `cluster` (a fleet summary's `first`) is [`Self::cluster`].
     pub event: AlertEvent,
@@ -131,6 +137,8 @@ struct Record {
     body: String,
     delivery: IncidentDelivery,
     acknowledged: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    suppressed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     snoozed_until: Option<String>,
     event: EventRecord,
@@ -215,6 +223,7 @@ impl Record {
             body: incident.body.clone(),
             delivery: incident.delivery,
             acknowledged: incident.acknowledged,
+            suppressed: incident.suppressed,
             snoozed_until: incident.snoozed_until.map(|until| until.to_string()),
             event,
         }
@@ -324,20 +333,22 @@ impl Record {
             body: self.body,
             delivery: self.delivery,
             acknowledged: self.acknowledged,
+            suppressed: self.suppressed,
             snoozed_until,
             event,
         })
     }
 }
 
-/// Keep the newest events in the inclusive age window. Stable ordering preserves
+/// Keep the newest events in the inclusive age window, and those still suppressed. Stable ordering preserves
 /// the order of simultaneous alerts. Replay after merging so saves are idempotent.
 pub fn bounded_at(
     mut incidents: Vec<Incident>,
     now: Timestamp,
     max_age: SignedDuration,
 ) -> Vec<Incident> {
-    incidents.retain(|i| now.duration_since(i.at) <= max_age);
+    // One still marked is needed once its suppression ends.
+    incidents.retain(|i| i.suppressed || now.duration_since(i.at) <= max_age);
     incidents.sort_by_key(|i| i.at);
     incidents.drain(..incidents.len().saturating_sub(MAX_INCIDENTS));
     track(&mut incidents);

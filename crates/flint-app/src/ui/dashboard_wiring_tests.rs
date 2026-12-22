@@ -500,6 +500,7 @@ fn show_problem_row(
 ) {
     let row = ProblemRow {
         affected: 0,
+        problems: 1,
         severity: ProblemSeverity::Critical,
         summary: "Container keeps crashing and restarting",
         detail: None,
@@ -516,8 +517,8 @@ fn show_problem_row(
         let mut model = view.model().clone();
         model.problems = ProblemsPanel::Rows {
             rows: vec![row],
-            total: 1,
             settling: 0,
+            suppressed: 0,
             incomplete: false,
         };
         view.set_model(model, cx);
