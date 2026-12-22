@@ -546,6 +546,7 @@ async fn closing_ends_running_recordings_first() {
         every: Duration::from_millis(20),
         max_pods: usize::MAX,
         pod_pin: Default::default(),
+        earlier_left_out: 0,
     };
     let running = shared.clone();
     tokio::spawn(async move { running.run(id, capture, Vec::new(), stopped, ended).await });
@@ -609,6 +610,7 @@ async fn a_recording_whose_core_is_gone_ends_as_interrupted() {
             every: Duration::from_millis(20),
             max_pods: usize::MAX,
             pod_pin: Default::default(),
+            earlier_left_out: 0,
         };
         let running = shared.clone();
         let task =
@@ -901,6 +903,7 @@ async fn running_recordings_are_published_as_they_start_and_end() {
         every: Duration::from_millis(20),
         max_pods: usize::MAX,
         pod_pin: Default::default(),
+        earlier_left_out: 0,
     };
     let _kept = stopped;
     let (_stop, never) = tokio::sync::oneshot::channel();
