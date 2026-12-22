@@ -4,8 +4,8 @@ use std::time::Duration;
 use flint_core::SafeErrorText;
 use flint_core::cluster_status::FeedSource;
 use flint_core::keep_watching::KeepWatching;
-use gpui_kit::TestAppContext;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+use gpui_kit::{AppContext as _, TestAppContext};
 use serde_json::{Value, json};
 
 use super::{Reach, Report, Silence, Silent, WatchedCluster};

@@ -528,6 +528,8 @@ pub fn content_row(stop: Stop, kubeconfigs: usize) -> Option<usize> {
         Stop::RemoveKubeconfig(index) => Some(1 + index),
         Stop::AddKubeconfig => Some(add),
         Stop::Text(TextField::Path) => Some(add + 1),
+        // The section's controls and its count come first.
+        Stop::FixAlerts(index) => Some(2 + index),
         Stop::Network(stop) => Some(stop.row()),
         Stop::Webhook(stop) => Some(stop.row()),
         Stop::Appearance(_)

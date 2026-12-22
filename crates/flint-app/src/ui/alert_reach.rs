@@ -1,7 +1,7 @@
 //! Which watched clusters will alert, and why the others will not (#1395): one answer for the
 //! header's Alerts button, Home, the sidebar and Settings > Alerts.
 //!
-//! The watched clusters are those Home calls watched ([`home::plan`]): kept watching, or read as
+//! The watched clusters are those Home calls watched ([`super::home::plan`]): kept watching, or read as
 //! the selected cluster or an open set's member. Whether one posts alerts is its own choice, else
 //! the global one, and nothing posts while `settings.toml` cannot be read.
 
@@ -15,7 +15,6 @@ use gpui_kit::App;
 use super::alert_center::Alerts;
 use super::clusters::{ClustersModel, Coverage};
 use super::dashboard::cluster_card::ReadPhase;
-use super::home;
 
 /// Whether alerts are on for clusters without a choice of their own.
 pub(super) fn global_on(model: &ClustersModel) -> bool {

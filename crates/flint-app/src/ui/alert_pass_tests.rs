@@ -161,7 +161,7 @@ fn acknowledging_all_that_was_drawn_stands_around_a_late_answer() {
     for clicked_first in [true, false] {
         let mut late = Late::new();
         let tag = late.first.tag.clone();
-        let drawn = late.tracker.bulk_action();
+        let drawn = late.tracker.bulk_action_on_all();
         if clicked_first {
             late.tracker.acknowledge_all(&drawn);
         }
@@ -180,7 +180,7 @@ fn acknowledging_all_that_was_drawn_stands_around_a_late_answer() {
     let discovery = complete();
     let mut tracker = tracker();
     let first = raised(&mut tracker, &prod, "n1");
-    let drawn = tracker.bulk_action();
+    let drawn = tracker.bulk_action_on_all();
     let nodes = vec![bad_node(PROD, "n1"), bad_node(PROD, "n2")];
     let both = snapshot(PROD, nodes, at(620));
     let pass = [input(&prod, feed_of(&both, &discovery))];

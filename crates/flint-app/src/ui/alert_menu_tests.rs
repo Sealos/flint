@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
 use flint_core::settings::ClusterAlerts;
-use gpui_kit::TestAppContext;
 use gpui_kit::test::{TestAppContextExt as _, TestQueryExt as _, TestWindowExt as _};
+use gpui_kit::{AppContext as _, TestAppContext};
 use serde_json::{Value, json};
 
 use super::super::install_with;

@@ -311,8 +311,8 @@ pub fn stops(
         Section::Keyboard => stops.extend([Keymap::Default, Keymap::Terminal].map(Stop::Keymap)),
         Section::Alerts => {
             stops.push(Stop::DesktopNotifications);
-            stops.extend((0..silent).map(Stop::FixAlerts));
             stops.push(Stop::SendTestNotification);
+            stops.extend((0..silent).map(Stop::FixAlerts));
         }
         Section::Watching => stops.extend([WatchMode::All, WatchMode::OnView].map(Stop::WatchMode)),
         Section::Thresholds => stops.extend(
@@ -753,55 +753,54 @@ fn section_list(page: &SettingsPage, theme: &Theme) -> impl IntoElement {
         }))
 }
 
-/// How many watched clusters will alert by the settings saved, and each other one with its reason
-/// and what to do about it.
-fn reach_lines(page: &SettingsPage, report: &Report, theme: &Theme) -> impl IntoElement {
+/// How many watched clusters will alert by the settings saved, then a row for each other one with
+/// its reason and what to do about it: [`logs_paths::content_row`] counts on that order.
+fn reach_rows(page: &SettingsPage, report: &Report, theme: &Theme) -> Vec<AnyElement> {
     let text = report.text();
-    v_flex()
-        .gap_1()
-        .child(
-            div()
-                .id("settings-alerts-reach")
-                .aria_label(text.clone())
-                .text_xs()
-                .child(text)
-                .test_support(),
-        )
-        .children(report.silent.iter().enumerate().map(|(index, silent)| {
-            let stop = Stop::FixAlerts(index);
-            let label = if silent.why.fixed_in_settings() {
-                "Show Cluster Overrides"
-            } else {
-                "Show on Home"
-            };
-            let line = format!("{}: {}", silent.shown, silent.why.text());
-            h_flex()
-                .gap_2()
-                .text_xs()
-                .child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "settings-alerts-silent-{index}"
-                        )))
-                        .aria_label(line.clone())
-                        .flex_1()
-                        .min_w_0()
-                        .child(line)
-                        .test_support(),
-                )
-                .child(ring(
-                    page,
-                    stop,
-                    theme,
-                    Button::new(stop.id())
-                        .xsmall()
-                        .label(label)
-                        .accessibility_label(format!("{label} for {}", silent.shown))
-                        .on_click(registry::on_click(FixClusterAlerts {
-                            cluster: silent.cluster.clone(),
-                        })),
-                ))
-        }))
+    let line = div()
+        .id("settings-alerts-reach")
+        .aria_label(text.clone())
+        .text_xs()
+        .child(text)
+        .test_support()
+        .into_any_element();
+    let silent = report.silent.iter().enumerate().map(|(index, silent)| {
+        let stop = Stop::FixAlerts(index);
+        let label = if silent.why.fixed_in_settings() {
+            "Show Cluster Overrides"
+        } else {
+            "Show on Home"
+        };
+        let line = format!("{}: {}", silent.shown, silent.why.text());
+        h_flex()
+            .gap_2()
+            .text_xs()
+            .child(
+                div()
+                    .id(SharedString::from(format!(
+                        "settings-alerts-silent-{index}"
+                    )))
+                    .aria_label(line.clone())
+                    .flex_1()
+                    .min_w_0()
+                    .child(line)
+                    .test_support(),
+            )
+            .child(ring(
+                page,
+                stop,
+                theme,
+                Button::new(stop.id())
+                    .xsmall()
+                    .label(label)
+                    .accessibility_label(format!("{label} for {}", silent.shown))
+                    .on_click(registry::on_click(FixClusterAlerts {
+                        cluster: silent.cluster.clone(),
+                    })),
+            ))
+            .into_any_element()
+    });
+    std::iter::once(line).chain(silent).collect()
 }
 
 fn section_body(
@@ -918,7 +917,6 @@ fn section_body(
                     .text_color(theme.danger)
                     .child(why)
             }))
-            .children(notes.reach.map(|report| reach_lines(page, &report, theme)))
             // The same refusal is not said twice.
             .children(
                 delivery_note(refusal.as_ref(), notes.delivery)
@@ -936,7 +934,9 @@ fn section_body(
             .children(notes.test.map(|status| {
                 div().id("settings-alerts-test-status").text_xs().child(status)
             }));
-            one(controls.into_any_element())
+            let mut rows = one(controls.into_any_element());
+            rows.extend((notes.reach.iter()).flat_map(|report| reach_rows(page, report, theme)));
+            rows
         }
         Section::Watching => one(group(
             "Default watch mode",

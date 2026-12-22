@@ -160,7 +160,7 @@ impl TrackerInput<'_> {
 }
 
 impl super::AlertTracker {
-    fn bulk_action_on_all(&self) -> super::AcknowledgeAllAlerts {
+    pub(super) fn bulk_action_on_all(&self) -> super::AcknowledgeAllAlerts {
         self.bulk_action(self.recent().map(|r| r.notification.tag.as_str()))
     }
 
@@ -676,12 +676,9 @@ fn a_recovered_problem_is_no_longer_open_and_a_second_raise_is() {
     let mut tracker = tracker();
     let first = raised(&mut tracker, &prod, "n1");
     // The same problem on another cluster is another incident.
+    let event = tracker.find(&first.tag).unwrap().event.clone();
     let elsewhere = tracker
-        .record(
-            tracker.find(&first.tag).unwrap().event.clone(),
-            &input(&other, Reading::NotWatched),
-            at(600),
-        )
+        .record(event, &input(&other, Reading::NotWatched), at(600))
         .tag;
     assert_eq!(tracker.unacknowledged_count(), 2);
     feed(&mut tracker, &prod, vec![], at(610));
