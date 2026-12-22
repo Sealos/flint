@@ -13,7 +13,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use flint_core::external_secrets::{self, Detection};
+use flint_core::external_secrets::{self, Detection, EsKind};
 use flint_core::settings::EMPTY_GROUPS_KEY;
 use flint_core::{
     ClusterDiscovery, ClusterId, KindId, KindUse, NavEntry, NavSection, ObjectCount, SectionKind,
@@ -29,7 +29,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::clusters::Discovered;
-use super::list::problems::ProblemBadge;
+use super::list::problems::{ProblemBadge, ProblemListKind};
 use super::registry::{
     self, OpenClusterOverview, OpenExternalSecrets, OpenView, RetryConnection, ToggleNavSection,
 };
@@ -274,7 +274,65 @@ fn plain_badge(
         .test_support()
 }
 
+/// A problem count's pill, or a plain `?` when nothing could be checked.
+fn problem_mark(id: String, problems: ProblemBadge, theme: &Theme) -> AnyElement {
+    // Nothing found, so there is no severity to colour.
+    if problems.severity.is_none() {
+        plain_badge(
+            SharedString::from(id).into(),
+            problems.text,
+            problems.detail,
+            theme,
+        )
+        .into_any_element()
+    } else {
+        super::clusters::problem_pill(
+            id,
+            problems.text,
+            problems.detail.clone(),
+            problems.detail,
+            super::theme::severity_color(problems.severity, theme),
+        )
+        .into_any_element()
+    }
+}
+
 impl NavPanel {
+    /// The External Secrets entry's count: its four kinds together.
+    fn external_secrets_problems(&self) -> Option<ProblemBadge> {
+        let kinds = EsKind::ALL.map(EsKind::id);
+        let badges = EsKind::ALL
+            .into_iter()
+            .zip(&kinds)
+            .map(|(kind, id)| (kind.kind(), self.problems.get(id)));
+        ProblemBadge::combined(badges)
+    }
+
+    /// What a collapsed `section`'s header says for the problems of the entries it hides.
+    fn section_problems(&self, section: &NavSection) -> Option<ProblemBadge> {
+        // No badges at all: nothing has been set for this cluster.
+        if self.problems.is_empty() {
+            return None;
+        }
+        let external = (section.title == CONFIG_AND_STORAGE && self.has_external_secrets())
+            .then(|| self.external_secrets_problems());
+        let badges = section
+            .entries
+            .iter()
+            .filter(|entry| ProblemListKind::of(&entry.id).is_some())
+            // The External Secrets entry counts these already.
+            .filter(|entry| {
+                external.is_none() || !EsKind::ALL.iter().any(|kind| kind.id() == entry.id)
+            })
+            .map(|entry| (entry.label.as_str(), self.problems.get(&entry.id)))
+            .chain(
+                external
+                    .as_ref()
+                    .map(|badge| (EXTERNAL_SECRETS_LABEL, badge.as_ref())),
+            );
+        ProblemBadge::combined(badges)
+    }
+
     /// The list's scrollbar, to fill a column beside the panel.
     pub fn scrollbar(&self) -> impl IntoElement {
         div().absolute().inset_0().child(
@@ -992,6 +1050,7 @@ impl NavPanel {
 
     /// The External Secrets entry, drawn like a kind's.
     fn render_external_secrets(&self, theme: &Theme, cursor: bool) -> AnyElement {
+        let problems = self.external_secrets_problems();
         let open = self.external_secrets_open;
         h_flex()
             .id("nav-external-secrets")
@@ -1025,6 +1084,9 @@ impl NavPanel {
                     .child(EXTERNAL_SECRETS_LABEL)
                     .test_support(),
             )
+            .children(problems.map(|problems| {
+                problem_mark("nav-problems-external-secrets".to_owned(), problems, theme)
+            }))
             .test_support()
             .into_any_element()
     }
@@ -1038,10 +1100,15 @@ impl NavPanel {
         theme: &Theme,
         cursor: bool,
     ) -> AnyElement {
+        let problems = collapsed.then(|| self.section_problems(section)).flatten();
+        let label = match &problems {
+            Some(problems) => format!("{}, {}", section.title, problems.detail),
+            None => section.title.clone(),
+        };
         h_flex()
             .id(("nav-section", index))
             .flex_none()
-            .aria_label(section.title.clone())
+            .aria_label(label)
             .px_1()
             .h(crate::ui::text_size::at_base(ROW_HEIGHT))
             .gap_1()
@@ -1077,6 +1144,9 @@ impl NavPanel {
                     })
                     .test_support(),
             )
+            .children(problems.map(|problems| {
+                problem_mark(format!("nav-section-problems-{index}"), problems, theme)
+            }))
             .when(collapsed, |el| el.child(section_total(index, count, theme)))
             .on_click(registry::on_click(ToggleNavSection {
                 section: section.title.clone(),
@@ -1242,25 +1312,7 @@ impl NavPanel {
                 )
             }))
             .children(problems.map(|problems| {
-                let id = format!("nav-problems-{}", entry.id);
-                if problems.text == "?" {
-                    plain_badge(
-                        SharedString::from(id).into(),
-                        problems.text,
-                        problems.detail,
-                        theme,
-                    )
-                    .into_any_element()
-                } else {
-                    super::clusters::problem_pill(
-                        id,
-                        problems.text,
-                        problems.detail.clone(),
-                        problems.detail,
-                        super::theme::severity_color(problems.severity, theme),
-                    )
-                    .into_any_element()
-                }
+                problem_mark(format!("nav-problems-{}", entry.id), problems, theme)
             }))
             .children(mark.map(|m| match m {
                 // Static, not a spinner: dozens of kinds load at once after activation, and

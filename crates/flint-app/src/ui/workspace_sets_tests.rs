@@ -6716,3 +6716,6 @@ async fn a_set_that_does_not_open_hides_no_forwards_failure(cx: &mut TestAppCont
     cx.run_until_parked();
     assert!(t.find(cx, "forward-failures").is_some());
 }
+
+#[path = "workspace_watch_words_tests.rs"]
+mod watch_words_tests;

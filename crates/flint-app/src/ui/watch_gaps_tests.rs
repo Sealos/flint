@@ -262,7 +262,7 @@ async fn a_watched_cluster_that_left_kubeconfig_stays_on_home(cx: &mut TestAppCo
     assert!(coverage.contains("1 unavailable"), "{coverage}");
     let row = &watched[0];
     assert_eq!(
-        (&*row.cluster, row.status),
+        (&*row.cluster, row.status.as_str()),
         ("kind-beta", NOT_IN_KUBECONFIG)
     );
     let note = row.note.as_deref().unwrap();
