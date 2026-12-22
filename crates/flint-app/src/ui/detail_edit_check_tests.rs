@@ -4,9 +4,12 @@ use std::time::Duration;
 use flint_core::yaml_check::{Problem, Severity};
 use flint_core::yaml_schema::ObjectSchemas;
 use flint_core::{KindId, ObjectDetail, SyncState};
+use gpui_kit::base::input::FoldRange;
 use gpui_kit::component::input::{InputEdit, Point};
 use gpui_kit::test::TestAppContextExt as _;
-use gpui_kit::{AppContext as _, Entity, TestAppContext};
+use gpui_kit::{
+    AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, point, px,
+};
 use serde_json::{Value, json};
 
 use super::{DEBOUNCE, KIND_UNKNOWN, SCHEMA_UNREAD, shift, summary};
@@ -410,3 +413,131 @@ async fn the_edit_bar_says_when_only_the_syntax_is_checked(cx: &mut TestAppConte
     assert_eq!(note(cx), None);
     assert!(t.find(cx, "yaml-edit-syntax-only").is_none());
 }
+
+async fn give_schema(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    view: &Entity<DetailView>,
+    schema: Arc<ObjectSchemas>,
+) {
+    let waiting = view.clone();
+    // The read of the cluster, which is not there, fails first.
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        let edit = waiting.read(cx).edit.as_ref();
+        edit.is_some_and(|edit| edit.check.syntax_only.is_some())
+    })
+    .await;
+    view.update(cx, |v, cx| {
+        let check = &mut v.edit.as_mut().unwrap().check;
+        check.schemas = Some(schema);
+        check.syntax_only = None;
+        v.recheck_edit(cx);
+    });
+    checked_now(cx, t, view).await;
+}
+
+// The note is drawn whenever fields were not checked.
+#[gpui_kit::test]
+async fn proof_the_note_shows_when_fields_were_not_checked(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let view = edit_secret(cx, &t).await;
+    give_schema(cx, &t, &view, secret_schemas()).await;
+    let mut missing = Vec::new();
+    for (from, to) in [
+        ("kind: Secret", "kind: Secret\nkind: Secret"),
+        ("kind: Secret\nkind: Secret", "kind: ConfigMap"),
+    ] {
+        replace(cx, &t, &view, from, to).await;
+        if t.find(cx, "yaml-edit-syntax-only").is_none() {
+            missing.push(to);
+        }
+    }
+    assert!(missing.is_empty(), "no note for {missing:?}");
+}
+
+/// Two fields the Secret schema refuses, and the bar stepped to the second.
+async fn at_the_second_problem(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    view: &Entity<DetailView>,
+) {
+    give_schema(cx, t, view, secret_schemas()).await;
+    let fields = "bogus: 1\nimmutable: maybe\nkind: Secret";
+    replace(cx, t, view, "kind: Secret", fields).await;
+    t.dispatch(cx, "detail::NextYamlProblem", Value::Null)
+        .unwrap();
+    cx.run_until_parked();
+    assert!(bar_and_line(cx, view).0.contains("(2 of 2)"));
+}
+
+// covers UP-50: a check that finds fewer problems than the bar's place names the first.
+#[gpui_kit::test]
+async fn the_bar_stays_when_fewer_problems_come_back(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let view = edit_secret(cx, &t).await;
+    at_the_second_problem(cx, &t, &view).await;
+    // The same text against a schema that takes `bogus`: one problem comes back.
+    let mut document = json!({"components": {"schemas": {"s": {
+        "type": "object",
+        "x-kubernetes-group-version-kind": [{"group": "", "version": "v1", "kind": "Secret"}],
+        "properties": {"immutable": {"type": "boolean"}},
+    }}}});
+    document["components"]["schemas"]["s"]["x-kubernetes-preserve-unknown-fields"] = json!(true);
+    give_schema(cx, &t, &view, Arc::new(ObjectSchemas::new(document))).await;
+    assert_eq!(checked(cx, &view).0.len(), 1);
+    let text = view.read_with(cx, |v, _| v.edit_problems_text());
+    assert!(text.is_some_and(|(t, _)| t.contains("\"immutable\"")));
+}
+
+// covers UP-50: the line of a problem inside a folded block is opened and gets the cursor.
+#[gpui_kit::test]
+async fn a_problem_in_a_folded_block_is_reached(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let view = edit_secret(cx, &t).await;
+    give_schema(cx, &t, &view, secret_schemas()).await;
+    // A value under `data` that is no string, with a line on each side of it.
+    replace(
+        cx,
+        &t,
+        &view,
+        "  key: dmFsdWU=",
+        "  key: dmFsdWU=\n  bad: 7\n  last: eA==",
+    )
+    .await;
+    let (problems, _) = checked(cx, &view);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    let line = problems[0].line as usize;
+    let editor = view.read_with(cx, |v, _| v.edit.as_ref().unwrap().editor.clone());
+    let text = editor.read_with(cx, |e, _| e.value().to_string());
+    let start = text.lines().position(|l| l == "data:").expect("data");
+    let offset: usize = text.lines().take(start).map(|l| l.len() + 1).sum();
+    editor.update(cx, |state, cx| {
+        let end = text.lines().count() - 1;
+        state.apply_highlighter_fold_candidates(vec![FoldRange::new(start, end.max(line + 1))], cx);
+    });
+    // The fold's chevron sits in the gutter, left of the text.
+    let chevron = cx
+        .update_window(t.window, |_, window, cx| {
+            window.render_frame(cx);
+            let row = editor.read(cx).range_to_bounds(&(offset..offset))?;
+            Some(point(row.left() - px(15.), row.center().y))
+        })
+        .unwrap()
+        .expect("the data line is drawn");
+    VisualTestContext::from_window(t.window, cx).simulate_click(chevron, Modifiers::none());
+    cx.run_until_parked();
+    let hidden = |cx: &mut TestAppContext| {
+        editor.read_with(cx, |e, _| e.display_map().is_buffer_line_hidden(line))
+    };
+    assert!(hidden(cx), "the block is folded");
+
+    t.dispatch(cx, "detail::GoToYamlProblem", Value::Null)
+        .unwrap();
+    cx.run_until_parked();
+    assert!(!hidden(cx));
+    assert_eq!(bar_and_line(cx, &view).1, problems[0].line + 1);
+}
+
