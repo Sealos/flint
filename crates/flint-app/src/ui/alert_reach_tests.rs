@@ -8,7 +8,7 @@ use gpui_kit::{AppContext as _, TestAppContext};
 use serde_json::{Value, json};
 
 use super::{Alerting, Reach, Silence, WatchedCluster};
-use crate::ui::alert_center::menu::tests::{configure, in_menu, view, workspace};
+use crate::ui::alert_center::menu::tests::{click_in_menu, configure, in_menu, view, workspace};
 use crate::ui::clusters::Coverage;
 use crate::ui::dashboard::cluster_card::ReadPhase;
 use crate::ui::support_tests::WAIT;
@@ -155,10 +155,15 @@ async fn a_rows_menu_offers_its_alert_setting_without_selecting_it(cx: &mut Test
     .unwrap();
     cx.run_until_parked();
     assert!(in_menu(cx, &t, "Alerts"));
-    // The last items: Alerts, then Colour Tag. In it: the default, on, off.
-    for key in ["up", "up", "right", "down", "down", "down", "enter"] {
-        t.press(cx, key);
+    // Its submenu opens once the cursor is on it.
+    for _ in 0..10 {
+        if in_menu(cx, &t, "Alerts off") {
+            break;
+        }
+        t.press(cx, "down");
     }
+    assert!(in_menu(cx, &t, "Alerts off"));
+    click_in_menu(cx, &t, "Alerts off");
     let model = t.model.clone();
     cx.wait_for(t.window, WAIT, move |_, cx| {
         !model.read(cx).settings.cluster_alerts.is_empty()

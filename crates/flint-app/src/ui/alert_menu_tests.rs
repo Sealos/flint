@@ -5,7 +5,10 @@ use flint_core::cluster_status::{FeedSource, Presence};
 use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
 use flint_core::settings::ClusterAlerts;
 use gpui_kit::test::{TestAppContextExt as _, TestQueryExt as _, TestWindowExt as _};
-use gpui_kit::{AppContext as _, TestAppContext};
+use gpui_kit::{
+    AppContext as _, InputEvent as _, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, TestAppContext,
+};
 use serde_json::{Value, json};
 
 use super::super::{ClusterAlertChoice, SetClusterAlerts, install_with};
@@ -119,6 +122,39 @@ pub(in crate::ui) fn in_menu(cx: &mut TestAppContext, t: &TestWorkspace, text: &
         })
     })
     .unwrap()
+}
+
+/// Clicks the item reading `text` in the open menu.
+pub(in crate::ui) fn click_in_menu(cx: &mut TestAppContext, t: &TestWorkspace, text: &str) {
+    let modifiers = Modifiers::default();
+    cx.update_window(t.window, |_, window, cx| {
+        window.render_frame(cx);
+        let position = window.find_by_label(text).bounds().center();
+        let moved = MouseMoveEvent {
+            position,
+            pressed_button: None,
+            modifiers,
+        };
+        window.dispatch_event(moved.to_platform_input(), cx);
+        window.render_frame(cx);
+        let down = MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        };
+        window.dispatch_event(down.to_platform_input(), cx);
+        let up = MouseUpEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers,
+            click_count: 1,
+        };
+        window.dispatch_event(up.to_platform_input(), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
 }
 
 const BOTH: [&str; 2] = ["kind-alpha", "kind-beta"];
