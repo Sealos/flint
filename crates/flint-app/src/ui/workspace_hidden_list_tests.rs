@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use super::tests::{connect, open_both, open_quiet_workspace};
 use crate::ui::alert_center;
+use crate::ui::background_tests::close_all;
 use crate::ui::list::ResourceList;
 use crate::ui::support_tests::{TestWorkspace, WAIT, objects};
 
@@ -147,6 +148,8 @@ async fn a_covered_list_computes_nothing_and_once_when_it_is_shown(cx: &mut Test
         assert_eq!(listed(cx, &list), (11, 11), "{with:?}");
         let again = list.read_with(cx, |list, _| list.costs.computes);
         assert_eq!(again, shown, "{with:?}");
+        // Show Alerts acts in the first window there is.
+        close_all(cx);
     }
 }
 
