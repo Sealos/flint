@@ -93,6 +93,38 @@ fn filters_keep_only_the_suppressions_they_match() {
     assert_eq!(heading(1, 3), "Suppressed: 1 of 3 match these filters");
 }
 
+#[test]
+fn a_filter_never_hides_a_rule_that_may_be_about_it() {
+    use flint_core::problems::HelmIssue;
+
+    let pod = Scope::Object(ProblemSubject::Container {
+        namespace: "shop".into(),
+        pod: "web-7d9f-x2x".into(),
+        pod_uid: None,
+        container: "app".into(),
+    });
+    let release = Scope::Object(ProblemSubject::HelmRelease {
+        namespace: "shop".into(),
+        name: "web".into(),
+    });
+    let stuck = ProblemKind::HelmRelease(HelmIssue::StuckPending);
+    let failed = ProblemKind::HelmRelease(HelmIssue::Failed);
+    let rows = listed(vec![
+        rule("prod", pod, ProblemKind::CrashLoop, 60),
+        rule("prod", release, stuck, 120),
+    ]);
+    let kept = |row: &Entry, field, value: &str| {
+        let mut filters = Filters::default();
+        filters.choices.insert(field, value.into());
+        row.matches(&filters)
+    };
+    // The rule names a pod and not the controller the filter names.
+    assert!(kept(&rows[0], FilterField::Workload, "web"));
+    // Both issues of a release are one alert, named after the failure.
+    assert!(kept(&rows[1], FilterField::Problem, failed.summary()));
+    assert_eq!(rows[1].object.as_deref(), Some("web"));
+}
+
 /// Alerts installed, with `count` nodes of `kind-alpha` suppressed.
 async fn with_suppressed(
     cx: &mut TestAppContext,

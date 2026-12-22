@@ -782,6 +782,50 @@ mod tests {
     }
 
     #[test]
+    fn a_hidden_problem_within_its_hold_down_is_not_counted_as_suppressed_yet() {
+        use crate::suppressions::{Scope, Store, Suppression};
+
+        let mut stores = all_current();
+        let short = serde_json::from_value(serde_json::json!({
+            "metadata": {"namespace": "ns", "name": "db", "uid": "db", "generation": 1},
+            "spec": {"replicas": 2},
+            "status": {"observedGeneration": 1, "replicas": 2, "readyReplicas": 1}
+        }))
+        .unwrap();
+        stores.stateful_sets.replace(vec![(short, ())]);
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::load(dir.path());
+        let rule = Suppression {
+            cluster: "one".into(),
+            server: "server".into(),
+            kind: ProblemKind::WorkloadShort,
+            scope: Scope::Namespace("ns".into()),
+            who: "operator".into(),
+            reason: "maintenance".into(),
+            expires_at: now() + jiff::SignedDuration::from_hours(24),
+        };
+        store.add(dir.path(), rule, now()).unwrap();
+        let mut memory = PassMemory {
+            suppressions: store.feed(Some("server")),
+            ..Default::default()
+        };
+        let mut counted = |minutes| {
+            let snapshot = evaluate(
+                &Arc::from("one"),
+                &stores,
+                &mut memory,
+                MetricsCheck::Waiting,
+                VersionCheck::Waiting,
+                now() + jiff::SignedDuration::from_mins(minutes),
+                ProblemWaits::default(),
+            );
+            (snapshot.hidden.len(), snapshot.suppressed_count)
+        };
+        assert_eq!(counted(0), (1, 0));
+        assert_eq!(counted(60), (1, 1));
+    }
+
+    #[test]
     fn suppressing_a_deployment_hides_all_three_crashing_pods_and_retires_their_alert() {
         use crate::alerts::{AlertConfig, AlertEngine};
         use crate::problems::{ProblemOwner, WorkloadKind};

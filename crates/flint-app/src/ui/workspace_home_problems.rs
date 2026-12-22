@@ -15,7 +15,7 @@ use flint_core::dashboard::ProblemCategory;
 use flint_core::handle::{ClusterSummary, ReadPin};
 use flint_core::problem_list::{self, ClusterInput};
 use flint_core::problems::{Problem, ProblemSeverity};
-use flint_core::telemetry::Availability;
+use flint_core::telemetry::{Availability, TelemetrySnapshot};
 use gpui_kit::*;
 
 use super::super::Workspace;
@@ -151,6 +151,18 @@ impl ProblemActivation {
     }
 }
 
+/// Its connection is up, and its feed has read nothing yet.
+const STARTING: &str = "starting";
+
+/// Why a feed's `snapshot` says nothing of its cluster's problems, if so.
+fn unread(snapshot: &TelemetrySnapshot, carried: bool) -> Option<&'static str> {
+    if carried || snapshot.availability == Availability::Starting {
+        return Some(STARTING);
+    }
+    // It has answered, and no kind that can hold a problem could be read.
+    snapshot.problem_badge().is_none().then_some("unavailable")
+}
+
 /// The problems read from one watched cluster.
 struct ReadProblems {
     problems: Arc<[Problem]>,
@@ -183,8 +195,6 @@ impl Workspace {
         if summary.info.server.is_none() {
             return Err("no API server");
         }
-        // Its connection is up, and its feed has read nothing yet.
-        const STARTING: &str = "starting";
         #[cfg(test)]
         if self.home.frozen {
             let status = model
@@ -208,12 +218,8 @@ impl Workspace {
         }
         let feed = status.telemetry.ok_or(STARTING)?;
         let snapshot = &feed.snapshot;
-        if feed.carried || snapshot.availability == Availability::Starting {
-            return Err(STARTING);
-        }
-        // It has answered, and no kind that can hold a problem could be read.
-        if snapshot.problem_badge().is_none() {
-            return Err("unavailable");
+        if let Some(why) = unread(snapshot, feed.carried) {
+            return Err(why);
         }
         Ok(ReadProblems {
             problems: counted_problems(snapshot),

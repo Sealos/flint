@@ -752,3 +752,31 @@ async fn an_unchecked_clusters_row_does_not_open_its_replacement(cx: &mut TestAp
         assert!(ws.home.opening_problem.is_none());
     });
 }
+
+#[test]
+fn a_feed_with_every_problem_kind_denied_is_unavailable_and_not_starting() {
+    use flint_core::telemetry::{Availability, ClusterTelemetry, KindCheck, WatchedKind};
+
+    let why = |availability, current: &[WatchedKind], carried| {
+        let mut telemetry = ClusterTelemetry::for_tests(availability, Default::default(), false);
+        let snapshot = Arc::make_mut(&mut telemetry.snapshot);
+        for (kind, check) in &mut snapshot.kinds {
+            *check = if current.contains(kind) {
+                KindCheck::Current
+            } else {
+                KindCheck::TooLarge
+            };
+        }
+        super::unread(snapshot, carried)
+    };
+    assert_eq!(why(Availability::Starting, &[], false), Some("starting"));
+    // Only ReplicaSets can be read, and they hold no problem.
+    let owners = [WatchedKind::ReplicaSets];
+    let denied = why(Availability::Partial, &owners, false);
+    assert_eq!(denied, Some("unavailable"));
+    let none = why(Availability::CannotBeChecked(None), &[], false);
+    assert_eq!(none, Some("unavailable"));
+    let pods = [WatchedKind::Pods];
+    assert_eq!(why(Availability::Partial, &pods, false), None);
+    assert_eq!(why(Availability::Partial, &pods, true), Some("starting"));
+}
