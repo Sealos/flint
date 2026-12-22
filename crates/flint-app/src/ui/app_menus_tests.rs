@@ -643,4 +643,70 @@ async fn the_watch_item_and_palette_lists_follow_the_watch_state(cx: &mut TestAp
         serde_json::json!({"cluster": "kind-beta"}),
     );
     assert!(refused.is_err(), "{refused:?}");
+    // Nor does the handler behind it, should a choice get that far: beta is watched now.
+    let sent = t.model.read_with(cx, |m, _| m.sent.len());
+    cx.update_window(t.window, |_, window, cx| {
+        t.workspace.update(cx, |ws, cx| {
+            ws.set_saved_watch("kind-beta", true, None, window, cx);
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+    t.model.read_with(cx, |m, _| {
+        assert_eq!(m.sent.len(), sent, "{:?}", m.sent);
+    });
+}
+
+// A refusal says what is saved, and what a choice for this session does meanwhile.
+#[gpui_kit::test]
+async fn a_refused_watch_command_says_what_is_so(cx: &mut TestAppContext) {
+    use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
+
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    for (session, saved, status, action, words) in [
+        (
+            Some(true),
+            false,
+            KeepWatching::Watching,
+            "workspace::StopWatchingCluster",
+            "watched for this session only",
+        ),
+        (
+            Some(false),
+            true,
+            KeepWatching::Off,
+            "workspace::KeepWatchingCluster",
+            "off for this session",
+        ),
+    ] {
+        let view = KeepWatchView {
+            status,
+            may_need_browser: false,
+            waiting_turn: false,
+            feed_up: false,
+            connect_failure: None,
+            retry_at: None,
+            sign_in: BackgroundSignIn::NotNeeded,
+            command: None,
+            shown_sign_in: None,
+            definition: Some(1),
+            refusal: None,
+            session,
+            saved,
+            route: None,
+            grant_route: None,
+            credential: None,
+        };
+        t.model.update(cx, |m, cx| {
+            m.set_keep_watching_for_test(std::collections::BTreeMap::from([(
+                "kind-alpha".to_owned(),
+                view,
+            )]));
+            cx.notify();
+        });
+        let refused = t.dispatch(cx, action, serde_json::json!({"cluster": "kind-alpha"}));
+        let refused = format!("{:?}", refused.expect_err(action));
+        assert!(refused.contains(words), "{refused}");
+    }
 }

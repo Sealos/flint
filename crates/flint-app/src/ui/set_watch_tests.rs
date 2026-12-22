@@ -279,11 +279,11 @@ fn a_members_state_names_alerts_only_while_it_is_watched() {
     );
     assert_eq!(
         member_state(&watching, None, true, None, false, true),
-        "kept watching · alerts on"
+        "watching · alerts on"
     );
     assert_eq!(
         member_state(&watching, None, true, None, true, true),
-        "kept watching · background sign-in on · alerts on"
+        "watching · background sign-in on · alerts on"
     );
     let confirm = Coverage::NeedsSignIn {
         may_need_browser: false,
@@ -308,12 +308,12 @@ fn a_member_read_only_by_the_set_is_never_said_to_be_watched() {
     for session in [None, Some(false)] {
         assert_eq!(
             member_state(&slot, session, false, None, false, false),
-            "live while open · alerts off"
+            "connected · alerts off"
         );
     }
     assert_eq!(
         member_state(&slot, Some(true), true, None, false, true),
-        "kept watching · this session · alerts on"
+        "watching · this session · alerts on"
     );
     assert_eq!(
         member_state(&slot, None, false, Some("starting"), false, false),
@@ -328,7 +328,33 @@ fn a_member_read_only_by_the_set_is_never_said_to_be_watched() {
     );
     assert_eq!(
         member_state(&lost, None, true, None, false, true),
-        "reconnecting… · kept watching · alerts on"
+        "watching · reconnecting… · alerts on"
+    );
+}
+
+#[test]
+fn a_member_with_nothing_connected_says_why() {
+    use super::Coverage;
+    let connecting = Coverage::Connecting { waiting_for: None };
+    assert_eq!(
+        member_state(&connecting, None, false, None, false, false),
+        "connecting… · alerts off"
+    );
+    let failed = Coverage::Failed(flint_core::SafeErrorText::reduced("refused"));
+    assert_eq!(
+        member_state(&failed, None, false, None, false, false),
+        "unavailable · alerts off"
+    );
+    assert_eq!(
+        member_state(
+            &Coverage::OffThisSession,
+            Some(false),
+            false,
+            None,
+            false,
+            false
+        ),
+        "off · this session · alerts off"
     );
 }
 
@@ -346,12 +372,53 @@ fn a_member_with_no_rows_is_not_said_to_be_live() {
         (MemberCause::SignIn, "sign-in needed"),
         (MemberCause::Paused, "paused"),
         (MemberCause::Removed, "unavailable"),
+        (MemberCause::Changed, "unavailable"),
+        (MemberCause::Moved, "unavailable"),
     ] {
         assert_eq!(
             member_state(&slot, None, false, unread_word(Some(cause)), false, false),
             format!("{word} · alerts off")
         );
     }
+}
+
+// Closing the set stops no check of the selected cluster, a kept one, or one nothing reads.
+#[test]
+fn closing_a_set_stops_only_what_it_alone_reads() {
+    use super::super::set_members::MemberCause;
+    use super::Coverage;
+    use flint_core::cluster_status::FeedSource;
+    let slot = Coverage::Watching {
+        source: FeedSource::Slot,
+    };
+    assert!(stops_with_set(&slot, false, false, None));
+    assert!(!stops_with_set(&slot, false, true, None), "selected");
+    assert!(!stops_with_set(&slot, true, false, None), "kept");
+    for cause in [
+        MemberCause::Disconnected,
+        MemberCause::Changed,
+        MemberCause::Removed,
+        MemberCause::SignIn,
+    ] {
+        assert!(
+            !stops_with_set(&slot, false, false, Some(cause)),
+            "{cause:?}"
+        );
+    }
+    // Off for this session and read by the set alone: it stops. Saved but not watching: nothing
+    // reads it, so there is nothing to stop.
+    assert!(!stops_with_set(
+        &Coverage::OffThisSession,
+        false,
+        false,
+        None
+    ));
+    assert!(!stops_with_set(
+        &Coverage::Paused { connected: false },
+        false,
+        false,
+        None
+    ));
 }
 
 #[test]
@@ -363,7 +430,7 @@ fn the_close_note_names_what_closing_the_set_stops_checking() {
     );
     assert_eq!(
         close_note(&["west".to_owned(), "east".to_owned()]).as_deref(),
-        Some("Closing the set stops checking 2 members not kept watching")
+        Some("Closing the set stops checking 2 members")
     );
 }
 

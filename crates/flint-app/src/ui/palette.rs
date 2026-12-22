@@ -76,6 +76,9 @@ pub struct Choice {
     pub detail: Option<String>,
     /// Additional names to match when searching for a resource kind.
     pub aliases: Vec<String>,
+    /// Another argument of the action, as it was when this was first listed: what the choice is
+    /// bound to, however the list is refreshed.
+    pub bound: Option<(&'static str, u64)>,
 }
 
 impl Choice {
@@ -87,6 +90,7 @@ impl Choice {
             value,
             detail: None,
             aliases: Vec::new(),
+            bound: None,
         }
     }
 }
@@ -612,7 +616,16 @@ impl CommandPalette {
         else {
             return;
         };
-        let fresh = (self.choices)(spec, &spec.args[*arg], cx);
+        let mut fresh = (self.choices)(spec, &spec.args[*arg], cx);
+        if let (ArgInput::Choices { items, .. }, ArgInput::Choices { items: old, .. }) =
+            (&mut fresh, &*input)
+        {
+            for item in items {
+                if let Some(listed) = old.iter().find(|o| o.value == item.value) {
+                    item.bound = listed.bound;
+                }
+            }
+        }
         if fresh == *input {
             return;
         }
@@ -872,13 +885,14 @@ impl CommandPalette {
                 },
                 row,
             ) => {
-                let (text, shown, typed) = match (row, &*input) {
+                let (text, shown, typed, bound) = match (row, &*input) {
                     (Row::Choice { index, .. }, ArgInput::Choices { items, .. }) => (
                         items[index].value.clone(),
                         items[index].label.clone(),
                         false,
+                        items[index].bound,
                     ),
-                    (Row::Typed(text), _) => (text.clone(), text, true),
+                    (Row::Typed(text), _) => (text.clone(), text, true, None),
                     _ => return,
                 };
                 let (spec, at) = (*spec, *arg);
@@ -895,6 +909,9 @@ impl CommandPalette {
                 let mut args = args.clone();
                 let mut picked = picked.clone();
                 args.insert(spec.args[at].name.to_owned(), value);
+                if let Some((name, value)) = bound {
+                    args.insert(name.to_owned(), value.into());
+                }
                 picked.push((at, shown));
                 self.ask(spec, at + 1, args, picked, window, cx);
             }
@@ -1515,7 +1532,7 @@ fn refusal(e: &ActionError) -> String {
 }
 
 /// `text` with its first letter in capitals.
-fn capitalized(text: &str) -> String {
+pub(super) fn capitalized(text: &str) -> String {
     let mut chars = text.chars();
     match chars.next() {
         Some(first) => first.to_uppercase().chain(chars).collect(),

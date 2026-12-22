@@ -152,6 +152,23 @@ enum StopWatching {
     UseSaved,
 }
 
+/// Why saving `on` for `cluster` would change nothing: what is saved, and what a choice for this
+/// session does meanwhile.
+fn saved_watch_refusal(cluster: &str, on: bool, session: Option<bool>, saved: bool) -> String {
+    match (on, session) {
+        (true, Some(false)) => format!(
+            "{cluster} is already saved as kept watching and is off for this session: use Use \
+             Saved Keep Watching Setting"
+        ),
+        (true, _) => format!("{cluster} is already kept watching"),
+        (false, Some(true)) if !saved => format!(
+            "{cluster} is watched for this session only, with nothing saved: use Stop Watching \
+             Cluster For This Session"
+        ),
+        (false, _) => format!("{cluster} is not saved as kept watching"),
+    }
+}
+
 impl Workspace {
     /// Every workspace action and its handler, for [`Bind`].
     pub fn bind_actions<B: Bind<Self>>(bind: B) -> B {
@@ -213,10 +230,10 @@ impl Workspace {
         .bind::<SelectCluster>(Self::select_cluster)
         .bind::<ToggleKeepWatching>(Self::toggle_keep_watching)
         .bind::<KeepWatchingCluster>(|ws, a, window, cx| {
-            ws.set_saved_watch(&a.cluster, true, window, cx);
+            ws.set_saved_watch(&a.cluster, true, a.endpoint, window, cx);
         })
         .bind::<StopWatchingCluster>(|ws, a, window, cx| {
-            ws.set_saved_watch(&a.cluster, false, window, cx);
+            ws.set_saved_watch(&a.cluster, false, a.endpoint, window, cx);
         })
         .bind::<KeepWatchingForSession>(|ws, a, _, cx| {
             ws.keep_watching_for_session(&a.cluster, cx);
@@ -492,10 +509,10 @@ impl Workspace {
                 ws.check_cluster::<ToggleKeepWatching>(&a.cluster, cx)
             })
             .add::<KeepWatchingCluster>(Self::settings_ok, |ws, a, cx| {
-                ws.check_saved_watch::<KeepWatchingCluster>(&a.cluster, true, cx)
+                ws.check_saved_watch::<KeepWatchingCluster>(&a.cluster, true, a.endpoint, cx)
             })
             .add::<StopWatchingCluster>(Self::settings_ok, |ws, a, cx| {
-                ws.check_saved_watch::<StopWatchingCluster>(&a.cluster, false, cx)
+                ws.check_saved_watch::<StopWatchingCluster>(&a.cluster, false, a.endpoint, cx)
             })
             // Nothing is written: these need no readable settings.
             .add::<KeepWatchingForSession>(
@@ -1193,6 +1210,10 @@ impl Workspace {
                         let name = c.info.name.clone();
                         let short = names.of(&name);
                         Choice {
+                            // The watch is saved for the server listed, or not at all.
+                            bound: (spec.name == KeepWatchingCluster::name_for_type()
+                                || spec.name == StopWatchingCluster::name_for_type())
+                            .then_some(("endpoint", c.endpoint)),
                             aliases: Vec::new(),
                             detail: if spec.name == SelectCluster::name_for_type() {
                                 Some(model.picker_detail(c, short != name))
@@ -1238,6 +1259,7 @@ impl Workspace {
                         .flat_map(|s| &s.entries)
                         .filter(|e| e.listable)
                         .map(|e| Choice {
+                            bound: None,
                             value: e.id.to_string(),
                             label: e.label.clone(),
                             aliases: e.aliases().map(str::to_owned).collect(),
@@ -1266,6 +1288,7 @@ impl Workspace {
                                 .iter()
                                 .filter(|c| !pod.not_running.contains(c))
                                 .map(|c| Choice {
+                                    bound: None,
                                     value: c.clone(),
                                     label: c.clone(),
                                     aliases: Vec::new(),
@@ -1282,6 +1305,7 @@ impl Workspace {
                     .unwrap_or_default()
                     .iter()
                     .map(|c| Choice {
+                        bound: None,
                         value: c.name.clone(),
                         label: c.name.clone(),
                         aliases: Vec::new(),
@@ -1292,12 +1316,14 @@ impl Workspace {
             ArgKind::Choice(words) => choices(words.iter().copied().map(Choice::plain).collect()),
             ArgKind::Bool => choices(vec![
                 Choice {
+                    bound: None,
                     value: "true".into(),
                     label: "Yes".into(),
                     aliases: Vec::new(),
                     detail: None,
                 },
                 Choice {
+                    bound: None,
                     value: "false".into(),
                     label: "No".into(),
                     aliases: Vec::new(),
@@ -1918,37 +1944,45 @@ impl Workspace {
         }
     }
 
-    /// Whether saving `on` for `cluster` would change what its Keep Watching toggle shows.
+    /// Whether `cluster` is still on the server it was listed on, and saving `on` for it would
+    /// change what its Keep Watching toggle shows.
     fn check_saved_watch<A: Action>(
         &self,
         cluster: &str,
         on: bool,
+        endpoint: Option<u64>,
         cx: &App,
     ) -> Result<(), ActionError> {
         self.check_cluster::<A>(cluster, cx)?;
+        let summary = self.cluster_summary(cluster, cx).expect("checked");
+        if endpoint.is_some_and(|listed| listed != summary.endpoint) {
+            return Err(ActionError::rejected::<A>(format!(
+                "{cluster} now points at a different server"
+            )));
+        }
         match self.model.read(cx).keep_watching(cluster) {
-            Some(view) if keep_watching::saves_on(view) != on => {
-                Err(ActionError::rejected::<A>(if on {
-                    format!("{cluster} is already kept watching")
-                } else {
-                    format!("{cluster} is not kept watching")
-                }))
-            }
+            Some(view) if keep_watching::saves_on(view) != on => Err(ActionError::rejected::<A>(
+                saved_watch_refusal(cluster, on, view.session, view.saved),
+            )),
             _ => Ok(()),
         }
     }
 
     /// [`Self::toggle_keep_watching`] in one direction only: nothing happens if the toggle would
-    /// now do the opposite of what was asked.
-    fn set_saved_watch(
+    /// now do the opposite of what was asked, or the cluster moved since it was listed.
+    pub(super) fn set_saved_watch(
         &mut self,
         cluster: &str,
         on: bool,
+        endpoint: Option<u64>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let moved = self
+            .cluster_summary(cluster, cx)
+            .is_none_or(|summary| endpoint.is_some_and(|listed| listed != summary.endpoint));
         let view = self.model.read(cx).keep_watching(cluster);
-        if view.is_none_or(|view| keep_watching::saves_on(view) != on) {
+        if moved || view.is_none_or(|view| keep_watching::saves_on(view) != on) {
             return;
         }
         let toggle = ToggleKeepWatching {

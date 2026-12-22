@@ -1271,7 +1271,10 @@ fn problems_on(
     snapshot.unchecked.clear();
     for (kind, check) in &mut snapshot.kinds {
         *check = if Some(*kind) == blind {
-            KindCheck::Starting
+            KindCheck::Failed(flint_core::telemetry::CheckFailure {
+                cause: flint_core::telemetry::FailureCause::Forbidden,
+                detail: flint_core::SafeErrorText::reduced("forbidden"),
+            })
         } else {
             KindCheck::Current
         };
@@ -1465,6 +1468,44 @@ async fn the_external_secrets_entry_counts_its_four_kinds_once(cx: &mut TestAppC
     show(cx, vec![], Some(WatchedKind::SecretStores), true);
     assert_eq!(
         drawn(cx, &t, "nav-problems-external-secrets").as_deref(),
-        Some("Problems cannot be checked: SecretStore")
+        Some("No problems found, some checks couldn't run (SecretStore)")
+    );
+}
+
+// Some kinds of a section read and clean, and the rest: `?` is only for none read. A kind still
+// loading has not failed.
+#[test]
+fn a_section_is_unknown_only_when_none_of_its_kinds_could_be_checked() {
+    use crate::ui::list::problems::{ProblemBadge, nav_badges};
+    use flint_core::telemetry::WatchedKind;
+    let nodes = KindId::new("", "nodes");
+    let read = [problems_on(vec![], Some(WatchedKind::Nodes))];
+    let failed = nav_badges(&read, &[]);
+    let beside_clean =
+        ProblemBadge::combined([("Nodes", failed.get(&nodes)), ("Pods", None)]).expect("partial");
+    assert_eq!(beside_clean.text, "partial");
+    let alone = ProblemBadge::combined([("Nodes", failed.get(&nodes))]).expect("unknown");
+    assert_eq!(alone.text, "?");
+
+    let mut telemetry = flint_core::telemetry::ClusterTelemetry::for_tests(
+        flint_core::telemetry::Availability::Partial,
+        Default::default(),
+        false,
+    );
+    let snapshot = Arc::make_mut(&mut telemetry.snapshot);
+    for (kind, check) in &mut snapshot.kinds {
+        if *kind != WatchedKind::Nodes {
+            *check = flint_core::telemetry::KindCheck::Current;
+        }
+    }
+    let loading = nav_badges(
+        &[crate::ui::list::problems::ClusterProblems::read(Some(
+            snapshot,
+        ))],
+        &[],
+    );
+    assert_eq!(
+        ProblemBadge::combined([("Nodes", loading.get(&nodes)), ("Pods", None)]),
+        None
     );
 }

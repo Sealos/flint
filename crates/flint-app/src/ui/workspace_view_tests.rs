@@ -94,6 +94,19 @@ async fn collapsed_cluster_dots_show_and_name_problems(cx: &mut TestAppContext) 
                 color.map(|color| gpui_kit::div().bg(color).style().background.clone()),
             );
         }
+        // #1410: nothing found and not everything checked is a hollow dot, not a filled one.
+        let partial = ProblemBadge {
+            incomplete: true,
+            ..Default::default()
+        };
+        let (label, corner) = cluster_dot_problem("demo".into(), Some(partial), theme);
+        assert_eq!(
+            label,
+            format!("demo, {}", crate::ui::clusters::PARTLY_CHECKED)
+        );
+        let mut corner = corner.expect("a mark");
+        assert_eq!(corner.style().background, None);
+        assert_eq!(corner.style().border_color, Some(theme.muted_foreground));
     });
 }
 

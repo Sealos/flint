@@ -11,9 +11,10 @@ use std::collections::BTreeMap;
 
 use flint_core::ClusterId;
 use flint_core::handle::AdmittedMember;
-use flint_core::keep_watching::{BackgroundSignIn, KeepWatching, SetWatchOutcome};
+use flint_core::keep_watching::{BackgroundSignIn, SetWatchOutcome};
 use gpui_kit::*;
 
+use super::super::super::clusters::kept_watching;
 use super::super::super::registry::{Bind, WatchClusterSet};
 use super::super::super::set_watch::{self, Standing, WatchNote, WatchPlan};
 use super::{RunningSet, Workspace};
@@ -163,19 +164,12 @@ impl Workspace {
         }
     }
 
-    /// Whether `cluster` is kept watched in the background now, so it stays checked once the set
-    /// closes.
+    /// Whether `cluster` is kept watched in the background now.
     fn set_member_kept(&self, cluster: &str, cx: &App) -> bool {
-        self.model
-            .read(cx)
-            .keep_watching(cluster)
-            .is_some_and(|view| {
-                view.status == KeepWatching::Watching && view.session != Some(false)
-            })
+        kept_watching(self.model.read(cx).keep_watching(cluster))
     }
 
-    /// The set bar's [`set_watch::close_note`]: the members closing the set stops checking. The
-    /// selected cluster stays selected, and so checked.
+    /// The set bar's [`set_watch::close_note`]: the members closing the set stops checking.
     pub(super) fn set_close_note(&self, run: &RunningSet, cx: &App) -> Option<String> {
         let names = self.cluster_names(cx);
         let only: Vec<String> = run
@@ -183,9 +177,12 @@ impl Workspace {
             .iter()
             .map(|member| member.context())
             .filter(|cluster| {
-                !run.disconnected.contains(*cluster)
-                    && self.cluster.as_deref() != Some(*cluster)
-                    && !self.set_member_kept(cluster, cx)
+                set_watch::stops_with_set(
+                    &self.model.read(cx).coverage_of(cluster),
+                    self.set_member_kept(cluster, cx),
+                    self.cluster.as_deref() == Some(*cluster),
+                    self.set_member_cause(run, cluster, cx),
+                )
             })
             .map(|cluster| names.exact(cluster))
             .collect();
@@ -223,8 +220,8 @@ impl Workspace {
             .find(|summary| summary.info.name == cluster)
             .and_then(|summary| model.sidebar_status(summary).phase.word());
         let kept = self.set_member_kept(cluster, cx);
-        // The set's list and the bar must not disagree: no rows is not "live".
-        let cause = (!kept)
+        // The set's list and the bar must not disagree: no rows is not "connected".
+        let cause = (!kept && model.coverage_of(cluster).watching())
             .then(|| self.set_member_cause(run, cluster, cx))
             .flatten();
         let unread = set_watch::unread_word(cause).or(unread);

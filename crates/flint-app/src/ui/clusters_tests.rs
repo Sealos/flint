@@ -709,12 +709,12 @@ fn a_watching_cluster_keeps_its_badge_and_never_reads_not_watched() {
         },
     ] {
         assert_eq!(coverage.label(), "Watching");
-        assert!(coverage.keep_badge(&off).is_none());
+        assert!(coverage.keep_badge(&off, None).is_none());
         let background = keep_view(KeepWatching::Watching, Some(true));
         let text = format!(
             "{} {}",
             coverage.label(),
-            coverage.keep_badge(&background).unwrap()
+            coverage.keep_badge(&background, None).unwrap()
         );
         assert!(!text.to_lowercase().contains("not watched"), "{text}");
     }
@@ -728,7 +728,7 @@ fn a_kept_cluster_not_read_yet_says_why_in_its_badge() {
     use flint_core::keep_watching::KeepWatching;
     let kept = keep_view(KeepWatching::Watching, None);
     assert_eq!(
-        Coverage::WaitingTurn.keep_badge(&kept).as_deref(),
+        Coverage::WaitingTurn.keep_badge(&kept, None).as_deref(),
         Some("waiting to connect")
     );
     let unreachable = Coverage::Unreachable {
@@ -736,7 +736,7 @@ fn a_kept_cluster_not_read_yet_says_why_in_its_badge() {
         retry_at: None,
     };
     assert_eq!(
-        unreachable.keep_badge(&kept).as_deref(),
+        unreachable.keep_badge(&kept, None).as_deref(),
         Some("can't reach")
     );
 }
@@ -1051,7 +1051,10 @@ async fn a_partly_checked_row_with_no_problem_is_marked(cx: &mut TestAppContext)
         snapshot.cluster = "kind-beta".into();
         for (kind, check) in &mut snapshot.kinds {
             *check = if *kind == WatchedKind::Nodes {
-                KindCheck::Starting
+                KindCheck::Failed(flint_core::telemetry::CheckFailure {
+                    cause: flint_core::telemetry::FailureCause::Forbidden,
+                    detail: flint_core::SafeErrorText::reduced("forbidden"),
+                })
             } else {
                 KindCheck::Current
             };
@@ -1066,6 +1069,23 @@ async fn a_partly_checked_row_with_no_problem_is_marked(cx: &mut TestAppContext)
         assert!(m.sidebar_status(&beta).details.contains(PARTLY_CHECKED));
         let picker = m.picker_detail(&beta, false);
         assert!(picker.starts_with("Partial"), "{picker}");
+    });
+    // While a kind is still loading nothing has failed yet: no mark, and no claim of health.
+    t.model.update(cx, |m, cx| {
+        let feed = m.feed_for_test.get_mut("kind-beta").unwrap();
+        for (kind, check) in &mut Arc::make_mut(&mut feed.snapshot).kinds {
+            if *kind == WatchedKind::Nodes {
+                *check = KindCheck::Starting;
+            }
+        }
+        cx.notify();
+    });
+    cx.run_until_parked();
+    t.model.read_with(cx, |m, _| {
+        let status = m.sidebar_status(&beta);
+        assert_eq!(status.problems, None);
+        let picker = m.picker_detail(&beta, false);
+        assert!(picker.starts_with("Loading"), "{picker}");
     });
 }
 

@@ -923,8 +923,8 @@ M5.5 was added after M5 and M6 were numbered, so it shares the 7x block with M5 
   member whose connection failed says why and has the Retry, Sign In or Select of its chip in the list (UP-84), also
   while its background watch still fills the card; that of a signed-out one has the same one-time Sign In. The set bar
   shows each member's state, background sign-in and alerts, one chip per member. Only a member kept watching says so
-  ("kept watching · alerts on"); one that only the open set reads says "live while open", and the bar says beside Watch
-  Set that closing the set stops checking the members not kept watching (the selected cluster stays checked). A member
+  ("watching · alerts on"); one that is only read, by the open set or as the selected cluster, says "connected", and
+  the bar says beside Watch Set which members closing the set stops checking. The sidebar and Home use the same words. A member
   that changed since the set opened shows that instead. Watch Set saves Keep Watching (UP-123) on for every member
   it can, each with its own entry and at the exact definition and route the set opened it on: a member whose
   credentials or route changed since, or that was turned off since the click, is refused and named. A member whose

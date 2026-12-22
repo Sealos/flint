@@ -1302,7 +1302,7 @@ fn up_85_watch_a_set_as_one_unit() -> Result<()> {
     for cluster in [A, B] {
         app.wait_for(
             "/sets/open/members",
-            Any(json!({"cluster": cluster, "watch": "live while open · alerts off"})),
+            Any(json!({"cluster": cluster, "watch": "connected · alerts off"})),
         )?;
     }
     ensure!(
@@ -1320,7 +1320,7 @@ fn up_85_watch_a_set_as_one_unit() -> Result<()> {
     for cluster in [A, B] {
         app.wait_for(
             "/sets/open/members",
-            Any(json!({"cluster": cluster, "watch": "kept watching · alerts on"})),
+            Any(json!({"cluster": cluster, "watch": "watching · alerts on"})),
         )?;
     }
     let settings = std::fs::read_to_string(app.config_dir().join("settings.toml"))?;

@@ -854,11 +854,8 @@ async fn keep_watching_for_this_session_is_marked_and_never_saved(cx: &mut TestA
         .await;
     // The active watch still runs while background watching is off.
     assert!(t.find(cx, "cluster-watching-kind-alpha").is_none());
-    assert!(
-        t.description(cx, "cluster-kind-alpha")
-            .unwrap()
-            .contains("\nWatching\n")
-    );
+    let details = t.description(cx, "cluster-kind-alpha").unwrap();
+    assert!(!details.contains("\nWatching\n"), "{details}");
 
     session("workspace::UseSavedKeepWatching", &t, cx);
     gpui_kit::test::TestAppContextExt::wait_for(cx, t.window, WAIT, |window, _| {

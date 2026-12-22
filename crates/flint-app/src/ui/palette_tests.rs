@@ -1599,6 +1599,7 @@ fn a_selection_stays_only_on_the_same_slot() {
 fn exactness_ranks_stored_values_then_labels_case_first() {
     use super::exactness;
     let arn = Choice {
+        bound: None,
         value: "arn:aws:eks:eu-west-1:1:cluster/prod".into(),
         label: "cluster/prod".into(),
         detail: None,

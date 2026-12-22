@@ -2743,16 +2743,12 @@ impl Workspace {
             pinned,
             details,
         } = status;
-        let keep_badge = keep_view.as_ref().and_then(|view| {
-            coverage.keep_badge(view).map(|badge| {
-                phase
-                    .word()
-                    .map_or(badge, |word| keep_watching::for_session(word, view.session))
-            })
-        });
+        let keep_badge = keep_view
+            .as_ref()
+            .and_then(|view| coverage.keep_badge(view, phase.word()));
         let state_chip = phase
             .word()
-            .map(|word| (word, phase.warning()))
+            .map(|word| (word.to_owned(), phase.warning()))
             .or_else(|| coverage.state_chip());
         let keep_tip = keep_watching::view_tip(keep_view.as_ref(), false);
         // Kept watching while its background connection can't read it: why comes first, not
@@ -2910,7 +2906,7 @@ impl Workspace {
                             .into_any_element(),
                         (None, Some((chip, amber))) => div()
                             .id(SharedString::from(format!("cluster-state-{name}")))
-                            .aria_label(chip)
+                            .aria_label(chip.clone())
                             .pt_0p5()
                             .flex()
                             .child(if amber {

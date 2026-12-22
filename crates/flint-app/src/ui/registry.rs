@@ -616,6 +616,9 @@ pub struct ToggleKeepWatching {
 #[serde(deny_unknown_fields)]
 pub struct KeepWatchingCluster {
     pub cluster: String,
+    /// The server the cluster was listed on ([`SetClusterTag`]); refused if it moved since.
+    #[serde(default)]
+    pub endpoint: Option<u64>,
 }
 
 /// Save no longer keeping a cluster watched, as [`ToggleKeepWatching`] does, and never turn it
@@ -625,6 +628,9 @@ pub struct KeepWatchingCluster {
 #[serde(deny_unknown_fields)]
 pub struct StopWatchingCluster {
     pub cluster: String,
+    /// The server the cluster was listed on ([`SetClusterTag`]); refused if it moved since.
+    #[serde(default)]
+    pub endpoint: Option<u64>,
 }
 
 /// Keep watching a cluster until Flint quits, without saving it. Lets no sign-in command run, as
@@ -4317,13 +4323,15 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .hidden(),
         Spec::with_args::<KeepWatchingCluster>(
             "Keep Watching Cluster…",
-            "Gather overview data and alerts for a cluster while it is not selected.",
+            "Save a cluster as kept watching: overview data and alerts while it is not selected. A \
+             choice for this session still applies until Flint quits.",
             CLUSTER,
         )
         .of(C::Cluster, S::Workspace),
         Spec::with_args::<StopWatchingCluster>(
             "Stop Watching Cluster…",
-            "Stop gathering overview data and alerts for a cluster while it is not selected.",
+            "Turn off a cluster's saved Keep Watching, after restarts too. A choice for this session \
+             still applies until Flint quits.",
             CLUSTER,
         )
         .of(C::Cluster, S::Workspace),

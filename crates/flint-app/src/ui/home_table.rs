@@ -1317,6 +1317,7 @@ mod tests {
             coverage,
             keep: None,
             session: None,
+            kept: true,
             session_tip: None,
             card,
             sign_in: None,

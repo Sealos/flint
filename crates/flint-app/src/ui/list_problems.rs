@@ -261,6 +261,8 @@ enum KindProblems {
 #[derive(Clone, Debug)]
 pub struct ClusterProblems {
     by_kind: [KindProblems; ProblemListKind::ALL.len()],
+    /// Some kind has neither answered nor failed yet.
+    loading: bool,
 }
 
 impl Default for ClusterProblems {
@@ -274,6 +276,7 @@ impl ClusterProblems {
     pub fn unchecked() -> Self {
         Self {
             by_kind: ProblemListKind::ALL.map(|_| KindProblems::Unchecked),
+            loading: false,
         }
     }
 
@@ -310,7 +313,10 @@ impl ClusterProblems {
                 judged: Arc::clone(&snapshot.checked),
             }))
         });
-        Self { by_kind }
+        let loading = snapshot.kinds.iter().any(|(kind, check)| {
+            *kind != WatchedKind::ReplicaSets && *check == KindCheck::Starting
+        });
+        Self { by_kind, loading }
     }
 
     fn of(&self, kind: ProblemListKind) -> &KindProblems {
@@ -350,14 +356,18 @@ impl ClusterProblems {
 
     /// Whether both hold the same values, compared by identity so that a pass is O(kinds).
     fn same(&self, other: &Self) -> bool {
-        self.by_kind
-            .iter()
-            .zip(&other.by_kind)
-            .all(|pair| match pair {
-                (KindProblems::Unchecked, KindProblems::Unchecked) => true,
-                (KindProblems::Checked(a), KindProblems::Checked(b)) => Arc::ptr_eq(a, b) || a == b,
-                _ => false,
-            })
+        self.loading == other.loading
+            && self
+                .by_kind
+                .iter()
+                .zip(&other.by_kind)
+                .all(|pair| match pair {
+                    (KindProblems::Unchecked, KindProblems::Unchecked) => true,
+                    (KindProblems::Checked(a), KindProblems::Checked(b)) => {
+                        Arc::ptr_eq(a, b) || a == b
+                    }
+                    _ => false,
+                })
     }
 }
 
@@ -374,6 +384,10 @@ pub struct ProblemBadge {
     found: usize,
     /// Some cluster could not be checked, so there may be more.
     partial: bool,
+    /// Some cluster was checked.
+    checked: bool,
+    /// Every cluster not checked is still loading.
+    loading: bool,
     /// Only the selected namespaces are counted.
     scoped: bool,
 }
@@ -388,7 +402,9 @@ impl ProblemBadge {
         unchecked: usize,
         clusters: usize,
         scoped: bool,
+        loading: bool,
     ) -> Option<Self> {
+        let checked = unchecked < clusters;
         let where_ = if scoped {
             " in the selected namespaces"
         } else {
@@ -408,6 +424,8 @@ impl ProblemBadge {
                 severity: None,
                 found,
                 partial: true,
+                checked,
+                loading,
                 scoped,
             });
         }
@@ -426,32 +444,47 @@ impl ProblemBadge {
             severity,
             found,
             partial: unchecked > 0,
+            checked,
+            loading,
             scoped,
         })
     }
 
-    /// One badge over several kinds' badges, each with the name it is listed by: the sum of
-    /// their problem objects in the worst severity, naming which kinds. `None` for no badge.
-    pub fn combined<'a>(badges: impl IntoIterator<Item = (&'a str, &'a Self)>) -> Option<Self> {
+    /// One badge over several kinds, each with the name it is listed by and its badge (`None`:
+    /// checked, with no problem): the sum of their problem objects in the worst severity, naming
+    /// which kinds. With nothing found, `?` only when none of them could be checked, else
+    /// "partial" for those that failed, and nothing while they are only still loading. `None`
+    /// for no badge.
+    pub fn combined<'a>(
+        kinds: impl IntoIterator<Item = (&'a str, Option<&'a Self>)>,
+    ) -> Option<Self> {
         let mut found = 0;
         let mut severity = None;
         let mut partial = false;
         let mut scoped = false;
+        let mut checked = false;
+        let mut loading = true;
         let mut counted = Vec::new();
         let mut unchecked = Vec::new();
-        for (label, badge) in badges {
+        for (label, badge) in kinds {
+            let Some(badge) = badge else {
+                checked = true;
+                continue;
+            };
             found += badge.found;
             severity = severity.max(badge.severity);
             partial |= badge.partial;
             scoped |= badge.scoped;
+            checked |= badge.checked;
             if badge.found > 0 {
                 counted.push(format!("{} {label}", badge.found));
             }
             if badge.partial {
+                loading &= badge.loading;
                 unchecked.push(label);
             }
         }
-        if found == 0 && !partial {
+        if found == 0 && (!partial || (checked && loading)) {
             return None;
         }
         let where_ = if scoped {
@@ -459,13 +492,16 @@ impl ProblemBadge {
         } else {
             ""
         };
-        let (text, detail) = if found == 0 {
+        let failed = unchecked.join(", ");
+        let (text, detail) = if found == 0 && !checked {
             (
                 "?".to_owned(),
-                format!(
-                    "Problems cannot be checked{where_}: {}",
-                    unchecked.join(", ")
-                ),
+                format!("Problems cannot be checked{where_}: {failed}"),
+            )
+        } else if found == 0 {
+            (
+                "partial".to_owned(),
+                format!("No problems found{where_}, some checks couldn't run ({failed})"),
             )
         } else {
             let mut text = found.to_string();
@@ -476,10 +512,7 @@ impl ProblemBadge {
             );
             if partial {
                 text.push('+');
-                detail.push_str(&format!(
-                    ", some checks couldn't run ({})",
-                    unchecked.join(", ")
-                ));
+                detail.push_str(&format!(", some checks couldn't run ({failed})"));
             }
             (text, detail)
         };
@@ -489,6 +522,8 @@ impl ProblemBadge {
             severity,
             found,
             partial,
+            checked,
+            loading,
             scoped,
         })
     }
@@ -520,7 +555,12 @@ pub fn nav_badges(
                 }
             }
             let scoped = !namespaces.is_empty() && kind.namespaced();
-            let badge = ProblemBadge::new(found, severity, unchecked, clusters.len(), scoped)?;
+            let loading = clusters
+                .iter()
+                .filter(|cluster| !cluster.checked(kind))
+                .all(|cluster| cluster.loading);
+            let badge =
+                ProblemBadge::new(found, severity, unchecked, clusters.len(), scoped, loading)?;
             Some((kind.kind_id(), badge))
         })
         .collect()

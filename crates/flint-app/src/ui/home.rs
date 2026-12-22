@@ -59,7 +59,7 @@ pub(super) struct HomePlan {
 
 /// Splits `clusters` (in sidebar order, with their keep-watching state and their state in the
 /// store) into cards and rows: a card for each cluster kept watching, and for one a feed reads,
-/// as the selected cluster, which the sidebar calls watching too.
+/// as the selected cluster.
 pub(super) fn plan<'a>(
     clusters: impl IntoIterator<Item = (&'a str, KeepWatching, Coverage)>,
 ) -> HomePlan {
@@ -72,19 +72,6 @@ pub(super) fn plan<'a>(
         }
     }
     plan
-}
-
-/// The word for `coverage` on a card or row, lowercase, marked when the state is the session's
-/// choice alone (#962).
-pub(super) fn state_word(coverage: &Coverage, session: Option<bool>) -> String {
-    match coverage {
-        // Its word says so already.
-        Coverage::OffThisSession => coverage.word().to_owned(),
-        // Turned off for the session but read anyway, as the selected cluster or a running set's
-        // member: its state is not the session's choice, which turned watching off.
-        _ if session == Some(false) => coverage.word().to_owned(),
-        _ => keep_watching::for_session(coverage.word(), session),
-    }
 }
 
 /// What a cluster needing sign-in asks of the reader: its row's Sign in once when it shows one
@@ -718,6 +705,8 @@ pub(super) struct WatchedCard<'a> {
     pub keep: Option<KeepButton>,
     /// Its choice for this session, if one is set ([`KeepWatchView::session`]).
     pub session: Option<bool>,
+    /// It is kept watching, not only read as the selected cluster.
+    pub kept: bool,
     /// What a restart goes back to while that choice is set ([`keep_watching::session_tip`]).
     pub session_tip: Option<&'static str>,
     /// Its card once read; until then its name and state stand in.
@@ -930,9 +919,11 @@ pub(super) fn card_column() -> Div {
 fn status_of(watched: &WatchedCard<'_>) -> (SharedString, String) {
     let text = SharedString::from(match &watched.waiting_for {
         Some(wait) => keep_watching::for_session(wait, watched.session),
-        None => watched.read_phase().word().map_or_else(
-            || state_word(&watched.coverage, watched.session),
-            |word| keep_watching::for_session(word, watched.session),
+        None => state_words(
+            &watched.coverage,
+            watched.kept,
+            watched.session,
+            watched.read_phase().word(),
         ),
     });
     let tip = match watched.session_tip {
@@ -2036,7 +2027,7 @@ mod tests {
     use super::{
         CardRoute, CardSignIn, Coverage, FleetCoverage, HomeCard, HomeRead, ROUTE_CHANGED,
         STALE_AFTER_SECS, WatchedCard, age_text, blocked_text, build, card_sign_in, keep_button,
-        order_label, order_worst_first, plan, row_state, state_word, unreachable_text,
+        order_label, order_worst_first, plan, row_state, unreachable_text,
     };
     use flint_core::cluster_status::FeedSource;
 
@@ -2110,6 +2101,11 @@ mod tests {
             order_label(false),
             "Card order: sidebar order. Activate for worst first."
         );
+    }
+
+    /// A kept cluster's card word, as [`status_of`] makes it.
+    fn state_word(coverage: &Coverage, session: Option<bool>) -> String {
+        super::state_words(coverage, true, session, None)
     }
 
     #[test]
@@ -2196,14 +2192,12 @@ mod tests {
     }
 
     // #1261: a cluster turned off for the session but read as the selected cluster or a set's
-    // member says it is watching, never "watching · this session", which would say the session
-    // turned watching on.
+    // member is not said to be watched, and never "· this session".
     #[test]
-    fn a_cluster_off_for_the_session_but_read_is_plainly_watching() {
-        assert_eq!(state_word(&watching(), Some(false)), "watching");
+    fn a_cluster_off_for_the_session_but_read_is_plainly_connected() {
         assert_eq!(
-            state_word(&watching(), Some(true)),
-            "watching · this session"
+            super::state_words(&watching(), false, Some(false), None),
+            "connected"
         );
     }
 
@@ -2573,6 +2567,7 @@ mod tests {
                 coverage: kept(card.status),
                 keep: None,
                 session: None,
+                kept: true,
                 session_tip: None,
                 card: Some(card),
                 sign_in: None,
@@ -3663,6 +3658,7 @@ mod tests {
             coverage,
             keep: None,
             session: None,
+            kept: true,
             session_tip: None,
             card: None,
             sign_in: None,
@@ -3750,6 +3746,7 @@ mod tests {
             coverage: watching(),
             keep: None,
             session: None,
+            kept: true,
             session_tip: None,
             card: None,
             sign_in: None,

@@ -843,8 +843,8 @@ pub struct HomeCardState {
     pub cpu_level: Option<&'static str>,
     pub memory_level: Option<&'static str>,
     pub cluster: String,
-    /// `watching`, `sign-in needed` or `paused`.
-    pub status: &'static str,
+    /// `watching`, `connected`, `sign-in needed` or `paused`.
+    pub status: String,
     /// The card in one line, once it has been read from the cluster's feed.
     pub card: Option<String>,
     /// How old its data is ("updated 12 s ago"), once its feed has read the cluster.

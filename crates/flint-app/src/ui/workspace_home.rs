@@ -1142,6 +1142,7 @@ impl Workspace {
                     waiting_for,
                     cluster,
                     session: view.and_then(|view| view.session),
+                    kept: super::super::clusters::kept_watching(view),
                     session_tip: view.and_then(keep_watching::session_tip),
                     sign_in,
                 }
@@ -1621,9 +1622,12 @@ impl Workspace {
                 .iter()
                 .map(|watched| HomeCardState {
                     cluster: watched.cluster.clone(),
-                    status: watched.read_phase().word().unwrap_or_else(|| {
-                        super::super::clusters::CoverageView::word(&watched.coverage)
-                    }),
+                    status: super::super::clusters::state_words(
+                        &watched.coverage,
+                        watched.kept,
+                        None,
+                        watched.read_phase().word(),
+                    ),
                     sign_in_wait: watched.waiting_for.clone(),
                     note: watched.unreachable.clone(),
                     dot: if let Some(word) = watched.read_phase().word() {

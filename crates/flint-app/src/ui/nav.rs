@@ -29,7 +29,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::clusters::Discovered;
-use super::list::problems::ProblemBadge;
+use super::list::problems::{ProblemBadge, ProblemListKind};
 use super::registry::{
     self, OpenClusterOverview, OpenExternalSecrets, OpenView, RetryConnection, ToggleNavSection,
 };
@@ -274,7 +274,8 @@ fn plain_badge(
 
 /// A problem count's pill, or a plain `?` when nothing could be checked.
 fn problem_mark(id: String, problems: ProblemBadge, theme: &Theme) -> AnyElement {
-    if problems.text == "?" {
+    // Nothing found, so there is no severity to colour.
+    if problems.severity.is_none() {
         plain_badge(
             SharedString::from(id).into(),
             problems.text,
@@ -301,27 +302,31 @@ impl NavPanel {
         let badges = EsKind::ALL
             .into_iter()
             .zip(&kinds)
-            .filter_map(|(kind, id)| Some((kind.kind(), self.problems.get(id)?)));
+            .map(|(kind, id)| (kind.kind(), self.problems.get(id)));
         ProblemBadge::combined(badges)
     }
 
     /// What a collapsed `section`'s header says for the problems of the entries it hides.
     fn section_problems(&self, section: &NavSection) -> Option<ProblemBadge> {
+        // No badges at all: nothing has been set for this cluster.
+        if self.problems.is_empty() {
+            return None;
+        }
         let external = (section.title == CONFIG_AND_STORAGE && self.has_external_secrets())
-            .then(|| self.external_secrets_problems())
-            .flatten();
+            .then(|| self.external_secrets_problems());
         let badges = section
             .entries
             .iter()
+            .filter(|entry| ProblemListKind::of(&entry.id).is_some())
             // The External Secrets entry counts these already.
             .filter(|entry| {
                 external.is_none() || !EsKind::ALL.iter().any(|kind| kind.id() == entry.id)
             })
-            .filter_map(|entry| Some((entry.label.as_str(), self.problems.get(&entry.id)?)))
+            .map(|entry| (entry.label.as_str(), self.problems.get(&entry.id)))
             .chain(
                 external
                     .as_ref()
-                    .map(|badge| (EXTERNAL_SECRETS_LABEL, badge)),
+                    .map(|badge| (EXTERNAL_SECRETS_LABEL, badge.as_ref())),
             );
         ProblemBadge::combined(badges)
     }
