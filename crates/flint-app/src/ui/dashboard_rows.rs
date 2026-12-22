@@ -63,9 +63,9 @@ impl Identity {
                 blocked: None,
                 // A carried read's rows stay, with their focus; `actions_off` says why they
                 // do nothing yet.
-                telemetry: telemetry.cloned().map(|telemetry| ClusterTelemetry {
-                    carried: false,
-                    ..telemetry
+                telemetry: telemetry.cloned().map(|mut telemetry| {
+                    telemetry.carried = false;
+                    telemetry
                 }),
                 server: self.server,
                 definition: self.definition,
