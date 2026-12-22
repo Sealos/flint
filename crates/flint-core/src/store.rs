@@ -665,6 +665,37 @@ mod tests {
         assert_eq!(revision(&store), listed);
     }
 
+    #[test]
+    fn published_order_tracks_replacements_deletes_and_relists() {
+        let mut store = Store::new(true);
+        store.begin_resync();
+        store.apply_changed(
+            obj(
+                &[("a", "ns", "web", "Running"), ("b", "ns", "web", "Pending")],
+                "1",
+            ),
+            false,
+            0,
+        );
+        store.finish_resync();
+        let snapshot = |s: &Store| s.snapshot(KindSnapshot::default());
+        assert_eq!(snapshot(&store).rows.len(), 2);
+        store.apply_changed(obj(&[("b", "ns", "web", "Running")], "2"), false, 0);
+        assert_eq!(snapshot(&store).rows[1].cell_text(3, 0), "Running");
+        store.begin_resync();
+        store.apply_changed(obj(&[("b", "ns", "web", "Failed")], "3"), false, 0);
+        assert_eq!(snapshot(&store).rows[1].cell_text(3, 0), "Running");
+        store.abandon_resync();
+        assert_eq!(snapshot(&store).rows[1].cell_text(3, 0), "Running");
+        store.apply_changed(obj(&[("b", "first", "web", "Running")], "4"), false, 0);
+        assert_eq!(&*snapshot(&store).rows[0].uid, "b");
+        store.apply_changed(obj(&[("a", "ns", "web", "Running")], "3"), true, 0);
+        assert_eq!(snapshot(&store).rows.len(), 1);
+        store.begin_resync();
+        store.finish_resync();
+        assert!(snapshot(&store).rows.is_empty());
+    }
+
     // covers UP-20
     #[test]
     fn apply_and_delete_by_uid() {

@@ -47,7 +47,7 @@ pub(super) enum MemberAction {
 impl MemberAction {
     pub(super) fn label(self) -> &'static str {
         match self {
-            Self::SignIn => "Sign in",
+            Self::SignIn => "Sign In",
             Self::Retry => "Retry",
         }
     }
@@ -64,7 +64,7 @@ impl MemberCause {
             }
             Self::Moved => format!("{shown} now points at another server"),
             Self::Paused => paused_text(shown),
-            Self::SignIn => format!("{shown} needs sign-in: use its Sign in"),
+            Self::SignIn => format!("{shown} needs sign-in: use its Sign In"),
             Self::Failed => return None,
             Self::Disconnected => format!("{shown} was disconnected. Open the set again."),
             Self::Changed => {
@@ -278,7 +278,7 @@ mod tests {
                 .iter()
                 .all(|l| l.cause.action() == Some(MemberAction::SignIn))
         );
-        assert_eq!(MemberAction::SignIn.label(), "Sign in");
+        assert_eq!(MemberAction::SignIn.label(), "Sign In");
     }
 
     #[test]
@@ -327,7 +327,7 @@ mod tests {
             MemberCause::SignIn
                 .refusal("a")
                 .unwrap()
-                .contains("Sign in")
+                .contains("Sign In")
         );
     }
 }

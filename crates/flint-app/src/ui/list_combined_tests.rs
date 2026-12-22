@@ -1578,7 +1578,7 @@ fn missing_metrics_name_the_members_and_hide_columns_when_none_can_show_them() {
         source
             .usage_hover(view.rows()[1], flint_core::ColumnRole::CpuUsage)
             .as_deref(),
-        Some("No metrics-server on this cluster.")
+        Some("No metrics-server installed.")
     );
     assert_eq!(
         source.usage.hint.as_deref(),

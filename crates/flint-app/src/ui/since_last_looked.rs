@@ -460,7 +460,7 @@ pub(super) fn render(summary: &SinceLastLooked, theme: &Theme) -> impl IntoEleme
                     Button::new("home-since-acknowledge-all")
                         .xsmall()
                         .ghost()
-                        .label("Acknowledge all")
+                        .label("Acknowledge All")
                         .accessibility_label("Acknowledge all incidents since you last looked")
                         .tooltip("Acknowledge every incident since you last looked.")
                         .on_click(registry::on_click(AcknowledgeAlerts {

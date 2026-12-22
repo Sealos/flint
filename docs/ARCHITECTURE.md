@@ -234,7 +234,7 @@ CLI or a different UI later. And if GPUI ever has to be replaced, the work is li
   `TrustCluster`, `UntrustCluster`) the palette lists too. On a protected cluster the detail pane's Shell is
   disabled with the reason ("alpha is protected (read-only in Flint) until you unlock it") in its tooltip and
   caption and an Unlock… button beside it; the row menu's Shell is disabled the same way, followed by Unlock alpha….
-  An ended or failed shell tab's Restart shell is disabled the same way, with the refusal under it and Unlock…
+  An ended or failed shell tab's Restart Shell is disabled the same way, with the refusal under it and Unlock…
   beside it (no Unlock… when the tab's context left kubeconfig or lost its server: that is the reason shown then),
   and Restart Shell is unavailable from the keys and the palette (the workspace refuses it too, and the
   core is the backstop). The unlock and trust confirmations take the button: Enter cancels, as closing and quitting
@@ -560,9 +560,9 @@ adds a `DockTab` and `TabKey` variant; the module documentation lists the steps.
   emits `DockEvent::Restart` and the workspace builds the session, refusing while the cluster is not connected with a
   refusal's sentence ("Can't restart the shell: alpha is not connected.", "Can't reconnect the logs: …";
   `detail::refused`). On a tab whose session runs, Cmd-R falls through to Refresh. The ended and failed banners of
-  log and shell tabs carry Reconnect and Restart shell buttons, and a Copy error button (`dock::CopyTabError`) that
+  log and shell tabs carry Reconnect and Restart Shell buttons, and a Copy Error button (`dock::CopyTabError`) that
   copies the failure's full text as the tab shows it, with credentials hidden. A shell the server refused for
-  want of permission offers no Restart shell, which would fail the same way.
+  want of permission offers no Restart Shell, which would fail the same way.
 - **Many tabs.** The strip shows whole tabs only (`dock_model::strip_fit`): the tabs are measured while painting and
   fitted from the first one shown. The wheel and the chevrons (`dock::ScrollTabsLeft` and `dock::ScrollTabsRight`)
   scroll one tab at a time without changing the active tab. Each chevron is enabled only when tabs are hidden on

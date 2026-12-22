@@ -34,8 +34,8 @@ use super::super::tooltip_text::cap_width;
 use super::feed::{FeedId, ProblemLists, read};
 use super::sparkline::{SparklineShape, sparkline_keyboard};
 use super::{
-    DashboardStatus, HistoryRange, METRICS_WAITING, MetricTile, MetricsPanel, Missing, NO_VALUE,
-    ProblemTile, category_name, history_span,
+    DashboardStatus, HistoryRange, METRICS_WAITING, MetricTile, MetricsPanel, Missing,
+    NO_METRICS_SERVER, NO_VALUE, ProblemTile, category_name, history_span,
 };
 
 /// [`ClusterCard::worry`], worst highest.
@@ -313,7 +313,7 @@ impl MetricsNotice {
     fn text(&self) -> &str {
         match self {
             Self::Waiting => METRICS_WAITING,
-            Self::NotInstalled => "No metrics-server installed.",
+            Self::NotInstalled => NO_METRICS_SERVER,
             Self::Warning(text) => text,
         }
     }

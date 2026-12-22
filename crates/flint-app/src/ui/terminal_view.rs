@@ -753,7 +753,7 @@ impl TerminalView {
         let mut notes = Vec::new();
         let restart = || -> AnyElement {
             let button = super::theme::retry_button("terminal-restart", RestartShell)
-                .label("Restart shell")
+                .label("Restart Shell")
                 .tab_stop(false);
             let Some(blocked) = &self.protected else {
                 return button

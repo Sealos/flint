@@ -1197,7 +1197,7 @@ pub(in crate::ui) fn drain_strips(
             None => theme.info,
         };
         let view = Button::new("drain-view-result")
-            .label("View result")
+            .label("View Result")
             .xsmall()
             .on_click(registry::on_click(ShowDrainReport));
         strips.push(

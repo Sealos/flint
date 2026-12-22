@@ -2293,7 +2293,7 @@ fn compute_view(
         },
     );
     // Widths follow the namespaces only, so typing or sorting moves no column.
-    let measured = model::measure_scope(source, query, &view, cached, now);
+    let measured = model::measure_scope(source, query, cached, now);
     let tracked = selected
         .as_ref()
         .map(|id| model::track_selection(source, &view, id, seen.as_ref(), now));

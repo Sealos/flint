@@ -40,6 +40,20 @@ pub(super) fn error_retry_delay(retries: u32) -> Duration {
     )
 }
 
+/// A healthy sibling namespace cannot confirm the selected object's freshness.
+pub(super) fn object_state(
+    snapshot: &flint_core::KindSnapshot,
+    namespace: Option<&str>,
+) -> SyncState {
+    if snapshot.state.is_current()
+        && let (Some(limit), Some(ns)) = (&snapshot.limited_to, namespace)
+        && !limit.is_current(ns)
+    {
+        return SyncState::Unavailable;
+    }
+    snapshot.state.clone()
+}
+
 /// The kind's sync state as the pane has followed it.
 pub(super) struct Freshness {
     state: SyncState,
@@ -158,6 +172,33 @@ mod tests {
     use flint_core::RefusalCause;
 
     use super::*;
+
+    #[test]
+    fn lost_namespace_coverage_requires_a_new_fetch_on_return() {
+        let snapshot = flint_core::KindSnapshot {
+            state: SyncState::Synced,
+            limited_to: Some(
+                flint_core::NamespaceLimit {
+                    listed: vec!["a".into()],
+                    revisions: vec![1],
+                    current: vec![true],
+                    denied: vec!["b".into()],
+                    ..Default::default()
+                }
+                .into(),
+            ),
+            ..Default::default()
+        };
+        assert!(object_state(&snapshot, Some("a")).is_current());
+        let mut f = Freshness::new(SyncState::Synced);
+        f.fetched(false);
+        assert!(!f.update(object_state(&snapshot, Some("b")), false));
+        assert!(f.is_stale());
+        assert!(f.update(SyncState::Synced, false));
+        assert!(f.is_stale());
+        f.fetched(false);
+        assert!(!f.is_stale());
+    }
 
     fn reconnecting() -> SyncState {
         SyncState::Reconnecting { error: None }

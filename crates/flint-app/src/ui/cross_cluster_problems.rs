@@ -1027,7 +1027,7 @@ impl CrossClusterProblems {
         } else if self.fully_checked() {
             "No problems found.".to_owned()
         } else if self.covered > 0 {
-            "No problems in the parts that could be checked.".to_owned()
+            super::overview::NO_PROBLEMS_SO_FAR.to_owned()
         } else if let Some(coverage) = self.home_coverage.as_ref() {
             coverage.no_problem_data()
         } else {

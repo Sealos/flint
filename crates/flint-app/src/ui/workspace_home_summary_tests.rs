@@ -224,7 +224,7 @@ async fn each_count_shows_exactly_the_clusters_it_counts_and_clears_again(cx: &m
     let t = open_home(cx, dir.path(), 1).await;
     assert_eq!(
         t.label(cx, "home-coverage").as_deref(),
-        Some("5 watched · 2 fully checked · 1 partly checked · 1 starting · 1 needs sign-in")
+        Some("5 watched · 2 fully checked · 1 partly checked · 1 starting · 1 sign-in needed")
     );
     assert_eq!(
         t.label(cx, "home-health").as_deref(),
@@ -534,7 +534,7 @@ async fn the_links_stay_within_a_large_set_open_on_home(cx: &mut TestAppContext)
     assert_eq!(
         t.label(cx, "home-coverage").as_deref(),
         Some(
-            "4 watched · 1 fully checked · 1 partly checked · 1 starting · 1 needs sign-in · \
+            "4 watched · 1 fully checked · 1 partly checked · 1 starting · 1 sign-in needed · \
              2 not watched"
         )
     );
@@ -576,7 +576,7 @@ async fn the_links_stay_within_a_large_set_open_on_home(cx: &mut TestAppContext)
     assert_eq!(set_filter(cx, &t), None);
     assert_eq!(
         t.label(cx, "home-coverage").as_deref(),
-        Some("5 watched · 2 fully checked · 1 partly checked · 1 starting · 1 needs sign-in")
+        Some("5 watched · 2 fully checked · 1 partly checked · 1 starting · 1 sign-in needed")
     );
     untouched(cx, &t);
 }
