@@ -107,10 +107,11 @@ impl Late {
     }
 }
 
-/// How many entries of the inbox raise a problem.
+/// How many entries the inbox lists raise a problem.
 fn raises(tracker: &AlertTracker) -> usize {
     tracker
         .recent()
+        .filter(|r| !r.never_told())
         .filter(|r| matches!(r.event, AlertEvent::Raised(_)))
         .count()
 }
@@ -119,6 +120,7 @@ fn raises(tracker: &AlertTracker) -> usize {
 fn told(tracker: &AlertTracker) -> u32 {
     tracker
         .recent()
+        .filter(|r| !r.never_told())
         .map(|r| match &r.event {
             AlertEvent::Raised(_) => 1,
             AlertEvent::Summary(summary) => summary.new,
