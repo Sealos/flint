@@ -2,7 +2,7 @@
 //! one starts, and what is left once the connection is let go. flint-e2e's fleet_connect.rs has
 //! the same against the fake API.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::sync::oneshot;
 
@@ -13,6 +13,7 @@ use crate::cluster_sets::MAX_OPEN_TOGETHER_MEMBERS;
 use crate::fleet_connect::{FleetConnectTarget, FleetOpened, FleetSignIn, FleetSlotState};
 use crate::handle::ConnectionState;
 use crate::keep_watching::{KeepWatching, SignInTarget};
+use crate::sign_in_click::SignInClick;
 
 const SERVER: &str = "http://127.0.0.1:1";
 
@@ -33,7 +34,7 @@ async fn watched(plugin: &FakePlugin, config: &tempfile::TempDir) -> ClusterMana
     let view = manager.keep_watching_views()["dev"].clone();
     let revoked = manager.kept_grants().revocations("dev");
     let shown = view.shown_sign_in;
-    let now = Instant::now();
+    let now = SignInClick::now();
     manager
         .sign_in_watched("dev", SERVER, view.definition, shown, revoked, now)
         .unwrap();
@@ -204,7 +205,7 @@ async fn a_feed_lost_before_the_sign_in_refuses_the_cluster() {
     manager.kept_failed("dev", attempt);
     assert!(
         manager
-            .sign_in_fleet(opened.id, asked, Instant::now())
+            .sign_in_fleet(opened.id, asked, SignInClick::now())
             .is_err()
     );
     sync(&mut manager);
@@ -222,7 +223,7 @@ async fn a_feed_lost_while_connecting_refuses_the_cluster() {
     let opened = open(&mut manager, &["dev", "plain"]).unwrap();
     let asked = click(&opened, &manager);
     manager
-        .sign_in_fleet(opened.id, asked, Instant::now())
+        .sign_in_fleet(opened.id, asked, SignInClick::now())
         .unwrap();
     sync(&mut manager);
     let access = manager.cluster("dev").unwrap().access.clone();
@@ -268,7 +269,7 @@ async fn a_cluster_left_out_while_signing_in_never_connects() {
     let opened = open(&mut manager, &["dev", "plain"]).unwrap();
     let asked = click(&opened, &manager);
     manager
-        .sign_in_fleet(opened.id, asked, Instant::now())
+        .sign_in_fleet(opened.id, asked, SignInClick::now())
         .unwrap();
     sync(&mut manager);
     let access = manager.cluster("dev").unwrap().access.clone();
@@ -299,7 +300,7 @@ async fn a_cluster_left_out_before_its_turn_starts_nothing() {
     let seen = opened.times_out("dev");
     opened.leave_out("dev");
     manager
-        .start_sign_in_queue(asked, Instant::now(), super::QueueFor::Fleet)
+        .start_sign_in_queue(asked, SignInClick::now(), super::QueueFor::Fleet)
         .unwrap();
     assert_eq!(slot_state(&manager, "dev"), ConnectionState::Disconnected);
 
@@ -387,9 +388,7 @@ async fn a_skipped_sign_in_says_why() {
     let (asked, before) = (click(&opened, &manager), plugin.starts().len());
     // A changed file waits to be read: nothing starts meanwhile.
     manager.reread = true;
-    let clicked = Instant::now()
-        .checked_sub(Duration::from_millis(59_800))
-        .unwrap();
+    let clicked = SignInClick::aged(Duration::from_millis(59_800));
     manager.sign_in_fleet(opened.id, asked, clicked).unwrap();
     tokio::time::sleep(Duration::from_millis(400)).await;
     manager.reread = false;
@@ -443,8 +442,8 @@ async fn a_click_that_no_longer_holds_runs_nothing() {
     let opened = open(&mut manager, &["dev"]).unwrap();
     let target = sign_in(&opened).target;
     let revoked = manager.kept_grants().revocations("dev");
-    let now = Instant::now();
-    let late = now.checked_sub(Duration::from_secs(61)).unwrap();
+    let now = SignInClick::now();
+    let late = SignInClick::aged(Duration::from_secs(61));
 
     let mut click = |id, target: &SignInTarget, revoked, at| {
         let clicked = manager.sign_in_fleet(id, vec![(target.clone(), revoked)], at);
@@ -475,14 +474,14 @@ async fn a_fleet_sign_in_waits_for_no_other_queue() {
     let revoked = manager.kept_grants().revocations("dev");
     let targets = vec![(target, revoked)];
     manager
-        .sign_in_fleet(opened.id, targets.clone(), Instant::now())
+        .sign_in_fleet(opened.id, targets.clone(), SignInClick::now())
         .unwrap();
     sync(&mut manager);
     assert_eq!(state(&opened, "dev"), FleetSlotState::Connecting);
     let access = manager.cluster("dev").unwrap().access.clone();
     assert!(access.signed_in_once_access() && access.takes_no_input());
     assert!(
-        manager.start_sign_ins(targets, Instant::now()).is_err(),
+        manager.start_sign_ins(targets, SignInClick::now()).is_err(),
         "one queue at a time"
     );
     assert!(manager.sign_in_queue_view().is_none(), "not Home's queue");

@@ -21,7 +21,6 @@
 // module-tests: fleet_connect_tests.rs (and flint-e2e's fleet_connect.rs, on the fake API)
 
 use std::sync::Arc;
-use std::time::Instant;
 
 use tokio::sync::{oneshot, watch};
 
@@ -38,6 +37,7 @@ use crate::fleet_connect::{
 };
 use crate::handle::{ConnectionIdentity, ConnectionState};
 use crate::keep_watching::{KeepWatching, PluginConsent, SignIn, SignInTarget};
+use crate::sign_in_click::SignInClick;
 
 /// The connection held for a fleet run, if one is.
 #[derive(Default)]
@@ -574,7 +574,7 @@ impl ClusterManager {
         &mut self,
         connection: u64,
         targets: Vec<(SignInTarget, u64)>,
-        clicked: Instant,
+        clicked: SignInClick,
     ) -> Result<(), String> {
         self.sync_fleet_connects();
         if self
@@ -608,7 +608,7 @@ impl ClusterManager {
         &mut self,
         id: &str,
         consent: Arc<PluginConsent>,
-        asked: Instant,
+        asked: SignInClick,
         revoked: u64,
         run: QueuedRun,
     ) -> Option<(u64, CredentialAccess)> {
