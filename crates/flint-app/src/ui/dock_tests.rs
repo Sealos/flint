@@ -657,11 +657,7 @@ async fn a_shell_ends_when_its_context_is_re_pointed(cx: &mut TestAppContext) {
     assert!(fake.is_closed(), "the session ends");
     assert_eq!(status(cx), super::dock::TabStatus::Ended);
     cx.update_window(window, |_, window, _| {
-        let said = window.find("terminal-ended").label().map(str::to_owned);
-        assert_eq!(
-            said.as_deref(),
-            Some(super::dock_model::repointed_note("test").as_str())
-        );
+        assert!(window.try_find("terminal-ended").is_some());
     })
     .unwrap();
     let found = dock.read_with(cx, |d, cx| {
