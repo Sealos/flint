@@ -165,6 +165,11 @@ CLI or a different UI later. And if GPUI ever has to be replaced, the work is li
   (`read::DETAIL_TIMEOUT`, 30 s): events that do not arrive in time leave the object shown with why they are missing.
   The read stops when the pane that asked for it closes or moves to another row (its reply is dropped), so stepping
   through rows on a stalled server does not leave reads, their connections and the objects they hold behind (#258).
+  While the pane shows its Overview and the kind is current, `ui/detail_events.rs` reads the events alone again
+  (`CoreHandle::fetch_object_events`), spaced from the start of the last read and further apart while reads fail.
+- **Links between objects** (`ui/object_links.rs`, read from the object alone) dispatch `workspace::OpenRelatedObject`.
+  `ui/workspace_related.rs` checks the connection the pane's object was read on, finds the kind by its exact group, opens
+  it as Open Object does, and clears the selection when the row that has the name has another uid than the reference.
 - One window shows a cluster sidebar. Exactly one cluster is **active**, meaning the one in view.
 - Planned after 1.0 (#247). The last N clusters the user selected (`warm_clusters`, default 3, counting the active one) stay **warm**: connected,
   with their watches running in the background, so switching to them is instant. The least recently used is made

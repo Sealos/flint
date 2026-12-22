@@ -170,7 +170,19 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   `managedFields` is hidden. An object Argo CD or Flux manages says so in the header, naming the application or
   Kustomization or HelmRelease, read from its labels and annotations. A Secret tracked by Argo CD shows only the tool.
   An object a plain Helm release installed names that release (UP-164).
-- Tests: cluster, ui.
+- When something is wrong (a container that is not healthy, a failing condition, a Warning event) that evidence comes
+  first: the containers, the failing conditions and the newest three Warning events. UID, resource version, generation
+  and finalizers are under Details, closed at first; the finalizers of an object being deleted always show. More than
+  four labels start closed.
+- While the Overview shows and its cluster is current, the related events are read again every 15 seconds (every minute
+  for a cluster-scoped object, whose events are searched in all namespaces; up to 5 minutes apart while reads fail).
+  When they can't be read, the pane keeps the last ones, says why and when they are from, and the heading has no number.
+  Nothing is read while the pane is closed, covered or on YAML, or the cluster is not current.
+- The objects it names are links: its owners, a pod's node, what an HPA or ScaledObject scales, an `ExternalSecret`'s
+  stores and target Secret. A link opens that object in its kind's list on the same cluster, and Go Back returns. It is
+  refused, saying why, when the cluster's connection changed since the object was read, the kind is not served, or
+  another object took an owner's name (its UID differs).
+- Tests: cluster, ui, e2e (`tests/app/detail_current.rs`).
 
 ### UP-24 Switch clusters
 - **When** I switch to another cluster and back, and the old cluster is not kept watching.
@@ -274,8 +286,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 ### UP-33 Use the app from the keyboard
 - **Then** I can move through clusters and lists with the arrow keys, open with Enter, and quit with Cmd-Q pressed twice
   (UP-42). Tab and
-  Shift-Tab move focus between the panes: the cluster sidebar, its cluster filter, the navigation, the list, the detail pane and the
-  dock's tab (a text field and a shell keep Tab for themselves). The home screen, a cluster set's list, dashboard,
+  Shift-Tab move focus between the panes: the cluster sidebar, its cluster filter, the navigation, the list, the detail pane (then
+  its links to other objects, opened by Enter or Space) and the dock's tab (a text field and a shell keep Tab for themselves). The home screen, a cluster set's list, dashboard,
   External Secrets screen or signed-out members, and the overview with its background sign-in switch (a stop of its own,
   where Space and Enter work it) take their turn there too. On the home screen, the dashboards and a set's External
   Secrets screen Up and Down move between their controls, scrolling each into view, and Enter opens it. Home's first
@@ -727,6 +739,9 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
   missing, the columns are hidden and a hint is shown. When the metrics cannot be read, the columns stay with every
   value unknown, and the list and each cell say why: no permission, a failed read with its error, too many metrics, or
   a feed that stopped. A cluster set's list names the clusters behind each reason.
+- A workload's totals say when they leave out some of its unfinished pods, such as "2 of 5 pods reporting", in its
+  detail pane and in the list cell's tooltip. A pod's pane says why it has no reading: not running, finished, or not
+  reported.
 - Tests: e2e (fake API server: `flint-e2e/tests/dashboard_usage.rs`, `telemetry.rs`, with and without metrics-server), e2e (`tests/app/m4.rs`, the hint), ui (`ui/list_usage.rs`).
 
 ### UP-62 See how a namespace's workloads fit together
@@ -1359,7 +1374,9 @@ Deferred until cluster sets are scheduled (#199).
 
 ### UP-132 See what syncs a Secret
 
-- **When** I open a Secret that an `ExternalSecret` manages, the detail shows a "Synced by" line naming it.
+- **When** I open a Secret that an `ExternalSecret` manages, the detail shows a "Synced by ExternalSecret" line naming it.
+  Clicking it, or Enter once Tab reached it, opens that `ExternalSecret`. A Helm release named in the Secret's
+  annotations is a link of its own on the next line.
 - **Then** editing or deleting that Secret warns first, as for Argo CD and Flux. The operator's owner reference decides, not its labels; a Secret with only the label shows nothing.
 - Tests: unit, ui, e2e (fake API).
 
