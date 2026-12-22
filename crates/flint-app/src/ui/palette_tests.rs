@@ -2093,3 +2093,35 @@ async fn stop_watching_is_offered_for_an_unconfirmed_cluster(cx: &mut TestAppCon
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert!(sent[0].contains("definition: None"), "{sent:?}");
 }
+
+// A row that leaves the list and returns is still bound to what it was first listed with.
+#[gpui_kit::test]
+async fn a_cluster_that_returns_to_the_list_keeps_what_it_was_first_listed_with(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    watch_views(cx, &t, &[("kind-beta", false)]);
+    open_palette(cx, &t).await;
+    t.type_text(cx, "keep watching cluster");
+    t.press(cx, "enter");
+    let show = |cx: &mut TestAppContext, confirmed, server: &str| {
+        t.model.update(cx, |m, cx| {
+            let beta = m
+                .clusters
+                .iter_mut()
+                .find(|c| c.info.name == "kind-beta")
+                .unwrap();
+            beta.confirmed = confirmed;
+            beta.info.server = Some(server.to_owned());
+            cx.notify();
+        });
+        cx.run_until_parked();
+    };
+    show(cx, false, "https://fallback.example:6443");
+    show(cx, true, "https://moved.example:6443");
+    t.type_text(cx, "beta");
+    t.press(cx, "enter");
+    cx.run_until_parked();
+    assert_eq!(saved_watch_commands(cx, &t), Vec::<String>::new());
+}
