@@ -46,8 +46,6 @@ pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const RECHECK_EVERY: Duration = Duration::from_millis(250);
 /// The most releases listed, and revisions of one release.
 pub const MAX_ROWS: usize = 1000;
-/// The most stored objects one list reads.
-pub const MAX_STORED: usize = storage::MAX_RECORDS;
 /// Helm's longest release name.
 const MAX_RELEASE_NAME: usize = 53;
 /// Records fetched at once for a history. Each may hold up to [`storage::RESPONSE_CAP`] while
@@ -201,6 +199,8 @@ pub struct HelmDetails {
     pub app_version: String,
     /// Helm stored more of a failure reason than [`Self::description`] shows.
     pub more_stored: bool,
+    /// Helm keeps this release in a ConfigMap, not in a Secret, its default.
+    pub in_config_map: bool,
 }
 
 /// One storage driver's objects, read namespace by namespace because they can't be listed
@@ -284,7 +284,7 @@ pub enum HelmOutput {
         truncated: bool,
         /// The list is incomplete because the cluster did not answer all of it in time.
         timed_out: bool,
-        /// Not every stored object was read: Flint stops after [`MAX_STORED`] of a list.
+        /// Not every stored object was read: Flint stops at a bound on those it reads.
         stopped: bool,
         /// What could be read only in some namespaces, or in none, one entry per driver.
         limited: Vec<LimitedView>,
@@ -330,9 +330,14 @@ async fn read(client: &kube::Client, query: &HelmQuery) -> Result<HelmOutput, He
                 full.version = latest.version;
             }
             let query = query.clone();
-            tokio::task::spawn_blocking(move || shown(&query, full))
+            let in_config_map = latest.driver == Driver::ConfigMaps;
+            let mut output = tokio::task::spawn_blocking(move || shown(&query, full))
                 .await
-                .map_err(|_| HelmError::BadOutput)?
+                .map_err(|_| HelmError::BadOutput)??;
+            if let HelmOutput::Details(details) = &mut output {
+                Arc::make_mut(details).in_config_map = in_config_map;
+            }
+            Ok(output)
         }
     }
 }
@@ -380,6 +385,7 @@ fn details(release: &ReleaseRef, full: Full, hidden: &HiddenValues) -> HelmDetai
         revision: full.version,
         description: status_text(&full.info.status, &full.info.description, Some(hidden)),
         more_stored,
+        in_config_map: false,
         status: full.info.status,
         first_deployed: full.info.first_deployed,
         last_deployed: full.info.last_deployed,

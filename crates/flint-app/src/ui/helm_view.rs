@@ -63,9 +63,10 @@ const NO_PROBLEM_RELEASES: &str = "No failed or stuck releases in this list.";
 const NO_MATCHING_RELEASES: &str = "No release in this list matches the filter.";
 const NO_MATCHING_PROBLEMS: &str =
     "No failed or stuck release matches the filter. Turn off Problems Only to see the others.";
-/// Above a list whose stored objects were not all read ([`flint_core::helm::MAX_STORED`]).
-const STOPPED_NOTE: &str = "Flint stopped after reading 20,000 stored objects, so releases may \
-                            be missing, and a row may not be its release's newest revision.";
+/// Above a list whose stored objects were not all read.
+const STOPPED_NOTE: &str = "Flint stopped before reading all of Helm's stored objects, so \
+                            releases may be missing, and a row may not be its release's newest \
+                            revision.";
 /// Under [`STOPPED_NOTE`], for a list that is also cut to [`MAX_ROWS`].
 const CUT_OF_READ_NOTE: &str = "Of those read, only 1000 releases are shown, failed and \
                                 pending ones first. The counts are of the releases shown.";
@@ -74,6 +75,9 @@ const CUT_NOTE: &str = "This list is cut to 1000 releases, keeping failed and pe
                         The counts are of the releases shown.";
 /// Under a failure reason Helm stored more of than is shown.
 const MORE_STORED: &str = "Helm stored more text.";
+/// [`MORE_STORED`] of a release kept in a ConfigMap, which `helm` must be told.
+const MORE_STORED_IN_CONFIG_MAP: &str =
+    "Helm stored more text. It keeps this release in a ConfigMap.";
 pub const MASK_NOTE: &str = "Secrets are masked by pattern, so one in an unusual format can get \
                              through. Chart notes are not shown.";
 
@@ -203,7 +207,12 @@ pub fn details_text(d: &HelmDetails) -> String {
             .match_indices('\n')
             .nth(1)
             .map_or(text.len(), |(at, _)| at + 1);
-        text.insert_str(at, &format!("  {MORE_STORED}\n"));
+        let note = if d.in_config_map {
+            MORE_STORED_IN_CONFIG_MAP
+        } else {
+            MORE_STORED
+        };
+        text.insert_str(at, &format!("  {note}\n"));
     }
     text
 }
@@ -1629,6 +1638,13 @@ impl Render for HelmView {
             input.update(cx, |input, cx| input.replace_all("", window, cx));
         }
         self.pan_to_match(window, cx);
+        // An empty list draws no filter: focus in it goes back to the tab.
+        if self.release_count() == 0
+            && let Some((input, _)) = &self.filter_input
+            && input.focus_handle(cx).is_focused(window)
+        {
+            window.focus(&self.focus, cx);
+        }
         let (rows, marks) = self.shown();
         self.rows = rows.into();
         self.marks = marks.into();
@@ -3252,6 +3268,68 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    async fn a_list_that_empties_gives_focus_back_from_the_filter(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        let view = seeded(cx, &t, vec![release_with("web", "deployed")]);
+        t.wait_for_element(cx, "helm-filter").await;
+        t.click(cx, "helm-filter");
+        view.update(cx, |view, cx| view.list_loaded(Ok(listed(Vec::new())), cx));
+        t.wait_for_element(cx, "helm-empty").await;
+        let focus = view.read_with(cx, |view, _| view.focus.clone());
+        cx.update_window(t.window, |_, window, _| {
+            assert!(focus.is_focused(window));
+        })
+        .unwrap();
+    }
+
+    // An upgrade completes on the same revision: what the list said of it as pending is not
+    // said beside "deployed".
+    #[gpui_kit::test]
+    async fn a_changed_status_carries_no_older_problem(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        let view = seeded(cx, &t, vec![release_with("web", "pending-upgrade")]);
+        let read = |cx: &mut TestAppContext, status: &str| {
+            view.update(cx, |view, cx| {
+                let mut problem = helm_problem_of("web", HelmIssue::StuckPending);
+                problem.since = Some(jiff::Timestamp::UNIX_EPOCH);
+                view.feed.problems = [problem].into();
+                let lines = Lines::new(format!("Status: {status}\nDescription: x\n"));
+                view.pane_loaded(Ok((Some(2), lines)), cx);
+            });
+        };
+        read(cx, "pending-upgrade");
+        t.wait_for_element(cx, ("helm-detail-problem", 0usize))
+            .await;
+        read(cx, "deployed");
+        assert!(t.find(cx, ("helm-detail-problem", 0usize)).is_none());
+    }
+
+    #[gpui_kit::test]
+    async fn a_release_in_a_config_map_is_read_with_that_driver(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        let view = seeded(cx, &t, vec![release_with("web", "failed")]);
+        let details = HelmDetails {
+            name: "web".into(),
+            namespace: "demo".into(),
+            status: "failed".into(),
+            more_stored: true,
+            in_config_map: true,
+            ..HelmDetails::default()
+        };
+        view.update(cx, |view, cx| {
+            let lines = pane_lines(Pane::Details, HelmOutput::Details(details.into()));
+            view.pane_loaded(Ok((Some(2), lines)), cx);
+            assert_eq!(
+                view.more_command().as_deref(),
+                Some("HELM_DRIVER=configmap helm history web -n demo --kube-context kind-beta")
+            );
+        });
+    }
+
+    #[gpui_kit::test]
     async fn a_newer_revision_read_carries_no_older_problem(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let t = open_workspace(cx, dir.path()).await;
@@ -3292,8 +3370,7 @@ mod tests {
     // what was read.
     #[gpui_kit::test]
     async fn an_incomplete_list_says_what_left_it_so(cx: &mut TestAppContext) {
-        use flint_core::helm::{Driver, LimitedView, MAX_ROWS, MAX_STORED};
-        assert_eq!(MAX_STORED, 20_000, "the number the note names");
+        use flint_core::helm::{Driver, LimitedView, MAX_ROWS};
         let dir = tempfile::tempdir().unwrap();
         let t = open_workspace(cx, dir.path()).await;
         let view = seeded(cx, &t, Vec::new());

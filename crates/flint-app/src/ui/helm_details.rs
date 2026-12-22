@@ -10,7 +10,9 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{HelmView, Lines, Load, Pane, one_line, read_clock, status_color};
+use super::{
+    HelmView, Lines, Load, MORE_STORED_IN_CONFIG_MAP, Pane, one_line, read_clock, status_color,
+};
 use crate::ui::dashboard::{shell_word, showable};
 use crate::ui::registry;
 
@@ -96,14 +98,19 @@ impl HelmView {
     /// [`history_command`] of the release whose Details say that Helm stored more.
     pub(super) fn more_command(&self) -> Option<String> {
         let release = self.selected_release()?;
-        match &self.content {
-            Load::Ready(lines)
-                if self.pane == Pane::Details && status_and_reason(lines).2.is_some() =>
-            {
-                history_command(&release.name, &release.namespace, &self.cluster)
-            }
-            _ => None,
-        }
+        let Load::Ready(lines) = &self.content else {
+            return None;
+        };
+        let note = status_and_reason(lines)
+            .2
+            .filter(|_| self.pane == Pane::Details)?;
+        let command = history_command(&release.name, &release.namespace, &self.cluster)?;
+        Some(if note == MORE_STORED_IN_CONFIG_MAP {
+            // `helm` looks in Secrets unless told otherwise.
+            format!("HELM_DRIVER=configmap {command}")
+        } else {
+            command
+        })
     }
 
     /// What the problem feed says of the selected release: how long it has been a problem, and
@@ -113,8 +120,16 @@ impl HelmView {
             return Vec::new();
         };
         // The feed and the suppression are of the row listed: they say nothing of a newer
-        // revision read since.
-        if self.needs_reopen() || self.read_revision != Some(release.revision) {
+        // revision read since, or of one whose status changed, as an upgrade's does when it
+        // completes.
+        let status_read = match &self.content {
+            Load::Ready(lines) => status_and_reason(lines).0,
+            _ => "",
+        };
+        if self.needs_reopen()
+            || self.read_revision != Some(release.revision)
+            || status_read != release.status
+        {
             return Vec::new();
         }
         let mut fields = Vec::new();
