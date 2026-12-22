@@ -37,14 +37,15 @@ impl DetailView {
             ));
         }
         let sections = match &self.fetch {
-            Fetch::Loaded { detail, overview } => {
+            Fetch::Loaded { overview, .. } => {
                 let mut sections = vec![
                     ("Labels", overview.labels.len()),
                     ("Annotations", overview.annotations.len()),
                     ("Owners", overview.owners.len()),
                     ("Conditions", overview.conditions.len()),
-                    ("Events", detail.events.len()),
                 ];
+                // As the heading: no number for events that could not be read.
+                sections.extend(self.events.count().map(|count| ("Events", count)));
                 if let Some(secret) = &overview.secret {
                     sections.push(("Data", secret.entries.len()));
                 }
@@ -65,7 +66,7 @@ impl DetailView {
             fetch,
             error,
             fetching: self.fetching,
-            labels_open: self.show_labels,
+            labels_open: self.labels_open(),
             annotations_open: self.show_annotations,
             managed_fields_shown: self.show_managed_fields,
             sections,

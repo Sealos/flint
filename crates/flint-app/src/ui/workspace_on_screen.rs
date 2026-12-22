@@ -200,13 +200,20 @@ impl Workspace {
     }
 
     /// As the workspace draws: a Logs or Shell still waiting for an object that left the screen
-    /// is dropped, and the list learns whether the details it speaks of are shown.
+    /// is dropped, the list learns whether the details it speaks of are shown, and the pane
+    /// whether to keep its events current.
     pub(super) fn follow_screen(&mut self, cx: &mut Context<Self>) {
         let details = self.drawn_panes(cx).detail;
         if let Some(list) = &self.list
             && list.read(cx).details_shown() != details
         {
             list.update(cx, |list, cx| list.set_details_shown(details, cx));
+        }
+        let details = details && !self.settings_page.open;
+        if let Some(detail) = &self.detail
+            && detail.read(cx).is_on_screen() != details
+        {
+            detail.update(cx, |detail, cx| detail.set_on_screen(details, cx));
         }
         if let Some(detail) = self.detail.clone()
             && detail.read(cx).waits_for_the_pane()

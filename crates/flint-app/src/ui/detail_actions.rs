@@ -22,8 +22,8 @@ use super::super::registry::{
     ActionError, ApplyYamlEdit, BackToYamlEdit, Bind, CancelYamlEdit, Close, EditYaml,
     GoToYamlProblem, NextYamlProblem, OnView, OpenContainerLogs, OpenContainerShell, OpenLogs,
     OpenPreviousLogs, OpenShell, PreviousYamlProblem, Refresh, ReloadYamlEdit, ReviewYamlEdit,
-    RunShellCommand, ShowOverview, ShowYaml, ToggleAnnotations, ToggleLabels, ToggleManagedFields,
-    ToggleSecretValue,
+    RunShellCommand, ShowOverview, ShowYaml, ToggleAnnotations, ToggleIdentifiers, ToggleLabels,
+    ToggleManagedFields, ToggleSecretValue,
 };
 use super::super::shell_command::ShellCommand;
 use super::super::terminal_model::{self, BoundPod, ShellRequest};
@@ -248,7 +248,11 @@ impl DetailView {
                 view.step_edit_problem(false, window, cx)
             })
             .bind::<ToggleLabels>(|view, _, _, cx| {
-                view.show_labels = !view.show_labels;
+                view.show_labels = Some(!view.labels_open());
+                cx.notify();
+            })
+            .bind::<ToggleIdentifiers>(|view, _, _, cx| {
+                view.show_identifiers = !view.show_identifiers;
                 cx.notify();
             })
             .bind::<ToggleAnnotations>(|view, _, _, cx| {

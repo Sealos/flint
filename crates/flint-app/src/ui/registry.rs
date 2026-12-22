@@ -314,6 +314,8 @@ actions!(
         ToggleManagedFields,
         ToggleLabels,
         ToggleAnnotations,
+        /// Show or hide the object's uid, versions and finalizers.
+        ToggleIdentifiers,
         /// Edit the object's YAML.
         EditYaml,
         /// Run a server dry run of the edit and show its diff.
@@ -1051,6 +1053,24 @@ pub struct OpenObject {
     pub cluster: Option<String>,
     #[serde(default)]
     pub server: Option<String>,
+}
+
+/// Open another object the detail pane's object names (its owner, a pod's node, a Secret's
+/// `ExternalSecret`), on the cluster and connection the pane's object was read on.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct OpenRelatedObject {
+    /// The API group, empty for the core group, and the kind as the reference names them.
+    #[serde(default)]
+    pub group: String,
+    pub kind: String,
+    #[serde(default)]
+    pub namespace: Option<String>,
+    pub name: String,
+    /// Only the object with this uid: another one that has its name now is refused.
+    #[serde(default)]
+    pub uid: Option<String>,
 }
 
 /// Review a refresh of one `ExternalSecret` the External Secrets screen shows, then confirm it
@@ -3440,6 +3460,32 @@ const OBJECT: &[Arg] = &[
     },
     arg("name", "object name", ArgKind::Text),
 ];
+const RELATED_OBJECT: &[Arg] = &[
+    Arg {
+        name: "group",
+        description: "API group; leave out for the core group",
+        required: false,
+        kind: ArgKind::Text,
+    },
+    arg(
+        "kind",
+        "kind, as the object names it: ReplicaSet",
+        ArgKind::Text,
+    ),
+    Arg {
+        name: "namespace",
+        description: "namespace; leave out for cluster-scoped kinds",
+        required: false,
+        kind: ArgKind::Namespace,
+    },
+    arg("name", "object name", ArgKind::Text),
+    Arg {
+        name: "uid",
+        description: "open it only if it still has this uid",
+        required: false,
+        kind: ArgKind::Text,
+    },
+];
 const EXTERNAL_SECRET: &[Arg] = &[
     arg(
         "namespace",
@@ -4921,6 +4967,13 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::View, S::Workspace)
         .hidden(),
+        Spec::with_args::<OpenRelatedObject>(
+            "Open Related Object…",
+            "Open an object the shown one names, such as its owner, on the same cluster.",
+            RELATED_OBJECT,
+        )
+        .of(C::Detail, S::Workspace)
+        .hidden(),
         Spec::with_args::<OpenHomeProblemList>(
             "Open Home Problem List…",
             "Open the problems counted on a watched cluster's card.",
@@ -5488,6 +5541,11 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<ToggleAnnotations>(
             "Toggle Annotations",
             "Expand or collapse the annotations.",
+        )
+        .of(C::Detail, S::Detail),
+        Spec::unit::<ToggleIdentifiers>(
+            "Toggle Details",
+            "Show or hide the object's UID, versions and finalizers.",
         )
         .of(C::Detail, S::Detail),
         Spec::with_args::<ToggleSecretValue>(

@@ -2288,6 +2288,10 @@ impl Workspace {
             name: row.name,
             uid: row.uid,
         };
+        if self.refuses_replacement(&object, window, cx) {
+            list.update(cx, |list, cx| list.clear_selection(cx));
+            return;
+        }
         if self
             .detail
             .as_ref()

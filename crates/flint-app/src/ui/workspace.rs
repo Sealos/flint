@@ -371,6 +371,8 @@ pub struct Workspace {
     right_selected: bool,
     /// The detail pane, when it outlived its list to keep an edit.
     held_edit: Option<unapplied::HeldEdit>,
+    /// The object a followed link means, until its row is selected.
+    followed: Option<related::Followed>,
     /// What last had focus in the list or the detail with no dialog open, and the layout that
     /// hides it: a dialog gives focus back to it, though it may have been hidden meanwhile.
     pane_focus: Option<(WeakFocusHandle, MainPanes)>,
@@ -671,6 +673,7 @@ impl Workspace {
             menu_row_pending: false,
             right_selected: false,
             held_edit: None,
+            followed: None,
             pane_focus: None,
             dock,
             dock_maximized: false,
@@ -2245,6 +2248,10 @@ impl Workspace {
                     name: selected.name.clone(),
                     uid: selected.uid.clone(),
                 };
+                if self.refuses_replacement(&object, window, cx) {
+                    list.update(cx, |list, cx| list.clear_selection(cx));
+                    return;
+                }
                 if self
                     .detail
                     .as_ref()
@@ -5683,6 +5690,9 @@ mod settings_network;
 
 #[path = "workspace_settings_webhook.rs"]
 mod settings_webhook;
+
+#[path = "workspace_related.rs"]
+mod related;
 
 #[path = "workspace_row_actions.rs"]
 mod row_actions;

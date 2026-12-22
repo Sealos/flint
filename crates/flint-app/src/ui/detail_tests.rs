@@ -263,14 +263,14 @@ async fn the_detail_pane_shows_the_fetched_object(cx: &mut TestAppContext) {
     assert!(!yaml.contains("managedFields"), "{yaml}");
     // Labels start open, annotations closed.
     assert_eq!(
-        v.read_with(cx, |v, _| (v.show_labels, v.show_annotations)),
+        v.read_with(cx, |v, _| (v.labels_open(), v.show_annotations)),
         (true, false)
     );
     t.dispatch(cx, "detail::ToggleLabels", Value::Null).unwrap();
     t.dispatch(cx, "detail::ToggleAnnotations", Value::Null)
         .unwrap();
     assert_eq!(
-        v.read_with(cx, |v, _| (v.show_labels, v.show_annotations)),
+        v.read_with(cx, |v, _| (v.labels_open(), v.show_annotations)),
         (false, true)
     );
     // Not a Secret: no values to reveal.
@@ -1132,3 +1132,9 @@ async fn a_pod_overview_shows_its_containers(cx: &mut TestAppContext) {
         .expect("a Containers section");
     assert_eq!(state.label(), Some("Waiting: CrashLoopBackOff"));
 }
+
+#[path = "detail_current_tests.rs"]
+mod current_tests;
+
+#[path = "detail_related_tests.rs"]
+mod related_tests;

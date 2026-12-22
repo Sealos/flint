@@ -29,7 +29,7 @@ use crate::logs::{
 use crate::manager::ClusterManager;
 use crate::port_forward::{ForwardRequest, PortForward};
 use crate::protection::{GatedClient, SessionUnlocks, WriteRefusal};
-use crate::read::{KindId, ObjectDetail};
+use crate::read::{KindId, ObjectDetail, ObjectEvents};
 use crate::recheck::{ContextPin, RECHECK_EVERY};
 use crate::settings::{Appearance, ClusterPin, Settings, WatchMode};
 use crate::sign_in_click::SignInClick;
@@ -590,6 +590,15 @@ pub(crate) enum Request {
         /// Set for a row of a running set: checked before a client is taken.
         member: Option<AdmittedMember>,
         reply: oneshot::Sender<Result<Arc<ObjectDetail>, String>>,
+    },
+    /// The events about one object, without the object.
+    FetchObjectEvents {
+        cluster: ClusterId,
+        namespace: Option<String>,
+        uid: String,
+        /// Set for a row of a running set: checked before a client is taken.
+        member: Option<AdmittedMember>,
+        reply: oneshot::Sender<Result<ObjectEvents, String>>,
     },
     /// The OpenAPI v3 schemas of `api_version`, for the editor's inline validation.
     FetchSchemas {
@@ -2157,6 +2166,43 @@ impl CoreHandle {
                     kind: kind.clone(),
                     namespace: namespace.map(str::to_owned),
                     name: name.to_owned(),
+                    member,
+                    reply,
+                })
+                .map_err(drop),
+            Err(_) => Err(()),
+        };
+        async move {
+            if let Some(refused) = refused {
+                return Err(refused);
+            }
+            if sent.is_err() {
+                return Err("the core is not running".to_owned());
+            }
+            rx.await
+                .unwrap_or_else(|_| Err("the core stopped before answering".to_owned()))
+        }
+    }
+
+    /// Reads the events about the object `uid` again, as [`Self::fetch_object`] reads them, for a
+    /// detail view that stays open: an event does not change its object. `namespace` is the
+    /// object's. The future works on any executor and fails if the cluster is not connected.
+    pub fn fetch_object_events(
+        &self,
+        cluster: &str,
+        namespace: Option<&str>,
+        uid: &str,
+    ) -> impl Future<Output = Result<ObjectEvents, String>> + Send + 'static {
+        let (reply, rx) = oneshot::channel();
+        let binding = self.read_binding(cluster);
+        let refused = binding.as_ref().err().cloned();
+        let sent = match binding {
+            Ok(member) => self
+                .requests
+                .push(Request::FetchObjectEvents {
+                    cluster: cluster.to_owned(),
+                    namespace: namespace.map(str::to_owned),
+                    uid: uid.to_owned(),
                     member,
                     reply,
                 })

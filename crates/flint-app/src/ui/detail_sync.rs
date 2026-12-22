@@ -150,12 +150,14 @@ impl Freshness {
 /// outage and a relative one would stop counting.
 pub(super) fn last_updated(at: Option<Timestamp>) -> String {
     match at {
-        Some(at) => format!(
-            "Last updated {}. Ages are as of then.",
-            clock(at, &TimeZone::system(), Timestamp::now())
-        ),
+        Some(at) => format!("Last updated {}. Ages are as of then.", time_of(at)),
         None => "Last updated: unknown.".to_owned(),
     }
+}
+
+/// `at` as the pane's notes name a time: the clock time, with the day unless it is today.
+pub(super) fn time_of(at: Timestamp) -> String {
+    clock(at, &TimeZone::system(), Timestamp::now())
 }
 
 fn clock(at: Timestamp, tz: &TimeZone, now: Timestamp) -> String {

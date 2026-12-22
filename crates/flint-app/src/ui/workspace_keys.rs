@@ -429,7 +429,11 @@ impl Workspace {
             .as_ref()
             .filter(|_| !covered && !self.detail_hidden_by_menu(cx))
         {
-            panes.push((Pane::Detail, detail.read(cx).focus_handle().clone()));
+            let detail = detail.read(cx);
+            panes.push((Pane::Detail, detail.focus_handle().clone()));
+            // Its links to other objects, in the order they are drawn.
+            let links = detail.link_stops().iter().cloned();
+            panes.extend(links.map(|link| (Pane::Detail, link)));
         }
         panes.extend(stack);
         panes.extend(notice);
@@ -480,6 +484,11 @@ impl Workspace {
         if panes[next].0 == Pane::Sidebar {
             self.sidebar_blocks
                 .reveal_focused(&self.sidebar_scroll, window, cx);
+        }
+        if panes[next].0 == Pane::Detail
+            && let Some(detail) = &self.detail
+        {
+            detail.read(cx).reveal_focused_link(window, cx);
         }
         // The switch itself takes focus, so Space and Enter work it as they do any switch.
         if panes[next].0 == Pane::SignIn {

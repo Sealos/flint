@@ -120,7 +120,7 @@ pub use problems::{
     ProblemSubject, ProblemWaits, ReplicaSetIndex, Scaler, ScalingIssue,
 };
 pub use protection::{Protection, SessionUnlocks, WriteRefusal};
-pub use read::{KindId, KindInfo, ObjectDetail, group_rank};
+pub use read::{KindId, KindInfo, ObjectDetail, ObjectEvents, group_rank};
 pub use recheck::DefinitionHolds;
 pub use replicas::{Health, ReplicaFacts, ReplicaKind, Rollout, UpdateMode};
 pub use settings::{Appearance, GlobalAlerts, Keymap, Settings, WatchMode};

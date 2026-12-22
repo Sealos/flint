@@ -85,6 +85,7 @@ mod narrow_text;
 mod nav;
 mod notice;
 mod object;
+mod object_links;
 mod palette;
 mod palette_model;
 mod pending_threshold;

@@ -2,6 +2,7 @@
 //! feed's metrics poll, as the rings of the Usage section ([`super::ring`]). The pane makes no
 //! request of its own.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use flint_core::metrics::{Amounts, Cpu, Memory, PodBudget, PodBudgetCheck, Share, Usage, share};
@@ -11,10 +12,24 @@ use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use serde_json::Value;
 
 use super::super::list_usage::{
-    UNKNOWN_TEXT, UsageSource, UsageSubject, cpu_amount, memory_amount,
+    FINISHED, NOT_REPORTED, NOT_RUNNING_YET, UNKNOWN_TEXT, UsageSource, UsageSubject, cpu_amount,
+    memory_amount,
 };
-use super::super::list_usage_workloads::Totals;
+use super::super::list_usage_workloads::{Reporting, Totals};
 use super::ring::RingSpec;
+
+/// What the section says when the cluster has no metrics-server.
+const NOT_INSTALLED: &str = "CPU and memory need metrics-server, which this cluster does not \
+                             have. The cluster overview shows how to install it.";
+/// And when nothing polls the cluster's metrics.
+const NO_FEED: &str = "CPU and memory appear while the cluster overview is open or the cluster is \
+                       watched in the background.";
+/// Why a pod whose containers all wait or ended has no reading.
+const NOT_RUNNING: &str = "Pod is not running: its containers are waiting or have ended.";
+/// Why a deleted object has no reading.
+const DELETED: &str = "The object was deleted.";
+/// Why a workload's use is not known though pods' use is.
+const PODS_UNREAD: &str = "Which pods belong to it has not been read.";
 
 /// What the object's own definition gives to compare use with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,8 +41,14 @@ enum Budget {
 /// What the Usage section shows.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum UsagePanel {
-    Hint(&'static str),
-    Rings { cpu: UsageRing, memory: UsageRing },
+    /// Why there is nothing to show.
+    Hint(Cow<'static, str>),
+    Rings {
+        cpu: UsageRing,
+        memory: UsageRing,
+        /// Which part of a workload's pods the amounts cover, when it is not all of them.
+        partial: Option<String>,
+    },
 }
 
 /// One metric of the Usage section: a ring, or only text when there is nothing to compare with.
@@ -36,9 +57,9 @@ pub(super) struct UsageRing {
     pub label: &'static str,
     pub spec: Option<RingSpec>,
     /// The number and caption of the ring: the share of the limit, request or allocatable. Without
-    /// a ring, the amount in use, or `unknown`.
+    /// a ring, the amount in use, which the first line says too: only a ring draws it.
     pub center: String,
-    /// The exact amounts and shares, one per line.
+    /// The exact amounts and shares, one per line. Never empty.
     pub lines: Vec<String>,
 }
 
@@ -51,6 +72,8 @@ pub(super) struct DetailUsage {
     thresholds: Thresholds,
     /// The object's `creationTimestamp`, Unix seconds: a sample from before it is another's.
     created: Option<i64>,
+    /// Why the fetched pod may have no reading.
+    missing: &'static str,
     /// The object was deleted, so a reading under its name is now another object's.
     deleted: bool,
     /// A workload's uid, which names its pods' owner.
@@ -66,8 +89,8 @@ enum WorkloadReading {
     /// Not worked out: the pane shows no workload, or has no uid for it yet.
     #[default]
     Unread,
-    /// No pod is running and reporting.
-    Idle,
+    /// No pod is running and reporting, of this many that have not finished.
+    Idle(usize),
     Totals(Totals),
 }
 
@@ -91,7 +114,7 @@ impl DetailUsage {
         self.workload = match (&self.source, &self.uid) {
             (UsageSource::Workloads(..), Some(uid)) => match self.source.workload_totals(uid) {
                 Some(totals) => WorkloadReading::Totals(totals),
-                None => WorkloadReading::Idle,
+                None => WorkloadReading::Idle(self.source.silent_pods(uid)),
             },
             _ => WorkloadReading::Unread,
         };
@@ -123,6 +146,10 @@ impl DetailUsage {
             .and_then(Value::as_str)
             .map(Into::into);
         self.read_workload();
+        self.missing = match subject {
+            Some(UsageSubject::Pods) => missing_pod_reading(object),
+            _ => NOT_REPORTED,
+        };
         self.budget = match subject {
             Some(UsageSubject::Pods) => object
                 .get("spec")
@@ -142,14 +169,15 @@ impl DetailUsage {
     pub(super) fn panel(&self, namespace: Option<&str>, name: &str) -> Option<UsagePanel> {
         match &self.source {
             UsageSource::Hidden => None,
-            UsageSource::NoFeed | UsageSource::NotInstalled => {
-                self.source.hint().map(UsagePanel::Hint)
-            }
-            UsageSource::Unknown | UsageSource::Unread(_) => Some(unknown_rings()),
+            UsageSource::NoFeed => Some(UsagePanel::Hint(NO_FEED.into())),
+            UsageSource::NotInstalled => Some(UsagePanel::Hint(NOT_INSTALLED.into())),
+            UsageSource::Unread(gap) => Some(UsagePanel::Hint(gap.text())),
+            UsageSource::Unknown if self.deleted => Some(unknown(DELETED)),
+            UsageSource::Unknown => Some(unknown(PODS_UNREAD)),
             UsageSource::Workloads(..) => Some(match self.workload {
                 WorkloadReading::Totals(totals) => workload_rings(totals, &self.thresholds),
-                WorkloadReading::Idle => idle_rings(),
-                WorkloadReading::Unread => unknown_rings(),
+                WorkloadReading::Idle(unfinished) => idle(unfinished),
+                WorkloadReading::Unread => unknown(PODS_UNREAD),
             }),
             UsageSource::Nodes(usage, capacity) => Some(match usage.get(name) {
                 Some(&used) => {
@@ -173,7 +201,7 @@ impl DetailUsage {
                         &self.thresholds,
                     )
                 }
-                None => unknown_rings(),
+                None => unknown(NOT_REPORTED),
             }),
             UsageSource::Pods(usage, _) => {
                 let key = (namespace?.to_owned(), name.to_owned());
@@ -188,37 +216,60 @@ impl DetailUsage {
                         };
                         pod_rings(sample.usage, budget, &self.thresholds)
                     }
-                    None => unknown_rings(),
+                    None => unknown(self.missing),
                 })
             }
         }
     }
 }
 
-/// A workload with no pod running and reporting.
-fn idle_rings() -> UsagePanel {
-    let idle = |label| UsageRing {
-        label,
-        spec: None,
-        center: "none".to_owned(),
-        lines: vec!["no pod is running and reporting".to_owned()],
+/// A workload with no pod running and reporting, though `unfinished` of its pods have not finished.
+fn idle(unfinished: usize) -> UsagePanel {
+    let reporting = Reporting {
+        pods: 0,
+        of: unfinished,
     };
-    UsagePanel::Rings {
-        cpu: idle("CPU"),
-        memory: idle("Memory"),
+    UsagePanel::Hint(match reporting.text() {
+        Some(text) => format!("No pod is running and reporting metrics: {text}.").into(),
+        None => "No pod is running and reporting metrics.".into(),
+    })
+}
+
+fn unknown(why: &str) -> UsagePanel {
+    UsagePanel::Hint(format!("CPU and memory are unknown. {why}").into())
+}
+
+/// Why the poll may have no reading of the fetched `pod`: the list's reasons, and that every
+/// container waits or ended, which a list does not know.
+fn missing_pod_reading(pod: &Value) -> &'static str {
+    match pod.pointer("/status/phase").and_then(Value::as_str) {
+        Some("Succeeded" | "Failed") => return FINISHED,
+        Some("Pending") => return NOT_RUNNING_YET,
+        _ => {}
+    }
+    let statuses = pod
+        .pointer("/status/containerStatuses")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let stopped = |status: &Value| {
+        let state = status.get("state");
+        ["waiting", "terminated"]
+            .iter()
+            .any(|key| state.is_some_and(|state| state.get(key).is_some()))
+    };
+    if !statuses.is_empty() && statuses.iter().all(stopped) {
+        NOT_RUNNING
+    } else {
+        NOT_REPORTED
     }
 }
 
-fn unknown_rings() -> UsagePanel {
-    let unknown = |label| UsageRing {
-        label,
-        spec: None,
-        center: UNKNOWN_TEXT.to_owned(),
-        lines: Vec::new(),
-    };
+/// Two rings over all of what the object uses.
+fn whole(cpu: UsageRing, memory: UsageRing) -> UsagePanel {
     UsagePanel::Rings {
-        cpu: unknown("CPU"),
-        memory: unknown("Memory"),
+        cpu,
+        memory,
+        partial: None,
     }
 }
 
@@ -332,23 +383,23 @@ fn measures<'a>(used: Usage, thresholds: &'a Thresholds) -> (Measure<'a>, Measur
 fn pod_rings(used: Usage, budget: Option<PodBudget>, thresholds: &Thresholds) -> UsagePanel {
     let (cpu, memory) = measures(used, thresholds);
     match budget {
-        Some(budget) => UsagePanel::Rings {
-            cpu: cpu.ring(
+        Some(budget) => whole(
+            cpu.ring(
                 budget.requests.cpu.map(Cpu::nanos),
                 budget.limits.cpu.map(Cpu::nanos),
                 "limit",
             ),
-            memory: memory.ring(
+            memory.ring(
                 budget.requests.memory.map(Memory::bytes),
                 budget.limits.memory.map(Memory::bytes),
                 "limit",
             ),
-        },
+        ),
         // The sample covers other containers than the spec's: no percentage would be true.
-        None => UsagePanel::Rings {
-            cpu: cpu.text_only("requests and limits"),
-            memory: memory.text_only("requests and limits"),
-        },
+        None => whole(
+            cpu.text_only("requests and limits"),
+            memory.text_only("requests and limits"),
+        ),
     }
 }
 
@@ -356,15 +407,24 @@ fn pod_rings(used: Usage, budget: Option<PodBudget>, thresholds: &Thresholds) ->
 /// requests and limits summed (a limit total exists only if every pod sets one).
 fn workload_rings(totals: Totals, thresholds: &Thresholds) -> UsagePanel {
     let (cpu, memory) = measures(totals.usage(), thresholds);
-    if !totals.budgeted {
-        return UsagePanel::Rings {
-            cpu: cpu.text_only("requests and limits"),
-            memory: memory.text_only("requests and limits"),
-        };
-    }
+    let (cpu, memory) = if totals.budgeted {
+        (
+            cpu.ring(totals.cpu.request, totals.cpu.limit, "limit"),
+            memory.ring(totals.memory.request, totals.memory.limit, "limit"),
+        )
+    } else {
+        (
+            cpu.text_only("requests and limits"),
+            memory.text_only("requests and limits"),
+        )
+    };
     UsagePanel::Rings {
-        cpu: cpu.ring(totals.cpu.request, totals.cpu.limit, "limit"),
-        memory: memory.ring(totals.memory.request, totals.memory.limit, "limit"),
+        cpu,
+        memory,
+        partial: totals
+            .reporting()
+            .text()
+            .map(|text| format!("{text}. The others are not in these amounts.")),
     }
 }
 
@@ -386,18 +446,18 @@ fn node_rings(
             None => measure.text_only("allocatable"),
         };
     let allocatable = allocatable.unwrap_or_default();
-    UsagePanel::Rings {
-        cpu: ring(
+    whole(
+        ring(
             &cpu,
             requests.cpu.map(Cpu::nanos),
             allocatable.cpu.map(Cpu::nanos),
         ),
-        memory: ring(
+        ring(
             &memory,
             requests.memory.map(Memory::bytes),
             allocatable.memory.map(Memory::bytes),
         ),
-    }
+    )
 }
 
 #[cfg(test)]
@@ -407,7 +467,7 @@ mod tests {
     use flint_core::metrics::{ContainerMetrics, PodMetrics};
     use serde_json::json;
 
-    use super::super::super::list_usage::{NO_FEED_HINT, NOT_INSTALLED_HINT};
+    use super::super::super::list_usage::MetricsGap;
     use super::super::ring::Tone;
     use super::*;
 
@@ -462,13 +522,21 @@ mod tests {
 
     fn rings(panel: Option<UsagePanel>) -> (UsageRing, UsageRing) {
         match panel {
-            Some(UsagePanel::Rings { cpu, memory }) => (cpu, memory),
+            Some(UsagePanel::Rings { cpu, memory, .. }) => (cpu, memory),
             other => panic!("expected rings, got {other:?}"),
         }
     }
 
-    fn unknown_ring(ring: &UsageRing) -> bool {
-        ring.spec.is_none() && ring.center == UNKNOWN_TEXT && ring.lines.is_empty()
+    /// What the section says in place of amounts.
+    fn hint(panel: Option<UsagePanel>) -> String {
+        match panel {
+            Some(UsagePanel::Hint(hint)) => hint.into_owned(),
+            other => panic!("expected a hint, got {other:?}"),
+        }
+    }
+
+    fn unknown_text(why: &str) -> String {
+        format!("CPU and memory are unknown. {why}")
     }
 
     #[test]
@@ -607,8 +675,10 @@ mod tests {
     #[test]
     fn a_pod_the_poll_did_not_report_is_unknown_not_zero() {
         let detail = pod_detail(pod_source(&["app"], usage(1, 1)));
-        let (cpu, memory) = rings(detail.panel(Some("ns"), "other"));
-        assert!(unknown_ring(&cpu) && unknown_ring(&memory));
+        assert_eq!(
+            hint(detail.panel(Some("ns"), "other")),
+            unknown_text(NOT_REPORTED)
+        );
     }
 
     fn node_detail(source: UsageSource, object: &Value) -> DetailUsage {
@@ -636,8 +706,7 @@ mod tests {
         );
         assert_eq!(memory.center, "50% of allocatable");
         assert_eq!(memory.lines, ["512 MiB used", "50% of 1.0 GiB allocatable"]);
-        let (cpu, memory) = rings(detail.panel(None, "n2"));
-        assert!(unknown_ring(&cpu) && unknown_ring(&memory));
+        assert_eq!(hint(detail.panel(None, "n2")), unknown_text(NOT_REPORTED));
     }
 
     #[test]
@@ -661,7 +730,7 @@ mod tests {
         assert!(!detail.set_source(UsageSource::NotInstalled));
         assert_eq!(
             detail.panel(Some("ns"), "web"),
-            Some(UsagePanel::Hint(NOT_INSTALLED_HINT))
+            Some(UsagePanel::Hint(NOT_INSTALLED.into()))
         );
     }
 
@@ -671,7 +740,7 @@ mod tests {
         detail.set_source(UsageSource::NoFeed);
         assert_eq!(
             detail.panel(Some("ns"), "web"),
-            Some(UsagePanel::Hint(NO_FEED_HINT))
+            Some(UsagePanel::Hint(NO_FEED.into()))
         );
     }
 
@@ -682,8 +751,10 @@ mod tests {
             Some(UsageSubject::Pods),
             &json!({"metadata": {"creationTimestamp": "1970-01-01T00:16:40Z"}}),
         );
-        let (cpu, memory) = rings(detail.panel(Some("ns"), "web"));
-        assert!(unknown_ring(&cpu) && unknown_ring(&memory));
+        assert_eq!(
+            hint(detail.panel(Some("ns"), "web")),
+            unknown_text(NOT_REPORTED)
+        );
     }
 
     #[test]
@@ -691,15 +762,16 @@ mod tests {
         let mut detail = pod_detail(UsageSource::Unknown);
         detail.mark_deleted();
         assert!(!detail.set_source(pod_source(&["app"], usage(100, 200))));
-        let (cpu, memory) = rings(detail.panel(Some("ns"), "web"));
-        assert!(unknown_ring(&cpu) && unknown_ring(&memory));
+        assert_eq!(hint(detail.panel(Some("ns"), "web")), unknown_text(DELETED));
     }
 
     #[test]
     fn a_failed_poll_is_unknown() {
         let detail = pod_detail(UsageSource::Unknown);
-        let (cpu, memory) = rings(detail.panel(Some("ns"), "web"));
-        assert!(unknown_ring(&cpu) && unknown_ring(&memory));
+        assert_eq!(
+            hint(detail.panel(Some("ns"), "web")),
+            unknown_text(PODS_UNREAD)
+        );
     }
 
     #[test]
@@ -856,9 +928,80 @@ mod tests {
     #[test]
     fn a_workload_with_no_pod_reporting_says_so_and_is_not_unknown() {
         let detail = workload_detail(&[("u1", "a")], "another");
-        let (cpu, _) = rings(detail.panel(Some("ns"), "other"));
-        assert_eq!(cpu.spec, None);
-        assert_eq!(cpu.center, "none");
-        assert!(!unknown_ring(&cpu));
+        let text = hint(detail.panel(Some("ns"), "other"));
+        assert_eq!(text, "No pod is running and reporting metrics.");
+        assert_eq!(
+            idle(3),
+            UsagePanel::Hint(
+                "No pod is running and reporting metrics: 0 of 3 pods reporting.".into()
+            )
+        );
+    }
+
+    // covers #1455: a workload's rings say which part of its pods they cover.
+    #[test]
+    fn a_workload_says_when_some_of_its_pods_are_not_counted() {
+        let partial = |unfinished| {
+            let total = super::super::super::list_usage_workloads::Total::default();
+            let totals = Totals {
+                cpu: total,
+                memory: total,
+                pods: 2,
+                unfinished,
+                budgeted: true,
+            };
+            match workload_rings(totals, &Thresholds::default()) {
+                UsagePanel::Rings { partial, .. } => partial,
+                other => panic!("expected rings, got {other:?}"),
+            }
+        };
+        let text = partial(5).expect("three pods are missing");
+        assert!(text.starts_with("2 of 5 pods reporting"), "{text}");
+        assert_eq!(partial(2), None);
+    }
+
+    // covers #1455: a pod without a reading says why, as far as its own status tells.
+    #[test]
+    fn a_pod_without_a_reading_says_why() {
+        let why = |status: Value| {
+            let mut detail = DetailUsage::default();
+            detail.set_object(Some(UsageSubject::Pods), &json!({"status": status}));
+            detail.set_source(pod_source(&["app"], usage(1, 1)));
+            hint(detail.panel(Some("ns"), "other"))
+        };
+        let states = |states: &[&str]| {
+            let statuses: Vec<_> = states.iter().map(|s| json!({"state": {*s: {}}})).collect();
+            why(json!({"phase": "Running", "containerStatuses": statuses}))
+        };
+        assert_eq!(states(&["waiting"]), unknown_text(NOT_RUNNING));
+        assert_eq!(
+            states(&["waiting", "terminated"]),
+            unknown_text(NOT_RUNNING)
+        );
+        assert_eq!(states(&["waiting", "running"]), unknown_text(NOT_REPORTED));
+        assert_eq!(states(&["running"]), unknown_text(NOT_REPORTED));
+        assert_eq!(
+            why(json!({"phase": "Pending"})),
+            unknown_text(NOT_RUNNING_YET)
+        );
+        assert_eq!(why(json!({"phase": "Succeeded"})), unknown_text(FINISHED));
+    }
+
+    // covers #1455: the pane has no columns, so it never speaks of them, and a read that failed
+    // gives its reason.
+    #[test]
+    fn the_pane_never_mentions_columns() {
+        for source in [
+            UsageSource::NoFeed,
+            UsageSource::NotInstalled,
+            UsageSource::Unknown,
+            UsageSource::Unread(MetricsGap::Forbidden),
+            UsageSource::Unread(MetricsGap::Stopped),
+        ] {
+            let text = hint(pod_detail(source.clone()).panel(Some("ns"), "web"));
+            assert!(!text.contains("column"), "{source:?}: {text}");
+        }
+        let forbidden = pod_detail(UsageSource::Unread(MetricsGap::Forbidden));
+        assert!(hint(forbidden.panel(Some("ns"), "web")).contains("does not allow"));
     }
 }

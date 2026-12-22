@@ -8,10 +8,10 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use flint_core::conditions::{ConditionHealth, condition_health};
-use flint_core::read::event_time;
 use flint_core::table::{human_duration, unix_now};
-use flint_core::{ClusterId, CoreHandle, KindId, ObjectDetail, SyncState, WorkloadKind};
+use flint_core::{
+    ClusterId, CoreHandle, KindId, ObjectDetail, ObjectEvents, SyncState, WorkloadKind,
+};
 use gpui_kit::base::{TestSupportExt as _, TestTextExt as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::diff::Diff;
@@ -27,6 +27,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::focus::RevealBlocks;
 use super::icons::FlintIcon;
 use super::list::tabular_figures;
 use super::list_usage::{UsageSource, UsageSubject};
@@ -41,8 +42,8 @@ use super::registry::{
     self, ApplyYamlEdit, BackToYamlEdit, CancelYamlEdit, Close, EditYaml, OpenContainerLogs,
     OpenContainerShell, OpenLogs, OpenPreviousLogs, OpenShell, OpenShellWithCommand,
     RecordSelected, Refresh, ReloadYamlEdit, ReviewYamlEdit, ShowHelmReleases, ShowOverview,
-    ShowYaml, StopSelectedRecording, ToggleAnnotations, ToggleLabels, ToggleManagedFields,
-    ToggleSecretValue, UnlockCluster,
+    ShowYaml, StopSelectedRecording, ToggleAnnotations, ToggleIdentifiers, ToggleLabels,
+    ToggleManagedFields, ToggleSecretValue, UnlockCluster,
 };
 use super::row_menu::pod_choices;
 use super::shell_command::ShellCommand;
@@ -93,6 +94,8 @@ struct Prepared {
     managed: bool,
     /// When the fetch began: the copy is at least this recent.
     fetched_at: jiff::Timestamp,
+    /// The events read with the object, or why they could not be.
+    events: Result<ObjectEvents, String>,
 }
 
 impl Prepared {
@@ -104,12 +107,20 @@ impl Prepared {
     ) -> Self {
         let overview = Arc::new(object::overview(&detail.object, is_secret));
         let yaml = object::render_yaml(&detail, is_secret, managed);
+        let events = match &detail.events_error {
+            Some(error) => Err(error.clone()),
+            None => Ok(ObjectEvents {
+                events: detail.events.clone(),
+                truncated: detail.events_truncated,
+            }),
+        };
         Prepared {
             detail,
             overview,
             yaml,
             managed,
             fetched_at,
+            events,
         }
     }
 }
@@ -218,7 +229,18 @@ pub struct DetailView {
     gone: bool,
     revealed: HashSet<String>,
     show_annotations: bool,
-    show_labels: bool,
+    /// Whether the labels are open, once someone chose: see [`Self::labels_open`].
+    show_labels: Option<bool>,
+    /// The uid, versions and finalizers are shown.
+    show_identifiers: bool,
+    /// The events about the object, read again while the Overview is shown.
+    events: events::Events,
+    /// Where the Overview is scrolled to.
+    overview_scroll: ScrollHandle,
+    /// The links the Overview draws, for scrolling the one with focus into view.
+    link_blocks: RevealBlocks,
+    /// The focus of every link the last draw showed, in order.
+    link_stops: Vec<FocusHandle>,
     yaml: Entity<EditorState>,
     yaml_text: String,
     /// Show `metadata.managedFields` in the YAML (hidden by default).
@@ -395,7 +417,12 @@ impl DetailView {
             gone: false,
             revealed: HashSet::new(),
             show_annotations: false,
-            show_labels: true,
+            show_labels: None,
+            show_identifiers: false,
+            events: Default::default(),
+            overview_scroll: ScrollHandle::new(),
+            link_blocks: RevealBlocks::default(),
+            link_stops: Vec::new(),
             yaml,
             yaml_text: String::new(),
             show_managed_fields: false,
@@ -823,6 +850,7 @@ impl DetailView {
             yaml,
             managed,
             fetched_at,
+            events,
         } = prepared;
         if sync::is_other_object(&self.object, &detail.object) {
             self.replaced(cx);
@@ -833,6 +861,7 @@ impl DetailView {
         self.error_retry_due = false;
         self._error_retry_cooldown = None;
         self.fetched_at = Some(fetched_at);
+        self.events.take(fetched_at, events);
         self.freshness.fetched(self.refetch);
         // A re-render of the previous copy must not land after this one.
         self._yaml = Task::ready(());
@@ -929,7 +958,7 @@ impl DetailView {
         cx.notify();
     }
 
-    fn render_header(&self, theme: &Theme, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_header(&self, links: &mut links::Links, theme: &Theme, cx: &App) -> impl IntoElement {
         let selected = match self.tab {
             DetailTab::Overview => 0,
             DetailTab::Yaml => 1,
@@ -938,10 +967,18 @@ impl DetailView {
             Fetch::Loaded { overview, .. } if !overview.kind.is_empty() => overview.kind.clone(),
             _ => self.object.kind_label.clone(),
         };
-        let full_name = match &self.object.namespace {
-            Some(ns) => format!("{ns}/{}", self.object.name),
-            None => self.object.name.clone(),
-        };
+        // What the object offers, on a row of its own that wraps: the name, Refresh and Close
+        // stay whole however narrow the pane is.
+        let actions: Vec<AnyElement> = [
+            self.render_logs_button(),
+            self.render_shell_button(),
+            self.render_shell_command_button(),
+            self.render_record_button(),
+            self.render_unlock_button(theme),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
         v_flex()
             .flex_none()
             .border_b_1()
@@ -955,48 +992,49 @@ impl DetailView {
                         div()
                             .text_xs()
                             .flex_none()
+                            .max_w(relative(0.35))
+                            .truncate()
                             .text_color(theme.muted_foreground)
                             .child(kind),
                     )
-                    .child(
-                        div()
-                            .id("detail-name")
-                            .flex_1()
-                            .min_w_0()
-                            .text_sm()
-                            .font_semibold()
-                            .font_family(theme.mono_font_family.clone())
-                            .truncate()
-                            .child(self.object.name.clone())
-                            .tooltip(move |window, cx| {
-                                Tooltip::new(full_name.clone()).build(window, cx)
-                            }),
-                    )
+                    .child(self.render_name(theme))
                     .when(self.fetching, |el| el.child(Spinner::new().xsmall()))
-                    .children(self.render_logs_button())
-                    .children(self.render_shell_button())
-                    .children(self.render_shell_command_button())
-                    .children(self.render_record_button())
-                    .children(self.render_unlock_button(theme))
                     .child(
-                        Button::new("detail-refresh")
-                            .accessibility_label("Fetch again")
-                            .icon(IconName::RefreshCw)
-                            .xsmall()
-                            .ghost()
-                            .tooltip("Fetch again")
-                            .on_click(registry::on_click(Refresh)),
-                    )
-                    .child(
-                        Button::new("detail-close")
-                            .accessibility_label("Close")
-                            .icon(IconName::Close)
-                            .xsmall()
-                            .ghost()
-                            .tooltip("Close (Esc)")
-                            .on_click(registry::on_click(Close)),
+                        h_flex()
+                            .flex_none()
+                            .gap_1()
+                            .child(
+                                Button::new("detail-refresh")
+                                    .accessibility_label("Fetch again")
+                                    .icon(IconName::RefreshCw)
+                                    .xsmall()
+                                    .ghost()
+                                    .tooltip("Fetch again")
+                                    .on_click(registry::on_click(Refresh)),
+                            )
+                            .child(
+                                Button::new("detail-close")
+                                    .accessibility_label("Close")
+                                    .icon(IconName::Close)
+                                    .xsmall()
+                                    .ghost()
+                                    .tooltip("Close (Esc)")
+                                    .on_click(registry::on_click(Close)),
+                            ),
                     ),
             )
+            .when(!actions.is_empty(), |el| {
+                el.child(
+                    h_flex()
+                        .id("detail-actions")
+                        .test_support()
+                        .flex_wrap()
+                        .px_3()
+                        .pb_1()
+                        .gap_2()
+                        .children(actions),
+                )
+            })
             .when_some(self.row_cluster.clone(), |el, cluster| {
                 // Wrapped, never cut: near-identical contexts must read apart.
                 let text = format!("Logs, Shell and actions apply to {cluster}");
@@ -1012,7 +1050,7 @@ impl DetailView {
                         .test_support(),
                 )
             })
-            .children(self.render_managed_by(theme))
+            .children(self.render_managed_by(links, theme, cx))
             .children(self.render_held(theme))
             .children(self.render_captions(theme))
             .child(
@@ -1034,60 +1072,6 @@ impl DetailView {
                         }
                     }),
             )
-    }
-
-    /// "managed by Argo CD: shop" or "managed by Flux: flux-system/apps", for a loaded object a
-    /// GitOps controller manages, on its own line so it never crowds the header's buttons. Long
-    /// names are cut; the tooltip has the whole text. Plain Helm reads "managed by Helm release:
-    /// shop/web"; when a Helm release is known, clicking the line opens it in the Helm releases
-    /// tab.
-    fn render_managed_by(&self, theme: &Theme) -> Option<AnyElement> {
-        let Fetch::Loaded { overview, .. } = &self.fetch else {
-            return None;
-        };
-        let managed = overview.managed_by.as_ref()?;
-        let synced = managed.manager == flint_core::gitops::Manager::ExternalSecrets;
-        let text = format!(
-            "{} {managed}",
-            if synced { "Synced by" } else { "managed by" }
-        );
-        let full: SharedString = match &overview.helm_release {
-            Some(release) if managed.manager != flint_core::gitops::Manager::Helm => format!(
-                "{text}. Click to open Helm release {}/{}",
-                release.namespace, release.name
-            ),
-            Some(_) => format!("{text}. Click to open it in Helm releases"),
-            None => text.clone(),
-        }
-        .into();
-        let line = div()
-            .id(if synced {
-                "detail-synced-by"
-            } else {
-                "detail-managed-by"
-            })
-            .px_3()
-            .pb_1()
-            .min_w_0()
-            .text_xs()
-            .text_color(theme.muted_foreground)
-            .truncate()
-            .child(text.clone())
-            .test_text(text)
-            .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx));
-        let line = match &overview.helm_release {
-            Some(release) => {
-                line.cursor_pointer()
-                    .hover(|el| el.underline())
-                    .on_click(registry::on_click(ShowHelmReleases {
-                        cluster: self.object.cluster.clone(),
-                        namespace: Some(release.namespace.clone()),
-                        name: Some(release.name.clone()),
-                    }))
-            }
-            None => line,
-        };
-        Some(line.test_support().into_any_element())
     }
 
     /// "Protected from Karpenter disruption" on a node, or "Held at 3 replicas" on an
@@ -1771,281 +1755,6 @@ impl DetailView {
             })
     }
 
-    fn render_overview(
-        &self,
-        detail: &ObjectDetail,
-        o: &Overview,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let now = self.age_reference();
-        let mut body = v_flex().gap_3().p_3().pb_6();
-
-        // Metadata. Names and identifiers are monospace.
-        let mut meta = Vec::new();
-        meta.push(("Name", o.name.clone(), true));
-        if let Some(ns) = &o.namespace {
-            meta.push(("Namespace", ns.clone(), true));
-        }
-        meta.push(("Kind", format!("{} ({})", o.kind, o.api_version), false));
-        if let Some(created) = &o.created {
-            let age = timestamp_age(created, now)
-                .map(|a| format!(" ({a} ago)"))
-                .unwrap_or_default();
-            meta.push(("Created", format!("{created}{age}"), false));
-        }
-        meta.push(("UID", o.uid.clone(), true));
-        meta.push(("Resource version", o.resource_version.clone(), true));
-        if let Some(generation) = o.generation {
-            meta.push(("Generation", generation.to_string(), false));
-        }
-        if !o.finalizers.is_empty() {
-            meta.push(("Finalizers", o.finalizers.join(", "), true));
-        }
-        body = body.child(section(
-            "Metadata",
-            None,
-            v_flex().children(
-                meta.into_iter()
-                    .enumerate()
-                    .map(|(i, (k, v, mono))| key_value(("meta", i), k, v, mono, theme)),
-            ),
-            theme,
-        ));
-
-        match self.usage.panel(o.namespace.as_deref(), &o.name) {
-            Some(usage::UsagePanel::Hint(hint)) => {
-                body = body.child(section(
-                    "Usage",
-                    None,
-                    div()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child(hint),
-                    theme,
-                ));
-            }
-            Some(usage::UsagePanel::Rings { cpu, memory }) => {
-                body = body.child(section(
-                    "Usage",
-                    None,
-                    h_flex()
-                        .gap_6()
-                        .flex_wrap()
-                        .child(usage_ring_block("usage-cpu", cpu, theme))
-                        .child(usage_ring_block("usage-memory", memory, theme)),
-                    theme,
-                ));
-            }
-            None => {}
-        }
-
-        // Labels and annotations, collapsible.
-        body = body.child(self.render_pairs(
-            "Labels",
-            &o.labels,
-            self.show_labels,
-            Box::new(ToggleLabels),
-            theme,
-        ));
-        body = body.child(self.render_pairs(
-            "Annotations",
-            &o.annotations,
-            self.show_annotations,
-            Box::new(ToggleAnnotations),
-            theme,
-        ));
-
-        if !o.owners.is_empty() {
-            body = body.child(section(
-                "Owners",
-                Some(o.owners.len()),
-                v_flex().gap_0p5().children(o.owners.iter().map(|owner| {
-                    h_flex()
-                        .gap_2()
-                        .text_sm()
-                        .child(
-                            div()
-                                .text_color(theme.muted_foreground)
-                                .child(owner.kind.clone()),
-                        )
-                        .child(
-                            div()
-                                .font_family(theme.mono_font_family.clone())
-                                .child(owner.name.clone()),
-                        )
-                        .when(owner.controller, |el| {
-                            el.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child("controller"),
-                            )
-                        })
-                })),
-                theme,
-            ));
-        }
-
-        if let Some(secret) = &o.secret {
-            body = body.child(self.render_secret(secret, theme, cx));
-        }
-
-        if !o.container_facts.is_empty() {
-            body = body.child(section(
-                "Containers",
-                Some(o.container_facts.len()),
-                v_flex().gap_1p5().children(
-                    o.container_facts
-                        .iter()
-                        .enumerate()
-                        .map(|(i, c)| self.render_container(i, c, theme)),
-                ),
-                theme,
-            ));
-        }
-
-        if !o.conditions.is_empty() {
-            body = body.child(section(
-                "Conditions",
-                Some(o.conditions.len()),
-                v_flex()
-                    .gap_1()
-                    .children(o.conditions.iter().enumerate().map(|(i, c)| {
-                        let color = self.status_color(
-                            condition_color(&c.type_, &c.status, &c.reason, theme),
-                            theme,
-                        );
-                        let age = timestamp_age(&c.last_transition, now);
-                        v_flex()
-                            .id(("condition", i))
-                            .gap_0p5()
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .text_sm()
-                                    .child(super::theme::status_dot(color, true).flex_none())
-                                    .child(div().font_semibold().child(c.type_.clone()))
-                                    .child(div().text_color(color).child(c.status.clone()))
-                                    .when(!c.reason.is_empty(), |el| {
-                                        el.child(
-                                            div()
-                                                .text_color(theme.muted_foreground)
-                                                .child(c.reason.clone()),
-                                        )
-                                    })
-                                    .child(div().flex_1())
-                                    .when_some(age, |el, age| {
-                                        el.child(
-                                            div()
-                                                .text_xs()
-                                                .font_features(tabular_figures())
-                                                .text_color(theme.muted_foreground)
-                                                .child(age),
-                                        )
-                                    }),
-                            )
-                            .when(!c.message.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .pl_3p5()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(c.message.clone()),
-                                )
-                            })
-                    })),
-                theme,
-            ));
-        }
-
-        // Related events, newest first.
-        let events = v_flex()
-            .gap_1()
-            .when_some(detail.events_error.as_ref(), |el, error| {
-                el.child(
-                    div()
-                        .id("events-error")
-                        .text_xs()
-                        .text_color(theme.warning)
-                        .child(format!("Events could not be read: {error}")),
-                )
-            })
-            .when(
-                detail.events.is_empty() && detail.events_error.is_none(),
-                |el| {
-                    el.child(
-                        div()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child("No recent events."),
-                    )
-                },
-            )
-            .children(detail.events.iter().enumerate().map(|(i, e)| {
-                let warning = e.type_.as_deref() == Some("Warning");
-                let age = event_time(e)
-                    .map(|t| human_duration(now - t.as_second()))
-                    .unwrap_or_default();
-                let count = e.count.filter(|c| *c > 1).map(|c| format!("×{c}"));
-                v_flex()
-                    .id(("event", i))
-                    .gap_0p5()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .text_sm()
-                            .child(
-                                div()
-                                    .text_color(if warning {
-                                        self.status_color(theme.warning, theme)
-                                    } else {
-                                        theme.muted_foreground
-                                    })
-                                    .child(e.type_.clone().unwrap_or_default()),
-                            )
-                            .child(
-                                div()
-                                    .font_semibold()
-                                    .child(e.reason.clone().unwrap_or_default()),
-                            )
-                            .children(count.map(|c| {
-                                div().text_xs().text_color(theme.muted_foreground).child(c)
-                            }))
-                            .child(div().flex_1())
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_features(tabular_figures())
-                                    .text_color(theme.muted_foreground)
-                                    .child(age),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(e.message.clone().unwrap_or_default()),
-                    )
-            }))
-            .when(detail.events_truncated, |el| {
-                el.child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child("Older events not shown."),
-                )
-            });
-        body = body.child(section("Events", Some(detail.events.len()), events, theme));
-
-        div()
-            .id("detail-overview")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .child(body)
-    }
-
     fn render_pairs(
         &self,
         title: &'static str,
@@ -2053,7 +1762,7 @@ impl DetailView {
         open: bool,
         toggle: Box<dyn Action>,
         theme: &Theme,
-    ) -> impl IntoElement {
+    ) -> impl IntoElement + use<> {
         let header = h_flex()
             .id(SharedString::from(format!("toggle-{title}")))
             .gap_1()
@@ -2114,8 +1823,7 @@ impl DetailView {
         &self,
         secret: &object::SecretData,
         theme: &Theme,
-        _cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> impl IntoElement + use<> {
         let rows = secret.entries.iter().enumerate().map(|(i, entry)| {
             let revealed = self.revealed.contains(&entry.key);
             let size = entry
@@ -2137,7 +1845,7 @@ impl DetailView {
                 .text_sm()
                 .child(
                     div()
-                        .w(px(160.))
+                        .w(crate::ui::text_size::at_base(160.))
                         .flex_none()
                         .truncate()
                         .font_family(theme.mono_font_family.clone())
@@ -2182,9 +1890,9 @@ impl DetailView {
                         .on_click(registry::on_click(ToggleSecretValue { key })),
                 )
         });
-        section(
+        overview::section(
             "Data",
-            Some(secret.entries.len()),
+            Some(secret.entries.len().to_string()),
             v_flex()
                 .gap_1()
                 .when(!secret.type_.is_empty(), |el| {
@@ -2199,102 +1907,6 @@ impl DetailView {
             theme,
         )
     }
-}
-
-/// A titled block of the Overview.
-fn section(
-    title: &str,
-    count: Option<usize>,
-    content: impl IntoElement,
-    theme: &Theme,
-) -> impl IntoElement {
-    let title = match count {
-        Some(n) => format!("{} ({n})", title.to_uppercase()),
-        None => title.to_uppercase(),
-    };
-    v_flex()
-        .gap_1p5()
-        .child(
-            div()
-                .text_xs()
-                .font_semibold()
-                .text_color(theme.muted_foreground)
-                .child(title),
-        )
-        .child(content)
-}
-
-/// One metric of the Usage section: its ring (or the amount when there is no ring) with the exact
-/// amounts and shares beside it.
-fn usage_ring_block(id: &'static str, ring: usage::UsageRing, theme: &Theme) -> impl IntoElement {
-    let usage::UsageRing {
-        label,
-        spec,
-        center,
-        lines,
-    } = ring;
-    h_flex()
-        .id(id)
-        .gap_3()
-        .items_center()
-        .child(match spec {
-            Some(spec) => self::ring::usage_ring(label, spec, center, theme).into_any_element(),
-            None => div()
-                .w(px(88.))
-                .flex_none()
-                .text_sm()
-                .font_semibold()
-                .text_center()
-                .text_color(theme.muted_foreground)
-                .child(center)
-                .into_any_element(),
-        })
-        .child(
-            v_flex()
-                .gap_0p5()
-                .text_sm()
-                .child(div().font_semibold().child(label))
-                .children(lines.into_iter().map(|line| {
-                    div()
-                        .font_features(tabular_figures())
-                        .text_color(theme.muted_foreground)
-                        .child(line)
-                })),
-        )
-}
-
-/// One metadata line; `mono` for names and identifiers.
-fn key_value(
-    id: (&'static str, usize),
-    key: &str,
-    value: String,
-    mono: bool,
-    theme: &Theme,
-) -> AnyElement {
-    let full = value.clone();
-    h_flex()
-        .id(id)
-        .h(crate::ui::text_size::at_base(22.))
-        .gap_2()
-        .text_sm()
-        .child(
-            div()
-                .w(px(120.))
-                .flex_none()
-                .text_color(theme.muted_foreground)
-                .child(key.to_owned()),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .font_features(tabular_figures())
-                .when(mono, |el| el.font_family(theme.mono_font_family.clone()))
-                .child(value),
-        )
-        .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
-        .into_any_element()
 }
 
 /// "5m" for an RFC 3339 timestamp five minutes ago.
@@ -2408,11 +2020,16 @@ impl Render for DetailView {
         self.usage_interest
             .show(&self.core, &self.object.cluster, self.usage_subject);
         self.follow_access(cx);
+        self.follow_events(cx);
         self.finish_focus_return(window, cx);
         let theme = cx.theme().clone();
         // The pane itself has focus (Tab between panes, UP-33): ringed.
         let focused = self.focus.is_focused(window);
         let cx: &mut Context<Self> = cx;
+        let mut links = links::Links::new(&self.link_blocks, &self.overview_scroll);
+        let header = self
+            .render_header(&mut links, &theme, cx)
+            .into_any_element();
         let content: AnyElement = match (&self.fetch, self.tab) {
             // Nothing to show from before the outage. It fetches again when the kind is back.
             (Fetch::Loading | Fetch::Failed(_), _)
@@ -2465,12 +2082,9 @@ impl Render for DetailView {
                 )
                 .child(self.render_retry())
                 .into_any_element(),
-            (Fetch::Loaded { detail, overview }, DetailTab::Overview) => {
-                // Arc clones: the render borrows the shared data, it does not copy it.
-                let (detail, overview) = (detail.clone(), overview.clone());
-                self.render_overview(&detail, &overview, &theme, cx)
-                    .into_any_element()
-            }
+            (Fetch::Loaded { overview, .. }, DetailTab::Overview) => self
+                .render_overview(overview, &mut links, &theme, cx)
+                .into_any_element(),
             (Fetch::Loaded { detail, .. }, DetailTab::Yaml) => v_flex()
                 .id("detail-yaml")
                 .flex_1()
@@ -2481,6 +2095,8 @@ impl Render for DetailView {
                 .child(div().flex_1().min_h_0().child(self.render_yaml_body()))
                 .into_any_element(),
         };
+        let link_stops = links.stops;
+        self.link_stops = link_stops;
         v_flex()
             .id("detail")
             .track_focus(&self.focus)
@@ -2490,7 +2106,7 @@ impl Render for DetailView {
             .min_w_0()
             .bg(theme.background)
             .relative()
-            .child(self.render_header(&theme, cx))
+            .child(header)
             .children(self.render_notices(&theme))
             .child(content)
             .when(focused, |el| {
@@ -2518,6 +2134,15 @@ mod edit;
 #[path = "detail_edit_check.rs"]
 mod edit_check;
 
+#[path = "detail_events.rs"]
+mod events;
+
+#[path = "detail_links.rs"]
+mod links;
+
+#[path = "detail_overview.rs"]
+mod overview;
+
 #[path = "detail_pods.rs"]
 mod pods;
 
@@ -2536,6 +2161,8 @@ pub(in crate::ui) use actions::{
 };
 #[cfg(test)]
 pub(in crate::ui) use cronjob::{JOB_LOOKUP_DEADLINE, TestJobLister};
+#[cfg(test)]
+pub(in crate::ui) use events::INTERVAL as EVENTS_INTERVAL;
 pub(in crate::ui) use pods::Pods;
 #[cfg(test)]
 pub(in crate::ui) use pods::RELIST_DELAY;
@@ -2565,50 +2192,9 @@ fn unlock_tooltip(cluster: &str) -> String {
     )
 }
 
-/// The colour of a condition's dot and status: what [`condition_health`] says of it, the rule
-/// the problem detectors use too.
-fn condition_color(condition_type: &str, status: &str, reason: &str, theme: &Theme) -> Hsla {
-    let reason = Some(reason).filter(|reason| !reason.is_empty());
-    match condition_health(condition_type, status, reason) {
-        ConditionHealth::Healthy => theme.success,
-        ConditionHealth::Warning => theme.warning,
-        ConditionHealth::Failing => theme.danger,
-        ConditionHealth::Neutral => theme.muted_foreground,
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        condition_color, container_label, picker_hint, shell_label, timestamp_age, unlock_tooltip,
-    };
-    use gpui_kit::component::ActiveTheme as _;
-
-    #[gpui_kit::test]
-    fn condition_colours_follow_the_shared_rule(cx: &mut gpui_kit::TestAppContext) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            let theme = cx.theme();
-            let color = |type_, status| condition_color(type_, status, "", theme);
-            assert_eq!(color("Fallback", "True"), theme.danger);
-            assert_eq!(color("Fallback", "False"), theme.success);
-            for type_ in [
-                "Paused",
-                "Drifted",
-                "Consolidatable",
-                "Active",
-                "SomethingNew",
-            ] {
-                for status in ["True", "False"] {
-                    let drawn = color(type_, status);
-                    assert_eq!(drawn, theme.muted_foreground, "{type_} {status}");
-                }
-            }
-            let limited = |reason| condition_color("ScalingLimited", "True", reason, theme);
-            assert_eq!(limited("TooFewReplicas"), theme.muted_foreground);
-            assert_eq!(limited("TooManyReplicas"), theme.warning);
-        });
-    }
+    use super::{container_label, picker_hint, shell_label, timestamp_age, unlock_tooltip};
 
     #[test]
     fn pickers_mark_the_container_the_keys_open() {

@@ -803,35 +803,56 @@ pub(crate) async fn object_detail_at(
 ) -> Result<ObjectDetail, ClusterError> {
     let started = tokio::time::Instant::now();
     let (object, mut detail) = object_alone(client, kind, namespace, name, deadline).await?;
-    let (events, events_truncated, events_error) = match object.metadata.uid.clone() {
-        Some(uid) => {
-            let selector = format!("involvedObject.uid={uid}");
-            let query = EventQuery {
-                // Events about cluster-scoped objects (nodes) are in some namespace
-                // ("default" usually), so those are searched in all of them.
-                namespace: object.metadata.namespace.clone(),
-                involved: None,
-                field_selector: Some(selector),
-                fetch_limit: Some(DETAIL_EVENTS),
-            };
-            let left = deadline.saturating_sub(started.elapsed());
-            let found = events_within(left, deadline, || events(client, &query)).await;
-            match found {
-                Ok((events, truncated)) => (events, truncated, None),
-                // Many roles may read an object but not list events: still show the object.
-                Err(e) => (
-                    Vec::new(),
-                    false,
-                    Some(e.for_target(target).summary().to_string()),
-                ),
+    if let Some(uid) = object.metadata.uid.as_deref() {
+        let left = deadline.saturating_sub(started.elapsed());
+        let namespace = object.metadata.namespace.as_deref();
+        match object_events_within(client, namespace, uid, left, deadline).await {
+            Ok(found) => {
+                detail.events = found.events;
+                detail.events_truncated = found.truncated;
             }
+            // Many roles may read an object but not list events: still show the object.
+            Err(e) => detail.events_error = Some(e.for_target(target).summary().to_string()),
         }
-        None => (Vec::new(), false, None),
-    };
-    detail.events = events;
-    detail.events_truncated = events_truncated;
-    detail.events_error = events_error;
+    }
     Ok(detail)
+}
+
+/// The events about one object, newest first.
+#[derive(Debug, Clone, Default)]
+pub struct ObjectEvents {
+    pub events: Vec<Event>,
+    /// More events existed than were fetched.
+    pub truncated: bool,
+}
+
+/// The events about the object `uid`, as a detail read finds them, without the object: one list
+/// (paged up to [`DETAIL_EVENTS`]), within [`DETAIL_TIMEOUT`].
+pub(crate) async fn object_events(
+    client: &Client,
+    namespace: Option<&str>,
+    uid: &str,
+) -> Result<ObjectEvents, ClusterError> {
+    object_events_within(client, namespace, uid, DETAIL_TIMEOUT, DETAIL_TIMEOUT).await
+}
+
+async fn object_events_within(
+    client: &Client,
+    namespace: Option<&str>,
+    uid: &str,
+    left: Duration,
+    deadline: Duration,
+) -> Result<ObjectEvents, ClusterError> {
+    let query = EventQuery {
+        // Events about cluster-scoped objects (nodes) are in some namespace ("default"
+        // usually), so those are searched in all of them.
+        namespace: namespace.map(str::to_owned),
+        involved: None,
+        field_selector: Some(format!("involvedObject.uid={uid}")),
+        fetch_limit: Some(DETAIL_EVENTS),
+    };
+    let (events, truncated) = events_within(left, deadline, || events(client, &query)).await?;
+    Ok(ObjectEvents { events, truncated })
 }
 
 /// One object and nothing about it: exactly one GET, so a read that was allowed when it started

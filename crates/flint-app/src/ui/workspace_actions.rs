@@ -108,6 +108,7 @@ use super::super::registry::{
     ShowPortForward, ShowPortForwards, StartPortForward, StopAllPortForwards, StopPortForward,
 };
 use super::super::registry::{NextProblem, PreviousProblem, SelectProblem, ToggleProblemSwitcher};
+use super::super::registry::{OpenRelatedObject, ToggleIdentifiers};
 use super::super::registry::{ShowMoreExternalSecrets, ToggleExternalSecretsGroup};
 use super::super::resource_actions::{self, ResourceAction};
 use super::super::shell_dialog;
@@ -175,6 +176,7 @@ impl Workspace {
         .bind::<NextProblem>(|this, _, window, cx| this.step_problem(1, window, cx))
         .bind::<PreviousProblem>(|this, _, window, cx| this.step_problem(-1, window, cx))
         .bind::<OpenObject>(Self::open_object)
+        .bind::<OpenRelatedObject>(Self::open_related)
         .bind::<RefreshExternalSecret>(Self::refresh_external_secret)
         .bind::<RefreshExternalSecretsBehindStore>(Self::refresh_behind_store)
         .bind::<ToggleExternalSecretsGroup>(|ws, a, _, cx| ws.toggle_external_secrets(&a.row, cx))
@@ -584,6 +586,11 @@ impl Workspace {
                 |ws, _| ws.cluster.is_some() || ws.sets.is_open(),
                 |ws, a, cx| ws.check_open_object(a, cx),
             )
+            .add::<OpenRelatedObject>(view_open!(detail), |ws, a, cx| {
+                ws.related_target(a, cx)
+                    .map(drop)
+                    .map_err(ActionError::rejected::<OpenRelatedObject>)
+            })
             .add::<RefreshExternalSecret>(
                 |ws, _| ws.external_secrets.is_some(),
                 |ws, a, cx| ws.refresh_one_target(a, cx).map(drop),
@@ -689,6 +696,7 @@ impl Workspace {
             .when::<ShowOverview>(view_open!(detail))
             .when::<ShowYaml>(view_open!(detail))
             .when::<ToggleLabels>(view_open!(detail))
+            .when::<ToggleIdentifiers>(view_open!(detail))
             .when::<ToggleAnnotations>(view_open!(detail))
             .when::<ToggleManagedFields>(view_open!(detail, DetailView::has_managed_fields))
             .when::<EditYaml>(view_open!(detail, DetailView::can_start_edit))

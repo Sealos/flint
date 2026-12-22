@@ -248,6 +248,53 @@ async fn lists_tables_with_columns_and_pages() {
     );
 }
 
+// covers #1455: the events about an object are read again without the object, so one that did not
+// change it is found; a refusal is an error, never no events.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn events_about_an_object_are_read_on_their_own() {
+    let server = FakeApiServer::start().await.unwrap();
+    let core = Core::start(&server, None).await;
+    let web = server
+        .object(&server.gvr("deployments"), Some("demo"), "web")
+        .unwrap();
+    let uid = web["metadata"]["uid"].as_str().unwrap().to_owned();
+    let gets = || {
+        let of = |r: &&RequestRecord| r.path.ends_with("/deployments/web");
+        server.requests().iter().filter(of).count()
+    };
+    let gets_before = gets();
+    let read = || core.handle.fetch_object_events(CONTEXT, Some("demo"), &uid);
+    let before = read().await.unwrap().events.len();
+    assert!(before > 0, "the recorded events about demo/web");
+    server.set_object(
+        &server.gvr("events"),
+        serde_json::json!({
+            "apiVersion": "v1", "kind": "Event",
+            "metadata": {"name": "web.new", "namespace": "demo", "uid": "uid-new"},
+            "involvedObject": {"kind": "Deployment", "name": "web", "namespace": "demo",
+                               "uid": uid},
+            "type": "Warning", "reason": "New", "message": "new",
+            "lastTimestamp": "2099-01-01T00:00:00Z",
+        }),
+    );
+    let after = read().await.unwrap();
+    assert_eq!(after.events.len(), before + 1);
+    assert_eq!(
+        after.events[0].reason.as_deref(),
+        Some("New"),
+        "newest first"
+    );
+    assert_eq!(gets(), gets_before, "the object is not read again");
+
+    server.inject(
+        Fault::forbidden()
+            .on(&Gvr::core("events"))
+            .in_namespace("demo")
+            .verb(Verb::List),
+    );
+    assert!(read().await.unwrap_err().contains("forbidden"));
+}
+
 // covers #449: a pinned read is the object's GET alone, and one whose pin no longer holds sends
 // nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -21,7 +21,7 @@ use flint_core::{
 };
 
 use super::list_usage_bar::{self, Bar, NODE_LABELS, POD_LABELS, Scale};
-use super::list_usage_workloads::{OwnerChain, Totals, WorkloadTotals};
+use super::list_usage_workloads::{OwnerChain, Reporting, Totals, WorkloadTotals};
 use super::menu_fit::shorten;
 
 /// Detail lines retain their explicit label for an unreported value.
@@ -40,15 +40,20 @@ fn missing_reason(snapshot: &KindSnapshot, row: usize) -> &'static str {
             }
             if let flint_core::Cell::Text(status) = cell {
                 match status.trim() {
-                    "Pending" | "ContainerCreating" => return "Pod is not running yet.",
-                    "Completed" | "Succeeded" | "Failed" => return "Pod has finished.",
+                    "Pending" | "ContainerCreating" => return NOT_RUNNING_YET,
+                    "Completed" | "Succeeded" | "Failed" => return FINISHED,
                     _ => {}
                 }
             }
         }
     }
-    "Metrics not reported."
+    NOT_REPORTED
 }
+
+/// Why a reading is missing, as a list's cell and the detail pane say it.
+pub(in crate::ui) const NOT_RUNNING_YET: &str = "Pod is not running yet.";
+pub(in crate::ui) const FINISHED: &str = "Pod has finished.";
+pub(in crate::ui) const NOT_REPORTED: &str = "Metrics not reported.";
 
 /// What a pod or node list says when the cluster has no metrics-server.
 pub(in crate::ui) const NOT_INSTALLED_HINT: &str = "CPU and memory columns need metrics-server, \
@@ -403,6 +408,14 @@ impl UsageSource {
         }
     }
 
+    /// How many unfinished pods the workload with this `uid` has when none of them reports.
+    pub(in crate::ui) fn silent_pods(&self, uid: &str) -> usize {
+        match self {
+            Self::Workloads(.., totals) => totals.silent_pods(uid),
+            _ => 0,
+        }
+    }
+
     fn from_read<K, V>(
         read: &UsageRead<K, V>,
         current: bool,
@@ -492,15 +505,19 @@ impl UsageSource {
                 UsageValues::collect(
                     rows.iter().map(|row| match totals.get(&row.uid) {
                         // No pod is running or reporting: nothing to show, which is not unknown.
-                        None => RowUsage::idle(),
+                        None => RowUsage::idle().reported_by(Reporting {
+                            pods: 0,
+                            of: totals.silent_pods(&row.uid),
+                        }),
                         Some(totals) if !totals.budgeted => {
-                            RowUsage::budget_unknown(totals.usage())
+                            RowUsage::budget_unknown(totals.usage()).reported_by(totals.reporting())
                         }
                         Some(totals) => RowUsage::measured(
                             totals.usage(),
                             Scale::new(totals.cpu.request, totals.cpu.limit),
                             Scale::new(totals.memory.request, totals.memory.limit),
-                        ),
+                        )
+                        .reported_by(totals.reporting()),
                     }),
                     false,
                 )
@@ -570,15 +587,25 @@ struct RowUsage {
     usage: Usage,
     cpu: Scale,
     memory: Scale,
+    /// For a workload: how many of its pods the reading covers.
+    reporting: Option<Reporting>,
 }
 
 impl RowUsage {
+    fn reported_by(self, reporting: Reporting) -> Self {
+        Self {
+            reporting: Some(reporting),
+            ..self
+        }
+    }
+
     fn unknown() -> Self {
         Self {
             reading: Reading::Unknown,
             usage: Usage::default(),
             cpu: Scale::default(),
             memory: Scale::default(),
+            reporting: None,
         }
     }
 
@@ -603,6 +630,7 @@ impl RowUsage {
             usage,
             cpu,
             memory,
+            reporting: None,
         }
     }
 }
@@ -618,6 +646,8 @@ pub(in crate::ui) struct UsageValues {
     /// What each row's CPU and memory are compared with.
     cpu_scale: Box<[Scale]>,
     memory_scale: Box<[Scale]>,
+    /// "2 of 5 pods reporting", for the rows whose reading leaves some of their pods out.
+    partial: BTreeMap<usize, String>,
     /// The rows are nodes: the bar's wording differs.
     nodes: bool,
     /// What the columns have to hold, worked out once with the values so that drawing a cell
@@ -634,7 +664,11 @@ impl UsageValues {
             Vec::with_capacity(len),
         );
         let (mut cpu_scale, mut memory_scale) = (Vec::with_capacity(len), Vec::with_capacity(len));
-        for row in rows {
+        let mut partial = BTreeMap::new();
+        for (at, row) in rows.enumerate() {
+            if let Some(text) = row.reporting.and_then(Reporting::text) {
+                partial.insert(at, text);
+            }
             known.push(row.reading);
             cpu.push(row.usage.cpu.nanos());
             memory.push(row.usage.memory.bytes());
@@ -647,6 +681,7 @@ impl UsageValues {
             memory: memory.into(),
             cpu_scale: cpu_scale.into(),
             memory_scale: memory_scale.into(),
+            partial,
             nodes,
             widths: UsageWidths::default(),
         };
@@ -716,8 +751,22 @@ impl UsageValues {
         list_usage_bar::bar(used, *scales.get(row)?, thresholds.get(usage_metric(role)?))
     }
 
-    /// Explain missing readings using the same snapshot as the displayed row.
+    /// Explain missing readings using the same snapshot as the displayed row, and say which part
+    /// of a workload's pods a reading covers.
     pub(in crate::ui) fn hover(
+        &self,
+        role: ColumnRole,
+        row: usize,
+        snapshot: &KindSnapshot,
+    ) -> Option<String> {
+        let text = self.reading_hover(role, row, snapshot)?;
+        Some(match self.partial.get(&row) {
+            Some(partial) => format!("{text}\n{partial}"),
+            None => text,
+        })
+    }
+
+    fn reading_hover(
         &self,
         role: ColumnRole,
         row: usize,
@@ -1528,6 +1577,25 @@ mod tests {
         let values = source.values(&rows);
         let shown = format!("{}m", per_workload * 10);
         assert!((0..WORKLOADS).all(|n| values.text(ColumnRole::CpuUsage, n).unwrap() == shown));
+    }
+
+    // covers #1455: a workload's cell says when it covers only some of the workload's pods.
+    #[test]
+    fn a_workload_cell_says_how_many_of_its_pods_report() {
+        let hover = |reading: RowUsage| {
+            UsageValues::collect([reading].into_iter(), false)
+                .hover(ColumnRole::CpuUsage, 0, &KindSnapshot::default())
+                .unwrap()
+        };
+        let read = RowUsage::measured(usage(250, 15), Scale::default(), Scale::default());
+        let some = hover(read.reported_by(Reporting { pods: 2, of: 5 }));
+        assert!(some.ends_with("\n2 of 5 pods reporting"), "{some}");
+        let all = hover(read.reported_by(Reporting { pods: 5, of: 5 }));
+        assert!(!all.contains("reporting"), "{all}");
+        assert_eq!(
+            hover(RowUsage::idle().reported_by(Reporting { pods: 0, of: 3 })),
+            "No pods are running and reporting metrics.\n0 of 3 pods reporting"
+        );
     }
 
     #[test]
