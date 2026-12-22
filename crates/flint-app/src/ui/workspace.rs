@@ -67,7 +67,8 @@ use super::registry::{
     UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
 };
 use super::registry::{
-    KeepWatchingForSession, ShowClusterSessions, StopWatchingForSession, UseSavedKeepWatching,
+    KeepWatchingCluster, KeepWatchingForSession, ShowClusterSessions, StopWatchingCluster,
+    StopWatchingForSession, UseSavedKeepWatching,
 };
 use super::resource_actions;
 use super::row_menu;
@@ -2833,16 +2834,14 @@ impl Workspace {
             pinned,
             details,
         } = status;
-        let keep_badge = keep_view.as_ref().and_then(|view| {
-            coverage.keep_badge(view).map(|badge| {
-                phase
-                    .word()
-                    .map_or(badge, |word| keep_watching::for_session(word, view.session))
-            })
-        });
+        let keep_badge = keep_view
+            .as_ref()
+            .and_then(|view| coverage.keep_badge(view, phase.word()));
+        let moved = super::clusters::moved_word(&coverage, keep_view.as_ref());
         let state_chip = phase
             .word()
-            .map(|word| (word, phase.warning()))
+            .map(|word| (word.to_owned(), phase.warning()))
+            .or_else(|| moved.map(|word| (word.to_owned(), true)))
             .or_else(|| coverage.state_chip());
         let keep_tip = keep_watching::view_tip(keep_view.as_ref(), false);
         // Kept watching while its background connection can't read it: why comes first, not
@@ -3000,7 +2999,7 @@ impl Workspace {
                             .into_any_element(),
                         (None, Some((chip, amber))) => div()
                             .id(SharedString::from(format!("cluster-state-{name}")))
-                            .aria_label(chip)
+                            .aria_label(chip.clone())
                             .pt_0p5()
                             .flex()
                             .child(if amber {
@@ -3065,6 +3064,7 @@ impl Workspace {
             return row.into_any_element();
         }
         let (has_server, endpoint) = (cluster.info.server.is_some(), cluster.endpoint);
+        let listed = cluster.info.grant_server();
         row.context_menu(move |menu, window, cx| {
             let menu = menu.item(PopupMenuItem::new("Rename…").on_click(registry::on_click(
                 RenameCluster {
@@ -3086,13 +3086,18 @@ impl Workspace {
                 PopupMenuItem::new("Helm Releases…")
                     .on_click(registry::on_click(ShowHelmReleases::of(rename.clone()))),
             );
-            let menu = menu.item(
-                PopupMenuItem::new(keep_watching::button_label(keep_view.as_ref())).on_click(
-                    registry::on_click(ToggleKeepWatching {
-                        cluster: rename.clone(),
-                    }),
-                ),
-            );
+            // The direction and server this menu was opened on: a click does nothing else.
+            let watch = PopupMenuItem::new(keep_watching::button_label(keep_view.as_ref()));
+            let menu = menu.item(if keep_watching::click_saves_on(keep_view.as_ref()) {
+                watch.on_click(registry::on_click(KeepWatchingCluster {
+                    cluster: rename.clone(),
+                    server: listed.clone(),
+                }))
+            } else {
+                watch.on_click(registry::on_click(StopWatchingCluster {
+                    cluster: rename.clone(),
+                }))
+            });
             let menu = session_menu(menu, &rename, &session_items);
             let menu = menu.when(can_disconnect, |menu| {
                 menu.item(
@@ -4273,7 +4278,8 @@ fn cluster_dot_problem(
     let Some(badge) = problems else {
         return (label, None);
     };
-    let corner = super::theme::status_dot(badge.color(theme), true)
+    // Hollow when nothing was found and not everything was checked.
+    let corner = super::theme::status_dot(badge.color(theme), !badge.partial_only())
         .absolute()
         .top(px(2.))
         .right(px(2.));
@@ -5311,7 +5317,10 @@ impl Workspace {
         };
         let model = self.model.read(cx);
         let cluster = model.active_cluster().map(|c| c.info.name.as_str());
-        if super::app_menus::inputs_match(cx, cluster, panes, names) {
+        let stops_watching = cluster
+            .and_then(|cluster| model.keep_watching(cluster))
+            .is_some_and(|view| !keep_watching::saves_on(view));
+        if super::app_menus::inputs_match(cx, cluster, stops_watching, panes, names) {
             cx.defer(super::app_menus::refresh);
             return;
         }
@@ -5321,10 +5330,12 @@ impl Workspace {
             .iter()
             .map(|c| (c.info.name.clone(), names.with_real(&c.info.name)))
             .collect();
-        let given = super::app_menus::Given::new(cluster.clone(), panes, names.clone());
+        let given =
+            super::app_menus::Given::new(cluster.clone(), stops_watching, panes, names.clone());
         cx.defer(move |cx| {
             super::app_menus::update_for(cx, given, |inputs| {
                 inputs.cluster = cluster;
+                inputs.stops_watching = stops_watching;
                 inputs.clusters = clusters;
                 inputs.panes = panes;
             })
