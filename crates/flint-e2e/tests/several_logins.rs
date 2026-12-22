@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use flint_core::Settings;
 use flint_core::handle::{Command, ConnectionState, Event, MemberStatus};
@@ -24,6 +24,7 @@ use flint_core::keep_watching::{
     BACKGROUND_SIGN_IN_DEADLINE, KeepWatching, SignInQueueView, SignInResult, SignInTarget,
 };
 use flint_core::settings::ClusterPin;
+use flint_core::sign_in_click::SignInClick;
 use flint_e2e::fake_api::{FakeApiServer, Gvr, WatchStep};
 
 #[allow(dead_code)]
@@ -633,7 +634,7 @@ async fn a_sign_in_queue_asks_for_each_different_run_and_stops_on_a_change() {
 
     f.core
         .handle
-        .start_sign_ins(targets.clone(), Instant::now())
+        .start_sign_ins(targets.clone(), SignInClick::now())
         .await
         .expect("the queue starts");
     // Each runs the plugin with its own argument: the click covered c1 alone.
@@ -647,7 +648,7 @@ async fn a_sign_in_queue_asks_for_each_different_run_and_stops_on_a_change() {
 
     f.core
         .handle
-        .allow_sign_ins(queue.id, ask, Instant::now())
+        .allow_sign_ins(queue.id, ask, SignInClick::now())
         .await
         .expect("c2 is agreed to");
     let queue = until_sign_ins(&events, |queue| {
@@ -669,7 +670,7 @@ async fn a_sign_in_queue_asks_for_each_different_run_and_stops_on_a_change() {
     let _ = f
         .core
         .handle
-        .allow_sign_ins(queue.id, targets[2..].to_vec(), Instant::now())
+        .allow_sign_ins(queue.id, targets[2..].to_vec(), SignInClick::now())
         .await;
     let queue = until_sign_ins(&events, |queue| queue.stopped.is_some() && !queue.live()).await;
     assert!(queue.stopped.unwrap().contains("c3"));

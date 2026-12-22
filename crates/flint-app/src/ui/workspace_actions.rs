@@ -44,29 +44,30 @@ use super::super::palette::{
 };
 use super::super::registry::{
     About, ActionError, ActionSpec, ActivateTab, AddNamespace, ApplyYamlEdit, Arg, ArgKind,
-    BackToYamlEdit, Bind, CancelConnection, CancelYamlEdit, ChooseLogRange, ClearSelection, Close,
-    CloseActiveTab, CloseDetail, CloseTab, CopyLines, CopyTabError, CopyText, DefaultWatchAllKinds,
-    DefaultWatchOpenViewsOnly, DragSelection, EditYaml, ExtendSelectionDown, ExtendSelectionUp,
-    FocusClusterFilter, FocusFilter, FocusNextPane, FocusPreviousPane, FocusSearch, Forward,
-    ForwardCurrent, GoBack, GoForward, Guards, Hide, HideOthers, JumpToEnd, JumpToStart,
-    LeaveSearch, MaximizeDock, NextMatch, NextTab, OnView, OpenContainerLogs, OpenContainerShell,
-    OpenCrossClusterProblem, OpenHome, OpenHomeProblemList, OpenLogs, OpenObject, OpenPodLogs,
-    OpenPreviousLogs, OpenSelectedRow, OpenSelectorLogs, OpenShell, OpenShellWithCommand, OpenView,
-    PaneName, PasteText, PrevMatch, PrevTab, ReconnectLogs, Refresh, RefreshExternalSecret,
-    RefreshExternalSecretsBehindStore, ReloadYamlEdit, RestartShell, RetryConnection,
-    RetryPodStream, ReviewYamlEdit, RunShellCommand, SaveLines, SaveLogs, SaveMatchingLines,
-    SaveScope, SaveSelectedLines, ScrollPageDown, ScrollPageUp, ScrollTabsLeft, ScrollTabsRight,
-    ScrollToBottom, ScrollToTop, SelectAllLines, SelectCluster, SelectFirst, SelectLast,
-    SelectLine, SelectNext, SelectNextLine, SelectPrev, SelectPrevLine, SelectRow, SelectText,
-    SetDockHeight, SetLogContext, SetLogRange, SetLogSince, SetNamespaces, SetPaneWidth, ShowAll,
-    ShowAllNamespaces, ShowOverview, ShowRowMenu, ShowTabList, ShowYaml, SortBy, SortByAscending,
-    SortByDescending, ToggleAnnotations, ToggleClusterSidebar, ToggleClusterSwitcher,
-    ToggleCommandPalette, ToggleErrorsOnly, ToggleGrouped, ToggleHomeHealthy, ToggleHomeLayout,
-    ToggleHomeOrder, ToggleHomeProblems, ToggleLabels, ToggleLogRegex, ToggleManagedFields,
-    ToggleMatchingOnly, ToggleNamespace, ToggleNavSection, ToggleNavigation, ToggleOldRevisions,
-    TogglePause, ToggleProblemGroup, ToggleProblemsOnly, ToggleResourceSwitcher, ToggleSecretValue,
-    ToggleSinceLastLookedCluster, ToggleSources, ToggleTabErrorDetails, ToggleTimestamps,
-    ToggleWide, ToggleWrap, UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
+    BackToYamlEdit, Bind, CancelConnection, CancelYamlEdit, ChooseLogLevels, ChooseLogRange,
+    ClearSelection, Close, CloseActiveTab, CloseDetail, CloseTab, CopyLines, CopyTabError,
+    CopyText, CycleLogLevels, DefaultWatchAllKinds, DefaultWatchOpenViewsOnly, DragSelection,
+    EditYaml, ExtendSelectionDown, ExtendSelectionUp, FocusClusterFilter, FocusFilter,
+    FocusNextPane, FocusPreviousPane, FocusSearch, Forward, ForwardCurrent, GoBack, GoForward,
+    Guards, Hide, HideOthers, JumpToEnd, JumpToStart, LeaveSearch, MaximizeDock, NextMatch,
+    NextTab, OnView, OpenContainerLogs, OpenContainerShell, OpenCrossClusterProblem, OpenHome,
+    OpenHomeProblemList, OpenLogs, OpenObject, OpenPodLogs, OpenPreviousLogs, OpenSelectedRow,
+    OpenSelectorLogs, OpenShell, OpenShellWithCommand, OpenView, PaneName, PasteText, PrevMatch,
+    PrevTab, ReconnectLogs, Refresh, RefreshExternalSecret, RefreshExternalSecretsBehindStore,
+    ReloadYamlEdit, RestartShell, RetryConnection, RetryPodStream, ReviewYamlEdit, RunShellCommand,
+    SaveLines, SaveLogs, SaveMatchingLines, SaveScope, SaveSelectedLines, ScrollPageDown,
+    ScrollPageUp, ScrollTabsLeft, ScrollTabsRight, ScrollToBottom, ScrollToTop, SelectAllLines,
+    SelectCluster, SelectFirst, SelectLast, SelectLine, SelectNext, SelectNextLine, SelectPrev,
+    SelectPrevLine, SelectRow, SelectText, SetDockHeight, SetLogContext, SetLogRange, SetLogSince,
+    SetNamespaces, SetPaneWidth, ShowAll, ShowAllNamespaces, ShowOverview, ShowRowMenu,
+    ShowTabList, ShowYaml, SortBy, SortByAscending, SortByDescending, ToggleAnnotations,
+    ToggleClusterSidebar, ToggleClusterSwitcher, ToggleCommandPalette, ToggleGrouped,
+    ToggleHomeHealthy, ToggleHomeLayout, ToggleHomeOrder, ToggleHomeProblems, ToggleLabels,
+    ToggleLogRegex, ToggleManagedFields, ToggleMatchingOnly, ToggleNamespace, ToggleNavSection,
+    ToggleNavigation, ToggleOldRevisions, TogglePause, ToggleProblemGroup, ToggleProblemsOnly,
+    ToggleResourceSwitcher, ToggleSecretValue, ToggleSinceLastLookedCluster, ToggleSources,
+    ToggleTabErrorDetails, ToggleTimestamps, ToggleWide, ToggleWrap, UseDefaultWatchMode,
+    WatchAllKinds, WatchOpenViewsOnly,
 };
 use super::super::registry::{
     ApplyAcrossSet, ContinueFleetRun, DeleteAcrossSet, DismissFleetRun, FleetFromHomeProblem,
@@ -926,7 +927,10 @@ impl Workspace {
             .when::<ToggleSources>(view_open!(log, LogView::is_workload))
             .when::<ToggleGrouped>(view_open!(log, LogView::is_workload))
             .when::<ToggleMatchingOnly>(view_open!(log))
-            .when::<ToggleErrorsOnly>(view_open!(log))
+            .when::<CycleLogLevels>(view_open!(log))
+            .add::<ChooseLogLevels>(view_open!(log), |_, a, _| {
+                LogView::check_levels(a).map(|_| ())
+            })
             .when::<ToggleLogRegex>(view_open!(log))
             .add::<SetLogContext>(view_open!(log), |_, a, _| LogView::check_context(a.lines))
             .add::<SetLogRange>(view_open!(log), |_, a, _| {

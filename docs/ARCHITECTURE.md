@@ -433,16 +433,17 @@ history is not taken for a quiet pod (#254).
 - **Severity** is classified once per line on arrival. **Search** (`LogSearch`) remembers how far it scanned, so
   following with a search open scans only new lines; there is no index. A search is plain text, matched in the
   rows drawn as they are drawn. **Filtering** (`LogFilter`, #264) works the same way: "Matching lines only" (with 0
-  to 100 lines of context, as `grep -C`) and "Errors" (warnings and errors, by the severity rules below) keep the
+  to 100 lines of context, as `grep -C`) and a choice of levels (`LevelChoice`: All Levels, Warn+ or Errors Only,
+  by the severity rules below; it counts the lines it leaves out that state no level) keep the
   ids of the lines shown, scan only new lines when the tab is drawn, and run their first scan, and any catch-up of
   more than 20,000 lines, on the core's threads (`CoreHandle::filter_logs`), so a 100k-line buffer filters without
   holding up a frame. The list then has one item per row shown; copies and saves of a filtered tab write the rows
   it shows. **Selection** (`LineSelection`) is a range of line ids that shrinks when its start is evicted, and is
   what copy reads.
 - **Highlighting:** the view colors each line by its severity with the theme's error and warning tokens. The rules
-  live in `logs::classify`: case-insensitive whole words; `ERROR`, `FATAL`, `panic`, and any word ending in
-  `Exception` or `Error` (such as `NullPointerException`) mark an error; `WARN` and `WARNING` mark a warning; an
-  error wins over a warning.
+  live in `logs/level.rs` (UP-43): a level the line states (JSON or logfmt fields, klog's letter) decides, and
+  words decide only for a line that states none. `LogLine::leveled` says which lines did. It runs for every line,
+  so it allocates nothing and is linear in the line.
 - **Copy** puts the selected lines on the clipboard as shown (with timestamps only when they are shown) and without
   redaction. In a workload session copy keeps the
   `[pod/container]` prefix unless the view hides it (`LineSelection::text_as`). "As shown" means the same parts:
@@ -719,7 +720,8 @@ opens in a tab in the bottom dock.
   loaded); one replaced, gone or without a uid is refused. The uid goes on in the tab's `ShellRequest` and in
   `ExecRequest::in_pod`: the session reads the pod after the write gate's first answer, asks the gate again, and sends
   the exec only for the same uid. Read and gate together may take 2 s, counted from before the read is sent; a check
-  that takes longer starts over, three times at most. A pod that is replaced, gone or unreadable gets no exec, and the
+  that takes longer starts over, three times at most. Time the computer sleeps counts (`sleep_clock.rs`), and changing
+  the date or time changes nothing. A pod that is replaced, gone or unreadable gets no exec, and the
   core refuses a command that comes without a uid. The exec API takes no uid, so a pod replaced after that read, at
   most 2 s before the exec is started, is not caught. The command is also bound to the slot and definition
   (`SlotBinding`, as a port-forward's restart) its dialog was confirmed on: the UI compares them on Open and Restart

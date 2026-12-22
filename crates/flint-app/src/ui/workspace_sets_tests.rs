@@ -3482,7 +3482,8 @@ async fn a_chosen_member_reconnecting_closes_the_target_list(cx: &mut TestAppCon
         // As the core reports a definition that can't be confirmed for a while: the member can
         // be asked again afterwards, on the connection this fake core still has.
         set_unconfirmed(cx, t, moves, true);
-        t.wait_for_no_confirmation(cx).await;
+        // The next list opens only once this one has left, or both would be drawn.
+        t.wait_for_closed_dialog(cx, 0).await;
         set_unconfirmed(cx, t, moves, false);
         for writes in [&row.alpha_writes, &row.beta_writes] {
             assert_eq!(writes.load(Ordering::SeqCst), reviews, "dry runs only");
@@ -4025,6 +4026,34 @@ async fn tab_reaches_the_set_list_and_dashboard(cx: &mut TestAppContext) {
     assert_ne!(focus_now(cx, &t), Focus::Overview);
     t.press(cx, "shift-tab");
     assert_eq!(focus_now(cx, &t), Focus::Overview);
+}
+
+// #1166: an open set follows its members' telemetry alone, in its list and in its dashboard.
+#[gpui_kit::test]
+async fn a_set_follows_only_its_members_telemetry(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_quiet_workspace(cx, dir.path()).await;
+    connect(cx, &t, "kind-alpha");
+    connect(cx, &t, "kind-beta");
+    let core = t.model.read_with(cx, |model, _| model.core().clone());
+    let followers = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        ["kind-alpha", "kind-beta", "elsewhere"]
+            .map(|cluster| core.telemetry_followers_for_tests(cluster))
+    };
+    let [(_, all), ..] = followers(cx);
+    open_both(cx, &t).await;
+    let [alpha, beta, other] = followers(cx);
+    assert_eq!((other, alpha.1), ((0, all), all), "the list");
+    assert!(alpha.0 > 0 && beta.0 > 0, "the list");
+
+    t.dispatch(cx, "cluster_sets::OpenClusterSetDashboard", Value::Null)
+        .unwrap();
+    assert_eq!(
+        followers(cx),
+        [(alpha.0 + 1, all), (beta.0 + 1, all), (0, all)],
+        "the dashboard"
+    );
 }
 
 // covers UP-33 (#1075): with no member able to show rows, Tab reaches the block that stands in
@@ -4820,7 +4849,7 @@ async fn home_only_watched(
                     .await;
             }
             let url = home_url(cx, t, cluster);
-            let now = std::time::Instant::now();
+            let now = flint_core::sign_in_click::SignInClick::now();
             core.sign_in_watched(cluster, &url, view.definition, view.shown_sign_in, now)
                 .await
                 .unwrap();
@@ -6032,6 +6061,9 @@ async fn compare_in_a_set_offers_only_its_current_members(cx: &mut TestAppContex
         vec![path]
     })
     .await;
+    // Every state here is fed: the core's own events, which arrive when its threads get to
+    // them, would replace a fed `Connected`.
+    t.stop_core_events(cx);
     connect(cx, &t, "kind-alpha");
     connect(cx, &t, "kind-beta");
     connect(cx, &t, "kind-gamma");
@@ -6049,8 +6081,6 @@ async fn compare_in_a_set_offers_only_its_current_members(cx: &mut TestAppContex
         ["kind-beta", "kind-alpha", "kind-gamma"]
     );
     open_both(cx, &t).await;
-    // Opening the set starts a real attempt on a member, which the silent server never answers.
-    t.stop_core_events(cx);
     connect(cx, &t, "kind-alpha");
     connect(cx, &t, "kind-beta");
     select_row(cx, &t, "kind-beta");

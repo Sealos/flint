@@ -26,7 +26,8 @@ only. A write stays on the cluster's own slot, behind the write gate, with a cre
   action is refused on any cluster the first holds, though it shows connected. It goes on only if each of its clusters
   is connected apart from the first action, and then needs nothing held.
 - **Leaving one out.** Unticking a cluster in the connect step tells the core at once. Its sign-in is withdrawn from
-  the queue, a command running for it is ended, and its slot is let go of if this connection made it. Ticking it again
+  the queue, a command running for it is ended, and its slot is let go of if this connection made it, before the next
+  request is handled, as at the end of the action (below). Ticking it again
   starts over, with a new click for a plugin. Continue does the same for every cluster that is not taken, and reviews
   those that are, also when only one is left.
 - **What the run writes on.** Only clusters the core was asked about. One that can't be changed at the click, still
@@ -55,8 +56,14 @@ the last one to hold it drops it. So the slots are let go of:
   click for a plugin;
 - when the window or Flint closes.
 
-A run already writing keeps them until it has ended. Letting go also withdraws a sign-in that waits and ends one under
-way. There is no idle time: a slot is never warm for longer than the action, and none of them counts as recently used.
+A run already writing keeps them until it has ended. From the end on, nothing asked of the core gets a connection that
+goes with the action: it is let go of before the next request is handled. Commands, and requests that select a cluster
+or open a set, are handled without letting go first: they give no connection out, and may take a slot over. Commands and
+requests wait in queues with no order between them, so a cluster chosen just before the end may still lose its slot
+first. Then it connects anew, as any cluster chosen does.
+
+Letting go also withdraws a sign-in that waits and ends one under way. There is no idle time: a slot is never warm for
+longer than the action, and none of them counts as recently used.
 
 One cluster's slot ends earlier when the cluster is disconnected, paused or changed, or its connection fails. A
 credential that runs out is not renewed in the background: the cluster asks for a sign-in again, and writes to it are
