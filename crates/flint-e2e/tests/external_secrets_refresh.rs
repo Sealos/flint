@@ -188,6 +188,10 @@ async fn up_131_one_refresh_sends_only_the_force_sync_annotation() {
     let server = server_with(dir.path(), &["api"]).await;
     let core = Core::start_with(&server, None, Settings::default()).await;
     let pin = core.read_pin().await;
+    let mut synced = live(&server, "api");
+    // Ten minutes before the fixtures' now, which the server serves as ten minutes ago.
+    synced["status"]["refreshTime"] = json!("2025-12-31T23:50:00Z");
+    server.set_object(&externalsecrets(), synced);
     let read = live(&server, "api")["metadata"]["resourceVersion"].clone();
     let review = core
         .handle
@@ -221,6 +225,13 @@ async fn up_131_one_refresh_sends_only_the_force_sync_annotation() {
 
     let outcome = core.handle.run_write(review.into_intent()).await.unwrap();
     assert!(!matches!(outcome.stored, Stored::Altered(_)), "{outcome:?}");
+    let before = outcome
+        .synced_before
+        .expect("when it had last synced as the refresh was stored");
+    let ago = k8s_openapi::jiff::Timestamp::now()
+        .duration_since(before)
+        .as_secs();
+    assert!((590..700).contains(&ago), "{ago} s ago");
     let sent = patches(&server, 0);
     assert_eq!(sent.len(), 2, "{sent:?}");
     let (at, dry_run, content_type, body) = &sent[1];
@@ -309,12 +320,20 @@ async fn up_131_a_store_refresh_reports_a_result_per_target() {
             .named("web")
             .times(1),
     );
-    let results = core.handle.run_refresh(review).await;
+    let (tell, told) = std::sync::mpsc::channel();
+    let results = core
+        .handle
+        .run_refresh_reporting(review, move |done| tell.send(done).unwrap())
+        .await;
+    assert_eq!(told.iter().collect::<Vec<_>>(), [1, 2, 3, 4, 5]);
     let summary: Vec<(&str, &str)> = results
         .iter()
         .map(|(target, result)| {
             let said = match result {
-                RefreshResult::Refreshed(_) => "refreshed",
+                RefreshResult::Refreshed(outcome) => {
+                    assert_eq!(outcome.synced_before, None, "it never synced");
+                    "refreshed"
+                }
                 RefreshResult::Failed(WriteError::Conflict) => "conflict",
                 RefreshResult::Failed(_) => "failed",
                 RefreshResult::NotReviewed(WriteError::Gone) => "gone",

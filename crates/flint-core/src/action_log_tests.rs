@@ -54,6 +54,7 @@ fn outcome(stored: Stored) -> WriteOutcome {
         resource_version: None,
         stored,
         drain: None,
+        synced_before: None,
         entry: None,
     }
 }

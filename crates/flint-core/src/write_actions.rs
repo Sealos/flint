@@ -716,6 +716,7 @@ pub(crate) async fn run(
         uid: Some(object.uid.clone()),
         stored,
         drain,
+        synced_before: None,
         entry: None,
     };
     let checked = recheck(gate, kind, target, change, reviewed).await?;
@@ -760,6 +761,10 @@ pub(crate) async fn run(
                 ),
                 &answer,
             );
+            return Ok(WriteOutcome {
+                synced_before: refresh::last_sync(&answer),
+                ..done(None, stored)
+            });
         }
         ResourceChange::Suspend { change, .. } => {
             let answer = send_suspend(gate, kind, &object, *change, &checked.live, mode).await?;
@@ -1477,6 +1482,7 @@ fn trigger_outcome(job: &JobManifest, answer: &Value) -> WriteOutcome {
             answer,
         ),
         drain: None,
+        synced_before: None,
         entry: None,
     }
 }
