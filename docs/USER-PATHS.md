@@ -654,7 +654,9 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
 
 ### UP-61 See resource usage
 - **Then** pod and node lists show CPU and memory from metrics-server, refreshed about every 15 s. If metrics-server is
-  missing, the columns are hidden and a hint is shown.
+  missing, the columns are hidden and a hint is shown. When the metrics cannot be read, the columns stay with every
+  value unknown, and the list and each cell say why: no permission, a failed read with its error, too many metrics, or
+  a feed that stopped. A cluster set's list names the clusters behind each reason.
 - Tests: e2e (fake API server: `flint-e2e/tests/dashboard_usage.rs`, `telemetry.rs`, with and without metrics-server), e2e (`tests/app/m4.rs`, the hint), ui (`ui/list_usage.rs`).
 
 ### UP-62 See how a namespace's workloads fit together
@@ -901,7 +903,12 @@ M5.5 was added after M5 and M6 were numbered, so it shares the 7x block with M5 
   cluster under the cursor to the choice or takes it out, as a click does, and Enter does not connect. Open Together
   takes at most five. A 33rd cluster is refused with a notice, whether the sidebar is open or collapsed. Space on a
   focused sidebar button (Open Together) presses that button.
-- Tests: unit (merging, union columns), ui, e2e (two kind clusters).
+- Each cluster's chip shows how many of its rows match while a filter is on (`2 of 17`), and how many problems it has
+  of the kind shown, coloured by the worst one, or `?` when they could not be checked. The group headers show the same
+  problem count. Worst First puts the groups with the worst problems first, then the clusters that could not be
+  checked, then the rest; turned off, the groups are in name order, and a sort by the Cluster column always wins.
+- A row carries the Argo, Flux, Helm and Hold markers of a single cluster's list, from its own cluster.
+- Tests: unit (merging, union columns, group order), ui, e2e (two kind clusters).
 
 ### UP-83 Save and reopen a cluster set
 - **When** I save a selection as a named set, quit, and open the set again.
@@ -928,6 +935,12 @@ M5.5 was added after M5 and M6 were numbered, so it shares the 7x block with M5 
   note and doesn't block the others' rows. Its chip has a Retry that connects it again at once, in the open set and
   without selecting it; a refused permission has none. A Retry never runs a sign-in command I have not let run in the
   background: such a member has its Sign In instead. One whose connection was ended until I select it has Select.
+- A short or empty list never looks complete when it is not. A chip whose rows are from an older read says "older
+  rows", and a group header says why its cluster was not read in full. When no row matches, the message says on how
+  many of the clusters that holds and names each other one with its reason: still loading, no access, not confirmed to
+  serve the kind, could not be listed, sign-in needed, reconnecting, or only some namespaces listed. A cluster that
+  does not serve the kind holds no match, so it is not one of them. With Problems on, a cluster whose problems were
+  counted before their rows arrived is named too.
 - While the set is open, Cmd-P lists the kinds any member serves and the objects in every member's memory, each
   object naming its cluster, and Enter on one shows it selected in the set's list of its kind (with Show All to see
   the rest). Open Kind… offers the same kinds, with the `2/3` count where not all serve one. A member that was
@@ -988,6 +1001,9 @@ Deferred until cluster sets are scheduled (#199).
   NodePools or NodeClaims, ExternalSecrets, ClusterExternalSecrets, SecretStores or ClusterSecretStores, or in a combined list.
 - **Then** the list shows only rows with problems, by the same rules as the overview and the alerts, and keeps
   following the cluster. Turning it off shows every row again. A selected row the filter hides is closed.
+- A row too new to have been checked stays and carries a **New** marker ("Not checked for problems yet"). A combined
+  list says both how many such rows it has and which clusters could not be checked. "No problems found" is said only of
+  the clusters whose rows and problems were read; the others are named.
 - Tests: ui (`ui/list_problems_tests.rs`).
 
 ### UP-123 Keep a cluster watched in the background
@@ -1869,8 +1885,10 @@ Deferred until cluster sets are scheduled (#199).
 
 ### UP-116 Export a recording
 - **When** I export the last 30 minutes of a recording.
-- **Then** I get the logs as text and the events and metrics as CSV, after a warning that they are not redacted.
-- Tests: unit, ui.
+- **Then** I get a folder with the logs as text, the events and metrics as CSV, and a README with the time range and
+  everything Flint knows to be missing from it, after a warning that redaction is best effort: credentials Flint
+  recognizes are replaced, and others can remain. A cluster name that can be the server's address is hidden.
+- Tests: unit (`recordings/export_tests.rs`), ui.
 
 ## Always true
 

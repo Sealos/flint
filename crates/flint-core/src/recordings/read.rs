@@ -106,7 +106,7 @@ impl RecordingSummary {
 impl Store {
     /// Every recording, newest first, at most [`MAX_LISTED`]. Reads only.
     pub fn recordings(&self) -> Result<Vec<RecordingSummary>, RecordingError> {
-        let mut listed = recordings(&self.conn, Some(&self.owners_dir), schema::VERSION)?;
+        let mut listed = recordings(&self.conn, Some(&self.owners_dir), schema::VERSION, None)?;
         self.add_deferred_drops(&mut listed);
         Ok(listed)
     }
@@ -150,12 +150,12 @@ impl Store {
 /// A read-only connection to [`DATABASE_FILE`], for a process that does not own the store: it
 /// never writes, so it never ends or changes what another process records.
 pub struct Reader {
-    conn: Connection,
+    pub(super) conn: Connection,
     /// The writers' lock files, when the store names its recordings' writers: a list tells
     /// which a gone Flint left open, looking only.
     owners: Option<PathBuf>,
     /// The store's schema version: an older one says less of its recordings.
-    version: i64,
+    pub(super) version: i64,
 }
 
 impl Reader {
@@ -193,6 +193,13 @@ impl Reader {
             })),
             v => Err(RecordingError::UnknownSchema(v)),
         }
+    }
+
+    /// One recording, however many newer ones there are.
+    pub(super) fn recording(&self, id: RecordingId) -> Result<RecordingSummary, RecordingError> {
+        recordings(&self.conn, self.owners.as_deref(), self.version, Some(id))?
+            .pop()
+            .ok_or(RecordingError::UnknownRecording)
     }
 
     /// Answers a [`Query`].
@@ -320,7 +327,7 @@ fn answer(
     live: bool,
 ) -> Result<Answer, RecordingError> {
     Ok(match query {
-        Query::List => Answer::List(recordings(conn, owners, version)?),
+        Query::List => Answer::List(recordings(conn, owners, version, None)?),
         Query::Contents {
             id,
             from_ms,
@@ -541,11 +548,12 @@ fn name_servers(
     Ok(())
 }
 
-/// Every recording, newest first, at most [`MAX_LISTED`]. Reads only.
+/// Every recording, or `only` one, newest first, at most [`MAX_LISTED`]. Reads only.
 fn recordings(
     conn: &Connection,
     owners: Option<&Path>,
     version: i64,
+    only: Option<RecordingId>,
 ) -> Result<Vec<RecordingSummary>, RecordingError> {
     let interrupted = if version >= schema::INTERRUPTED_VERSION {
         "r.interrupted"
@@ -559,9 +567,10 @@ fn recordings(
                     EXISTS (SELECT 1 FROM gaps g WHERE g.recording_id = r.id AND g.to_ms IS NULL),
                     r.cluster_id, {interrupted}
              FROM recordings r JOIN clusters c ON c.id = r.cluster_id
+             WHERE ?2 IS NULL OR r.id = ?2
              ORDER BY r.started_ms DESC, r.id DESC LIMIT ?1"
         ))?
-        .query_map([MAX_LISTED as i64], |row| {
+        .query_map(params![MAX_LISTED as i64, only.map(|id| id.0)], |row| {
             let kind: String = row.get(3)?;
             let workload_kind: String = row.get(4)?;
             let name: String = row.get(5)?;
@@ -592,7 +601,7 @@ fn recordings(
         })?
         .collect::<Result<_, _>>()?;
     for summary in &mut listed {
-        summary.uncaptured = uncaptured(conn, summary.id, version >= schema::UNCAPTURED_VERSION)?;
+        summary.uncaptured = uncaptured(conn, summary.id, version)?;
     }
     // Looking only: a list never removes a gone writer's file. One that can't be read leaves
     // every recording as it is listed, never deletable.
