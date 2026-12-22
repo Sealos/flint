@@ -372,7 +372,7 @@ fn fail_alpha(cx: &mut TestAppContext, t: &TestWorkspace) {
     let why = flint_core::SafeErrorText::reduced("no route");
     t.stop_core_events(cx);
     t.model.update(cx, |model, cx| {
-        model.set_presence_for_test("kind-alpha", flint_core::Coverage::Failed(why));
+        model.set_presence_for_test("kind-alpha", flint_core::Presence::Failed(why));
         cx.notify();
     });
     draw(cx, t);
@@ -381,7 +381,7 @@ fn fail_alpha(cx: &mut TestAppContext, t: &TestWorkspace) {
 fn pause_alpha(cx: &mut TestAppContext, t: &TestWorkspace) {
     t.stop_core_events(cx);
     t.model.update(cx, |model, cx| {
-        let paused = flint_core::Coverage::Paused { connected: false };
+        let paused = flint_core::Presence::Paused { connected: false };
         model.set_presence_for_test("kind-alpha", paused);
         cx.notify();
     });
