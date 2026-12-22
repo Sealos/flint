@@ -447,7 +447,7 @@ async fn the_state_reports_the_dock_its_tabs_and_focus(cx: &mut TestAppContext) 
         dispatch(cx, &t, "dock::CloseTab", json!({"tab": tab})).unwrap();
         draw(cx, &t);
         if tab == shell {
-            assert_eq!(state(cx, &t)["dialog"]["title"], "End the shell?");
+            assert_eq!(state(cx, &t)["dialog"]["title"], "Close the shell?");
             dispatch(cx, &t, "ui::Confirm", Value::Null).unwrap();
             draw(cx, &t);
         }
