@@ -243,7 +243,8 @@ impl LogView {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    // Not `*`, which brings GPUI's own `test` attribute.
+    use super::{Since, TimeZone, Timestamp, words};
 
     fn at(time: &str) -> Timestamp {
         format!("2026-12-22T{time}Z").parse().unwrap()
