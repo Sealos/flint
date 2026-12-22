@@ -348,10 +348,8 @@ fn paste_preview(text: &str) -> PastePreview {
         }
         let chars = line.chars().count();
         let taken = chars.min(room);
-        let mut out = String::from("│ ");
-        if line.is_empty() {
-            out.push_str("(empty line)");
-        }
+        // An empty line is the bar alone: words for it would read as pasted.
+        let mut out = String::from(if line.is_empty() { "│" } else { "│ " });
         for c in line.chars().take(taken) {
             push_visible(&mut out, c);
         }
@@ -411,10 +409,16 @@ pub struct PasteQuestion {
 /// (`bracketed`), without its escape characters, or line by line as if typed: then a last line with
 /// no line break after it waits, and every other one runs. The text shown is what arrives.
 pub fn paste_question(text: &str, bracketed: bool, request: &ShellRequest) -> PasteQuestion {
-    let breaks = text.contains(['\r', '\n']);
-    let last_runs = text.ends_with(['\r', '\n']);
+    // As the core sends it (`TerminalModel::paste_bytes`), which all below is about: without its
+    // escape characters a text can have fewer lines, as `\r` and `\n` meet.
+    let arrives = match bracketed {
+        true => text.replace('\x1b', ""),
+        false => text.to_owned(),
+    };
+    let breaks = arrives.contains(['\r', '\n']);
+    let last_runs = arrives.ends_with(['\r', '\n']);
     let runs = breaks && !bracketed;
-    let title = match (breaks, paste_lines(text).len()) {
+    let title = match (breaks, paste_lines(&arrives).len()) {
         (false, _) => "Paste control characters?".to_owned(),
         (true, 1) if runs => "Paste and run 1 line?".to_owned(),
         (true, 1) => "Paste 1 line?".to_owned(),
@@ -422,7 +426,7 @@ pub fn paste_question(text: &str, bracketed: bool, request: &ShellRequest) -> Pa
     };
     let mut parts = Vec::new();
     if breaks {
-        parts.push(match (bracketed, paste_lines(text).len(), last_runs) {
+        parts.push(match (bracketed, paste_lines(&arrives).len(), last_runs) {
             (true, ..) => {
                 "The shell takes this as one paste: its line breaks do not run it as it arrives."
             }
@@ -435,11 +439,6 @@ pub fn paste_question(text: &str, bracketed: bool, request: &ShellRequest) -> Pa
         }
         .to_owned());
     }
-    // As the core sends it (`TerminalModel::paste_bytes`).
-    let arrives = match bracketed {
-        true => text.replace('\x1b', ""),
-        false => text.to_owned(),
-    };
     if arrives.len() != text.len() {
         parts.push("Its escape characters are left out.".to_owned());
     }
@@ -628,8 +627,12 @@ pub fn toolbar_state(state: &ExecState, ended: Option<ShellEnd>) -> (Tone, Strin
 }
 
 /// The shell's status in a few words, for the tab list and the tab's accessible label: how it
-/// exited or, in short, why it failed.
-pub fn tab_status_text(state: &ExecState, ended: Option<ShellEnd>) -> String {
+/// exited or, in short, why it failed. A missing program is named when `command` chose it.
+pub fn tab_status_text(
+    state: &ExecState,
+    ended: Option<ShellEnd>,
+    command: &ShellCommand,
+) -> String {
     let failure = match (ended, state) {
         (Some(ShellEnd::Disconnected), _) => return "disconnected".to_owned(),
         (Some(ShellEnd::ContextMoved), _) => return "context changed".to_owned(),
@@ -640,6 +643,11 @@ pub fn tab_status_text(state: &ExecState, ended: Option<ShellEnd>) -> String {
         (None, ExecState::Exited { code: None }) => return "ended, no exit status".to_owned(),
         (None, ExecState::Closed) => return "closed".to_owned(),
     };
+    if is_missing(failure)
+        && let Some(program) = command.program_name()
+    {
+        return format!("{program} not in image");
+    }
     use ExecFailureKind as K;
     match failure.kind {
         K::Server => match Refusal::of(&failure.message) {
@@ -1181,6 +1189,8 @@ mod tests {
                 failure_words(&failure, &nu).0,
                 "nu is not in this container."
             );
+            let failed = ExecState::Failed(failure);
+            assert_eq!(tab_status_text(&failed, None, &nu), "nu not in image");
         }
         let denied = ExecFailure::new(ExecFailureKind::Server, "InternalError: boom");
         assert_eq!(failure_words(&denied, &nu).0, "The shell could not start.");
@@ -1515,9 +1525,10 @@ mod tests {
             preview.text
         };
         assert_eq!(shown("a\x1b[2Jb\n"), "│ a␛[2Jb");
-        assert_eq!(shown("\r\n"), "│ (empty line)");
+        assert_eq!(shown("\r\n"), "│");
+        assert_eq!(shown("(empty line)\n\n"), "│ (empty line)\n│");
         // Blank lines before the last line break are Returns too.
-        assert_eq!(shown("echo ok\r\n\r\n"), "│ echo ok\n│ (empty line)");
+        assert_eq!(shown("echo ok\r\n\r\n"), "│ echo ok\n│");
         assert_eq!(shown("rm\u{202e}x\u{200b}\n"), "│ rm\\u{202e}x\\u{200b}");
         let mut many: Vec<String> = (1..=50).map(|n| format!("echo {n}")).collect();
         many.push(format!("{}; rm -rf /data", "x".repeat(500)));
@@ -1610,6 +1621,10 @@ mod tests {
                 .contains("Its escape characters are left out.")
         );
         assert!(question.text.contains("│ a[A\n│ b␃\n"), "{}", question.text);
+        // The lines are those that arrive: these two line breaks become one.
+        let joined = paste_question("a\r\u{1b}\nb\n", true, &shell("sh"));
+        assert_eq!(joined.title, "Paste 2 lines?");
+        assert!(joined.text.contains("│ a\n│ b\n\n"), "{}", joined.text);
         let one = paste_question("a\u{3}\n", true, &shell("sh"));
         assert_eq!(one.title, "Paste 1 line?");
         let typed = paste_question("a\u{1b}[A\nb\u{3}\n", false, &shell("sh"));
@@ -1624,7 +1639,12 @@ mod tests {
         let running = ExecState::Running {
             command: vec!["bash".into()],
         };
-        let said = |why| (toolbar_state(&running, why), tab_status_text(&running, why));
+        let said = |why| {
+            (
+                toolbar_state(&running, why),
+                tab_status_text(&running, why, &ShellCommand::default()),
+            )
+        };
         assert_eq!(
             said(Some(ShellEnd::Disconnected)),
             (
@@ -1645,7 +1665,7 @@ mod tests {
     // covers UP-42: the tab list says how a shell exited or, in short, why it failed.
     #[test]
     fn the_tab_list_says_how_a_shell_ended() {
-        let said = |state| tab_status_text(&state, None);
+        let said = |state| tab_status_text(&state, None, &ShellCommand::default());
         assert_eq!(said(ExecState::Connecting), "starting");
         assert_eq!(said(ExecState::Exited { code: Some(3) }), "exited, code 3");
         assert_eq!(

@@ -993,7 +993,11 @@ impl DockItem for TerminalView {
     }
 
     fn tab_status_text(&self) -> String {
-        terminal_model::tab_status_text(&self.snapshot.state, self.ended_by())
+        terminal_model::tab_status_text(
+            &self.snapshot.state,
+            self.ended_by(),
+            &self.request.command,
+        )
     }
 
     fn can_restart(&self) -> bool {

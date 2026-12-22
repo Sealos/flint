@@ -334,8 +334,9 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   by button, key or palette, after a failure that would only repeat: no permission, no shell (or not the command I
   chose) in the image, or a pod or connection that is no longer there. With no shell in the image the tab offers the
   container's logs instead, on the connection the shell was opened on and of the same pod: if the context's server,
-  user or certificate authority changed since, that is refused, and a pod that took the name is not read. When a shell
-  ends without a status, the tab says "Ended, no exit status" and that what I started may still be running. The tab, the tab
+  user or certificate authority changed since, that is refused, and a pod that took the name is not read. Reconnect in
+  that log tab reads the pod that has the name then, as in every log tab. When a shell ends without a status, the tab
+  says "Ended, no exit status" and that what I started may still be running. The tab, the tab
   list and the toolbar name the cluster and the namespace the shell runs in, and two clusters never read the same.
   Pasting anything with a line break (one line ending in Return too) into a shell that would run it as it arrives
   asks first. The question shows the whole text, which scrolls and wraps under the context, namespace, pod and
