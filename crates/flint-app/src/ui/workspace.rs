@@ -75,6 +75,7 @@ use super::terminal_view::{RestartBlocked, TerminalView};
 use super::theme;
 use super::tooltip_text::{SHOW_DELAY, cap_width};
 use super::ui_state::{self, UiState};
+use super::watch_gaps::SettingsProblem;
 use super::write_confirm;
 use flint_core::display::{self, ClusterNames};
 use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
@@ -2305,34 +2306,28 @@ impl Workspace {
                     el.child(pane_title("", traffic_lights, theme))
                 })
                 .child(
-                    list.when_some(model.settings_error.as_ref(), |list, error| {
-                        list.child(settings_error_marker(error, theme))
-                    })
-                    .children(rows.iter().map(|cluster| {
-                        let name = &cluster.info.name;
-                        let active = model.active.as_ref() == Some(name);
+                    list.children(watch_gaps::collapsed_markers(model, theme))
+                        .children(rows.iter().map(|cluster| {
+                            let name = &cluster.info.name;
+                            let active = model.active.as_ref() == Some(name);
 
-                        self.render_cluster_dot(
-                            name,
-                            names.with_real(name),
-                            model.sidebar_status(cluster),
-                            (active, cursor == Some(name.as_str())),
-                            picking.then(|| self.sets.is_picked(name)),
-                            theme,
-                        )
-                    })),
+                            self.render_cluster_dot(
+                                name,
+                                names.with_real(name),
+                                model.sidebar_status(cluster),
+                                (active, cursor == Some(name.as_str())),
+                                picking.then(|| self.sets.is_picked(name)),
+                                theme,
+                            )
+                        })),
                 )
                 .children(self.render_show_navigation(true, theme, cx));
         }
 
         let open_members = sets::sidebar_set_members(self.sets.running.as_ref());
-        if let Some(error) = &model.settings_error {
-            list = list.child(sidebar_error(
-                "settings-error",
-                "settings.toml is invalid. Until it is fixed, nothing is trusted, and clusters on this machine are protected too.",
-                error,
-                theme,
-            ));
+        if let (Some(problem), Some(error)) = (model.settings_problem(), &model.settings_error) {
+            let still = model.still_watched_note();
+            list = list.child(settings_error_card(problem, error, still.as_deref(), theme));
         }
         if !model.loaded {
             list = list.child(
@@ -3896,7 +3891,7 @@ impl Workspace {
                 .into_any_element();
         }
         let model = self.model.read(cx);
-        if model.loaded && model.clusters.is_empty() {
+        if model.nothing_listed() {
             let text = no_contexts_text(
                 model.kubeconfig_env.as_deref(),
                 !model.kubeconfig_errors.is_empty(),
@@ -4530,48 +4525,27 @@ fn trust_dialog(shown: &str, context: &str, server: &str, previous: Option<&str>
     }
 }
 
-/// An error card at the top of the sidebar. Only a sanitized summary of `error` is shown, in the
-/// card and its tooltip: parse errors can quote the file, which may hold credentials.
-/// The collapsed sidebar's stand-in for the settings error card: a danger marker with the same
-/// message and summary in its tooltip and for assistive technology.
-fn settings_error_marker(error: &str, theme: &Theme) -> AnyElement {
-    let message = "settings.toml is invalid. Until it is fixed, nothing is trusted, and clusters on this machine are protected too.";
-    let summary = safe_error_summary(error);
-    let tip = format!("{message}\n{summary}");
-    div()
-        .id("settings-error")
-        .aria_label(message)
-        .aria_description(summary)
-        .w_full()
-        .h_6()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .rounded(theme.radius)
-        .border_1()
-        .border_color(theme.danger)
-        .bg(theme.danger.opacity(0.1))
-        .text_color(theme.danger)
-        .child("!")
-        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-        .test_support()
-        .into_any_element()
-}
-
-fn sidebar_error(
-    id: &'static str,
-    message: &'static str,
+/// The settings error card at the top of the sidebar. Only a sanitized summary of `error` is
+/// shown, in the card and its tooltip: parse errors can quote the file, which may hold
+/// credentials. What to do, and what holds until then, is never cut.
+fn settings_error_card(
+    problem: SettingsProblem,
     error: &str,
+    still: Option<&str>,
     theme: &Theme,
 ) -> AnyElement {
-    let summary = safe_error_summary(error);
-    let shown = without_settings_path(&summary).to_owned();
-    let tip = summary.clone();
+    let (message, detail) = watch_gaps::settings_text(problem, error, still);
+    let shown = match problem {
+        SettingsProblem::Invalid => div()
+            .line_clamp(2)
+            .child(without_settings_path(&detail).to_owned()),
+        SettingsProblem::RestartNeeded => div().child(detail.clone()),
+    };
+    let tip = detail.clone();
     div()
-        .id(id)
-        .aria_label(message)
-        .aria_description(summary)
+        .id("settings-error")
+        .aria_label(message.clone())
+        .aria_description(detail)
         .mx_1()
         .mb_2()
         .px_2()
@@ -4583,12 +4557,7 @@ fn sidebar_error(
         .text_xs()
         .text_color(theme.danger)
         .child(message)
-        .child(
-            div()
-                .text_color(theme.muted_foreground)
-                .line_clamp(2)
-                .child(shown),
-        )
+        .child(shown.text_color(theme.muted_foreground))
         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         .test_support()
         .into_any_element()
@@ -4597,7 +4566,7 @@ fn sidebar_error(
 /// What the settings error card shows of a parse error: its cause, line and column, without
 /// the path after them, which the card has no room for (its heading names the file, and its
 /// tooltip keeps the whole text). Other errors are shown as they are.
-fn without_settings_path(summary: &str) -> &str {
+pub(in crate::ui) fn without_settings_path(summary: &str) -> &str {
     // The path starts at the first " in " after the cause; an unknown field's name comes before
     // that, and may itself be "in".
     let after_cause = if let Some(rest) = summary.strip_prefix("unknown field ") {
@@ -5371,12 +5340,19 @@ impl Render for Workspace {
                     )
                     .when(!self.dock_maximized, |el| {
                         el.child(
-                            h_flex()
+                            v_flex()
                                 .flex_1()
                                 .min_h_0()
                                 .w_full()
                                 .when(main_under_traffic_lights, |el| el.pt(px(HEADER_HEIGHT)))
-                                .child(self.render_main(window_width, theme, cx)),
+                                .children(self.kubeconfig_notices(theme, cx))
+                                .child(
+                                    h_flex().flex_1().min_h_0().w_full().child(self.render_main(
+                                        window_width,
+                                        theme,
+                                        cx,
+                                    )),
+                                ),
                         )
                     })
                     // Over the dock too, so a refusal or a drain is seen with the dock maximized.
@@ -5539,6 +5515,11 @@ mod home_tests;
 
 #[path = "workspace_keys.rs"]
 mod keys;
+
+#[path = "workspace_watch_gaps.rs"]
+mod watch_gaps;
+#[cfg(test)]
+pub(in crate::ui) use watch_gaps::Revealed;
 
 #[path = "workspace_problem_menu.rs"]
 mod problem_menu;

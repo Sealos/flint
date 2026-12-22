@@ -149,6 +149,11 @@ pub trait DockItem {
     fn tab_status_text(&self) -> String {
         self.tab_status().word().to_owned()
     }
+    /// What the tab should read and does not, in a few words, while it is at work: said on the
+    /// tab itself, so a tab that is not shown does not pass for complete.
+    fn tab_gap(&self) -> Option<String> {
+        None
+    }
     /// Focused when the tab is shown.
     fn tab_focus(&self) -> FocusHandle;
     /// Whether the tab still answers for its key beyond its status: a merged log tab whose
@@ -581,8 +586,10 @@ impl Dock {
     ) -> Vec<(&Tab, bool)> {
         let is_live = |t: &Tab| {
             // A merged log tab runs a session on each of its clusters, not only its own.
-            if let (DockTab::SetLogs(view), Some(context)) = (&t.tab, context) {
-                return view.read(cx).live_on(context);
+            // Its status says what is not read, not whether one is at work.
+            if let DockTab::SetLogs(view) = &t.tab {
+                let view = view.read(cx);
+                return context.map_or_else(|| view.is_at_work(), |context| view.live_on(context));
             }
             if context.is_some_and(|context| t.cluster.context != context) {
                 return false;
@@ -1452,11 +1459,14 @@ impl Dock {
         if let Some(tag) = tag {
             tooltip.push_str(&format!("\n{}", tag_text(tag)));
         }
+        if let Some(gap) = item.tab_gap() {
+            tooltip.push_str(&format!("\nNot everything is read: {gap}"));
+        }
         let status = item.tab_status();
         let dot = match status {
             TabStatus::Starting | TabStatus::Read | TabStatus::Ended => theme.muted_foreground,
             TabStatus::Live => theme.success,
-            TabStatus::Retrying => theme.warning,
+            TabStatus::Partial | TabStatus::Retrying => theme.warning,
             TabStatus::Failed => theme.danger,
         };
         let id = tab.id;
