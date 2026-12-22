@@ -332,6 +332,27 @@ fn the_whole_history_is_bounded_and_oldest_first() {
     assert!(kept.is_sorted_by_key(|i| i.at));
 }
 
+// A full history lets older entries go, but not one that is still needed.
+#[test]
+fn a_full_history_keeps_open_outages_and_suppressed_entries() {
+    let outage = AlertEvent::ClusterUnavailable {
+        cluster: Arc::from("prod"),
+        open: 0,
+        reason: Some(crate::alerts::CoverageLoss::SignIn),
+    };
+    let outage = incident("prod", 0, outage);
+    let mut hidden = plain("prod", 1);
+    hidden.suppressed = true;
+    let newer = (2..MAX_INCIDENTS as i64 + 10).map(|minute| plain("c", minute));
+    let mut all = vec![outage.clone(), hidden.clone()];
+    all.extend(newer);
+    let last = all.last().unwrap().id.clone();
+    let kept = bounded_at(all, at(MAX_INCIDENTS as i64 + 10), DEFAULT_MAX_AGE);
+    assert_eq!(kept.len(), MAX_INCIDENTS);
+    assert_eq!(kept[..2], [outage, hidden]);
+    assert_eq!(kept.last().unwrap().id, last, "the oldest of the others go");
+}
+
 #[test]
 fn a_late_older_save_does_not_replace_a_newer_one() {
     let dir = tempfile::tempdir().unwrap();

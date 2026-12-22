@@ -109,6 +109,67 @@ async fn a_sign_in_row_opens_home_at_its_cluster(cx: &mut TestAppContext) {
     assert_eq!(sent, 0, "the core is asked for nothing");
 }
 
+// covers UP-159: under a dialog Home would open behind it and take its keys, so the row says to close
+// it first, as Alerts does.
+#[gpui_kit::test]
+async fn a_sign_in_row_stays_out_from_behind_a_dialog(cx: &mut TestAppContext) {
+    use crate::ui::background_tests::installed;
+    use flint_core::keep_watching::KeepWatching::{SignInNeeded, Watching};
+    use gpui_kit::component::WindowExt as _;
+    use serde_json::Value;
+
+    for settings in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let statuses = [("kind-alpha", Watching), ("kind-beta", SignInNeeded)];
+        let (t, _) = installed(cx, dir.path(), &statuses).await;
+        t.dispatch(cx, "recordings::ShowRecordings", Value::Null)
+            .unwrap();
+        if settings {
+            t.dispatch(cx, "flint::OpenSettings", Value::Null)
+                .unwrap();
+        } else {
+            cx.update(|cx| cx.dispatch_action(&crate::ui::registry::Quit));
+        }
+        cx.run_until_parked();
+        let state = |cx: &mut TestAppContext| {
+            cx.update_window(t.window, |_, window, cx| {
+                (window.has_active_dialog(cx), window.focused(cx))
+            })
+            .unwrap()
+        };
+        let before = state(cx);
+        assert!(before.0, "a dialog is open");
+        cx.update(|cx| Choice::SignIn("kind-beta".to_owned()).perform(cx));
+        cx.run_until_parked();
+        assert!(state(cx) == before, "the dialog keeps the keys");
+        assert!(t.find(cx, "home-attention-kind-beta").is_none());
+        let said = t.model.read_with(cx, |m, _| m.last_error.clone());
+        assert_eq!(
+            said.as_deref(),
+            Some("Close the open dialog to show this cluster.")
+        );
+        crate::ui::background_tests::close_all(cx);
+    }
+}
+
+// covers UP-159: with settings.toml unreadable since launch nobody knows what else was meant to be
+// watched, so a quiet cluster watched for this session is no all-clear.
+#[test]
+fn an_unknown_number_of_stopped_watches_is_no_all_clear() {
+    let unknown = Stopped {
+        settings: Some(SettingsProblem::Invalid),
+        ..Stopped::default()
+    };
+    let quiet = super::state(1, [counts(0, 0, false)].into_iter(), rows(&[]), unknown).unwrap();
+    assert_eq!((quiet.icon, quiet.count.as_str()), (Icon::NotChecked, "?"));
+    assert_eq!(
+        quiet.summary,
+        "Flint · Not checked · settings.toml can't be read"
+    );
+    let bad = super::state(1, [counts(0, 1, false)].into_iter(), rows(&[]), unknown).unwrap();
+    assert_eq!((bad.icon, bad.count.as_str()), (Icon::Warning, "1+"));
+}
+
 #[test]
 fn only_changed_sign_in_names_rebuild_the_menu_rows() {
     let names = rows(&["alpha", "beta"]);
