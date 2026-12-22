@@ -38,7 +38,9 @@ fn window(cx: &mut TestAppContext) -> AnyWindowHandle {
         .unwrap()
         .0
     });
-    draw(cx, window);
+    cx.update_window(window, |_, window, _| window.activate_window())
+        .unwrap();
+    settle(cx, window);
     window
 }
 
@@ -84,11 +86,19 @@ fn frame(cx: &mut TestAppContext, window: AnyWindowHandle) {
 
 /// Time passes, and frames come, until the open dialog takes keys and any key is known.
 fn settle(cx: &mut TestAppContext, window: AnyWindowHandle) {
-    for _ in 0..3 {
+    for _ in 0..4 {
         wait(cx, window, Duration::from_secs(2));
         for _ in 0..3 {
             frame(cx, window);
         }
+    }
+}
+
+/// `ms` pass, with a frame every tenth of a second.
+fn pass(cx: &mut TestAppContext, window: AnyWindowHandle, ms: u64) {
+    for _ in 0..ms / 100 {
+        wait(cx, window, Duration::from_millis(100));
+        frame(cx, window);
     }
 }
 
@@ -262,24 +272,29 @@ async fn a_gated_footer_says_what_enter_does(cx: &mut TestAppContext) {
     );
 }
 
-/// Switches to another application and back, without a key heard since.
+fn is_active(cx: &mut TestAppContext, window: AnyWindowHandle) -> bool {
+    cx.update_window(window, |_, window, _| window.is_window_active())
+        .unwrap()
+}
+
+/// Switches to another application.
+fn switch_away(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    assert!(is_active(cx, window));
+    gpui_kit::VisualTestContext::from_window(window, cx).deactivate_window();
+    assert!(!is_active(cx, window));
+}
+
+/// Switches back, without a key heard since.
+fn switch_back(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    cx.update_window(window, |_, window, _| window.activate_window())
+        .unwrap();
+    draw(cx, window);
+    assert!(is_active(cx, window));
+}
+
 fn switch_away_and_back(cx: &mut TestAppContext, window: AnyWindowHandle) {
-    use gpui_kit::VisualTestContext;
-    let activate = |cx: &mut TestAppContext| {
-        cx.update_window(window, |_, window, _| window.activate_window())
-            .unwrap();
-        draw(cx, window);
-    };
-    let is_active = |cx: &mut TestAppContext| {
-        cx.update_window(window, |_, window, _| window.is_window_active())
-            .unwrap()
-    };
-    activate(cx);
-    assert!(is_active(cx));
-    VisualTestContext::from_window(window, cx).deactivate_window();
-    assert!(!is_active(cx));
-    activate(cx);
-    assert!(is_active(cx));
+    switch_away(cx, window);
+    switch_back(cx, window);
 }
 
 /// covers #1404: a key held down in another application as this window becomes active confirms
@@ -300,7 +315,7 @@ async fn a_key_from_another_application_confirms_nothing(
         wait(cx, window, Duration::from_millis(delay));
         for _ in 0..30 {
             down(cx, window, key, marked);
-            wait(cx, window, Duration::from_millis(100));
+            pass(cx, window, 100);
         }
         up(cx, window, key);
         assert_eq!(answers.borrow().len(), n, "{case}");
@@ -332,12 +347,13 @@ async fn the_first_press_counts_two_seconds_after_a_switch(
     open_write(cx, window, "Scale", false, &answers);
     settle(cx, window);
     switch_away_and_back(cx, window);
-    wait(cx, window, Duration::from_millis(1_999));
+    pass(cx, window, 1_900);
     down(cx, window, key, false);
     up(cx, window, key);
     assert!(answers.borrow().is_empty(), "just too soon");
     switch_away_and_back(cx, window);
-    wait(cx, window, Duration::from_secs(2));
+    // And two more frames, so that nothing is left to be handled from before.
+    pass(cx, window, 2_200);
     down(cx, window, key, false);
     up(cx, window, key);
     assert_eq!(*answers.borrow(), ["Scale"]);
@@ -362,7 +378,7 @@ async fn another_keys_release_presses_no_button(cx: &mut TestAppContext) {
     open_write(cx, window, "Scale", false, &answers);
     settle(cx, window);
     switch_away_and_back(cx, window);
-    wait(cx, window, Duration::from_secs(3));
+    pass(cx, window, 3_000);
     // Space is down on OK; the Enter let go now was never pressed here.
     down(cx, window, "space", false);
     up(cx, window, "enter");
@@ -516,4 +532,106 @@ async fn a_marked_question_answers_as_before(cx: &mut TestAppContext) {
         assert!(!is_open(cx, window), "default_cancel {default_cancel}");
         assert_eq!(confirmed.get(), confirms);
     }
+}
+
+/// covers #1404: a repeat waiting behind a stall that spans the end of the two seconds after a
+/// switch is handled late, and is no known press for that.
+async fn a_stall_makes_no_key_known(cx: &mut TestAppContext, key: &'static str) {
+    let window = window(cx);
+    let answers: Rc<RefCell<Vec<&'static str>>> = Rc::default();
+    open_write(cx, window, "Scale", false, &answers);
+    settle(cx, window);
+    switch_away_and_back(cx, window);
+    // Long enough in front to be read, then nothing runs until after the two seconds.
+    pass(cx, window, 1_500);
+    cx.executor().advance_clock(Duration::from_secs(2));
+    down(cx, window, key, false);
+    up(cx, window, key);
+    assert!(answers.borrow().is_empty() && is_open(cx, window));
+    down(cx, window, key, false);
+    up(cx, window, key);
+    assert_eq!(*answers.borrow(), ["Scale"]);
+}
+
+#[gpui_kit::test]
+async fn a_stall_makes_no_key_known_enter(cx: &mut TestAppContext) {
+    a_stall_makes_no_key_known(cx, "enter").await;
+}
+
+#[gpui_kit::test]
+async fn a_stall_makes_no_key_known_space(cx: &mut TestAppContext) {
+    a_stall_makes_no_key_known(cx, "space").await;
+}
+
+/// covers #1404: a confirmation that opened behind another application, or was left for one, is
+/// read only once its window is in front again: two quick presses right after the switch confirm
+/// nothing, and one does half a second later.
+async fn a_dialog_settles_only_in_front(cx: &mut TestAppContext, key: &'static str) {
+    let window = window(cx);
+    let answers: Rc<RefCell<Vec<&'static str>>> = Rc::default();
+    for opened_behind in [true, false] {
+        if opened_behind {
+            switch_away(cx, window);
+        }
+        open_write(cx, window, "Scale", false, &answers);
+        settle(cx, window);
+        if !opened_behind {
+            switch_away(cx, window);
+            settle(cx, window);
+        }
+        switch_back(cx, window);
+        for _ in 0..2 {
+            down(cx, window, key, false);
+            up(cx, window, key);
+            pass(cx, window, 100);
+        }
+        let case = format!("opened behind {opened_behind}");
+        assert!(answers.borrow().is_empty() && is_open(cx, window), "{case}");
+        pass(cx, window, 1_500);
+        down(cx, window, key, false);
+        up(cx, window, key);
+        assert_eq!(answers.take(), ["Scale"], "{case}");
+    }
+}
+
+#[gpui_kit::test]
+async fn a_dialog_settles_only_in_front_enter(cx: &mut TestAppContext) {
+    a_dialog_settles_only_in_front(cx, "enter").await;
+}
+
+#[gpui_kit::test]
+async fn a_dialog_settles_only_in_front_space(cx: &mut TestAppContext) {
+    a_dialog_settles_only_in_front(cx, "space").await;
+}
+
+/// covers #1404: a press that began with a modifier asks for no answer, nor do its repeats and its
+/// release once the modifier is let go.
+async fn a_press_with_a_modifier_confirms_nothing(
+    cx: &mut TestAppContext,
+    key: &'static str,
+    shifted: &'static str,
+) {
+    let window = window(cx);
+    let answers: Rc<RefCell<Vec<&'static str>>> = Rc::default();
+    open_write(cx, window, "Scale", false, &answers);
+    settle(cx, window);
+    down(cx, window, shifted, false);
+    for _ in 0..3 {
+        down(cx, window, key, false);
+    }
+    up(cx, window, key);
+    assert!(answers.borrow().is_empty() && is_open(cx, window));
+    down(cx, window, key, false);
+    up(cx, window, key);
+    assert_eq!(*answers.borrow(), ["Scale"]);
+}
+
+#[gpui_kit::test]
+async fn a_press_with_a_modifier_confirms_nothing_enter(cx: &mut TestAppContext) {
+    a_press_with_a_modifier_confirms_nothing(cx, "enter", "shift-enter").await;
+}
+
+#[gpui_kit::test]
+async fn a_press_with_a_modifier_confirms_nothing_space(cx: &mut TestAppContext) {
+    a_press_with_a_modifier_confirms_nothing(cx, "space", "shift-space").await;
 }

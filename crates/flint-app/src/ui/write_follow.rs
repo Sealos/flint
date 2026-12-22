@@ -311,13 +311,15 @@ pub(in crate::ui) async fn follow_rollout(
 }
 
 /// The kind of a followed object as a row names it: the workload kinds whose rollouts are
-/// followed by their names, any other by its resource.
+/// followed by their names, any other by its resource and group: a custom resource can have the
+/// plural of a built-in one.
 pub(in crate::ui) fn kind_word(kind: &KindId) -> String {
-    match kind.plural() {
-        "deployments" => "Deployment".to_owned(),
-        "statefulsets" => "StatefulSet".to_owned(),
-        "daemonsets" => "DaemonSet".to_owned(),
-        "jobs" => "Job".to_owned(),
+    match kind.as_str() {
+        "deployments.apps" => "Deployment".to_owned(),
+        "statefulsets.apps" => "StatefulSet".to_owned(),
+        "daemonsets.apps" => "DaemonSet".to_owned(),
+        "jobs.batch" => "Job".to_owned(),
+        "cronjobs.batch" => "CronJob".to_owned(),
         other => other.to_owned(),
     }
 }
@@ -472,9 +474,9 @@ mod tests {
     use gpui_kit::{TestAppContext, WindowId};
 
     use super::{
-        Follows, Tone, followed_text, is_active, is_following, is_following_in, not_written,
-        rewriting, rolling_text, row_text, say_followed, start, stop_all_label, stop_in,
-        stop_label, stop_object, stop_one,
+        Follows, Tone, followed_text, is_active, is_following, is_following_in, kind_word,
+        not_written, rewriting, rolling_text, row_text, say_followed, start, stop_all_label,
+        stop_in, stop_label, stop_object, stop_one,
     };
     use crate::ui::resource_actions::WriteKey;
     use crate::ui::write_notices::{self, Written};
@@ -546,6 +548,11 @@ mod tests {
             );
         }
         assert_ne!(rows[0], rows[1]);
+        // A custom resource of the same plural is not called the built-in one.
+        assert_eq!(
+            kind_word(&KindId::new("example.dev", "deployments")),
+            "deployments.example.dev"
+        );
     }
 
     // covers #1330: Stop all appears only with more than one rollout, and counts them.

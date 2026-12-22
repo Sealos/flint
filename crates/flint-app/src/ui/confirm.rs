@@ -721,6 +721,17 @@ fn draw_again(stack: &[Weak<Guards>]) {
     }
 }
 
+/// The dialogs open in `window` settle anew: it came to the front, and they are read only now.
+pub(super) fn settle_anew(window: &Window, cx: &App) {
+    let id = window.window_handle().window_id();
+    let open = cx
+        .try_global::<LiveDialogs>()
+        .and_then(|live| live.0.get(&id));
+    for dialog in open.into_iter().flatten().filter_map(Weak::upgrade) {
+        dialog.shown.again();
+    }
+}
+
 /// Closes the newest confirmation from code, keeping [`LiveDialogs`] in step.
 pub fn close_newest(window: &mut Window, cx: &mut App) {
     let id = window.window_handle().window_id();

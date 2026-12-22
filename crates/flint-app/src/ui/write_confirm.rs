@@ -830,12 +830,13 @@ pub(in crate::ui) fn done_text(
     action: &WriteAction,
     stored: &Stored,
 ) -> (String, bool) {
-    // Where it was done, so that a notice over another cluster's `web` is not read as its.
-    let name = match &target.namespace {
-        Some(ns) => format!("{ns}/{}", single_line(&target.name)),
-        None => single_line(&target.name),
+    // What the cluster changed is what was written: the Job a trigger created, not its CronJob.
+    let written = match stored {
+        Stored::Altered(_) => Written::by(target, action),
+        _ => Written::of(target),
     };
-    let name = format!("{name} on {}", single_line(target.cluster.as_str()));
+    // Where it was done, so that a notice over another cluster's `web` is not read as its.
+    let name = written.key.named();
     let done = match action {
         WriteAction::ApplyYaml(_) => format!("Applied changes to {name}."),
         WriteAction::Resource(action) => return change_outcome(action.change(), &name, stored),

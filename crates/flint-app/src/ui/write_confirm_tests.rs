@@ -1184,6 +1184,19 @@ async fn a_trigger_keeps_its_cron_jobs_notice(cx: &mut TestAppContext) {
     };
     fail_rollout(cx, &t, &nightly, "Suspended demo/nightly.");
     let rows = kept_rows(cx, &t);
+    // A Job the cluster stored otherwise is named itself, not as its CronJob.
+    let core = t.workspace.read_with(cx, |ws, cx| ws.core(cx).clone());
+    let review = core
+        .review_write(nightly.clone(), WriteProposal::TriggerNow)
+        .await
+        .expect("the review");
+    let altered = flint_core::write::Stored::Altered("the cluster changed it".to_owned());
+    let (said, _) = write_confirm::done_text(review.target(), review.action(), &altered);
+    assert!(
+        said.starts_with("Sent to demo/nightly-manual-")
+            && said.ends_with(&format!(" on {CONTEXT}, but the cluster changed it.")),
+        "{said}"
+    );
     let flow = open_on(cx, &t, nightly, WriteProposal::TriggerNow, true).await;
     t.click(cx, "ok");
     wait_done(cx, &flow);

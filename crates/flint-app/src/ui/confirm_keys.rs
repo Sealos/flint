@@ -5,12 +5,13 @@
 //!
 //! What is known of a key since Flint's window last became active:
 //!
-//! | Heard of the key so far              | A press of it is                | Then it is      |
-//! |--------------------------------------|---------------------------------|-----------------|
-//! | nothing, for less than [`UNHEARD`]   | unknown: it may be a repeat     | down, unknown   |
-//! | nothing, for [`UNHEARD`] or longer   | known                           | down, known     |
-//! | it is down, known or unknown         | a repeat: part of that press    | as it was       |
-//! | it went up                           | known                           | down, known     |
+//! | Heard of the key so far                  | A press of it is                | Then it is      |
+//! |------------------------------------------|---------------------------------|-----------------|
+//! | nothing, before [`UNHEARD`] is over      | unknown: it may be a repeat     | down, unknown   |
+//! | nothing, after that                      | known                           | down, known     |
+//! | it is down, known or unknown             | a repeat: part of that press    | as it was       |
+//! | it went up                               | known                           | down, known     |
+//! | any of these but down, a modifier held   | unknown: it asks for no answer  | down, unknown   |
 //!
 //! Its release ends the press and counts as that press does. A release with no press, or of
 //! another key than the one pressed last, counts as an unknown press: a focused button acts on the
@@ -18,13 +19,14 @@
 //! a repeat while the key is not down here is unknown too.
 //!
 //! No clock can tell a repeat from a press where the platform marks none (X11), and Enter's binding
-//! runs before a mark is seen: hence the table. [`UNHEARD`] is longer than any delay before a held
-//! key repeats. A release goes unheard only while nothing in the window has focus, or on macOS
+//! runs before a mark is seen: hence the table. [`UNHEARD`] is longer than the usual delays before a
+//! held key repeats, and two more frames end it, as below. A release goes unheard only while nothing in the window has focus, or on macOS
 //! under Cmd; the key then stays down here, so its next press confirms nothing and the one after
 //! does.
 //!
-//! A dialog has settled ([`Shown`]) once it has been fully visible for [`SETTLE`] and two more
-//! frames came. A key event says nothing of when the key was pressed, only when it is handled: one
+//! A dialog has settled ([`Shown`]) once it has been fully visible, in a window that is in front,
+//! for [`SETTLE`] and two more frames came. Each time its window comes to the front it settles anew:
+//! nobody read it before. A key event says nothing of when the key was pressed, only when it is handled: one
 //! pressed while the app was stalled is handled before the second frame after the stall, and so
 //! still counts as too early.
 //!
@@ -46,8 +48,8 @@ use gpui_kit::*;
 /// How long a dialog is fully visible before a key may confirm it.
 pub(super) const SETTLE: Duration = Duration::from_millis(500);
 
-/// How long after a window became active a key not heard of must have been up: a held one would
-/// have repeated by then.
+/// How long after a window became active a key not heard of is taken to be up: a held one would have
+/// repeated by then.
 const UNHEARD: Duration = Duration::from_secs(2);
 
 /// One press of a key, its repeats and its release included.
@@ -73,8 +75,10 @@ enum Heard {
 
 #[derive(Default)]
 struct Keys {
-    /// When a window of Flint last became active.
-    active_since: Option<Instant>,
+    /// A window became active, and [`UNHEARD`] is not over: a key not heard of may be down.
+    unsure: bool,
+    /// Which time a window became active: the wait of an earlier one no longer counts.
+    turn: u64,
     /// What was heard of each key since; nothing of those not in it.
     heard: HashMap<String, Heard>,
     /// The key pressed last: what a focused button may act on.
@@ -88,21 +92,25 @@ struct Keys {
 impl Global for Keys {}
 
 impl Keys {
-    /// A window became active: whatever is down now was pressed somewhere else.
-    fn activated(&mut self, now: Instant) {
+    /// A window became active: whatever is down now was pressed somewhere else. Which time it is.
+    fn activated(&mut self) -> u64 {
         self.heard.clear();
         self.last = None;
-        self.active_since = Some(now);
+        self.unsure = true;
+        self.turn += 1;
+        self.turn
     }
 
-    fn pressed(&mut self, key: &str, now: Instant) {
-        let unheard_known = self
-            .active_since
-            .is_none_or(|since| now.duration_since(since) >= UNHEARD);
+    /// [`UNHEARD`] is over since the activation `turn`.
+    fn unheard_over(&mut self, turn: u64) {
+        self.unsure &= self.turn != turn;
+    }
+
+    fn pressed(&mut self, key: &str, modified: bool, now: Instant) {
         let (press, began) = match self.heard.get(key) {
             Some(Heard::Down(press)) => (*press, false),
             heard => {
-                let known = heard.is_some() || unheard_known;
+                let known = !modified && (heard.is_some() || !self.unsure);
                 let at = Some(now);
                 (Press { at, known }, true)
             }
@@ -138,8 +146,9 @@ impl Keys {
 pub(super) fn init(cx: &mut App) {
     cx.intercept_keystrokes(|event, _, cx| {
         let now = cx.background_executor().now();
+        let Keystroke { key, modifiers, .. } = event.keystroke.clone();
         cx.default_global::<Keys>()
-            .pressed(&event.keystroke.key, now);
+            .pressed(&key, modifiers.modified(), now);
         forget_after_this(cx);
     })
     .detach();
@@ -154,10 +163,18 @@ struct WindowKeys {
 impl WindowKeys {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let _activation = cx.observe_window_activation(window, |_, window, cx| {
-            if window.is_window_active() {
-                let now = cx.background_executor().now();
-                cx.default_global::<Keys>().activated(now);
+            if !window.is_window_active() {
+                return;
             }
+            confirm::settle_anew(window, cx);
+            let turn = cx.default_global::<Keys>().activated();
+            window
+                .spawn(cx, async move |cx| {
+                    if waited(UNHEARD, cx).await {
+                        let _ = cx.update(|_, cx| cx.default_global::<Keys>().unheard_over(turn));
+                    }
+                })
+                .detach();
         });
         WindowKeys { _activation }
     }
@@ -223,33 +240,30 @@ pub(super) struct Shown {
 }
 
 impl Shown {
-    /// It is being drawn: the first time counts. It is fully visible `fade` later.
+    /// It is being drawn: the first time counts. It is fully visible `fade` later, and settles only
+    /// in front.
     pub(super) fn draw(self: &Rc<Self>, fade: Duration, window: &Window, cx: &App) {
         if self.drawn.get().is_some() {
             return;
         }
         self.drawn.set(Some(cx.background_executor().now()));
+        if !in_front(window, cx) {
+            return;
+        }
         let (shown, turn) = (Rc::downgrade(self), self.turn.get());
-        let executor = cx.background_executor().clone();
         window
             .spawn(cx, async move |cx| {
-                for wait in [fade, SETTLE] {
-                    executor.timer(wait).await;
-                    let (presented, seen) = async_channel::bounded(1);
-                    let asked = cx.update(|window, _| {
-                        after_two_frames(window, move |_| {
-                            let _ = presented.try_send(());
-                        })
-                    });
-                    if asked.is_err() || seen.recv().await.is_err() {
-                        return;
+                if !waited(fade, cx).await || !waited(SETTLE, cx).await {
+                    return;
+                }
+                let _ = cx.update(|window, cx| {
+                    if let Some(shown) = shown.upgrade()
+                        && shown.turn.get() == turn
+                        && in_front(window, cx)
+                    {
+                        shown.settled.set(Some(cx.background_executor().now()));
                     }
-                }
-                if let Some(shown) = shown.upgrade()
-                    && shown.turn.get() == turn
-                {
-                    shown.settled.set(Some(executor.now()));
-                }
+                });
             })
             .detach();
     }
@@ -282,6 +296,35 @@ fn before(press: Press, time: Option<Instant>) -> bool {
         .is_none_or(|(pressed, time)| pressed < time)
 }
 
+/// Whether `window` is the one in front, where its dialogs are read and its keys go.
+fn in_front(window: &Window, cx: &App) -> bool {
+    window.is_window_active() || is_driven(cx)
+}
+
+/// Whether tests drive this app over the automation channel, whose keys reach its window without
+/// it being in front.
+#[cfg(feature = "automation")]
+fn is_driven(cx: &App) -> bool {
+    cx.has_global::<super::automation::MainWindow>()
+}
+
+#[cfg(not(feature = "automation"))]
+fn is_driven(_: &App) -> bool {
+    false
+}
+
+/// Waits for `time`, then for two frames ([`after_two_frames`]). `false` once the window closed.
+async fn waited(time: Duration, cx: &mut AsyncWindowContext) -> bool {
+    cx.background_executor().timer(time).await;
+    let (presented, seen) = async_channel::bounded(1);
+    let asked = cx.update(|window, _| {
+        after_two_frames(window, move |_| {
+            let _ = presented.try_send(());
+        })
+    });
+    asked.is_ok() && seen.recv().await.is_ok()
+}
+
 /// Runs `then` once a frame drawn from now on has been presented and another one came. What was
 /// waiting to be handled while the app was stalled is handled in between.
 fn after_two_frames(window: &mut Window, then: impl FnOnce(&mut App) + 'static) {
@@ -292,11 +335,14 @@ fn after_two_frames(window: &mut Window, then: impl FnOnce(&mut App) + 'static) 
     window.refresh();
 }
 
-/// Lets the dialog open in `window` settle, and any key be known, as time and frames do.
+/// Lets the dialog open in `window` settle in front, and any key be known, as time and frames do.
 #[cfg(test)]
 pub(in crate::ui) fn settle(cx: &mut TestAppContext, window: AnyWindowHandle) {
     use gpui_kit::test::TestWindowExt as _;
-    for _ in 0..3 {
+    cx.update_window(window, |_, window, _| window.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+    for _ in 0..4 {
         cx.executor().advance_clock(UNHEARD);
         for _ in 0..3 {
             cx.run_until_parked();

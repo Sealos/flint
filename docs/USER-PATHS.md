@@ -530,9 +530,10 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   Cancel or a third button, Enter presses that one. The footer of each confirmation with a choice says what Enter
   does, except while its button is disabled or an editor has focus. A confirmation opens once its review is in, so a
   key meant for something else can reach it. Such a key confirms no write: one that was down already when the dialog
-  was drawn, repeated or let go, or one pressed before the dialog has been fully visible for half a second. When I
-  switch to Flint with a confirmation open and press Enter or Space within two seconds, the first press may do nothing,
-  as it could be a key still held from the other application; the second one works. A key held on from before the dialog
+  was drawn, repeated or let go, one pressed with a modifier, or one pressed before the dialog has been fully visible in
+  front for half a second. When I switch to Flint with a confirmation open and press Enter or Space within two seconds,
+  the first press may do nothing, as it could be a key still held from the other application; the next one works once
+  the dialog has been in front for half a second. A key held on from before the dialog
   does not cancel it either. Escape, a newly pressed Enter where Enter cancels, Cancel and the mouse answer at once, and
   later Space presses the focused button, as everywhere. Scale asks for
   the count first and shows from and to; it applies to Deployments, StatefulSets, ReplicaSets, ReplicationControllers,
