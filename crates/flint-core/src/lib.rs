@@ -38,6 +38,7 @@ pub mod fleet;
 pub mod fleet_connect;
 pub mod gitops;
 pub mod handle;
+pub mod held;
 pub mod helm;
 pub mod incident_history;
 pub mod karpenter_protect;

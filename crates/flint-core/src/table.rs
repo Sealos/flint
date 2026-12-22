@@ -263,6 +263,12 @@ impl Row {
         self.label(karpenter_protect::ROW_PROTECTED_KEY).is_some()
     }
 
+    /// The pause or hold of this ScaledObject or HorizontalPodAutoscaler, read from the list's
+    /// own metadata; none for a row of another kind.
+    pub fn hold(&self) -> Option<RowHold> {
+        RowHold::from_row(self.label(autoscaler_hold::ROW_HELD_KEY)?)
+    }
+
     /// The Argo CD or Flux object managing this one, else the plain Helm release that installed
     /// it, as [`gitops::ManagedBy`] prints it. Read from the list's own metadata. A Secret list
     /// must not show or match it: its annotations are
@@ -564,6 +570,24 @@ pub(crate) struct MarkerAnnotations {
     karpenter_do_not_disrupt: Option<String>,
     #[serde(
         default,
+        rename = "autoscaling.keda.sh/paused",
+        deserialize_with = "text_or_none"
+    )]
+    keda_paused: Option<String>,
+    #[serde(
+        default,
+        rename = "autoscaling.keda.sh/paused-replicas",
+        deserialize_with = "text_or_none"
+    )]
+    keda_paused_replicas: Option<String>,
+    #[serde(
+        default,
+        rename = "flint.dev/held-replicas",
+        deserialize_with = "text_or_none"
+    )]
+    hpa_held: Option<String>,
+    #[serde(
+        default,
         rename = "meta.helm.sh/release-name",
         deserialize_with = "text_or_none"
     )]
@@ -588,6 +612,19 @@ impl MarkerAnnotations {
             "helm.toolkit.fluxcd.io/namespace" => &self.flux_helm_namespace,
             "meta.helm.sh/release-name" => &self.helm_release_name,
             "meta.helm.sh/release-namespace" => &self.helm_release_namespace,
+            _ => return None,
+        }
+        .as_deref()
+    }
+}
+
+impl MarkerAnnotations {
+    /// The pause or hold annotation at `key`, for [`RowHold::of`].
+    fn hold_marker(&self, key: &str) -> Option<&str> {
+        match key {
+            autoscaler_hold::KEDA_PAUSED => &self.keda_paused,
+            autoscaler_hold::KEDA_PAUSED_REPLICAS => &self.keda_paused_replicas,
+            autoscaler_hold::HPA_HELD => &self.hpa_held,
             _ => return None,
         }
         .as_deref()
@@ -1207,7 +1244,8 @@ fn build_row(
         .and_then(|labels| labels.get(karpenter_protect::NODE_POOL_LABEL))
         .filter(|pool| nodes && !pool.is_empty())
         .cloned();
-    let protected = nodes && row_protected(&meta, node_pool.is_some());
+    let protected = nodes && row_protected(&meta, node_pool.as_deref());
+    let hold = row_hold(kind, &meta);
     let name = meta.name.filter(|n| !n.is_empty())?;
     let namespace = meta
         .namespace
@@ -1227,6 +1265,7 @@ fn build_row(
         .filter(|(k, _)| {
             k.as_str() != gitops::ROW_MANAGER_KEY
                 && k.as_str() != karpenter_protect::ROW_PROTECTED_KEY
+                && k.as_str() != autoscaler_hold::ROW_HELD_KEY
         })
         .map(|(k, v)| (interner.intern(k), interner.intern(v)))
         .collect();
@@ -1234,6 +1273,12 @@ fn build_row(
         labels.push((
             interner.intern(karpenter_protect::ROW_PROTECTED_KEY),
             interner.intern("true"),
+        ));
+    }
+    if let Some(hold) = hold {
+        labels.push((
+            interner.intern(autoscaler_hold::ROW_HELD_KEY),
+            interner.intern(&hold.to_row()),
         ));
     }
     if let Some(manager) = manager {
@@ -1295,21 +1340,33 @@ pub(crate) fn is_nodes(group: Option<&str>, kind: &str) -> bool {
     group == Some("") && kind == "Node"
 }
 
-/// Whether the node `meta` describes is protected from Karpenter disruption, as
-/// [`karpenter_protect::state`] reads a whole object: Karpenter manages it (`labelled` with a
-/// NodePool, or owned by a NodeClaim) and its `do-not-disrupt` is exactly `"true"`.
-fn row_protected(meta: &WireMeta, labelled: bool) -> bool {
-    let protects = meta
+/// The owners `meta` names, as their kinds and API versions.
+fn row_owners(meta: &WireMeta) -> impl Iterator<Item = (&str, &str)> {
+    meta.owner_references
+        .iter()
+        .flatten()
+        .map(|owner| (owner.kind.as_str(), owner.api_version.as_str()))
+}
+
+/// Whether the node `meta` describes, of the NodePool `pool`, is protected from Karpenter
+/// disruption, as [`karpenter_protect::state`] reads a whole object.
+fn row_protected(meta: &WireMeta, pool: Option<&str>) -> bool {
+    let annotation = meta
         .annotations
         .as_ref()
-        .and_then(|a| a.karpenter_do_not_disrupt.as_deref())
-        == Some("true");
-    let owned = || {
-        meta.owner_references.iter().flatten().any(|owner| {
-            owner.kind == "NodeClaim" && owner.api_version.starts_with("karpenter.sh/")
-        })
-    };
-    protects && (labelled || owned())
+        .and_then(|a| a.karpenter_do_not_disrupt.as_deref());
+    karpenter_protect::protects(pool, annotation, row_owners(meta))
+}
+
+/// The pause or hold of the autoscaler `meta` describes.
+fn row_hold(kind: RowKind<'_>, meta: &WireMeta) -> Option<RowHold> {
+    let annotations = meta.annotations.as_ref()?;
+    RowHold::of(
+        kind.group,
+        kind.kind,
+        |key| annotations.hold_marker(key),
+        row_owners(meta),
+    )
 }
 
 /// Who manages the object `meta` describes, as text.

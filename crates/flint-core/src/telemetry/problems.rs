@@ -19,6 +19,7 @@ use super::{
 };
 use crate::alerts::AlertKey;
 use crate::dashboard::{ProblemCategory, ProblemSnapshot, ProblemSummariser};
+use crate::held::{self, HeldKind, HeldObjects};
 use crate::external_secrets::{EsKind, health::needs_target_check};
 use crate::problems::{
     Classifier, HelmIssue, Problem, ProblemKind, ProblemWaits, ReplicaSetIndex, ReplicaSetRead,
@@ -312,6 +313,26 @@ fn evaluate(
         WatchedKind::ClusterSecretStores,
         stores.cluster_secret_stores.current(),
     );
+    let held = HeldObjects::from_fn(|kind| {
+        let check = &kinds[kind.watched() as usize].1;
+        match kind {
+            HeldKind::ScaledObjects => {
+                let items = stores.scaled_objects.current();
+                let held = items.map(|items| items.into_iter().filter_map(held::scaled_object));
+                held::read_of(kind, check, held)
+            }
+            HeldKind::Hpas => {
+                let items = stores.hpas.current();
+                let held = items.map(|items| items.into_iter().filter_map(held::hpa));
+                held::read_of(kind, check, held)
+            }
+            HeldKind::Nodes => {
+                let items = stores.nodes.current();
+                let held = items.map(|items| items.into_iter().filter_map(held::node));
+                held::read_of(kind, check, held)
+            }
+        }
+    });
     TelemetrySnapshot {
         cluster: Arc::clone(cluster),
         at: now,
@@ -334,6 +355,7 @@ fn evaluate(
         checked: Arc::new(checked),
         grouped_external_secrets: grouped_external_secrets.into(),
         metrics,
+        held: Arc::new(held),
         capacity: capacity_of(stores),
         pods: PodIndex::of(&stores.pods, &stores.replica_sets, &stores.jobs),
         inventory: Inventory::of(stores),
