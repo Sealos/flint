@@ -5179,7 +5179,10 @@ impl Workspace {
         };
         let model = self.model.read(cx);
         let cluster = model.active_cluster().map(|c| c.info.name.as_str());
-        if super::app_menus::inputs_match(cx, cluster, panes, names) {
+        let stops_watching = cluster
+            .and_then(|cluster| model.keep_watching(cluster))
+            .is_some_and(|view| !keep_watching::saves_on(view));
+        if super::app_menus::inputs_match(cx, cluster, stops_watching, panes, names) {
             cx.defer(super::app_menus::refresh);
             return;
         }
@@ -5189,10 +5192,12 @@ impl Workspace {
             .iter()
             .map(|c| (c.info.name.clone(), names.with_real(&c.info.name)))
             .collect();
-        let given = super::app_menus::Given::new(cluster.clone(), panes, names.clone());
+        let given =
+            super::app_menus::Given::new(cluster.clone(), stops_watching, panes, names.clone());
         cx.defer(move |cx| {
             super::app_menus::update_for(cx, given, |inputs| {
                 inputs.cluster = cluster;
+                inputs.stops_watching = stops_watching;
                 inputs.clusters = clusters;
                 inputs.panes = panes;
             })

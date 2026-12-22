@@ -541,7 +541,9 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - **Then** each section lists only its kinds with at least one object anywhere in the cluster, and ends in a dimmed
   "… N more" row that expands in place. For kinds watched across the whole cluster, changing my namespace filter
   changes nothing. A collapsed section's count is its kinds in use; a section with none in use shows only its
-  "… N more" row. The two empty CRD groups fold into one "… 2 empty groups" row at the end. Kinds I may not list sit
+  "… N more" row. A collapsed section holding problems also shows a pill with their number in the worst severity's
+  colour (`+` when some checks couldn't run, `?` when none could), naming the kinds; the External Secrets entry shows
+  its four kinds' count the same way. The two empty CRD groups fold into one "… 2 empty groups" row at the end. Kinds I may not list sit
   under "N more" with the dimmed "cannot be listed" text and red dot, and hovering says why. No counts appear next to
   names. Cmd-P still finds every hidden kind, and opening one keeps it visible until I navigate away. The expanded
   rows are remembered per cluster.
@@ -872,8 +874,10 @@ M5.5 was added after M5 and M6 were numbered, so it shares the 7x block with M5 
   as not fully checked, never as healthy, and a set's name opens it. Every card, a member's in the set dashboard, a
   cluster's on Home and a saved set's on Home, has a red border for a critical problem and an amber one for a warning
   (or a CPU or memory threshold reached). Clicking a count opens the combined list filtered to it. The set bar shows each member's
-  watch state, and for a watched member its background sign-in and alert state ("watching · alerts on"); a member
-  that changed since the set opened shows that instead. Watch Set saves Keep Watching (UP-123) on for every member
+  state, background sign-in and alerts, one chip per member. Only a member kept watching says so ("kept watching ·
+  alerts on"); one that only the open set reads says "live while open", and the bar says beside Watch Set that closing
+  the set stops checking the members not kept watching (the selected cluster stays checked). A member that changed
+  since the set opened shows that instead. Watch Set saves Keep Watching (UP-123) on for every member
   it can, each with its own entry and at the exact definition and route the set opened it on: a member whose
   credentials or route changed since, or that was turned off since the click, is refused and named. A member whose
   sign-in runs a command without its own consent is skipped and named, since watching a set gives no consent, and
@@ -909,7 +913,10 @@ Deferred until cluster sets are scheduled (#199).
 
 ### UP-123 Keep a cluster watched in the background
 - **When** I choose Keep Watching Cluster… in a cluster's row menu and switch to another cluster.
-- **Then** the cluster keeps gathering overview data and alerts, and the sidebar shows it. If its credential runs an
+- **Then** the cluster keeps gathering overview data and alerts, and the sidebar shows it. The Cluster menu then reads
+  Stop Watching Cluster…, and the palette's Keep Watching Cluster… and Stop Watching Cluster… each list only the
+  clusters they apply to. A cluster whose checks are incomplete and show no problem is marked "partial" in the
+  sidebar, never left looking healthy. If its credential runs an
   exec plugin, nothing runs until I consent to background sign-in for that exact definition; any change of the
   definition voids the consent, and a failed plugin or token refresh stops until I act. Consent given for the saved
   choice is saved with it: after a restart the sign-in runs with no click while the definition, the program's path

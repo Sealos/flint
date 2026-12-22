@@ -15,10 +15,12 @@ use super::app_menus::{
     Given, MenuInputs, PaneMenu, Unavailable, build_with, cluster_menu, file_menu, installed,
     probe_states, resource_menu, set_probing, sets, update_for,
 };
+use super::palette::ArgInput;
 use super::registry::{
     self, CloseActiveTab, CloseWindow, DeleteAcrossSet, DeleteObject, DrainNode,
-    OpenClusterOverview, OpenLogs, OpenShell, RestartObject, RetryConnection, SaveLogs,
-    SaveMatchingLines, SaveSelectedLines, ScaleObject, ToggleKeepWatching, WatchAllKinds,
+    KeepWatchingCluster, OpenClusterOverview, OpenLogs, OpenShell, RestartObject, RetryConnection,
+    SaveLogs, SaveMatchingLines, SaveSelectedLines, ScaleObject, StopWatchingCluster,
+    WatchAllKinds,
 };
 use super::support_tests::{TestWorkspace, open_workspace};
 
@@ -26,6 +28,7 @@ fn inputs(cluster: Option<&str>, clusters: &[&str]) -> MenuInputs {
     MenuInputs {
         appearance: Appearance::System,
         cluster: cluster.map(str::to_owned),
+        stops_watching: false,
         clusters: clusters
             .iter()
             .map(|c| ((*c).to_owned(), format!("{c} shown")))
@@ -114,7 +117,7 @@ fn cluster_menu_holds_the_cluster_items() {
 fn cluster_items_act_on_the_active_cluster() {
     let menu = cluster_menu(&inputs(Some("prod"), &["dev", "prod"]), &mut |_| true);
     let keep = menu.items.iter().find_map(|item| match item {
-        MenuItem::Action { action, .. } => action.as_any().downcast_ref::<ToggleKeepWatching>(),
+        MenuItem::Action { action, .. } => action.as_any().downcast_ref::<KeepWatchingCluster>(),
         _ => None,
     });
     assert_eq!(keep.unwrap().cluster, "prod");
@@ -141,7 +144,7 @@ fn cluster_items_act_on_the_active_cluster() {
 fn cluster_items_have_an_empty_name_without_a_cluster() {
     let menu = cluster_menu(&inputs(None, &[]), &mut |_| true);
     let keep = menu.items.iter().find_map(|item| match item {
-        MenuItem::Action { action, .. } => action.as_any().downcast_ref::<ToggleKeepWatching>(),
+        MenuItem::Action { action, .. } => action.as_any().downcast_ref::<KeepWatchingCluster>(),
         _ => None,
     });
     assert_eq!(keep.unwrap().cluster, "");
@@ -495,7 +498,7 @@ async fn a_draw_writes_the_inputs_again_after_another_writer_changed_them(cx: &m
         clusters_collapsed: !mine.panes.clusters_collapsed,
         ..mine.panes
     };
-    let given = Given::new(Some("kind-beta".into()), other, Default::default());
+    let given = Given::new(Some("kind-beta".into()), false, other, Default::default());
     cx.update(|cx| {
         update_for(cx, given, |inputs| {
             inputs.cluster = Some("kind-beta".into());
@@ -517,7 +520,7 @@ async fn a_draw_writes_the_inputs_again_after_another_writer_changed_them(cx: &m
 
     // Back and forth between two windows: each draw puts its own back.
     for _ in 0..2 {
-        let given = Given::new(Some("kind-beta".into()), other, Default::default());
+        let given = Given::new(Some("kind-beta".into()), false, other, Default::default());
         cx.update(|cx| {
             update_for(cx, given, |inputs| inputs.panes = other);
         });
@@ -538,4 +541,106 @@ async fn a_probe_puts_the_previous_flag_back(cx: &mut TestAppContext) {
     assert!(set_probing(false), "the outer probe was ended");
     probe(cx);
     assert!(!set_probing(false));
+}
+
+// #1407: the Cluster menu names what its item does, and follows the watch state.
+#[test]
+fn the_watch_item_reads_stop_for_a_watched_cluster() {
+    let watched = MenuInputs {
+        stops_watching: true,
+        ..inputs(Some("prod"), &["prod"])
+    };
+    let menu = cluster_menu(&watched, &mut |_| true);
+    let names_shown = names(&menu);
+    assert!(names_shown.contains(&"Stop Watching Cluster…".to_owned()));
+    assert!(!names_shown.contains(&"Keep Watching Cluster…".to_owned()));
+    let stop = menu.items.iter().find_map(|item| match item {
+        MenuItem::Action { action, .. } => action.as_any().downcast_ref::<StopWatchingCluster>(),
+        _ => None,
+    });
+    assert_eq!(stop.unwrap().cluster, "prod");
+}
+
+#[gpui_kit::test]
+async fn the_watch_item_and_palette_lists_follow_the_watch_state(cx: &mut TestAppContext) {
+    use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
+
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.connect_alpha(cx, super::support_tests::standard_sections())
+        .await;
+    let view = |status| KeepWatchView {
+        status,
+        may_need_browser: false,
+        waiting_turn: false,
+        feed_up: false,
+        connect_failure: None,
+        retry_at: None,
+        sign_in: BackgroundSignIn::NotNeeded,
+        command: None,
+        shown_sign_in: None,
+        definition: Some(1),
+        refusal: None,
+        session: None,
+        saved: status != KeepWatching::Off,
+        route: None,
+        grant_route: None,
+        credential: None,
+    };
+    let offered = |cx: &mut TestAppContext, keep: bool| {
+        t.workspace.read_with(cx, |ws, cx| {
+            let action: Box<dyn gpui_kit::Action> = if keep {
+                Box::new(KeepWatchingCluster::default())
+            } else {
+                Box::new(StopWatchingCluster::default())
+            };
+            let spec = registry::spec_of(action.as_ref()).unwrap();
+            match ws.palette_choices(spec, &spec.args[0], cx) {
+                ArgInput::Choices { items, .. } => {
+                    items.into_iter().map(|c| c.value).collect::<Vec<_>>()
+                }
+                other => panic!("{other:?}"),
+            }
+        })
+    };
+    for (alpha, item, keep, stop) in [
+        (
+            KeepWatching::Watching,
+            "Stop Watching Cluster…",
+            "kind-beta",
+            "kind-alpha",
+        ),
+        (
+            KeepWatching::Off,
+            "Keep Watching Cluster…",
+            "kind-alpha",
+            "kind-beta",
+        ),
+    ] {
+        let beta = if alpha == KeepWatching::Off {
+            KeepWatching::Watching
+        } else {
+            KeepWatching::Off
+        };
+        t.model.update(cx, |m, cx| {
+            m.set_keep_watching_for_test(std::collections::BTreeMap::from([
+                ("kind-alpha".to_owned(), view(alpha)),
+                ("kind-beta".to_owned(), view(beta)),
+            ]));
+            cx.notify();
+        });
+        redraw(cx, &t);
+        let shown = installed_inputs(cx);
+        let menu = cluster_menu(&shown, &mut |_| true);
+        assert!(names(&menu).contains(&item.to_owned()), "{shown:?}");
+        assert_eq!(offered(cx, true), [keep]);
+        assert_eq!(offered(cx, false), [stop]);
+    }
+    // A choice gone stale does nothing rather than the opposite.
+    let refused = t.dispatch(
+        cx,
+        "workspace::KeepWatchingCluster",
+        serde_json::json!({"cluster": "kind-beta"}),
+    );
+    assert!(refused.is_err(), "{refused:?}");
 }

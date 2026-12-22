@@ -599,6 +599,23 @@ pub struct ToggleKeepWatching {
     pub cluster: String,
 }
 
+/// Save keeping a cluster watched, as [`ToggleKeepWatching`] does, and never turn it off.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct KeepWatchingCluster {
+    pub cluster: String,
+}
+
+/// Save no longer keeping a cluster watched, as [`ToggleKeepWatching`] does, and never turn it
+/// on.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct StopWatchingCluster {
+    pub cluster: String,
+}
+
 /// Keep watching a cluster until Flint quits, without saving it. Lets no sign-in command run, as
 /// [`ToggleKeepWatching`].
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
@@ -4177,9 +4194,23 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::Cluster, S::Sidebar)
         .keys(&["space"], Some(SIDEBAR_ROW_KEYS)),
+        // The buttons' and row menu's toggle. The palette and the menu name the direction.
         Spec::with_args::<ToggleKeepWatching>(
+            "Keep Watching or Stop Watching Cluster…",
+            "Turn keeping a cluster watched in the background on or off.",
+            CLUSTER,
+        )
+        .of(C::Cluster, S::Workspace)
+        .hidden(),
+        Spec::with_args::<KeepWatchingCluster>(
             "Keep Watching Cluster…",
-            "Gather overview data and alerts for a cluster while it is not selected, or stop.",
+            "Gather overview data and alerts for a cluster while it is not selected.",
+            CLUSTER,
+        )
+        .of(C::Cluster, S::Workspace),
+        Spec::with_args::<StopWatchingCluster>(
+            "Stop Watching Cluster…",
+            "Stop gathering overview data and alerts for a cluster while it is not selected.",
             CLUSTER,
         )
         .of(C::Cluster, S::Workspace),
@@ -4209,7 +4240,8 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .of(C::Cluster, S::Workspace),
         Spec::with_args::<DisconnectCluster>(
             "Disconnect Cluster…",
-            "Stop a cluster's watches, log streams and background watching until it is selected.",
+            "End what is open on a cluster: views, shells, log follows, port forwards and edits. \
+             A saved Keep Watching stays on.",
             CLUSTER,
         )
         .of(C::Cluster, S::Workspace),

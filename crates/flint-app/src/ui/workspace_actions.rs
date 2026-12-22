@@ -73,8 +73,9 @@ use super::super::registry::{
     RestartAcrossSet, ScaleAcrossSet, ShowFleetRun, StopFleetRun,
 };
 use super::super::registry::{
-    BackToList, CancelSignIn, DisconnectCluster, Handler, KeepWatchingForSession, ShowHelmReleases,
-    StopWatchingForSession, ToggleKeepWatching, UseSavedKeepWatching,
+    BackToList, CancelSignIn, DisconnectCluster, Handler, KeepWatchingCluster,
+    KeepWatchingForSession, ShowHelmReleases, StopWatchingCluster, StopWatchingForSession,
+    ToggleKeepWatching, UseSavedKeepWatching,
 };
 use super::super::registry::{
     ClearClusterTag, LockCluster, RenameCluster, SetClusterPinned, SetClusterTag, TrustCluster,
@@ -200,6 +201,12 @@ impl Workspace {
         .bind::<ToggleHomeProblems>(|ws, _, _, cx| ws.toggle_home_problems(cx))
         .bind::<SelectCluster>(Self::select_cluster)
         .bind::<ToggleKeepWatching>(Self::toggle_keep_watching)
+        .bind::<KeepWatchingCluster>(|ws, a, window, cx| {
+            ws.set_saved_watch(&a.cluster, true, window, cx);
+        })
+        .bind::<StopWatchingCluster>(|ws, a, window, cx| {
+            ws.set_saved_watch(&a.cluster, false, window, cx);
+        })
         .bind::<KeepWatchingForSession>(|ws, a, _, cx| {
             ws.keep_watching_for_session(&a.cluster, cx);
         })
@@ -466,6 +473,12 @@ impl Workspace {
             )
             .add::<ToggleKeepWatching>(Self::settings_ok, |ws, a, cx| {
                 ws.check_cluster::<ToggleKeepWatching>(&a.cluster, cx)
+            })
+            .add::<KeepWatchingCluster>(Self::settings_ok, |ws, a, cx| {
+                ws.check_saved_watch::<KeepWatchingCluster>(&a.cluster, true, cx)
+            })
+            .add::<StopWatchingCluster>(Self::settings_ok, |ws, a, cx| {
+                ws.check_saved_watch::<StopWatchingCluster>(&a.cluster, false, cx)
             })
             // Nothing is written: these need no readable settings.
             .add::<KeepWatchingForSession>(
@@ -1100,6 +1113,19 @@ impl Workspace {
                 clusters
                     .into_iter()
                     .filter(|c| !clearing || model.cluster_tag(c).is_some())
+                    // Each of the two lists only the clusters it applies to.
+                    .filter(|c| {
+                        let on = if spec.name == KeepWatchingCluster::name_for_type() {
+                            true
+                        } else if spec.name == StopWatchingCluster::name_for_type() {
+                            false
+                        } else {
+                            return true;
+                        };
+                        model
+                            .keep_watching(&c.info.name)
+                            .is_some_and(|view| keep_watching::saves_on(view) == on)
+                    })
                     .map(|c| {
                         let name = c.info.name.clone();
                         let short = names.of(&name);
@@ -1827,6 +1853,45 @@ impl Workspace {
             }
             Err(e) => tracing::warn!("{e}"),
         }
+    }
+
+    /// Whether saving `on` for `cluster` would change what its Keep Watching toggle shows.
+    fn check_saved_watch<A: Action>(
+        &self,
+        cluster: &str,
+        on: bool,
+        cx: &App,
+    ) -> Result<(), ActionError> {
+        self.check_cluster::<A>(cluster, cx)?;
+        match self.model.read(cx).keep_watching(cluster) {
+            Some(view) if keep_watching::saves_on(view) != on => {
+                Err(ActionError::rejected::<A>(if on {
+                    format!("{cluster} is already kept watching")
+                } else {
+                    format!("{cluster} is not kept watching")
+                }))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// [`Self::toggle_keep_watching`] in one direction only: nothing happens if the toggle would
+    /// now do the opposite of what was asked.
+    fn set_saved_watch(
+        &mut self,
+        cluster: &str,
+        on: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = self.model.read(cx).keep_watching(cluster);
+        if view.is_none_or(|view| keep_watching::saves_on(view) != on) {
+            return;
+        }
+        let toggle = ToggleKeepWatching {
+            cluster: cluster.to_owned(),
+        };
+        self.toggle_keep_watching(&toggle, window, cx);
     }
 
     /// Turns keeping a cluster watched off, or on. This never lets a sign-in command run, which

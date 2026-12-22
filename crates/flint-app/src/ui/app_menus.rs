@@ -22,14 +22,14 @@ use super::registry::{
     self, ActivateSelectedCluster, ApplyAcrossSet, CancelConnection, ClearClusterTag,
     CloseActiveTab, CloseClusterSet, CloseWindow, CordonNode, DeleteAcrossSet, DeleteObject,
     DisconnectCluster, DrainNode, EditYaml, FocusClusterFilter, ForwardPort, HoldReplicas,
-    LockCluster, MaximizeDock, OpenClusterOverview, OpenClusterSetDashboard, OpenLogs,
-    OpenNamespaceFilter, OpenPickedClusters, OpenPreviousLogs, OpenShell, PauseAutoscaler,
-    ProtectNode, Refresh, RenameCluster, RestartAcrossSet, RestartObject, ResumeAutoscaler,
-    ResumeCronJob, RetryConnection, SaveLogs, SaveMatchingLines, SaveSelectedLines, ScaleAcrossSet,
-    ScaleObject, SelectCluster, SelectNextCluster, SelectPreviousCluster, SetClusterTag,
-    ShowAllNamespaces, ShowDrainReport, ShowFleetRun, ShowHelmReleases, ShowOverview,
-    ShowPortForwards, ShowYaml, StopFleetRun, SuspendCronJob, ToggleClusterPicking,
-    ToggleClusterSidebar, ToggleDock, ToggleKeepWatching, ToggleNavigation,
+    KeepWatchingCluster, LockCluster, MaximizeDock, OpenClusterOverview, OpenClusterSetDashboard,
+    OpenLogs, OpenNamespaceFilter, OpenPickedClusters, OpenPreviousLogs, OpenShell,
+    PauseAutoscaler, ProtectNode, Refresh, RenameCluster, RestartAcrossSet, RestartObject,
+    ResumeAutoscaler, ResumeCronJob, RetryConnection, SaveLogs, SaveMatchingLines,
+    SaveSelectedLines, ScaleAcrossSet, ScaleObject, SelectCluster, SelectNextCluster,
+    SelectPreviousCluster, SetClusterTag, ShowAllNamespaces, ShowDrainReport, ShowFleetRun,
+    ShowHelmReleases, ShowOverview, ShowPortForwards, ShowYaml, StopFleetRun, StopWatchingCluster,
+    SuspendCronJob, ToggleClusterPicking, ToggleClusterSidebar, ToggleDock, ToggleNavigation,
     ToggleSelectedClusterInChoice, TriggerCronJob, UncordonNode, UndoRollout, UnlockCluster,
     UnprotectNode, UseDefaultWatchMode, WatchAllKinds, WatchClusterSet, WatchOpenViewsOnly,
 };
@@ -40,6 +40,8 @@ pub(super) struct MenuInputs {
     pub appearance: Appearance,
     /// The active cluster's context name, which the Cluster menu's items act on.
     pub cluster: Option<String>,
+    /// The active cluster's Keep Watching toggle turns watching off, so the menu says Stop.
+    pub stops_watching: bool,
     /// Every cluster listed, as its context name and the name shown for it, for the Switch To
     /// submenu.
     pub clusters: Vec<(String, String)>,
@@ -65,6 +67,7 @@ pub(super) struct PaneMenu {
 #[derive(Clone)]
 pub(super) struct Given {
     cluster: Option<String>,
+    stops_watching: bool,
     panes: PaneMenu,
     names: flint_core::display::ClusterNames,
 }
@@ -72,22 +75,25 @@ pub(super) struct Given {
 impl Given {
     pub(super) fn new(
         cluster: Option<String>,
+        stops_watching: bool,
         panes: PaneMenu,
         names: flint_core::display::ClusterNames,
     ) -> Self {
         Self {
             cluster,
+            stops_watching,
             panes,
             names,
         }
     }
 }
 
-/// Whether the menu bar's inputs stand for this cluster, these panes and these names now, read
-/// without copying anything.
+/// Whether the menu bar's inputs stand for this cluster, its watch label, these panes and these
+/// names now, read without copying anything.
 pub(super) fn inputs_match(
     cx: &App,
     cluster: Option<&str>,
+    stops_watching: bool,
     panes: PaneMenu,
     names: &flint_core::display::ClusterNames,
 ) -> bool {
@@ -95,6 +101,7 @@ pub(super) fn inputs_match(
         .and_then(|shown| shown.given.as_ref())
         .is_some_and(|given| {
             given.cluster.as_deref() == cluster
+                && given.stops_watching == stops_watching
                 && given.panes == panes
                 && given.names.is_same_build(names)
         })
@@ -275,12 +282,21 @@ pub(super) fn cluster_menu(inputs: &MenuInputs, enabled: Enabled) -> Menu {
             enabled,
         ),
         MenuItem::separator(),
-        item(
-            ToggleKeepWatching {
-                cluster: cluster.clone(),
-            },
-            enabled,
-        ),
+        if inputs.stops_watching {
+            item(
+                StopWatchingCluster {
+                    cluster: cluster.clone(),
+                },
+                enabled,
+            )
+        } else {
+            item(
+                KeepWatchingCluster {
+                    cluster: cluster.clone(),
+                },
+                enabled,
+            )
+        },
         MenuItem::submenu(Menu::new("Watch Mode").items([
             item(WatchAllKinds, enabled),
             item(WatchOpenViewsOnly, enabled),
@@ -393,6 +409,7 @@ fn update_given(cx: &mut App, given: Option<Given>, change: impl FnOnce(&mut Men
         .unwrap_or(MenuInputs {
             appearance: Appearance::default(),
             cluster: None,
+            stops_watching: false,
             clusters: Vec::new(),
             panes: PaneMenu::default(),
         });
