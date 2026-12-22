@@ -11,6 +11,7 @@
 
 // module-tests: app_menus_tests.rs
 
+#[cfg(test)]
 use std::cell::Cell;
 
 use flint_core::Appearance;
@@ -188,12 +189,11 @@ actions!(
     ]
 );
 
+#[cfg(test)]
 thread_local! {
     /// How many times the menu bar was handed to the app, for tests of what a redraw costs.
-    #[cfg(test)]
     static SETS: Cell<usize> = const { Cell::new(0) };
     /// How many times the menu functions ran.
-    #[cfg(test)]
     static WALKS: Cell<usize> = const { Cell::new(0) };
 }
 
