@@ -151,7 +151,7 @@ impl HoldState {
 /// The key under which a list row of a paused or held autoscaler carries it, beside its labels,
 /// as [`crate::Row::hold`] reads it. Not a label: an object's own label of this name is dropped
 /// from its row.
-pub(crate) const ROW_HELD_KEY: &str = "flint:autoscaler-held";
+pub const ROW_HELD_KEY: &str = "flint:autoscaler-held";
 
 /// What a list row says of a pause or hold. A list gives an HPA's metadata and not its range, so
 /// a row says less than [`HoldState`].

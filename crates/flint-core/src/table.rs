@@ -2369,6 +2369,34 @@ pub(crate) mod tests {
         }
     }
 
+    // #1428: the list's own metadata says an autoscaler is paused or held.
+    #[test]
+    fn an_autoscaler_row_says_whether_it_is_paused_or_held() {
+        let rows = |group: &str, kind: &str, meta: Value| {
+            let kind = RowKind {
+                group: Some(group),
+                kind,
+                replica: None,
+            };
+            node_rows(kind, vec![node_row("web", meta)]).1
+        };
+        let hold = |rows: &[Row]| rows[0].hold();
+        let paused = json!({"annotations": {"autoscaling.keda.sh/paused": "true"}});
+        let scaled = rows("keda.sh", "ScaledObject", paused.clone());
+        assert_eq!(hold(&scaled), Some(RowHold::Paused));
+        let held = json!({"annotations": {"autoscaling.keda.sh/paused-replicas": "2"}});
+        let scaled = rows("keda.sh", "ScaledObject", held);
+        assert_eq!(hold(&scaled), Some(RowHold::Held(2)));
+        let saved = r#"{"minReplicas":2,"maxReplicas":10,"heldReplicas":3}"#;
+        let held = json!({"annotations": {"flint.dev/held-replicas": saved}});
+        let hpa = rows("autoscaling", "HorizontalPodAutoscaler", held);
+        assert_eq!(hold(&hpa), Some(RowHold::Saved(3)));
+        // Another kind with the annotation is not held, and neither is a label posing as it.
+        assert_eq!(hold(&rows("apps", "Deployment", paused)), None);
+        let posing = json!({"labels": {"flint:autoscaler-held": "paused"}});
+        assert_eq!(hold(&rows("keda.sh", "ScaledObject", posing)), None);
+    }
+
     #[test]
     fn a_node_row_says_whether_karpenter_protection_holds_it() {
         let pool = json!({"karpenter.sh/nodepool": "general"});

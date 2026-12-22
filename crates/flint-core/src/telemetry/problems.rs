@@ -1252,6 +1252,55 @@ mod tests {
         assert_eq!(pass_at(&stores, 180), Some(1));
     }
 
+    // #1428: holds are listed from the objects as a watch keeps them, and change no problem.
+    #[test]
+    fn holds_are_listed_apart_from_problems() {
+        use crate::held::{HeldKind, HeldRead};
+        fn kept<K: Tracked<Extra = ()> + serde::de::DeserializeOwned>(
+            object: serde_json::Value,
+        ) -> (K, ()) {
+            let mut object: K = serde_json::from_value(object).unwrap();
+            object.trim();
+            (object, ())
+        }
+        let mut stores = all_current();
+        let before = pass(&stores);
+        stores.scaled_objects.replace(vec![
+            kept(
+                serde_json::json!({"metadata": {"name": "paused", "namespace": "ns",
+                "uid": "so", "annotations": {"autoscaling.keda.sh/paused": "true"}}}),
+            ),
+            kept(serde_json::json!({"metadata": {"name": "scaling", "namespace": "ns"}})),
+        ]);
+        let saved = r#"{"minReplicas":2,"maxReplicas":10,"heldReplicas":3}"#;
+        stores.hpas.replace(vec![kept(serde_json::json!({
+            "metadata": {"name": "held", "namespace": "ns", "uid": "hpa",
+                         "annotations": {"flint.dev/held-replicas": saved}},
+            "spec": {"minReplicas": 3, "maxReplicas": 3,
+                     "scaleTargetRef": {"kind": "Deployment", "name": "web"}},
+        }))]);
+        stores.nodes.replace(vec![kept(serde_json::json!({
+            "metadata": {"name": "n", "uid": "node",
+                         "labels": {"karpenter.sh/nodepool": "general"},
+                         "annotations": {"karpenter.sh/do-not-disrupt": "true"}},
+            "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+        }))]);
+        let snapshot = pass(&stores);
+        for kind in HeldKind::ALL {
+            let HeldRead::Known(held) = snapshot.held.get(kind) else {
+                panic!("{kind:?} was read");
+            };
+            assert_eq!(held.len(), 1, "{kind:?}");
+        }
+        assert!(snapshot.problems.is_empty(), "{:?}", snapshot.problems);
+        assert_eq!(snapshot.counts, before.counts);
+        assert!(!snapshot.same_as(&before), "a new hold is published");
+
+        stores.hpas.invalidate(failure(FailureCause::Forbidden));
+        let snapshot = pass(&stores);
+        assert_eq!(*snapshot.held.get(HeldKind::Hpas), HeldRead::Unchecked);
+    }
+
     #[test]
     fn hpa_and_keda_problems_are_counted_apart() {
         let condition = |type_: &str, status: &str, reason: &str| {

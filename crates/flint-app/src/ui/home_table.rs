@@ -1443,6 +1443,23 @@ mod tests {
         assert!(!matches_filter(&b, None, &healthy_only, None));
         assert!(!matches_filter(&d, None, &healthy_only, None));
 
+        // Holds: a healthy cluster with one is kept, and never folded away.
+        let mut holding = make_card("ctx-a", CardState::Live, None);
+        holding.card.held = std::sync::Arc::new(crate::ui::dashboard::held::tests::held([
+            Some(1),
+            Some(0),
+            Some(0),
+        ]));
+        let holds = watched("ctx-a", "Alpha", watching(), Some(&holding));
+        let held = HomeFilter {
+            held: true,
+            ..Default::default()
+        };
+        assert!(matches_filter(&holds, None, &held, None));
+        assert!(!matches_filter(&a, None, &held, None));
+        assert!(!should_fold_healthy(&held, false));
+        assert!(held.has_local_filters());
+
         // Coverage filter.
         let unchecked = HomeFilter {
             coverage: CoverageFilter::Unchecked,

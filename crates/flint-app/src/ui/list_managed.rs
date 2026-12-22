@@ -231,6 +231,25 @@ mod tests {
         assert_eq!((widened.shown.as_ref(), widened.tooltip), (name, None));
     }
 
+    // #1428: a managed and held row draws both markers, and its name leaves room for both.
+    #[test]
+    fn a_managed_and_held_name_leaves_room_for_both_markers() {
+        let mut both = (*row("web", Some("Argo CD: shop"))).clone();
+        let held = (
+            Arc::from(flint_core::autoscaler_hold::ROW_HELD_KEY),
+            Arc::from("paused"),
+        );
+        both.labels = both.labels.iter().cloned().chain([held]).collect();
+        let kind = KindId::new("keda.sh", "scaledobjects");
+        let both = Arc::new(both);
+        let measured = measure_columns(&snapshot(kind, vec![both.clone()]), &[0], 0)[0];
+        assert_eq!(measured, "web".len() + 2 * MARKER_CHARS);
+        let column = &snapshot(KindId::pods(), Vec::new()).columns[0];
+        let room = text_width(column, &both, false, 200.);
+        assert_eq!(room, 200. - 2. * MARKER_CHARS as f32 * CHAR_WIDTH);
+        assert_eq!(text_width(column, &both, true, 200.), 200.);
+    }
+
     #[test]
     fn the_short_name_follows_the_controller() {
         assert_eq!(short_name("Argo CD: shop"), "Argo");
