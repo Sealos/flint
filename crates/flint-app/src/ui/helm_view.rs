@@ -604,7 +604,8 @@ impl HelmView {
                 if let Some(release) = self.selected.and_then(|ix| releases.get(ix)) {
                     self.chosen = Some((release.namespace.clone(), release.name.clone()));
                 }
-                if std::mem::take(&mut self.pick_problem) {
+                // Not in place of a release that left the list: that one is reported missing.
+                if std::mem::take(&mut self.pick_problem) && self.selected.is_some() {
                     self.select_problem();
                 }
                 self.scroll_to_selected();
@@ -2781,6 +2782,16 @@ mod tests {
                 cx,
             );
             assert_eq!(view.selected, Some(1));
+        });
+        // The problem it selected then leaves the list: no other takes its place.
+        cx.update_window(t.window, |_, window, cx| {
+            view.update(cx, |view, cx| view.show_problems(window, cx));
+        })
+        .unwrap();
+        view.update(cx, |view, cx| {
+            view.list_loaded(Ok(listed(vec![release_with("db", "failed")])), cx);
+            assert_eq!(view.selected, None);
+            assert!(view.missing().is_some());
         });
     }
 

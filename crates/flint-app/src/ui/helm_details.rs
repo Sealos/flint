@@ -171,8 +171,10 @@ impl HelmView {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use flint_core::problems::ProblemSubject;
+    use flint_core::problems::{HelmIssue, ProblemKind, ProblemSubject};
+    use flint_core::suppressions::{Scope, Suppression};
+
+    use super::{field, hides, span};
 
     #[test]
     fn a_span_reads_in_its_two_largest_units() {
