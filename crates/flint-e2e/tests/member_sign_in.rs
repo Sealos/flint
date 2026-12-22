@@ -5,12 +5,13 @@
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use flint_core::Settings;
 use flint_core::handle::{AdmittedMember, Command, MemberStatus};
 use flint_core::keep_watching::{BackgroundSignIn, KeepWatching};
 use flint_core::settings::ClusterPin;
+use flint_core::sign_in_click::SignInClick;
 use flint_e2e::fake_api::FakeApiServer;
 
 #[allow(dead_code)]
@@ -135,7 +136,7 @@ impl Fixture {
                 &self.member,
                 view.definition,
                 shown(view.shown_sign_in),
-                Instant::now(),
+                SignInClick::now(),
             )
             .await
     }
@@ -254,7 +255,7 @@ impl Watched {
                 &server,
                 view.definition,
                 shown(view.shown_sign_in),
-                Instant::now(),
+                SignInClick::now(),
             )
             .await
     }
