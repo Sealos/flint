@@ -14,7 +14,7 @@ use gpui_kit::*;
 
 use super::super::cluster_chip::cluster_chip;
 use super::super::port_forward_view::ForwardFailed;
-use super::super::registry::{self, DismissForwardFailures, ShowPortForward};
+use super::super::registry::{self, DismissForwardFailures, ShowForwardFailure, ShowPortForward};
 use super::super::tooltip_text::{SHOW_DELAY, cap_width};
 use super::Workspace;
 
@@ -48,6 +48,18 @@ impl Workspace {
         }
         if let Some(view) = self.open_forwards(true, window, cx) {
             view.update(cx, |view, cx| view.show_row(action.id, window, cx));
+        }
+    }
+
+    /// Show Failed Port Forward: [`Self::show_port_forward`] for the latest failure announced.
+    pub(super) fn show_forward_failure(
+        &mut self,
+        _: &ShowForwardFailure,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(latest) = self.forward_failures(cx).first() {
+            self.show_port_forward(&ShowPortForward { id: latest.id }, window, cx);
         }
     }
 
@@ -129,6 +141,7 @@ impl Workspace {
         Some(
             v_flex()
                 .id("forward-failures")
+                .track_focus(&self.forward_notice_focus)
                 .flex_none()
                 .w_full()
                 .gap_1()

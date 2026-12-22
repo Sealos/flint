@@ -83,6 +83,11 @@ pub(in crate::ui) const LEAVE_SET_QUESTION: ForwardQuestion = ForwardQuestion {
 pub(in crate::ui) const ANOTHER_QUESTION_OPEN: &str =
     "Nothing changed: answer the open question first, then try again.";
 
+/// How long a move that went ahead has to end its forwards. The core ends them as it handles the
+/// move; one still running after this was not ended by it, whether the move was refused, called
+/// off or did not need to.
+pub(in crate::ui) const MOVE_TAKES: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Why an alert click did nothing: the window whose forwards it might end could not be asked.
 const WINDOW_UNREACHABLE: &str =
     "The alert was not opened: Flint could not ask first about the port forwards it would end.";
@@ -557,16 +562,23 @@ impl Workspace {
     }
 
     /// `mv` goes ahead now: the rows it ends say so once the core stops them. Rows it does not
-    /// end keep what an earlier move said.
+    /// end keep what an earlier move said. Withdrawn after [`MOVE_TAKES`], whatever came of it.
     pub(in crate::ui) fn expect_forward_ends(&self, mv: &ForwardMove, cx: &mut App) {
         let ends = self.forward_ends(mv, cx);
         if let Some(view) = self.forwards(cx) {
-            view.update(cx, |view, cx| {
+            let id = view.update(cx, |view, cx| {
+                cx.notify();
                 view.expect_end(&mv.doing, |context| {
                     ends.iter().any(|(ended, _)| ended == context)
-                });
-                cx.notify();
+                })
             });
+            let over = cx.background_executor().timer(MOVE_TAKES);
+            let view = view.downgrade();
+            cx.spawn(async move |cx| {
+                over.await;
+                let _ = view.update(cx, |view, _| view.move_over(id));
+            })
+            .detach();
         }
     }
 
@@ -731,7 +743,22 @@ impl Workspace {
         if let Err(why) = self.session_member(cluster, cx) {
             return Some(why);
         }
-        self.writes_paused_why(cluster, cx)
+        if let Some(why) = self.writes_paused_why(cluster, cx) {
+            return Some(why);
+        }
+        // As the core decides it: such a forward would end at the next change of cluster.
+        let kept = self.model.read(cx).keep_watching(cluster);
+        let stays = self.cluster.as_deref() == Some(cluster)
+            || self.sets.has_member(Some(cluster))
+            || kept.is_some_and(|view| view.status == KeepWatching::Watching);
+        (!stays).then(|| {
+            let shown = self.cluster_names(cx).exact(cluster);
+            format!(
+                "{shown} is neither selected, nor in the open set, nor kept watching, so the \
+                 forward would end at the next change of cluster; select {shown} or keep \
+                 watching it"
+            )
+        })
     }
 
     /// The connection a forward on `cluster`, admitted as `member` if in a set, starts through

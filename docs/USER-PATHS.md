@@ -748,14 +748,19 @@ M4 used every number in the 6x block, so its later paths continue at UP-120.
 - One **Port Forwards** tab lists every forward of the window, grouped by cluster: over each group stand the cluster's
   name, its colour tag and how its forwards are doing. **Show Port Forwards** opens it from anywhere, also on Home with
   no cluster selected. Showing the list connects to nothing, starts nothing and runs no sign-in command. Stop, Restart
-  and Forward are checked against the forward's own cluster, whichever one is selected.
+  and Forward are checked against the forward's own cluster, whichever one is selected. Forward and Restart are refused
+  for a cluster that is neither selected, nor in the open set, nor kept watching, as the forward would end at the next
+  change of cluster: the refusal says to select it or keep watching it.
 - The tab's dot shows its worst forward: red once one failed, amber while one drops connections, green only when all
   is well. The tab list counts them ("2 listening, 1 failed").
 - A forward that fails by itself is announced over the dock, also with the dock hidden and another cluster selected.
   The notice names the cluster with its colour tag, the target, the local port and the reason. It takes no focus, and
-  stays until I press **Show**, which opens the forward's row, or **Dismiss**, or until the row goes. The sidebar counts
-  it on its cluster ("1 live, 1 failed"). What I asked for raises no notice (Stop, Stop All, switching,
-  disconnecting), nor does a passing warning, nor a start refused while I look at the panel.
+  stays until I press **Show**, which opens the forward's row, or **Dismiss**, or until I select the row or it goes. Tab
+  reaches both buttons, and the palette has Show Failed Port Forward and Dismiss Port Forward Failures. The sidebar
+  counts it on its cluster ("1 live, 1 failed"), for the server the context is on now. **Lock Again** ends the
+  cluster's forwards and is announced this way, and so is a forward that ends because Flint stopped watching its
+  cluster by itself (a sign-in is needed, or keep watching must be confirmed again). What I asked for raises no
+  notice (Stop, Stop All, switching, leaving a set, turning keep watching off, disconnecting), nor does a passing warning, nor a start refused while I look at the panel.
 - Tests: unit (states and counts), cluster, ui (two clusters, Home, a failure behind a hidden dock).
 
 ### UP-71 Inspect Helm releases

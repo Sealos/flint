@@ -466,6 +466,8 @@ pub struct Workspace {
     _subscriptions: Vec<Subscription>,
     /// Draws the window again when a forward changes ([`Workspace::open_forwards`]).
     _forwards: Option<Subscription>,
+    /// Around the controls of the failed forwards' notice, for Tab.
+    forward_notice_focus: FocusHandle,
 }
 
 impl Workspace {
@@ -710,6 +712,7 @@ impl Workspace {
             _list_subscriptions: Vec::new(),
             _detail_subscriptions: Vec::new(),
             _forwards: None,
+            forward_notice_focus: cx.focus_handle(),
             _subscriptions: vec![
                 // A write that starts or ends, in any window, changes what the menu offers.
                 cx.observe_global::<resource_actions::RunningWrites>(|_, cx| cx.notify()),
@@ -746,9 +749,12 @@ impl Workspace {
     /// it: its text and tooltip ([`super::dock_model::live_badge`]).
     fn live_badge(&self, cluster: &str, cx: &App) -> Option<LiveBadge> {
         let dock = self.dock.read(cx);
+        // Forwards of the server the context is on now: one it has left keeps its own group in
+        // the panel, and says nothing of this cluster.
+        let now = TabCluster::new(cluster, self.shown_server(cluster, cx).as_deref());
         super::dock_model::live_badge(
             dock.open_sessions_on(cluster, cx),
-            dock.forward_counts_on(cluster, cx),
+            dock.forward_counts_on(&now, cx),
         )
     }
 

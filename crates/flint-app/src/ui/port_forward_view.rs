@@ -253,6 +253,15 @@ enum EndedBy {
     Move(String),
 }
 
+/// A move that is to end a row's forward.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Expected {
+    /// `switching to "prod"`.
+    doing: String,
+    /// Names this move among others that read the same ([`PortForwardsView::expect_end`]).
+    id: u64,
+}
+
 struct Row {
     id: u64,
     focus: FocusHandle,
@@ -269,7 +278,7 @@ struct Row {
     /// The move going ahead that ends it (`switching to "prod"`), until the core reports it
     /// stopped: then it says what stopped it. Only a move that ends it replaces it, and one that
     /// was refused withdraws it.
-    expected: Option<String>,
+    expected: Option<Expected>,
     /// It failed by itself, and nobody has dismissed that or gone to its row yet: a number that
     /// is higher for a later failure.
     announced: Option<u64>,
@@ -627,7 +636,7 @@ impl PortForwardsView {
                         };
                         let changed = offers(&row.shown) != offers(&snapshot);
                         if row.is_running() && snapshot.state.is_finished() {
-                            let expected = row.expected.take().map(EndedBy::Move);
+                            let expected = row.expected.take().map(|e| EndedBy::Move(e.doing));
                             row.ended_by = row.ended_by.take().or(expected);
                             // One refused as it was started here is on screen already.
                             let seen = snapshot.local_port.is_none() && view.on_screen.get();
@@ -731,6 +740,8 @@ impl PortForwardsView {
 
     fn select_index(&mut self, ix: usize, cx: &mut Context<Self>) {
         self.selected = Some(self.rows[ix].id);
+        // Gone to, by its notice or by itself.
+        self.rows[ix].announced = None;
         self.scroll.scroll_to_item(ix);
         cx.notify();
     }
@@ -879,24 +890,37 @@ impl PortForwardsView {
 
     /// Says on each running row whose context `ends` says so that `doing` (`switching to
     /// "prod"`), going ahead now, ends it: once the core reports it stopped, the row says so. A
-    /// move that does not end a row leaves what an earlier one said on it.
-    pub fn expect_end(&mut self, doing: &str, ends: impl Fn(&str) -> bool) {
+    /// move that does not end a row leaves what an earlier one said on it. Its id, for
+    /// [`Self::move_over`].
+    pub fn expect_end(&mut self, doing: &str, ends: impl Fn(&str) -> bool) -> u64 {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         for row in self
             .rows
             .iter_mut()
             .filter(|r| r.is_running() && ends(&r.cluster.context))
         {
-            row.expected = Some(doing.to_owned());
+            row.expected = Some(Expected {
+                doing: doing.to_owned(),
+                id,
+            });
+        }
+        id
+    }
+
+    /// The move `id` is over: a row it did not end no longer expects it to, so a later failure
+    /// is not taken for something asked for.
+    pub fn move_over(&mut self, id: u64) {
+        for row in &mut self.rows {
+            row.expected
+                .take_if(|e| e.id == id && row.shown.state != ForwardState::Stopping);
         }
     }
 
     /// `doing` was refused and ends nothing: a row still running no longer expects it to.
     pub fn withdraw_end(&mut self, doing: &str) {
-        for row in self
-            .rows
-            .iter_mut()
-            .filter(|r| !r.shown.state.is_finished() && r.expected.as_deref() == Some(doing))
-        {
+        for row in self.rows.iter_mut().filter(|r| {
+            !r.shown.state.is_finished() && r.expected.as_ref().is_some_and(|e| e.doing == doing)
+        }) {
             row.expected = None;
         }
     }
@@ -947,17 +971,17 @@ impl PortForwardsView {
     /// Selects and focuses forward `id`'s row, which takes its notice away.
     pub fn show_row(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(ix) = self.rows.iter().position(|row| row.id == id) {
-            self.rows[ix].announced = None;
             self.focus_row(ix, window, cx);
         }
     }
 
-    /// How many forwards on `context` have not ended, and how many failed.
-    pub fn counts_on(&self, context: &str) -> (usize, usize) {
+    /// How many forwards on `cluster`, its context at its server, have not ended, and how many
+    /// failed.
+    pub fn counts_on(&self, cluster: &TabCluster) -> (usize, usize) {
         let tally = Tally::of(
             self.rows
                 .iter()
-                .filter(|row| row.cluster.context == context)
+                .filter(|row| row.cluster == *cluster)
                 .map(|row| &row.shown),
         );
         let running = tally.starting + tally.listening + tally.stopping;

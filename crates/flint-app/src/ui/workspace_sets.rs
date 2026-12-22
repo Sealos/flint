@@ -1413,6 +1413,9 @@ impl Workspace {
             // where the open was asked for (Home, the set bar).
             self.refuse(why.clone(), cx);
             self.sets.error = Some(why);
+            // It ends no forward after all.
+            let doing = self.open_set_move(Vec::new()).doing;
+            self.withdraw_forward_ends(&doing, cx);
             self.restore_core_set(cx);
             cx.notify();
             return;

@@ -353,6 +353,8 @@ actions!(
     [
         /// Show the window's port forwards, on every cluster.
         ShowPortForwards,
+        /// Show the row of the port forward that failed last, while its notice shows.
+        ShowForwardFailure,
         /// Take the notices of failed port forwards away; their rows stay in the panel.
         DismissForwardFailures,
         /// Start the forward the panel's form describes.
@@ -5397,6 +5399,11 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::View, S::Workspace)
         .hidden(),
+        Spec::unit::<ShowForwardFailure>(
+            "Show Failed Port Forward",
+            "Show the row of the port forward that failed last, while its notice shows.",
+        )
+        .of(C::View, S::Workspace),
         Spec::unit::<DismissForwardFailures>(
             "Dismiss Port Forward Failures",
             "Take the notices of failed port forwards away. Their rows stay in the panel.",

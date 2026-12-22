@@ -2467,6 +2467,16 @@ async fn only_a_failure_nobody_asked_for_is_announced(cx: &mut TestAppContext) {
     stopped[0].end(gone("the connection ended"));
     quiet(cx, "Stop All");
 
+    // A passing warning.
+    let warned = adopt(cx, &t, &view, 1);
+    warned[0].warn("a connection to port 8080 dropped");
+    quiet(cx, "a warning");
+    let rows = view.read_with(cx, |v, _| v.row_labels());
+    assert!(
+        rows.iter().any(|r| r.contains("Listening, but")),
+        "{rows:?}"
+    );
+
     // Stop.
     let one = adopt(cx, &t, &view, 1);
     let id = *row_ids(cx, &view).last().unwrap();
@@ -2511,14 +2521,17 @@ async fn many_failures_share_one_notice(cx: &mut TestAppContext) {
     show_web(cx, &t).await;
     let view = open_panel(cx, &t);
     let fakes = adopt_on(cx, &t, &view, "kind-beta", 5);
-    for fake in fakes.iter().rev() {
-        fake.end(gone("the connection changed"));
+    // In an order that is neither the rows' nor its reverse.
+    for ix in [2, 0, 4, 1, 3] {
+        fakes[ix].end(gone("the connection changed"));
         cx.run_until_parked();
     }
     let ids = row_ids(cx, &view);
     let shown = |cx: &mut TestAppContext, id: u64| t.find(cx, ("forward-failed", id)).is_some();
     let shown: Vec<bool> = ids.iter().map(|id| shown(cx, *id)).collect();
-    assert_eq!(shown, [true, true, true, false, false], "the latest three");
+    assert_eq!(shown, [false, true, false, true, true], "the latest three");
+    let latest_first = [3, 1, 4].map(|ix: usize| ElementId::from(("forward-failed", ids[ix])));
+    assert!(drawn_in_order(cx, &t, &latest_first));
     assert_eq!(
         t.label(cx, "forward-failed-more").as_deref(),
         Some("2 more failed: see Port Forwards.")
@@ -2580,4 +2593,174 @@ async fn closing_the_panel_marks_each_cluster_it_ends_forwards_on(cx: &mut TestA
         asked_marks(cx, &t).await,
         ["kind-alpha: no colour tag", "kind-beta: colour tag Red"]
     );
+}
+
+// covers UP-70: a forward on a cluster that nothing keeps running would end at the next change
+// of cluster, so Restart is refused, saying what to do; kept watching, it starts.
+#[gpui_kit::test]
+async fn a_forward_that_would_end_at_once_is_refused(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    show_web(cx, &t).await;
+    let view = open_panel(cx, &t);
+    let (forward, fake) = FakeForward::new(request());
+    fake.listen(18099);
+    let id = adopt_bound(cx, &t, &view, forward);
+    fake.end(ForwardState::Stopped);
+    t.activate(cx, "kind-beta").await;
+    t.stop_core_events(cx);
+    change_alpha(cx, &t, |c| {
+        c.state = flint_core::ConnectionState::Connecting;
+    });
+    let why = refused_restart(cx, &t, &view, id);
+    assert_eq!(
+        why,
+        "Can't forward a port: kind-alpha is neither selected, nor in the open set, nor kept \
+         watching, so the forward would end at the next change of cluster; select kind-alpha or \
+         keep watching it."
+    );
+
+    keep_alpha_watched(cx, &t);
+    t.dispatch(cx, "port_forward::RestartPortForward", json!({"id": id}))
+        .unwrap();
+    cx.run_until_parked();
+    assert!(!view.read_with(cx, |v, _| v.has_row(id)), "started again");
+}
+
+// covers UP-70: the sidebar counts the forwards of the server the context is on now. The panel
+// keeps the old server's in a group of their own.
+#[gpui_kit::test]
+async fn the_sidebar_leaves_out_a_forward_of_the_old_server(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    show_web(cx, &t).await;
+    let view = open_panel(cx, &t);
+    let old = adopt(cx, &t, &view, 1);
+    old[0].end(gone("the context points elsewhere"));
+    cx.run_until_parked();
+    let label = badge(cx, &t, "kind-alpha").expect("its badge");
+    assert!(label.starts_with("1 failed:"), "{label}");
+
+    t.stop_core_events(cx);
+    change_alpha(cx, &t, |c| {
+        c.info.server = Some("https://127.0.0.1:7443".into());
+    });
+    assert_eq!(badge(cx, &t, "kind-alpha"), None, "not the new server's");
+    let _new = adopt(cx, &t, &view, 1);
+    cx.run_until_parked();
+    let label = badge(cx, &t, "kind-alpha").expect("its badge");
+    assert!(label.starts_with("1 live:"), "{label}");
+    for (id, counts) in row_ids(cx, &view)
+        .into_iter()
+        .zip(["1 failed", "1 listening"])
+    {
+        let heading = t.label(cx, ("forward-group", id)).expect("its own group");
+        assert_eq!(heading, format!("kind-alpha: {counts}"));
+    }
+}
+
+// covers UP-70: a move that was to end a forward and did not is over after a while, or once it
+// is refused, so a real failure later is announced.
+#[gpui_kit::test]
+async fn a_move_that_ended_nothing_hides_no_later_failure(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    show_web(cx, &t).await;
+    let view = open_panel(cx, &t);
+    let fakes = adopt(cx, &t, &view, 2);
+    t.workspace.update(cx, |ws, cx| {
+        let mv = ws.stop_watching_move("kind-alpha");
+        ws.expect_forward_ends(&mv, cx);
+    });
+    cx.run_until_parked();
+    fakes[0].end(gone("the connection changed"));
+    cx.run_until_parked();
+    assert!(t.find(cx, "forward-failures").is_none(), "the move's doing");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(6));
+    cx.run_until_parked();
+    fakes[1].end(gone("pod/web is gone"));
+    cx.run_until_parked();
+    let id = row_ids(cx, &view)[1];
+    assert!(t.find(cx, ("forward-failed", id)).is_some());
+}
+
+// covers UP-70, UP-33: Tab reaches the notice's buttons, the palette offers its Show, and going
+// to the row with the keys takes the notice away as Show does.
+#[gpui_kit::test]
+async fn a_failures_notice_works_by_keyboard(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    show_web(cx, &t).await;
+    let view = open_panel(cx, &t);
+    let fakes = adopt(cx, &t, &view, 3);
+    let ids = row_ids(cx, &view);
+    let show = "port_forward::ShowForwardFailure";
+    assert!(!t.available(cx).contains(&show));
+    fakes[0].end(gone("pod/web is gone"));
+    cx.run_until_parked();
+    assert!(t.available(cx).contains(&show));
+    t.focus_workspace(cx);
+    let mut reached = Vec::new();
+    for _ in 0..30 {
+        t.press(cx, "tab");
+        for id in [
+            ElementId::from(("forward-failed-show", ids[0])),
+            ElementId::from("forward-failed-dismiss"),
+        ] {
+            if t.find(cx, id.clone()).unwrap().focused() == Some(true) && !reached.contains(&id) {
+                reached.push(id);
+            }
+        }
+    }
+    assert_eq!(reached.len(), 2, "{reached:?}");
+
+    // The panel's own keys.
+    let panel_focus = view.read_with(cx, |v, _| v.tab_focus());
+    cx.update_window(t.window, |_, window, cx| window.focus(&panel_focus, cx))
+        .unwrap();
+    t.press(cx, "down");
+    assert!(t.find(cx, "forward-failures").is_none(), "its row is shown");
+
+    // The latest of two, from the palette.
+    for fake in &fakes[1..] {
+        fake.end(gone("pod/web is gone"));
+        cx.run_until_parked();
+    }
+    t.dispatch(cx, show, Value::Null).unwrap();
+    cx.run_until_parked();
+    let row = t.find(cx, ("forward-row", ids[2])).unwrap();
+    assert_eq!(row.focused(), Some(true));
+    assert!(t.find(cx, ("forward-failed", ids[2])).is_none());
+    assert!(t.find(cx, ("forward-failed", ids[1])).is_some());
+}
+
+// covers UP-42, UP-70: the open tab list follows the forwards' counts.
+#[gpui_kit::test]
+async fn the_open_tab_list_follows_the_counts(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    show_web(cx, &t).await;
+    let view = open_panel(cx, &t);
+    let fakes = adopt(cx, &t, &view, 3);
+    t.dispatch(cx, "dock::ShowTabList", Value::Null).unwrap();
+    let entry = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        cx.update_window(t.window, |_, window, cx| {
+            window.render_frame(cx);
+            let mut menu = window.within("popup-menu");
+            let text = menu.within(0usize).find(crate::ui::menu_fit::MENU_NOTE);
+            text.value().map(str::to_owned)
+        })
+        .unwrap()
+    };
+    assert_eq!(entry(cx).as_deref(), Some("Port Forwards · 3 listening"));
+    for (fake, counts) in
+        fakes
+            .iter()
+            .zip(["2 listening, 1 failed", "1 listening, 2 failed", "3 failed"])
+    {
+        fake.end(gone("pod/web is gone"));
+        assert_eq!(entry(cx), Some(format!("Port Forwards · {counts}")));
+    }
 }

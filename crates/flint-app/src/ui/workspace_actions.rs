@@ -101,8 +101,8 @@ use super::super::registry::{
     UnprotectNode,
 };
 use super::super::registry::{
-    DismissForwardFailures, ForwardPort, OpenForwardedPort, RestartPortForward, ShowPortForward,
-    ShowPortForwards, StartPortForward, StopAllPortForwards, StopPortForward,
+    DismissForwardFailures, ForwardPort, OpenForwardedPort, RestartPortForward, ShowForwardFailure,
+    ShowPortForward, ShowPortForwards, StartPortForward, StopAllPortForwards, StopPortForward,
 };
 use super::super::registry::{NextProblem, PreviousProblem, SelectProblem, ToggleProblemSwitcher};
 use super::super::registry::{ShowMoreExternalSecrets, ToggleExternalSecretsGroup};
@@ -273,6 +273,7 @@ impl Workspace {
         .bind::<ForwardPort>(Self::forward_port)
         .bind::<ShowPortForwards>(Self::show_port_forwards)
         .bind::<ShowPortForward>(Self::show_port_forward)
+        .bind::<ShowForwardFailure>(Self::show_forward_failure)
         .bind::<DismissForwardFailures>(Self::dismiss_forward_failures)
         .bind::<StartPortForward>(Self::start_port_forward)
         .bind::<StopPortForward>(Self::stop_port_forward)
@@ -752,6 +753,7 @@ impl Workspace {
                     && detail(ws, cx).is_some_and(|d| d.forward_check::<ForwardPort>().is_ok())
             })
             .when::<ShowPortForwards>(|_, _| true)
+            .when::<ShowForwardFailure>(|ws, cx| !ws.forward_failures(cx).is_empty())
             .when::<DismissForwardFailures>(|ws, cx| !ws.forward_failures(cx).is_empty())
             .add::<ShowPortForward>(
                 |_, _| true,

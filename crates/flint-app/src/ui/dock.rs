@@ -514,10 +514,10 @@ impl Dock {
         self.live_sessions_where(Some(context), true, cx)
     }
 
-    /// How many port forwards on `context` have not ended, and how many failed.
-    pub fn forward_counts_on(&self, context: &str, cx: &App) -> (usize, usize) {
+    /// How many port forwards on `cluster` have not ended, and how many failed.
+    pub fn forward_counts_on(&self, cluster: &TabCluster, cx: &App) -> (usize, usize) {
         self.forwards()
-            .map_or((0, 0), |view| view.read(cx).counts_on(context))
+            .map_or((0, 0), |view| view.read(cx).counts_on(cluster))
     }
 
     /// The running forwards, by cluster, as [`port_forward_view::describe_forwards`] takes them.
@@ -1627,10 +1627,14 @@ impl Dock {
     }
 }
 
-/// Tab `id`'s entry in the open tab list, with its cluster's colour tag as it is now.
+/// Tab `id`'s entry in the open tab list, with its status and its cluster's colour tag as they
+/// are now; `label` once the tab is gone.
 fn tab_list_item(dock: WeakEntity<Dock>, id: u64, label: SharedString) -> PopupMenuItem {
     PopupMenuItem::element(move |_, cx| {
-        let tag = dock.upgrade().and_then(|dock| dock.read(cx).tag_of(id));
+        let dock = dock.upgrade().map(|dock| dock.read(cx));
+        let tag = dock.and_then(|dock| dock.tag_of(id));
+        let entry = dock.and_then(|dock| dock.list_entry(id, cx));
+        let label = entry.map_or_else(|| label.clone(), SharedString::from);
         h_flex()
             .gap_2()
             .items_center()
@@ -1641,7 +1645,7 @@ fn tab_list_item(dock: WeakEntity<Dock>, id: u64, label: SharedString) -> PopupM
                     cx.theme(),
                 ))
             })
-            .child(menu_fit::wrapped_label(label.clone()))
+            .child(menu_fit::wrapped_label(label))
     })
 }
 
