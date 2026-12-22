@@ -661,12 +661,13 @@ async fn a_scalers_actions_follow_its_loaded_pause(cx: &mut TestAppContext) {
         "status": {"conditions": [{"type": "Paused", "status": "True"}]},
     });
     show_fetched(cx, &t, fetched(reported));
-    let refused = t.dispatch(cx, "workspace::ResumeAutoscaler", Value::Null);
-    let refused = format!("{:?}", refused.unwrap_err());
-    assert!(
-        refused.contains("though KEDA reports it paused"),
-        "{refused}"
-    );
+    assert_eq!(offered(cx), [true, true, false]);
+    // The menu says why; the action itself is only not available.
+    right_click(cx, &t, "web").await;
+    let said = menu(cx, &t).join("\n");
+    assert!(said.contains("though KEDA reports it paused"), "{said}");
+    assert!(!said.contains("is not paused or held"), "{said}");
+    t.press(cx, "escape");
     t.dispatch(cx, "workspace::HoldReplicas", Value::Null)
         .unwrap();
     t.wait_for_element(cx, "hold-input").await;
