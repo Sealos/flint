@@ -117,8 +117,10 @@ impl AlertEngine {
         let Some(state) = self.clusters.get_mut(cluster) else {
             return;
         };
+        // Hidden groups have their own bound.
+        let mut followed = state.tracked.len() - state.hidden_count();
         for (key, raised) in open {
-            let room = state.tracked.len() < tracking_limit(key.kind.severity());
+            let room = followed < tracking_limit(key.kind.severity());
             if room && !state.baselined.contains(&key.kind) && !state.tracked.contains_key(key) {
                 let entry = Tracked {
                     status: Status::Unknown,
@@ -128,6 +130,7 @@ impl AlertEngine {
                     summary: summary_of(key.kind, None),
                 };
                 state.tracked.insert(Arc::new(key.clone()), entry);
+                followed += 1;
             }
         }
     }

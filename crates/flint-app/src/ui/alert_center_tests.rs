@@ -4090,6 +4090,61 @@ fn a_recovery_told_only_in_a_summary_has_an_entry_that_says_so() {
     assert_eq!(tracker.unacknowledged_count(), 0);
 }
 
+/// A summary counts them whether or not anything is sent, so Home counts each once.
+#[test]
+fn what_a_summary_counts_is_known_also_with_alerts_off() {
+    let prod = connected(PROD);
+    let discovery = complete();
+    let mut tracker = tracker();
+    let limit = AlertConfig::default().burst_limit as usize;
+    let mut check = |count: usize, second: i64| {
+        let nodes = (0..count).map(|i| bad_node(PROD, &format!("n{i}")));
+        let read = snapshot(PROD, nodes.collect(), at(second));
+        let sent = tracker.observe(&[quiet(&prod, feed_of(&read, &discovery))], at(second));
+        assert!(sent.is_empty(), "{sent:?}");
+    };
+    check(0, 0);
+    check(limit, 10);
+    check(limit + 1, 1000);
+    check(0, 1010);
+    check(0, 1610);
+    let counted: Vec<_> = tracker.recent().filter(|r| r.in_summary).collect();
+    assert_eq!(counted.len(), 1, "{counted:?}");
+    assert!(matches!(counted[0].event, AlertEvent::Resolved(_)));
+    assert_eq!(counted[0].delivery, Delivery::Off, "nothing was sent");
+    // Also after a restart.
+    let later = next_run(&tracker);
+    assert_eq!(later.recent().filter(|r| r.in_summary).count(), 1);
+}
+
+/// An older Flint told some recoveries only in a summary and left what they ended open.
+#[test]
+fn an_alert_an_older_version_left_open_ends_quietly() {
+    let prod = connected(PROD);
+    for still_there in [false, true] {
+        let mut first_run = tracker();
+        raised(&mut first_run, &prod, "n1");
+        let mut saved = first_run.incidents();
+        for incident in &mut saved {
+            incident.notes_recovery = false;
+        }
+        let mut tracker = AlertTracker::new("later".to_owned());
+        tracker.restore(saved);
+        let problems = |there: bool| there.then(|| bad_node(PROD, "n1")).into_iter().collect();
+        for (there, second) in [(still_there, 700), (false, 701), (false, 1310)] {
+            let sent = feed(&mut tracker, &prod, problems(there), at(second));
+            assert!(sent.is_empty(), "{sent:?}");
+        }
+        let raise = tracker.recent().next().unwrap();
+        assert_eq!(raise.recovered_at(), Some(at(1310)));
+        assert_eq!(tracker.recent().count(), 1);
+        // It fails again: that is new.
+        let sent = feed(&mut tracker, &prod, problems(true), at(2000));
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(tracker.unacknowledged_count(), 1);
+    }
+}
+
 #[gpui_kit::test]
 async fn the_last_answer_of_the_system_says_whether_alerts_are_blocked(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();

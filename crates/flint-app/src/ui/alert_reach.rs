@@ -225,7 +225,6 @@ pub(super) fn several(
     let on = states.iter().filter(|s| **s == Alerting::On).count();
     let wanted = states.iter().any(|s| s.wanted());
     match (states.len(), blocked) {
-        (0, _) if global => "Alerts: on, but no cluster is watched".to_owned(),
         _ if !wanted && !global => "Alerts: off".to_owned(),
         (_, Some(why)) if wanted => format!("Alerts: on, but {why}"),
         (all, _) if on == all => "Alerts: on".to_owned(),
@@ -313,6 +312,9 @@ impl Reach {
     /// The header's words on a page about every cluster.
     pub(super) fn header(&self) -> String {
         let states: Vec<Alerting> = self.watched.iter().map(|c| c.state).collect();
+        if self.global && states.is_empty() {
+            return "Alerts: on, but no cluster is watched".to_owned();
+        }
         several(&states, self.global, self.blocked, "watched")
     }
 

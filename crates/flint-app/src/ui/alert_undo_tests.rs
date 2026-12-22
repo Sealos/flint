@@ -6,7 +6,7 @@ use gpui_kit::{AppContext as _, TestAppContext};
 
 use super::super::menu::tests::Answering;
 use super::super::tests::{PROD, at, bad_node, connected, feed, input, raised, tracker};
-use super::super::{AlertOrigin, Alerts, MAX_INCIDENTS, Reading, install_with};
+use super::super::{AlertOrigin, AlertTracker, Alerts, MAX_INCIDENTS, Reading, install_with};
 use super::{UNDO_TIME, later};
 use crate::ui::support_tests::{kubeconfig_yaml, open_workspace, open_workspace_with};
 
@@ -50,6 +50,33 @@ fn undo_gives_back_exactly_what_the_bulk_acknowledged() {
     let done = tracker.acknowledge_tags(std::slice::from_ref(&second));
     tracker.undo_acknowledge(done, at(640 + 3601));
     assert_eq!(tracker.find(&second).unwrap().snoozed_until, None);
+}
+
+#[test]
+fn a_bulk_acknowledgement_that_changes_nothing_leaves_the_offer_before_it() {
+    let prod = connected(PROD);
+    let mut tracker = tracker();
+    let tag = raised(&mut tracker, &prod, "n1").tag;
+    let done = tracker.acknowledge_tags(std::slice::from_ref(&tag));
+    let kept = tracker.undoable.clone();
+    assert_eq!(kept.len(), 1);
+    assert!(tracker.acknowledge_tags(&[tag]).0.is_empty());
+    assert_eq!(tracker.undoable, kept);
+    assert_eq!(tracker.undo_acknowledge(done, at(650)), 0);
+}
+
+#[test]
+fn a_snooze_and_its_end_note_when_as_an_acknowledgement_does() {
+    let prod = connected(PROD);
+    let mut tracker = tracker();
+    let tag = raised(&mut tracker, &prod, "n1").tag;
+    let changed = |tracker: &AlertTracker| tracker.find(&tag).unwrap().ack_changed;
+    assert_eq!(changed(&tracker), None);
+    tracker.snooze(&tag, at(640), 1);
+    let snoozed = changed(&tracker);
+    assert!(snoozed.is_some());
+    tracker.unsnooze(&tag);
+    assert!(changed(&tracker) > snoozed);
 }
 
 #[test]
@@ -244,9 +271,18 @@ async fn acknowledging_with_a_filter_leaves_a_hidden_critical_new(cx: &mut TestA
     // The offer ends by itself, and Undo then does nothing.
     t.click(cx, "alerts-ack-all");
     assert!(t.find(cx, "alerts-undo-offer").is_some());
+    for _ in 0..40 {
+        if t.find(cx, "alerts-undo").unwrap().focused() == Some(true) {
+            break;
+        }
+        t.press(cx, "tab");
+    }
+    assert_eq!(t.find(cx, "alerts-undo").unwrap().focused(), Some(true));
     cx.executor().advance_clock(UNDO_TIME);
     cx.run_until_parked();
     assert!(t.find(cx, "alerts-undo-offer").is_none());
+    // The keyboard goes on in the view.
+    assert_eq!(t.find(cx, "alerts-view").unwrap().focused(), Some(true));
     t.dispatch(
         cx,
         "workspace::UndoAcknowledgeAlerts",

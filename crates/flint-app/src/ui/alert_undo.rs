@@ -90,7 +90,10 @@ impl AlertTracker {
             let snoozed_until = alert.set_acknowledged(true);
             done.push((alert.id.clone(), snoozed_until));
         }
-        self.undoable = done.iter().map(|(id, _)| id.clone()).collect();
+        // One that changes nothing leaves the offer before it as it is.
+        if !done.is_empty() {
+            self.undoable = done.iter().map(|(id, _)| id.clone()).collect();
+        }
         Acknowledged(done)
     }
 

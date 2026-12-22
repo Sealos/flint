@@ -29,7 +29,7 @@ use jiff::Timestamp;
 
 use super::alert_center::inbox::ShowClusterAlerts;
 use super::alert_center::{
-    AcknowledgeAlert, AcknowledgeAlerts, Delivery, OpenAlert, RecentAlert, ShowAlerts,
+    AcknowledgeAlert, AcknowledgeAlerts, OpenAlert, RecentAlert, ShowAlerts,
 };
 use super::registry::{self, OpenRecording, ToggleSinceLastLookedCluster};
 use crate::notifications::clean;
@@ -229,10 +229,7 @@ struct OwnEntries<'a>(HashMap<&'a str, (usize, usize)>);
 impl<'a> OwnEntries<'a> {
     fn of(recent: &[&'a RecentAlert]) -> Self {
         let mut own: HashMap<&str, (usize, usize)> = HashMap::new();
-        for alert in recent
-            .iter()
-            .filter(|alert| alert.delivery == Delivery::Summarised)
-        {
+        for alert in recent.iter().filter(|alert| alert.in_summary) {
             let of = own.entry(&alert.notification.cluster).or_default();
             match alert.event {
                 AlertEvent::Resolved(_) => of.1 += 1,
@@ -245,8 +242,13 @@ impl<'a> OwnEntries<'a> {
     /// Takes as many as `summary` tells of from those of its clusters. A summary of an earlier
     /// version, whose recoveries have no entries, keeps its own count.
     fn take(&mut self, summary: &RecentAlert, new: usize, resolved: usize) -> (usize, usize) {
+        let several = match summary.event {
+            AlertEvent::Summary(_) => false,
+            AlertEvent::FleetSummary(_) => true,
+            // Any other entry is one of those counted here.
+            _ => return (0, 0),
+        };
         let mut left = (new, resolved);
-        let several = matches!(summary.event, AlertEvent::FleetSummary(_));
         let cluster = &*summary.notification.cluster;
         for (_, own) in (self.0.iter_mut()).filter(|(of, _)| several || **of == cluster) {
             let taken = (own.0.min(left.0), own.1.min(left.1));
@@ -1143,7 +1145,7 @@ mod tests {
         let entry = |tag, cluster, name| {
             let event = workload_alert(cluster, "app", "Deployment", name, true);
             let mut entry = recent(tag, cluster, event, "2026-12-18T15:10:00Z", false, false);
-            entry.delivery = Delivery::Summarised;
+            entry.in_summary = true;
             entry
         };
         let (a, b) = (entry("a", "prod", "a"), entry("b", "prod", "b"));
@@ -1168,6 +1170,29 @@ mod tests {
         assert_eq!(counts(&[&summary(3), &a, &b]), (1, 3));
         // Its summary was acknowledged, or never came.
         assert_eq!(counts(&[&a, &b]), (0, 2));
+    }
+
+    #[test]
+    fn a_new_problem_a_summary_counts_is_new_with_or_without_that_summary() {
+        let now: Timestamp = "2026-12-18T16:00:00Z".parse().unwrap();
+        let zone = jiff::tz::TimeZone::UTC;
+        let event = workload_alert("prod", "app", "Deployment", "api", false);
+        let mut raise = recent("a", "prod", event, "2026-12-18T15:10:00Z", false, false);
+        raise.in_summary = true;
+        let event = AlertEvent::Summary(AlertSummary {
+            cluster: "prod".into(),
+            new: 1,
+            resolved: 0,
+            untracked: 0,
+            highest: None,
+        });
+        let summary = recent("sum", "prod", event, "2026-12-18T15:12:00Z", false, false);
+        let new = |alerts: &[&RecentAlert]| {
+            let strip = build(alerts.iter().copied(), None, &[], str::to_owned, now, &zone);
+            strip.unwrap().total_new
+        };
+        assert_eq!(new(&[&raise]), 1);
+        assert_eq!(new(&[&summary, &raise]), 1);
     }
 
     // The owner's screenshot: rows of one earlier run each said "Earlier run ·"; it is said once.

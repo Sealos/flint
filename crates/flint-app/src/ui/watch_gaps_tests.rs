@@ -644,6 +644,57 @@ async fn settings_and_the_header_agree_on_alerts_for_a_missing_cluster(cx: &mut 
     assert_eq!(checked(cx), Some(false), "and so does Enter");
 }
 
+// covers UP-124: a watched cluster that left kubeconfig, with its alerts off, has its setting where
+// its button says.
+#[gpui_kit::test]
+async fn a_missing_clusters_alerts_are_turned_on_in_its_overrides(cx: &mut TestAppContext) {
+    use super::super::settings_view::Section;
+
+    let dir = tempfile::tempdir().unwrap();
+    let t = fed(cx, dir.path()).await;
+    let settings = Settings {
+        watched_clusters: vec![WatchedCluster::new("kind-beta", t.server.clone())],
+        cluster_alerts: vec![flint_core::settings::ClusterAlerts {
+            context: "kind-beta".into(),
+            server: t.server.clone(),
+            enabled: false,
+        }],
+        ..Settings::default()
+    };
+    t.feed(
+        cx,
+        Event::SettingsChanged {
+            settings: Arc::new(settings),
+            error: None,
+            restart_needed: false,
+            trust_settled: 0,
+        },
+    );
+    without(cx, &t, "kind-beta");
+    t.dispatch(
+        cx,
+        "settings::ShowSettingsSection",
+        json!({"section": "alerts"}),
+    )
+    .unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    let button = t.label(cx, "settings-alerts-fix-0").unwrap();
+    assert!(button.starts_with("Show Cluster Overrides"), "{button}");
+    t.click(cx, "settings-alerts-fix-0");
+    let settings = cx
+        .update_window(t.window, |_, window, cx| {
+            t.workspace.update(cx, |ws, cx| ws.view_state(window, cx))
+        })
+        .unwrap()
+        .settings;
+    assert!(settings.open);
+    assert_eq!(settings.section, Section::ClusterOverrides);
+    let cursor = settings.cursor.expect("on its row");
+    assert!(cursor.contains("alerts"), "{cursor}");
+}
+
 // covers UP-12: while only a restart is needed, nothing that is refused calls the file invalid.
 #[gpui_kit::test]
 async fn a_refusal_before_a_restart_says_to_restart(cx: &mut TestAppContext) {

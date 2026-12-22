@@ -1209,7 +1209,8 @@ Deferred until cluster sets are scheduled (#199).
   ("Alerts on for 8 of 10 watched"), and its menu names the others with why and changes only what holds for every
   cluster. In one cluster's header it reads "Alerts: on here" or "Alerts: off here", its tooltip says whether problems are
   still found after I leave the cluster, and its menu has that cluster's choices under its name. In a set's header the
-  menu lists the members by name, each with its own choices. A choice, or a Pending Pods time for one cluster, is
+  menu lists the members by name, each with its own choices. A member that changed since the set opened counts as one
+  that does not alert, and the menu says so. A choice, or a Pending Pods time for one cluster, is
   refused if the context shows another server than when the menu was opened.
 - A cluster's choice is also in its sidebar row's menu (**Alerts**) and on its heading in Alerts. A watched cluster whose
   own setting turns alerts off has a muted bell in the sidebar, and one that posts none while others do says "alerts
@@ -1233,14 +1234,15 @@ Deferred until cluster sets are scheduled (#199).
   cluster's heading, nor as new on Home. The entry and its acknowledgement stay, and the same problem raised again is a
   new alert. Losing sight of a cluster never marks a problem recovered. A recovery told only in a summary marks the
   alert too. An alert of an earlier run goes on after a restart: its recovery is told, also when the problem cleared
-  while Flint was closed, once the check has been clear for as long as any recovery takes.
+  while Flint was closed, once the check has been clear for as long as any recovery takes. One raised by a version
+  that did not note every recovery ends without a notification.
 - **Acknowledge All N** acknowledges every alert listed, and with a filter active **Acknowledge N Shown** acts only on the
   alerts shown: hidden ones stay new. On Home, "Since you last looked" has the same button for the incidents it covers,
   and says how many of them, and how many critical ones, have no row there; "+N more" opens Alerts on the rest, those of
   the context's earlier servers included.
   **Undo** is offered for 10 seconds and gives back exactly those alerts, with their snoozes. If some left the list
-  meanwhile, as when their context was removed, it says how many. Of two running Flints, the later acknowledgement or
-  undo of an alert counts.
+  meanwhile, as when their context was removed, it says how many. Of two running Flints, the later acknowledgement,
+  snooze or undo of an alert counts, and decides both.
 - Below the alerts, **Suppressed** lists every suppression in force with its cluster, target, reason, author, local
   expiry time and the time left, and follows the filters, except Time and State. **End Suppression** ends one at once: its
   problems are counted again. When I end a suppression and Flint sees that nothing else hid the problem, an alert

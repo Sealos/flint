@@ -103,9 +103,14 @@ pub struct Incident {
     pub body: String,
     pub delivery: IncidentDelivery,
     pub acknowledged: bool,
-    /// When it was last acknowledged, or that undone. Of two copies, the later says which.
-    /// `None` if it never was, or by a Flint that did not note it.
+    /// When it was last acknowledged or snoozed, or either undone. Of two copies, the later says
+    /// which. `None` if it never was, or by a Flint that did not note it.
     pub ack_changed: Option<Timestamp>,
+    /// A summary counts it, whatever [`Self::delivery`] says of sending it.
+    pub in_summary: bool,
+    /// The Flint that raised it notes every recovery. One before could tell a recovery only in a
+    /// summary and leave this open, so nothing says that its recovery is still to be told.
+    pub notes_recovery: bool,
     /// A suppression hides its problem. It is open again once nothing does.
     pub suppressed: bool,
     pub snoozed_until: Option<Timestamp>,
@@ -142,6 +147,10 @@ struct Record {
     acknowledged: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ack_changed: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    in_summary: bool,
+    #[serde(default)]
+    notes_recovery: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     suppressed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -229,6 +238,8 @@ impl Record {
             delivery: incident.delivery,
             acknowledged: incident.acknowledged,
             ack_changed: incident.ack_changed.map(|at| at.to_string()),
+            in_summary: incident.in_summary,
+            notes_recovery: incident.notes_recovery,
             suppressed: incident.suppressed,
             snoozed_until: incident.snoozed_until.map(|until| until.to_string()),
             event,
@@ -344,6 +355,8 @@ impl Record {
             delivery: self.delivery,
             acknowledged: self.acknowledged,
             ack_changed,
+            in_summary: self.in_summary || self.delivery == IncidentDelivery::Summarised,
+            notes_recovery: self.notes_recovery,
             suppressed: self.suppressed,
             snoozed_until,
             event,
@@ -732,29 +745,27 @@ fn newer(ours: Incident, theirs: Incident) -> Incident {
     newer
 }
 
-/// Whether the incident of these two copies is acknowledged, and until when it is snoozed: as the
-/// copy whose acknowledgement changed later says. One acknowledged at a time not noted, by an older
-/// Flint, stays acknowledged. The copy changed more often may have been snoozed since, so its snooze
-/// counts where the other has none.
+/// Whether the incident of these two copies is acknowledged, and until when it is snoozed: both as
+/// the copy where either changed later says. One acknowledged at a time not noted, by an older
+/// Flint, stays acknowledged, and without a later one the snooze is that of the copy changed more
+/// often.
 fn later_acknowledgement(ours: &Incident, theirs: &Incident) -> (bool, Option<Timestamp>) {
-    let latest = if theirs.revision > ours.revision {
-        theirs
-    } else {
-        ours
-    };
     let later = match (ours.ack_changed, theirs.ack_changed) {
-        (Some(a), Some(b)) if a > b => Some(ours),
-        (Some(a), Some(b)) if a < b => Some(theirs),
-        (Some(_), None) if !theirs.acknowledged => Some(ours),
-        (None, Some(_)) if !ours.acknowledged => Some(theirs),
-        _ => None,
+        (Some(a), Some(b)) if a > b => ours,
+        (Some(a), Some(b)) if a < b => theirs,
+        (Some(_), None) if !theirs.acknowledged => ours,
+        (None, Some(_)) if !ours.acknowledged => theirs,
+        _ => {
+            let acknowledged = ours.acknowledged || theirs.acknowledged;
+            let latest = if theirs.revision > ours.revision {
+                theirs
+            } else {
+                ours
+            };
+            return (acknowledged, latest.snoozed_until.filter(|_| !acknowledged));
+        }
     };
-    let acknowledged = match later {
-        Some(later) => later.acknowledged,
-        None => ours.acknowledged || theirs.acknowledged,
-    };
-    let snoozed_until = (later.unwrap_or(latest).snoozed_until).or(latest.snoozed_until);
-    (acknowledged, snoozed_until.filter(|_| !acknowledged))
+    (later.acknowledged, later.snoozed_until)
 }
 
 /// The file's text for `incidents`, holding only what [`read`] takes back: an incident with a

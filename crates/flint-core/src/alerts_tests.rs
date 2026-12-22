@@ -2600,3 +2600,25 @@ fn an_alert_of_an_earlier_run_recovers_whether_or_not_its_problem_is_still_there
         assert_eq!(events.unwrap().len(), 1);
     }
 }
+
+/// Hidden groups have a bound of their own, on this path as when a problem is found.
+#[test]
+fn hidden_groups_take_no_room_from_an_alert_of_an_earlier_run() {
+    let mut engine = AlertEngine::new(config());
+    let keys: Vec<AlertKey> = (0..MAX_TRACKED_PER_CLUSTER)
+        .map(|i| {
+            let subject = ProblemSubject::Pod {
+                namespace: "app".into(),
+                name: format!("p{i}"),
+                uid: None,
+            };
+            AlertKey::of(ProblemKind::PodPending, &subject, None)
+        })
+        .collect();
+    let web = keys[0].clone();
+    engine.recall(&cluster(), at(0), keys[1..].iter().map(|key| (key, true)));
+    engine.recall_open(&cluster(), at(0), [(&web, true)]);
+    let open = engine.open(CLUSTER);
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(open[0].key, web);
+}

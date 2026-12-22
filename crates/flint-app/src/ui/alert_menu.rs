@@ -62,9 +62,12 @@ impl Scope {
                 Alerting::NotWatched => "Alerts: off here, not watched".to_owned(),
             },
             Self::Set(members) => {
+                // The menu says why one that changed is not covered: nothing of it is known here.
                 let states: Vec<Alerting> = (members.iter())
-                    .filter(|member| member.current)
-                    .map(|member| Alerting::named(model, &member.cluster))
+                    .map(|member| match member.current {
+                        true => Alerting::named(model, &member.cluster),
+                        false => Alerting::NotWatched,
+                    })
                     .collect();
                 let global = alert_reach::global_on(model);
                 alert_reach::several(&states, global, model.alerts_blocked, "members")

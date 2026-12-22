@@ -42,7 +42,10 @@ impl AlertTracker {
                 entries.entry(cluster).or_default().push(Listed {
                     server: recent.server().map(str::to_owned),
                     key: key.clone(),
-                    told: !matches!(recent.delivery, Delivery::Suppressed | Delivery::Summarised),
+                    // The recovery of one from before recoveries were noted may have been told.
+                    told: recent.delivery != Delivery::Suppressed
+                        && !recent.in_summary
+                        && (recent.suppressed || recent.notes_recovery),
                     hidden: recent.suppressed,
                 });
             }
@@ -142,10 +145,7 @@ impl AlertTracker {
                 };
                 // Entered as any alert that is due, only not sent on its own.
                 let event = entry.event.clone();
-                let tag = self.enter(event, &of.origin, &of.label, false, now).tag;
-                if of.deliver {
-                    self.delivered(&tag, Delivery::Summarised);
-                }
+                self.enter_summarised(event, of, now);
             }
         }
     }

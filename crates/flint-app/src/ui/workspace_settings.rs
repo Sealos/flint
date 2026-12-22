@@ -23,7 +23,7 @@ use gpui_kit::component::{ActiveTheme as _, Theme, WindowExt as _};
 use gpui_kit::*;
 
 use super::super::alert_center::SendTestNotification;
-use super::super::alert_reach::{Alerting, Reach};
+use super::super::alert_reach::Reach;
 use super::super::confirm::{self, DialogText};
 use super::super::registry::{Bind, Forward, Guards, OnView};
 use super::super::settings_draft::{Change, SettingsDraft};
@@ -347,8 +347,11 @@ impl Workspace {
     /// alerts off, else Home, which has its sign-in and says why it can't be read. With unsaved
     /// edits, closing asks about them and Settings stays.
     fn fix_cluster_alerts(&mut self, cluster: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let state = Alerting::named(self.model.read(cx), cluster);
-        if state.fixed_in_settings() {
+        // As its row says, not by name in kubeconfig, which a watched cluster can be missing from.
+        let in_settings = Reach::from_app(cx).is_some_and(|reach| {
+            (reach.silent()).any(|c| c.cluster == cluster && c.state.fixed_in_settings())
+        });
+        if in_settings {
             self.show_settings_section(settings_view::Section::ClusterOverrides, window, cx);
             self.show_override_of(cluster, window, cx);
             return;

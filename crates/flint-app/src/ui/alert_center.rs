@@ -781,8 +781,12 @@ pub struct RecentAlert {
     /// and notification delivery are independent, so each new event notifies with a fresh,
     /// unacknowledged tag.
     pub acknowledged: bool,
-    /// When it was last acknowledged, or that undone.
+    /// When it was last acknowledged or snoozed, or either undone.
     ack_changed: Option<Timestamp>,
+    /// A summary counts it, sent or not: see [`Delivery`] for that.
+    pub(super) in_summary: bool,
+    /// The Flint that raised it notes every recovery ([`Incident::notes_recovery`]).
+    notes_recovery: bool,
     /// A suppression hides its problem: it is no new alert until nothing does. Its snooze and
     /// acknowledgement stay as they are.
     pub suppressed: bool,
@@ -831,9 +835,14 @@ impl RecentAlert {
     /// Acknowledges it, or takes that back, and returns the snooze this ended.
     fn set_acknowledged(&mut self, acknowledged: bool) -> Option<Timestamp> {
         self.acknowledged = acknowledged;
+        self.set_snoozed(None)
+    }
+
+    /// Snoozes it, or ends that, and returns the snooze before.
+    fn set_snoozed(&mut self, until: Option<Timestamp>) -> Option<Timestamp> {
         self.ack_changed = Some(undo::later(self.ack_changed));
         self.changed();
-        self.snoozed_until.take()
+        std::mem::replace(&mut self.snoozed_until, until)
     }
 
     /// When the problem it raised was found clear again, or its outage was over, if it was.
@@ -907,6 +916,8 @@ impl RecentAlert {
             delivery: self.delivery.stored(),
             acknowledged: self.acknowledged,
             ack_changed: self.ack_changed,
+            in_summary: self.in_summary,
+            notes_recovery: self.notes_recovery,
             suppressed: self.suppressed,
             snoozed_until: self.snoozed_until,
             event: self.event.clone(),
@@ -936,6 +947,8 @@ impl RecentAlert {
             delivery,
             acknowledged,
             ack_changed: None,
+            in_summary: false,
+            notes_recovery: true,
             suppressed: false,
             snoozed_until: None,
             at,
@@ -1092,6 +1105,8 @@ impl AlertTracker {
             },
             acknowledged: false,
             ack_changed: None,
+            in_summary: false,
+            notes_recovery: true,
             suppressed: false,
             snoozed_until: None,
             at: now,
@@ -1127,16 +1142,25 @@ impl AlertTracker {
         }
     }
 
+    /// Lists `event` of the cluster of `of`, which a summary counts and nothing tells on its own.
+    fn enter_summarised(&mut self, event: AlertEvent, of: &pass::Standing, now: Timestamp) {
+        let tag = self.enter(event, &of.origin, &of.label, false, now).tag;
+        let mut entries = self.recent.iter_mut().rev();
+        if let Some(entry) = entries.find(|r| r.notification.tag == tag) {
+            entry.in_summary = true;
+            entry.changed();
+        }
+        if of.deliver {
+            self.delivered(&tag, Delivery::Summarised);
+        }
+    }
+
     /// A problem of the cluster of `of` recovered with no event of its own. One a summary counts gets
     /// an entry that says so. One this engine never told only ends its earlier alerts.
     fn recovered(&mut self, recovery: Recovery, of: &pass::Standing, now: Timestamp) {
         if recovery.in_summary {
             let event = AlertEvent::Resolved(recovery.alert);
-            let tag = self.enter(event, &of.origin, &of.label, false, now).tag;
-            if of.deliver {
-                self.delivered(&tag, Delivery::Summarised);
-            }
-            return;
+            return self.enter_summarised(event, of, now);
         }
         let (server, key) = (of.origin.pin.server.as_deref(), &recovery.alert.key);
         self.end_raises(
@@ -1236,6 +1260,8 @@ impl AlertTracker {
                 delivery: Delivery::restored(incident.delivery),
                 acknowledged: incident.acknowledged,
                 ack_changed: incident.ack_changed,
+                in_summary: incident.in_summary,
+                notes_recovery: incident.notes_recovery,
                 suppressed: incident.suppressed,
                 snoozed_until: incident.snoozed_until,
                 at: incident.at,
@@ -1314,8 +1340,7 @@ impl AlertTracker {
         if alert.acknowledged || alert.snoozed_until.is_some() {
             return false;
         }
-        alert.snoozed_until = Some(now + snooze_for(hours));
-        alert.changed();
+        alert.set_snoozed(Some(now + snooze_for(hours)));
         true
     }
 
@@ -1327,8 +1352,7 @@ impl AlertTracker {
         if alert.snoozed_until.is_none() {
             return false;
         }
-        alert.snoozed_until = None;
-        alert.changed();
+        alert.set_snoozed(None);
         true
     }
 

@@ -39,6 +39,8 @@ fn incident(cluster: &str, minute: i64, event: AlertEvent) -> Incident {
         delivery: IncidentDelivery::Off,
         acknowledged: false,
         ack_changed: None,
+        in_summary: false,
+        notes_recovery: true,
         suppressed: false,
         snoozed_until: None,
         event,
@@ -518,6 +520,39 @@ fn the_later_change_of_an_acknowledgement_counts() {
     assert!(!newer(with(true, Some(1), 9), undone).acknowledged);
     // An older file does not say when.
     assert!(newer(with(true, None, 1), with(false, None, 5)).acknowledged);
+}
+
+#[test]
+fn the_later_of_a_snooze_and_an_acknowledgement_decides_both() {
+    let with = |acknowledged, snoozed: Option<i64>, changed, revision| Incident {
+        acknowledged,
+        snoozed_until: snoozed.map(at),
+        ack_changed: Some(at(changed)),
+        revision,
+        ..plain("prod", 0)
+    };
+    let kept = |a: &Incident, b: &Incident| {
+        let kept = newer(a.clone(), b.clone());
+        let other = newer(b.clone(), a.clone());
+        let state = |i: &Incident| (i.acknowledged, i.snoozed_until, i.ack_changed);
+        assert_eq!(state(&kept), state(&other));
+        (kept.acknowledged, kept.snoozed_until)
+    };
+    // Snoozed here after the other Flint undid its own acknowledgement, which took more changes.
+    let snoozed = with(false, Some(90), 3, 1);
+    assert_eq!(
+        kept(&snoozed, &with(false, None, 2, 5)),
+        (false, Some(at(90)))
+    );
+    // The snooze ended here after the other one's Undo brought it back.
+    let ended = with(false, None, 4, 2);
+    assert_eq!(kept(&ended, &with(false, Some(90), 3, 7)), (false, None));
+    // An acknowledgement before the snooze, and one after it.
+    assert_eq!(
+        kept(&snoozed, &with(true, None, 2, 5)),
+        (false, Some(at(90)))
+    );
+    assert_eq!(kept(&snoozed, &with(true, None, 4, 0)), (true, None));
 }
 
 fn n1() -> AlertSubject {
