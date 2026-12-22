@@ -406,7 +406,9 @@ fn track(incidents: &mut [Incident]) {
                     history.recurrence_count = history.recurrence_count.saturating_add(1);
                 }
                 history.last_seen = at;
-                over = over.max(own.filter(|over| *over >= at));
+                // Over the moment it was raised is the mark of a file that put the recovery before
+                // it last.
+                over = over.max(own.filter(|over| *over > at));
             } else {
                 history.resolved_at = Some(at);
                 for &earlier in &indices[start..=pos] {
