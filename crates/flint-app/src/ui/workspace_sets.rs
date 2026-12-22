@@ -24,6 +24,7 @@ use flint_core::display::{
 use flint_core::handle::MemberStatus;
 use flint_core::handle::{AdmittedMember, LeftOutMember, MemberReport, OpenedSet};
 use flint_core::settings::{ClusterPin, Settings, SettingsError};
+use flint_core::sign_in_click::SignInClick;
 use flint_core::{ClusterId, ClusterSummary, KindId, KindSnapshot, NavEntry, SyncState};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -986,7 +987,9 @@ impl Workspace {
         };
         let view = cx.weak_entity();
         let name = name.to_owned();
-        confirm::open(window, cx, dialog, move |window, cx| {
+        let ends = forwards.as_ref().map(|_| named.forwards().clone());
+        let marks = self.forward_marks(&ends.unwrap_or_default(), cx);
+        confirm::open_marked(window, cx, dialog, marks, move |window, cx| {
             let (name, named) = (name.clone(), named.clone());
             let _ = view.update(cx, |_, cx| {
                 cx.defer_in(window, move |ws, window, cx| {
@@ -1857,7 +1860,7 @@ impl Workspace {
             &target.member,
             target.definition,
             target.shown,
-            std::time::Instant::now(),
+            SignInClick::now(),
         );
         self.sets.error = None;
         cx.spawn(async move |ws, cx| {

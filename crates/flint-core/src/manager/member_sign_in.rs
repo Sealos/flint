@@ -4,8 +4,9 @@
 //! A cluster whose credential runs a program waits for a sign-in in the background unless it has
 //! keep-watching consent (ADR-0012). The person can still sign it in once, now: the click is the
 //! consent for that one start of its program, bound to the definition, server and program the
-//! view showed. It is held in memory only until the program starts, at most [`SIGN_IN_WINDOW`]
-//! after the click, and never saved. The connection it makes runs nothing more in the background
+//! view showed. It is held in memory only until the program starts, at most a minute
+//! after the click ([`SignInClick`]), and never saved. The connection it makes runs nothing more
+//! in the background
 //! ([`CredentialAccess::signed_in_once`]): once its token is due, or the server refuses it, the
 //! cluster waits for a sign-in again. It turns no background sign-in on.
 
@@ -13,7 +14,7 @@
 // member_sign_in.rs, on the fake API)
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use super::sign_in_queue::QueuedRun;
 use super::{ClusterId, ClusterManager, Internal};
@@ -25,34 +26,24 @@ use crate::connection::policy::{CredentialAccess, Role};
 use crate::handle::ConnectionState;
 use crate::handle::{AdmittedMember, Event};
 use crate::keep_watching::{KeepWatching, PluginConsent, SignIn};
-
-/// How long a sign-in asked for waits for its program to start. Attempts start within seconds;
-/// one that starts later runs nothing, and the cluster asks for a sign-in again.
-const SIGN_IN_WINDOW: Duration = Duration::from_secs(60);
+use crate::sign_in_click::SignInClick;
 
 /// Why a member whose Sign in click was withdrawn waits for a sign-in.
 const SIGN_IN_CANCELED: &str = "sign-in canceled";
 
-/// A click made at `clicked`, as the sign-in window counts it, while that window is still open:
-/// never later than now, so a click can't stretch it. `None` once it is [`SIGN_IN_WINDOW`] old.
-pub(super) fn click_in_time(clicked: Instant) -> Option<Instant> {
-    let asked = clicked.min(Instant::now());
-    (asked.elapsed() < SIGN_IN_WINDOW).then_some(asked)
-}
-
 /// `launch`, the launch check of a sign-in clicked at `asked`, also refused once that click is
-/// [`SIGN_IN_WINDOW`] old: before the files are read, and again after, since reading them may
+/// too old: before the files are read, and again after, since reading them may
 /// take a while. Both entry points start their one plugin run under it.
-fn within_window(asked: Instant, launch: SendCheck) -> SendCheck {
+fn within_window(asked: SignInClick, launch: SendCheck) -> SendCheck {
     SendCheck::new(move || {
         let launch = launch.clone();
         Box::pin(async move {
             let too_old = || "its sign-in was asked for too long ago; sign in again".to_owned();
-            if asked.elapsed() >= SIGN_IN_WINDOW {
+            if !asked.in_time() {
                 return Err(too_old());
             }
             launch.refusal().await?;
-            if asked.elapsed() >= SIGN_IN_WINDOW {
+            if !asked.in_time() {
                 return Err(too_old());
             }
             Ok(())
@@ -60,7 +51,7 @@ fn within_window(asked: Instant, launch: SendCheck) -> SendCheck {
     })
 }
 
-/// The refusal of a click [`click_in_time`] no longer counts.
+/// The refusal of a click no longer in time ([`SignInClick::in_time`]).
 pub(super) fn click_too_old(id: &str) -> String {
     format!("\"{id}\": that Sign in was clicked too long ago. Sign in again.")
 }
@@ -72,8 +63,8 @@ pub(super) struct PendingSignIn {
     /// The context's whole definition when asked.
     pub(super) fingerprint: Option<u64>,
     pub(super) server: ServerIdentity,
-    /// The click's instant: the sign-in window runs from here.
-    pub(super) asked: Instant,
+    /// The click: the sign-in window runs from here.
+    pub(super) asked: SignInClick,
     /// For a fleet run's slot ([`ClusterManager::start_fleet_sign_in`]): the queue's run it is,
     /// and the count of the cluster's ended grants at the click. `None` for a set's member.
     pub(super) run: Option<(QueuedRun, u64)>,
@@ -90,13 +81,13 @@ impl ClusterManager {
         member: &AdmittedMember,
         definition: Option<u64>,
         shown: Option<u64>,
-        clicked: Instant,
+        clicked: SignInClick,
     ) -> Result<(), String> {
         let id = member.context();
         let changed = || format!("\"{id}\" changed. Check its sign-in and try again.");
-        let Some(asked) = click_in_time(clicked) else {
+        if !clicked.in_time() {
             return Err(click_too_old(id));
-        };
+        }
         if let Some(why) = self.member_changed(member) {
             return Err(why);
         }
@@ -133,7 +124,7 @@ impl ClusterManager {
                         consent: Arc::new(consent),
                         fingerprint,
                         server: ServerIdentity::new(member.server()),
-                        asked,
+                        asked: clicked,
                         run: None,
                     },
                 );
@@ -294,12 +285,12 @@ impl ClusterManager {
         definition: Option<u64>,
         shown: Option<u64>,
         revoked: u64,
-        clicked: Instant,
+        clicked: SignInClick,
     ) -> Result<(), String> {
         let changed = || format!("\"{id}\" changed. Check its sign-in and try again.");
-        let Some(asked) = click_in_time(clicked) else {
+        if !clicked.in_time() {
             return Err(click_too_old(id));
-        };
+        }
         let Some(slot) = self.cluster(id) else {
             return Err(format!("cluster \"{id}\" no longer exists"));
         };
@@ -350,7 +341,7 @@ impl ClusterManager {
             }
             SignIn::Unknown => return Err(format!("\"{id}\" has a user Flint can't read.")),
         };
-        if !self.start_kept_once(id, Arc::new(consent), asked, revoked, None) {
+        if !self.start_kept_once(id, Arc::new(consent), clicked, revoked, None) {
             return Err(format!("\"{id}\" can't sign in now."));
         }
         Ok(())
@@ -358,7 +349,7 @@ impl ClusterManager {
 
     /// Starts `id`'s kept connection under `consent`, the seal of a click at `asked`, with access
     /// for one start of its plugin and no input ([`CredentialAccess::signed_in_once`]). Right
-    /// before the plugin starts, the click must be under [`SIGN_IN_WINDOW`] old and the files as
+    /// before the plugin starts, the click must still be in time and the files as
     /// they are then must still define what it sealed ([`within_window`]). A second start is
     /// refused and stops the feed as a failure ([`Self::kept_failed`]), so nothing retries it and
     /// the cluster waits for a sign-in again. Returns whether the feed started: nothing starts
@@ -367,7 +358,7 @@ impl ClusterManager {
         &mut self,
         id: &str,
         consent: Arc<PluginConsent>,
-        asked: Instant,
+        asked: SignInClick,
         revoked: u64,
         queued: Option<QueuedRun>,
     ) -> bool {
@@ -390,7 +381,7 @@ impl ClusterManager {
             }),
             self.kept_grants().runs(),
             id.to_owned(),
-            asked + SIGN_IN_WINDOW,
+            asked.window_ends(),
         );
         if let Some(queue) = queue {
             self.kept_grants().admit_queue_run(queue, &access);
@@ -401,7 +392,7 @@ impl ClusterManager {
     }
 
     /// Takes the sign-in asked for `id`, as the access of its attempt starting now in `role`, if
-    /// it still holds: asked within [`SIGN_IN_WINDOW`], on the same definition and server,
+    /// it still holds: asked in time, on the same definition and server,
     /// confirmed, and for the program the click saw. A fleet run's slot takes its turn in the
     /// sign-in queue here too. A selected member signs in as the selected cluster and uses none.
     /// Anything else leaves the attempt without it, so the plugin is refused and the cluster
@@ -417,7 +408,7 @@ impl ClusterManager {
             return None;
         }
         let slot = self.cluster(id)?;
-        let in_time = pending.asked.elapsed() < SIGN_IN_WINDOW;
+        let in_time = pending.asked.in_time();
         // A member's slot shows the server the member is bound to; a fleet run's, the one sealed.
         let on_server = match &pending.run {
             Some(_) => slot
@@ -480,7 +471,7 @@ impl ClusterManager {
             }),
             grants.runs(),
             id.to_owned(),
-            pending.asked + SIGN_IN_WINDOW,
+            pending.asked.window_ends(),
         );
         // Held with the members' grants: a quit or a new kubeconfig file list kills its program.
         grants.admit_member(id, &access);

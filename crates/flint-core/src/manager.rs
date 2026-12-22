@@ -50,6 +50,7 @@ mod late_path_tests;
 mod member_sign_in;
 mod presence;
 mod proxy_change;
+mod recording_culprits;
 mod recordings;
 #[cfg(test)]
 mod recordings_tests;
@@ -822,23 +823,24 @@ impl ClusterManager {
                     // Every CoreHandle is gone.
                     Err(_) => break,
                 },
-                // First what an ended fleet connection and ended port-forwards leave: one may have
-                // ended since the last sync, and no message after that gets the connection it had.
-                // One that chooses clusters goes before the fleet connection's end, as every
-                // command does: it gives no client out, and may take a slot over.
+                // First what an ended fleet connection, a cluster left out of one and ended
+                // port-forwards leave: one may have ended since the last sync, and no message after
+                // that gets the connection it had. One that chooses clusters goes before what a
+                // fleet connection leaves, as every command does: it gives no client out, and may
+                // take a slot over.
                 Ok(request) = requests.recv() => {
                     // Here, so what was asked after it still comes after it.
                     if request.seals_a_program() {
                         crate::env_path::settled().await;
                     }
                     if !request.chooses_clusters() {
-                        self.end_fleet_connection();
+                        self.release_fleet_slots();
                     }
                     self.release_background_slots();
                     self.handle_request(request);
                 }
                 Some(msg) = internal_rx.recv() => {
-                    self.end_fleet_connection();
+                    self.release_fleet_slots();
                     self.release_background_slots();
                     self.handle_internal(msg).await;
                 }
@@ -1199,6 +1201,13 @@ impl ClusterManager {
                 target,
                 reply,
             } => self.start_recording(cluster, read, namespace, target, reply),
+            Request::RecordUnrecorded {
+                cluster,
+                definition,
+                namespace,
+                target,
+                reply,
+            } => self.record_unrecorded(cluster, definition, namespace, target, reply),
             Request::StopRecording { id, reply } => self.stop_recording(id, reply),
             Request::StarRecording { id, starred, reply } => {
                 self.star_recording(id, starred, reply)

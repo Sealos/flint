@@ -276,12 +276,18 @@ fn a_release_without_values_shows_none() {
     let record = json!({"name": "web", "version": 1, "config": null});
     assert_eq!(
         shown_for(&HelmQuery::Values(release()), &record),
-        HelmOutput::Text("".into())
+        HelmOutput::Text {
+            revision: 1,
+            text: "".into()
+        }
     );
     let record = json!({"name": "web", "version": 1});
     assert_eq!(
         shown_for(&HelmQuery::Values(release()), &record),
-        HelmOutput::Text("".into())
+        HelmOutput::Text {
+            revision: 1,
+            text: "".into()
+        }
     );
 }
 
@@ -374,7 +380,7 @@ fn a_masked_value_does_not_reappear_in_the_manifest() {
                              hunter-cross: x\nspec:\n  args: [\"--login=hunter-cross\", \
                              \"{encoded}\"]\n"),
     });
-    let HelmOutput::Text(text) = shown_for(&HelmQuery::Manifest(release()), &record) else {
+    let HelmOutput::Text { text, .. } = shown_for(&HelmQuery::Manifest(release()), &record) else {
         panic!("text");
     };
     assert!(!text.contains("hunter-cross"), "{text}");
@@ -461,6 +467,47 @@ fn a_failure_reason_is_shown_after_redaction() {
     assert_eq!(history, REASON_IN_DETAILS);
     let (details, _) = failure_shown(&"x".repeat(1000));
     assert!(details.chars().count() < 320, "{details}");
+}
+
+// The pane is told that Helm stored more than the line shown, and nothing of what it is.
+#[test]
+fn details_say_when_the_stored_reason_holds_more() {
+    let more = |status: &str, reason: &str| {
+        let record = json!({"name": "web", "info": {"status": status, "description": reason}});
+        let HelmOutput::Details(details) = shown_for(&HelmQuery::Details(release()), &record)
+        else {
+            panic!("details");
+        };
+        details.more_stored
+    };
+    assert!(more("failed", "upgrade failed:\n\nfake-cause"));
+    assert!(more("failed", &"x".repeat(REASON_CHARS + 1)));
+    assert!(!more("failed", &"x".repeat(REASON_CHARS)));
+    assert!(!more("failed", "upgrade failed\n\n  \n"));
+    assert!(!more("failed", ""));
+    // Another status's description is not shown at all.
+    assert!(!more("deployed", "one\ntwo"));
+}
+
+// A list too long to show keeps the failed and pending releases, in the list's order.
+#[test]
+fn a_cut_list_keeps_its_problem_releases() {
+    let listed = vec![
+        ("a", "deployed"),
+        ("b", "deployed"),
+        ("c", "pending-upgrade"),
+        ("d", "deployed"),
+        ("e", "failed"),
+    ];
+    let names = |max| {
+        keeping_problems(listed.clone(), max, |r| r.1)
+            .into_iter()
+            .map(|r| r.0)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(3), ["a", "c", "e"]);
+    assert_eq!(names(1), ["e"]);
+    assert_eq!(names(5), ["a", "b", "c", "d", "e"]);
 }
 
 // A failure reason quoting one of the release's own values: Details hides it with that

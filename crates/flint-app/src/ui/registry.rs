@@ -48,7 +48,10 @@ pub use super::alert_center::{
 };
 use super::compare::COMPARE_VIEW;
 pub use super::compare::{
-    CompareObject, OpenCompare, RefreshCompare, ToggleCompareSame, ToggleCompareVolatile,
+    CollapseCompareRow, CompareObject, CopyComparePath, CopyCompareValue, OpenCompare,
+    PageDownCompareField, PageUpCompareField, RefreshCompare, ScrollToCompareFieldEnd,
+    ScrollToCompareFieldStart, SelectCompareRow, SelectNextCompareRow, SelectPreviousCompareRow,
+    ToggleCompareRow, ToggleCompareSame, ToggleCompareVolatile,
 };
 pub use super::confirm::ConfirmAlternative;
 pub use super::dashboard::set::{OpenSetMember, OpenSetProblem};
@@ -481,8 +484,8 @@ actions!(
         ToggleGrouped,
         /// Show only the lines matching the search (with context), or every line.
         ToggleMatchingOnly,
-        /// Show only warnings and errors, or every line.
-        ToggleErrorsOnly,
+        /// Step through all levels, Warn+ (warnings and errors) and errors only.
+        CycleLogLevels,
         /// Read the log search as a regular expression, or as plain text.
         ToggleLogRegex,
         /// Move focus to the log search field.
@@ -680,6 +683,10 @@ actions!(
     [
         /// Read the releases in the Helm releases tab again.
         RefreshHelmReleases,
+        /// Show only the failed and stuck releases in the Helm releases tab, or all again.
+        ToggleHelmProblemsOnly,
+        /// Move focus to the filter over the Helm releases.
+        FocusHelmFilter,
         /// Start each failed pod stream of the merged log tab shown again.
         RetrySetLogStreams,
         /// Show the selected Helm release's details.
@@ -731,6 +738,22 @@ pub struct RecordObject {
     pub fingerprint: u64,
     /// The object's uid as read; empty when the row does not know it: refused.
     pub uid: String,
+    /// The Kubernetes kind: `Pod`, or a workload kind such as `Deployment`.
+    pub kind: String,
+    pub namespace: String,
+    pub name: String,
+}
+
+/// Record a failing workload that automatic recording left out, as the Recordings screen lists
+/// it: by hand, with the logs that led up to its failure. Reads only. Bound to the whole
+/// connection `definition` it was found failing on, and to the object found under the name when
+/// it starts, as an automatic recording is; refused once it is no longer left out.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Action)]
+#[action(namespace = recordings, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct RecordUnrecorded {
+    pub cluster: String,
+    pub definition: u64,
     /// The Kubernetes kind: `Pod`, or a workload kind such as `Deployment`.
     pub kind: String,
     pub namespace: String,
@@ -1003,6 +1026,23 @@ pub struct RefreshExternalSecretsBehindStore {
     pub cluster: Option<String>,
     #[serde(default)]
     pub server: Option<String>,
+}
+
+/// Show or hide what fails behind a root cause on the External Secrets screen.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct ToggleExternalSecretsGroup {
+    pub row: String,
+}
+
+/// Draw more rows of a list on the External Secrets screen.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct ShowMoreExternalSecrets {
+    /// `attention`, `stores`, or a root cause's element id.
+    pub list: String,
 }
 
 /// Open a count on a watched Home card.
@@ -1572,6 +1612,15 @@ pub struct SetLogRange {
 #[serde(deny_unknown_fields)]
 pub struct SetLogSince {
     pub since: String,
+}
+
+/// Choose which severities the active log tab shows, by the words of its menu
+/// ([`flint_core::LevelChoice::label`]).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = logs, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct ChooseLogLevels {
+    pub levels: String,
 }
 
 /// Choose one of the ranges the range menu offers for the active log tab, by its word
@@ -2724,6 +2773,10 @@ const LIST_FILTER: &str = "ResourceList > Input";
 /// The bottom dock's key context.
 pub const DOCK: &str = "Dock";
 pub const HELM_TEXT: &str = "HelmText";
+/// The Helm releases tab, and the same while it shows text to find in and copy.
+pub const HELM_TAB: &str = "HelmReleases";
+pub const HELM_TAB_TEXT: &str = "HelmReleases HelmText";
+const HELM_LIST: &str = "HelmReleases && !Input";
 const HELM_FIND_INPUT: &str = "HelmText > Input";
 /// A log tab's key context.
 pub const LOG_VIEW: &str = "LogView";
@@ -2755,6 +2808,7 @@ const RECORDINGS_PLAIN: &str = "Recordings && !Input";
 pub const ACTION_LOG: &str = "ActionLog";
 /// The Action Log screen, outside a text field.
 const ACTION_LOG_PLAIN: &str = "ActionLog && !Input";
+const COMPARE_PLAIN: &str = "Compare && !Input";
 /// Tab between panes: outside text fields, and in the cluster filter, which is a stop of its own.
 const PANE_KEYS: &str = "(Workspace && !Input) || (ClusterFilter > Input)";
 /// The sidebar's rows without its filter or buttons, where Space types a space or clicks a button.
@@ -3130,6 +3184,13 @@ const HOME_FLEET: &[Arg] = &[
         ArgKind::List,
     ),
 ];
+const EXTERNAL_SECRETS_ROW: &[Arg] =
+    &[arg("row", "the root cause row's element id", ArgKind::Text)];
+const EXTERNAL_SECRETS_LIST: &[Arg] = &[arg(
+    "list",
+    "`attention`, `stores` or a root cause row's element id",
+    ArgKind::Text,
+)];
 const PROBLEM_ROW_ARG: &[Arg] = &[arg("row", "the problem row's element id", ArgKind::Text)];
 const PROBLEM_LOGS: &[Arg] = &[
     arg("row", "the problem row's element id", ArgKind::Text),
@@ -3300,6 +3361,7 @@ const ROW: &[Arg] = &[
     arg("name", "object name", ArgKind::Text),
 ];
 const RECORDING: &[Arg] = &[arg("id", "the recording's number", ArgKind::Number)];
+const COMPARE_ROW: &[Arg] = &[arg("path", "the field's path", ArgKind::Text)];
 const ACTION_LOG_ENTRY: &[Arg] = &[arg("id", "the entry's id", ArgKind::Text)];
 const RECORD_OBJECT: &[Arg] = &[
     arg("cluster", "kubeconfig context name", ArgKind::Cluster),
@@ -3311,6 +3373,21 @@ const RECORD_OBJECT: &[Arg] = &[
     arg(
         "definition",
         "the cluster's confirmed definition when the row was read, or 0",
+        ArgKind::Number,
+    ),
+    arg(
+        "kind",
+        "Pod, or a workload kind such as Deployment",
+        ArgKind::Text,
+    ),
+    arg("namespace", "namespace name", ArgKind::Namespace),
+    arg("name", "the workload's or pod's name", ArgKind::Text),
+];
+const RECORD_UNRECORDED: &[Arg] = &[
+    arg("cluster", "kubeconfig context name", ArgKind::Cluster),
+    arg(
+        "definition",
+        "the connection definition it was found failing on",
         ArgKind::Number,
     ),
     arg(
@@ -3381,6 +3458,11 @@ const LOG_RANGE: &[Arg] = &[
         kind: ArgKind::Text,
     },
 ];
+const LOG_LEVELS: &[Arg] = &[arg(
+    "levels",
+    "which levels to show",
+    ArgKind::Choice(&["All Levels", "Warn+", "Errors Only"]),
+)];
 const LOG_RANGE_CHOICE: &[Arg] = &[arg(
     "range",
     "how far back to read",
@@ -4236,6 +4318,17 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Read the releases in the Helm releases tab again.",
         )
         .of(C::Cluster, S::Workspace),
+        Spec::unit::<FocusHelmFilter>(
+            "Filter Helm Releases",
+            "Move focus to the filter over the Helm releases.",
+        )
+        .of(C::Cluster, S::Workspace)
+        .keys(&["/"], Some(HELM_LIST)),
+        Spec::unit::<ToggleHelmProblemsOnly>(
+            "Show Only Helm Problems",
+            "Show only the failed and stuck releases in the Helm releases tab, or all again.",
+        )
+        .of(C::Cluster, S::Workspace),
         Spec::unit::<ShowHelmDetails>("Show Helm Details", "Show the selected release's details.")
             .of(C::Cluster, S::Workspace),
         Spec::unit::<ShowHelmHistory>("Show Helm History", "Show the selected release's history.")
@@ -4259,7 +4352,7 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<PreviousMatchInHelm>("Previous Helm Match", "Go to the previous occurrence.")
             .of(C::Cluster, S::Helm)
             .keys(&["secondary-shift-g"], Some(HELM_TEXT)),
-        Spec::unit::<CopyHelmText>("Copy Helm Text", "Copy the displayed manifest or values with secrets masked.")
+        Spec::unit::<CopyHelmText>("Copy Helm Text", "Copy the displayed manifest or values with secrets masked, or the command for more of a failure reason.")
             .of(C::Cluster, S::Helm)
             .keys(&["secondary-c"], Some("HelmText && !Input")),
         Spec::unit::<CloseHelmFind>("Close Helm Find", "Close the find field and return to the Helm tab.")
@@ -4297,6 +4390,14 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             RECORD_OBJECT,
         )
         .of(C::Detail, S::Workspace)
+        .hidden(),
+        Spec::with_args::<RecordUnrecorded>(
+            "Record Failing Workload…",
+            "Record a failing workload that automatic recording left out, with the logs that \
+             led up to its failure. Reads only.",
+            RECORD_UNRECORDED,
+        )
+        .of(C::View, S::Workspace)
         .hidden(),
         Spec::unit::<StopSelectedRecording>(
             "Stop Recording",
@@ -4529,6 +4630,20 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             SECRET_STORE,
         )
         .of(C::Detail, S::Workspace)
+        .hidden(),
+        Spec::with_args::<ToggleExternalSecretsGroup>(
+            "Toggle External Secrets Group…",
+            "Show or hide what fails behind a root cause on the External Secrets screen.",
+            EXTERNAL_SECRETS_ROW,
+        )
+        .of(C::View, S::Workspace)
+        .hidden(),
+        Spec::with_args::<ShowMoreExternalSecrets>(
+            "Show More External Secrets Rows…",
+            "Draw more rows of a list on the External Secrets screen.",
+            EXTERNAL_SECRETS_LIST,
+        )
+        .of(C::View, S::Workspace)
         .hidden(),
         Spec::with_args::<super::dashboard::OpenProblemList>(
             "Open Problem List…",
@@ -5364,6 +5479,69 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Include the fields each cluster assigns for itself.",
         )
         .of(C::Detail, S::Compare),
+        Spec::with_args::<SelectCompareRow>(
+            "Show Compared Field…",
+            "Read one compared field's path and values in full, or close it.",
+            COMPARE_ROW,
+        )
+        .of(C::Detail, S::Compare)
+        .hidden(),
+        Spec::unit::<SelectNextCompareRow>(
+            "Select Next Compared Field",
+            "Move to the next field of the comparison.",
+        )
+        .of(C::Detail, S::Compare)
+        .keys(&["down"], Some(COMPARE_PLAIN)),
+        Spec::unit::<SelectPreviousCompareRow>(
+            "Select Previous Compared Field",
+            "Move to the previous field of the comparison.",
+        )
+        .of(C::Detail, S::Compare)
+        .keys(&["up"], Some(COMPARE_PLAIN)),
+        Spec::unit::<ToggleCompareRow>(
+            "Toggle Full Field Values",
+            "Read the selected field's path and values in full, or close them.",
+        )
+        .of(C::Detail, S::Compare)
+        .keys(&["enter"], Some(COMPARE_PLAIN)),
+        Spec::unit::<CollapseCompareRow>(
+            "Close Full Field Values",
+            "Close the field read in full.",
+        )
+        .of(C::Detail, S::Compare)
+        .keys(&["escape"], Some(COMPARE_PLAIN)),
+        Spec::unit::<PageUpCompareField>(
+            "Page Up in Full Field Values",
+            "Scroll the field read in full up by a page.",
+        )
+        .of(C::Detail, S::Compare)
+        .keys(&["pageup"], Some(COMPARE_PLAIN)),
+        Spec::unit::<PageDownCompareField>(
+            "Page Down in Full Field Values",
+            "Scroll the field read in full down by a page.",
+        )
+        .of(C::Detail, S::Compare)
+        .keys(&["pagedown"], Some(COMPARE_PLAIN)),
+        Spec::unit::<ScrollToCompareFieldStart>(
+            "Scroll to Start of Field Values",
+            "Scroll to the start of the field read in full.",
+        )
+        .of(C::Detail, S::Compare)
+        .keys(&["home"], Some(COMPARE_PLAIN)),
+        Spec::unit::<ScrollToCompareFieldEnd>(
+            "Scroll to End of Field Values",
+            "Scroll to the end of the field read in full.",
+        )
+        .of(C::Detail, S::Compare)
+        .keys(&["end"], Some(COMPARE_PLAIN)),
+        Spec::unit::<CopyComparePath>("Copy Field Path", "Copy the selected field's full path.")
+            .of(C::Detail, S::Compare),
+        Spec::with_args::<CopyCompareValue>(
+            "Copy Field Value…",
+            "Copy the opened field's full value on one cluster. A hidden value is not copied.",
+            CLUSTER,
+        )
+        .of(C::Detail, S::Compare),
         Spec::with_args::<ToggleFleetTarget>(
             "Toggle Fleet Target…",
             "In a fleet action's target list, take a cluster out of the run or put it back.",
@@ -5538,12 +5716,18 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::Logs, S::Logs)
         .keys(&["m"], Some(LOG_PLAIN)),
-        Spec::unit::<ToggleErrorsOnly>(
-            "Toggle Errors Only",
-            "Show only warnings and errors, or every line.",
+        Spec::unit::<CycleLogLevels>(
+            "Cycle Log Levels",
+            "Step through All Levels, Warn+ (warnings and errors) and Errors Only.",
         )
         .of(C::Logs, S::Logs)
         .keys(&["e"], Some(LOG_PLAIN)),
+        Spec::with_args::<ChooseLogLevels>(
+            "Set Log Levels…",
+            "Which lines the log tab shows: All Levels, Warn+ (warnings and errors) or Errors Only.",
+            LOG_LEVELS,
+        )
+        .of(C::Logs, S::Logs),
         Spec::unit::<ToggleLogRegex>(
             "Toggle Regex Search",
             "Read the log search as a regular expression, or as plain text.",

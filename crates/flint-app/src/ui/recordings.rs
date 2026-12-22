@@ -15,8 +15,8 @@ use std::time::Duration;
 use flint_core::display::ClusterNames;
 use flint_core::handle::CoreHandle;
 use flint_core::recordings::{
-    Answer, Contents, MAX_LISTED, MAX_READ_ROWS, Query, RecordingId, RecordingSummary, StoredEvent,
-    StoredLine, UsageSlot,
+    Answer, AutoRecordings, Contents, MAX_LISTED, MAX_READ_ROWS, Query, RecordingId,
+    RecordingSummary, StoredEvent, StoredLine, UsageSlot,
 };
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -32,8 +32,11 @@ use super::confirm::{self, DialogText};
 use super::list_usage::{cpu_amount, memory_amount};
 use super::recordings_model::{
     LinesRead, ListRow, MAX_GAP_NOTES, TimeAxis, Timeline, bars, clock, event_text, gap_text,
-    header_detail, line_at, line_text, list_rows, row_label, state_text, target_label,
+    header_detail, line_at, line_text, list_rows, row_label, shown_name, state_text, target_label,
     time_range_text,
+};
+use super::recordings_uncaptured::{
+    self as uncaptured, incomplete_text, no_events_text, no_samples_text,
 };
 use super::registry::{
     self, ActivateRecordingItem, BackToRecordings, Bind, CloseRecordings, DeleteSelectedRecording,
@@ -47,7 +50,7 @@ use super::settings_view::{Section, ShowSettingsSection};
 pub(in crate::ui) fn state_color(state: &str, theme: &Theme) -> Hsla {
     if state.starts_with("Live") {
         theme.success
-    } else if state.starts_with("Paused") {
+    } else if state.starts_with("Paused") || state.starts_with("Full") {
         theme.warning
     } else {
         theme.muted_foreground
@@ -63,8 +66,12 @@ const TRACK_LABEL_WIDTH: f32 = 72.;
 const EVENT_TRACK_HEIGHT: f32 = 22.;
 const USAGE_TRACK_HEIGHT: f32 = 44.;
 const EVENT_MARK_WIDTH: f32 = 6.;
+/// The most room the failing workloads not recorded take above the list; more scroll.
+const AUTO_MAX_HEIGHT: f32 = 160.;
 /// How often an open timeline of a recording still running is read again.
 const LIVE_REFRESH: Duration = Duration::from_secs(15);
+/// How often, at most, the list is read again for recordings losing rows.
+const LOSS_REFRESH: Duration = Duration::from_secs(2);
 /// Most lines a read around a moment takes on each side of it.
 const HALF_READ: usize = MAX_READ_ROWS / 2;
 
@@ -73,7 +80,6 @@ pub const EMPTY: &str = "No recordings yet. To keep a workload's or pod's logs, 
      here, right-click it in a list and choose Record, or use Record in its detail pane or on a \
      problem on Home. Automatic recording on trouble is turned on per cluster in Settings.";
 pub const NO_LINES: &str = "No log lines in this stretch.";
-pub const NO_EVENTS: &str = "No events";
 pub const LINES_CUT: &str =
     "Showing the first lines of this stretch: zoom in, or pick a later event, for the rest.";
 pub const LINES_CUT_BEFORE: &str =
@@ -161,10 +167,40 @@ pub struct RecordingsView {
     failed: Option<String>,
     /// Star and delete calls on their way.
     calls: Vec<Task<()>>,
+    /// How automatic recording stands, as the core last published it.
+    auto: AutoRecordings,
+    _follow_auto: Task<()>,
+    /// Reads the list again as recordings lose rows or fill.
+    _follow_losses: Task<()>,
 }
 
 impl RecordingsView {
     pub fn new(core: CoreHandle, names: ClusterNames, cx: &mut Context<Self>) -> Self {
+        let mut published = core.auto_recordings();
+        let auto = published.borrow_and_update().clone();
+        let follow_auto = cx.spawn(async move |this, cx| {
+            while published.changed().await.is_ok() {
+                let now = published.borrow_and_update().clone();
+                if this.update(cx, |view, cx| view.set_auto(now, cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut losses = core.recording_losses();
+        losses.mark_unchanged();
+        let follow_losses = cx.spawn(async move |this, cx| {
+            while losses.changed().await.is_ok() {
+                losses.mark_unchanged();
+                if this
+                    .update(cx, |view, cx| view.refresh_running(cx))
+                    .is_err()
+                {
+                    break;
+                }
+                // A full recording loses rows every second: read it now and then.
+                cx.background_executor().timer(LOSS_REFRESH).await;
+            }
+        });
         let mut view = Self {
             core,
             names,
@@ -180,6 +216,9 @@ impl RecordingsView {
             list_task: None,
             failed: None,
             calls: Vec::new(),
+            auto,
+            _follow_auto: follow_auto,
+            _follow_losses: follow_losses,
         };
         view.read_list(cx);
         view
@@ -197,6 +236,12 @@ impl RecordingsView {
 
     pub fn focus_handle(&self) -> FocusHandle {
         self.focus.clone()
+    }
+
+    /// Takes how automatic recording stands now.
+    pub fn set_auto(&mut self, auto: AutoRecordings, cx: &mut Context<Self>) {
+        self.auto = auto;
+        cx.notify();
     }
 
     /// The registered actions this screen handles, for its own element and the workspace.
@@ -331,8 +376,39 @@ impl RecordingsView {
                 target: target_label(&r.target),
                 running: r.running(),
                 starred: r.starred,
+                state: state_text(r),
+                incomplete: incomplete_text(r),
             })
             .collect()
+    }
+
+    /// The failing workloads the screen says are not recorded, for the automation state.
+    #[cfg(any(test, feature = "automation"))]
+    pub fn not_recorded_state(&self) -> Vec<String> {
+        let running = self.core.running_recordings().borrow().clone();
+        uncaptured::not_recorded(&self.auto, &running)
+            .map(|left_out| uncaptured::not_recorded_text(left_out, &self.names))
+            .collect()
+    }
+
+    /// What the open timeline says it has no data for, for the automation state.
+    #[cfg(any(test, feature = "automation"))]
+    pub fn notes_state(&self) -> Vec<String> {
+        let Some(opened) = &self.opened else {
+            return Vec::new();
+        };
+        let Load::Ready(timeline) = &opened.timeline else {
+            return Vec::new();
+        };
+        let mut notes = Vec::new();
+        if timeline.events.is_empty() {
+            notes.push(no_events_text(&opened.summary, timeline.whole.events));
+        }
+        if timeline.has_no_samples() {
+            notes.push(no_samples_text(&opened.summary, timeline.whole.usage));
+        }
+        notes.extend(opened.notes(timeline, Timestamp::now(), &TimeZone::system()));
+        notes
     }
 
     /// The recording open as a timeline.
@@ -917,6 +993,7 @@ impl RecordingsView {
                             .id(("recording-row", ix))
                             .role(gpui_kit::accesskit::Role::Button)
                             .aria_label(row_label(recording, &self.names, today, &zone))
+                            .w_full()
                             .h(crate::ui::text_size::at_base(ROW_HEIGHT))
                             .px_3()
                             .gap_2()
@@ -944,6 +1021,13 @@ impl RecordingsView {
                                     .truncate()
                                     .child(target_label(&recording.target)),
                             )
+                            .children(incomplete_text(recording).map(|missing| {
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(theme.warning)
+                                    .child(missing)
+                            }))
                             .child(
                                 div()
                                     .flex_none()
@@ -980,6 +1064,77 @@ impl RecordingsView {
             .size_full()
             .into_any_element(),
         }
+    }
+
+    /// What fails now on a cluster that records trouble and is not recorded, each with Record.
+    fn render_not_recorded(&self, theme: &Theme) -> Option<AnyElement> {
+        let running = self.core.running_recordings().borrow().clone();
+        let left_out: Vec<_> = uncaptured::not_recorded(&self.auto, &running).collect();
+        if left_out.is_empty() {
+            return None;
+        }
+        let summary = uncaptured::auto_text(self.auto.in_use, left_out.len());
+        let more = left_out.len().saturating_sub(uncaptured::MAX_NAMED);
+        let rows = left_out
+            .into_iter()
+            .take(uncaptured::MAX_NAMED)
+            .enumerate()
+            .map(|(ix, left_out)| {
+                let text = uncaptured::not_recorded_text(left_out, &self.names);
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id(("recordings-not-recorded", ix))
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .aria_label(text.clone())
+                            .child(text)
+                            .test_support(),
+                    )
+                    .children(uncaptured::record_of(left_out).map(|record| {
+                        Button::new(SharedString::from(format!("recordings-record-{ix}")))
+                            .ghost()
+                            .xsmall()
+                            .label("Record")
+                            .accessibility_label(format!(
+                                "Record {} in {} on {}",
+                                target_label(&left_out.target),
+                                left_out.namespace,
+                                shown_name(&self.names, &left_out.cluster)
+                            ))
+                            .tooltip(
+                                "Record it by hand, with the logs that led up to its failure. \
+                                 Reads only; it runs until you stop it.",
+                            )
+                            .on_click(registry::on_click(record))
+                    }))
+            });
+        Some(
+            v_flex()
+                .id("recordings-auto")
+                .flex_none()
+                .max_h(px(AUTO_MAX_HEIGHT))
+                .overflow_y_scroll()
+                .px_3()
+                .py_2()
+                .gap_1()
+                .text_xs()
+                .border_b_1()
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .id("recordings-auto-summary")
+                        .text_color(theme.warning)
+                        .aria_label(summary.clone())
+                        .child(summary)
+                        .test_support(),
+                )
+                .children(rows)
+                .when(more > 0, |el| el.child(format!("and {more} more")))
+                .into_any_element(),
+        )
     }
 
     fn render_lines(
@@ -1038,6 +1193,7 @@ impl RecordingsView {
             Load::Ready(timeline) => {
                 let moment = opened.moment.map(|at| timeline.axis.fraction(at));
                 let selected = opened.selected_event().map(event_text);
+                let no_samples = no_samples_text(&opened.summary, timeline.whole.usage);
                 v_flex()
                     .id("recording-tracks")
                     .flex_none()
@@ -1081,6 +1237,7 @@ impl RecordingsView {
                             &timeline.cpu,
                             cpu_amount,
                             theme.info,
+                            &no_samples,
                             theme,
                         ),
                     ))
@@ -1095,6 +1252,7 @@ impl RecordingsView {
                             &timeline.memory,
                             memory_amount,
                             theme.primary,
+                            &no_samples,
                             theme,
                         ),
                     ))
@@ -1120,6 +1278,21 @@ impl RecordingsView {
                             if more == 1 { "pause" } else { "pauses" }
                         )))
                     })
+                    .children(
+                        opened
+                            .notes(timeline, today, &zone)
+                            .into_iter()
+                            .enumerate()
+                            .map(|(ix, note)| {
+                                div()
+                                    .id(("recording-missing", ix))
+                                    .text_xs()
+                                    .text_color(theme.warning)
+                                    .aria_label(note.clone())
+                                    .child(note)
+                                    .test_support()
+                            }),
+                    )
                     .when(timeline.events_cut, |el| {
                         el.child(div().text_xs().text_color(theme.warning).child(EVENTS_CUT))
                     })
@@ -1132,7 +1305,7 @@ impl RecordingsView {
                             .map(|el| {
                                 let text = selected.unwrap_or_else(|| {
                                     if timeline.events.is_empty() {
-                                        NO_EVENTS.to_owned()
+                                        no_events_text(&opened.summary, timeline.whole.events)
                                     } else {
                                         "Pick an event to move the logs to its moment \
                                          (Tab, then Return)."
@@ -1284,9 +1457,11 @@ impl RecordingsView {
                 .xsmall()
                 .label(if selected.starred { "Unstar" } else { "Star" })
                 .tooltip(if selected.starred {
-                    "Let retention remove this recording as it does the others"
+                    "Let retention remove this recording as it does the others. At its size \
+                     limit it then drops its oldest data to keep recording."
                 } else {
-                    "Keep this recording until it is deleted, whatever retention says"
+                    "Keep this recording until it is deleted, whatever retention says. At its \
+                     size limit a starred recording stops: nothing after that is kept."
                 })
                 .on_click(registry::on_click(StarSelectedRecording))
                 .into_any_element(),
@@ -1349,6 +1524,10 @@ impl RecordingsView {
     fn render_header(&self, theme: &Theme) -> AnyElement {
         let zone = TimeZone::system();
         let today = Timestamp::now();
+        let missing = self
+            .opened
+            .as_ref()
+            .and_then(|o| incomplete_text(&o.summary));
         let (title, detail, state) = match &self.opened {
             Some(opened) => {
                 let s = &opened.summary;
@@ -1402,7 +1581,20 @@ impl RecordingsView {
                     .flex_none()
                     .text_xs()
                     .text_color(state_color(state, theme))
+                    .id("recordings-state")
+                    .aria_label(state)
                     .child(state)
+                    .test_support()
+            }))
+            .children(missing.map(|missing| {
+                div()
+                    .id("recordings-incomplete")
+                    .flex_none()
+                    .text_xs()
+                    .text_color(theme.warning)
+                    .aria_label(missing.clone())
+                    .child(missing)
+                    .test_support()
             }))
             .child(
                 div()
@@ -1437,6 +1629,12 @@ impl RecordingsView {
 }
 
 impl Opened {
+    /// What the notes under the tracks say was not captured.
+    fn notes(&self, timeline: &Timeline, today: Timestamp, zone: &TimeZone) -> Vec<String> {
+        let (no_events, no_samples) = (timeline.events.is_empty(), timeline.has_no_samples());
+        uncaptured::notes(&self.summary, no_events, no_samples, today, zone)
+    }
+
     fn apply_lines(&mut self, shown: TimeAxis, update: LineUpdate) {
         match update {
             LineUpdate::Keep => {}
@@ -1650,6 +1848,17 @@ async fn read_stretch(core: &CoreHandle, ask: StretchAsk) -> Result<Stretch, Str
         Answer::Usage(usage) => usage,
         _ => return Err(OTHER_ANSWER.to_owned()),
     };
+    let whole = match core
+        .query_recordings(Query::ReadWhole {
+            id,
+            from_ms: shown.from_ms,
+            to_ms: shown.to_ms,
+        })
+        .await?
+    {
+        Answer::ReadWhole(whole) => whole,
+        _ => return Err(OTHER_ANSWER.to_owned()),
+    };
     let lines = match read {
         LineRead::Keep => LineUpdate::Keep,
         LineRead::Around(at_ms) => LineUpdate::Replace(read_around(core, id, at_ms, shown).await?),
@@ -1679,7 +1888,7 @@ async fn read_stretch(core: &CoreHandle, ask: StretchAsk) -> Result<Stretch, Str
     Ok(Stretch {
         span,
         view,
-        timeline: Timeline::new(shown, contents, &usage),
+        timeline: Timeline::new(shown, contents, &usage).read(whole),
         refresh: ask.previous.is_some(),
         lines,
     })
@@ -1778,22 +1987,26 @@ fn track(
 }
 
 /// A track of summed usage over the axis, as bars from the bottom, with its peak named; or a
-/// note when nothing was sampled.
+/// `no_samples` when nothing was sampled.
 fn usage_plot(
     label: &'static str,
     axis: TimeAxis,
     values: &[Option<u64>],
     format: fn(u64) -> String,
     color: Hsla,
+    no_samples: &str,
     theme: &Theme,
 ) -> AnyElement {
     let (bars, top) = bars(values);
     let cover = axis.slots_cover();
     if bars.iter().all(Option::is_none) {
         return div()
+            .id(label)
             .text_xs()
             .text_color(theme.muted_foreground)
-            .child("No samples (is metrics-server installed?)")
+            .aria_label(no_samples.to_owned())
+            .child(no_samples.to_owned())
+            .test_support()
             .into_any_element();
     }
     let peak = format!("peak {}", format(top));
@@ -1942,10 +2155,11 @@ impl Render for RecordingsView {
         let theme = cx.theme().clone();
         let body = match &self.opened {
             Some(opened) => self.render_timeline(opened, &theme, cx),
-            None => div()
+            None => v_flex()
                 .flex_1()
                 .min_h_0()
-                .child(self.render_list(&theme, cx))
+                .children(self.render_not_recorded(&theme))
+                .child(div().flex_1().min_h_0().child(self.render_list(&theme, cx)))
                 .into_any_element(),
         };
         let element = v_flex()

@@ -24,6 +24,7 @@ use flint_core::fleet_connect::{
     FleetConnectRefusal, FleetConnectTarget, FleetConnection, FleetSignIn, FleetSlotState,
 };
 use flint_core::keep_watching::SignInTarget;
+use flint_core::sign_in_click::SignInClick;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, v_flex};
@@ -432,7 +433,7 @@ impl FleetConnects {
         let SignInsClick::Start(targets) = click else {
             return;
         };
-        let clicked = std::time::Instant::now();
+        let clicked = SignInClick::now();
         let connection = self.connection.borrow();
         let Some(asked) = connection.as_ref().map(|c| c.sign_in(targets, clicked)) else {
             return;
