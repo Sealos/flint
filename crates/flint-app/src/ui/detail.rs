@@ -340,7 +340,7 @@ impl DetailView {
         let follow_usage = match usage_subject {
             Some(subject) => {
                 let (core, cluster) = (core.clone(), object.cluster.clone());
-                let mut updates = core.telemetry_updates();
+                let mut updates = core.telemetry_updates_of([cluster.as_str()]);
                 cx.spawn(async move |this, cx| {
                     let mut last: Option<UsageSource> = None;
                     while updates.changed().await {
