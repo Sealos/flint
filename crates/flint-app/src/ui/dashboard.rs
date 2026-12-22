@@ -688,7 +688,7 @@ impl DashboardModel {
             snapshot.availability,
             Availability::Checked | Availability::Partial
         );
-        let (capacity, unready) = capacity(input, &scope);
+        let (capacity, unready) = capacity(input, &scope, polled_recently(input));
         Self {
             status: status(&snapshot.availability, snapshot),
             tiles: ProblemCategory::ALL
@@ -716,23 +716,36 @@ impl DashboardModel {
     }
 }
 
-/// The capacity panel and the nodes it leaves out. Usage goes with the history tiles: none from
-/// a feed that is not being read, such as a paused or held one, nor once the newest samples of
-/// `input.trends` are old.
+/// Whether the cluster's node metrics were polled lately, whichever nodes answered: by the rule
+/// that says whether the history holds a current value, but not from the cluster's total, which
+/// one silent node leaves out.
+fn polled_recently(input: &DashboardInput<'_>) -> bool {
+    let times: Vec<Option<Timestamp>> = input
+        .trends
+        .sample_times(&input.snapshot.cluster, input.now)
+        .map(Iterator::collect)
+        .unwrap_or_default();
+    times
+        .iter()
+        .rev()
+        .take(CURRENT_VALUE_STEPS)
+        .any(Option::is_some)
+}
+
+/// The capacity panel and the nodes it leaves out. It shows the usage of the nodes that reported
+/// in the latest poll while that poll is recent (`polled`): none from a feed that is not being
+/// read, such as a paused or held one, nor once the samples are old.
 fn capacity(
     input: &DashboardInput<'_>,
     scope: &OpenScope,
+    polled: bool,
 ) -> (CapacityPanel, unready::UnreadyNodes) {
     let snapshot = input.snapshot;
     let readable = matches!(
         snapshot.availability,
         Availability::Checked | Availability::Partial
     );
-    let current = readable
-        && [TrendResource::Cpu, TrendResource::Memory]
-            .into_iter()
-            .all(|resource| recent_sample(&total_samples(input, resource)));
-    let usage = if current {
+    let usage = if readable && polled {
         input.node_usage
     } else {
         &UsageRead::Waiting
@@ -763,14 +776,13 @@ fn bind_capacity(panel: &mut CapacityPanel, scope: &OpenScope, thresholds: &Thre
 }
 
 impl DashboardModel {
-    /// Builds what depends on `input.trends` again: the history, and the usage capacity shows.
-    fn read_trends(&mut self, input: &DashboardInput<'_>) {
+    /// Builds the capacity again, now that the trends said whether the latest poll is recent.
+    fn read_usage(&mut self, input: &DashboardInput<'_>, polled: bool) {
         let scope = OpenScope {
             cluster: input.snapshot.cluster.to_string(),
             server: input.server.map(str::to_owned),
         };
-        self.metrics = metrics(input);
-        (self.capacity, self.unready) = capacity(input, &scope);
+        (self.capacity, self.unready) = capacity(input, &scope, polled);
     }
 
     /// Says a cluster whose feed never began could not be read, in place of "Checking…" forever.
