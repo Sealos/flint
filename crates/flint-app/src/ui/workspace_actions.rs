@@ -2148,6 +2148,7 @@ impl Workspace {
             window,
             cx,
         );
+        self.on_helm(cx, HelmView::opened_again);
         // A problem can show an existing tab. A new tab reads when its pin arrives.
         self.on_helm(cx, HelmView::refresh);
         if let (Some(namespace), Some(name)) = (&action.namespace, &action.name) {

@@ -3,7 +3,7 @@
 //! the cluster is connected.
 
 use flint_core::ConnectionState;
-use flint_core::handle::ClusterSummary;
+use flint_core::handle::{ClusterSummary, CoreHandle};
 use flint_core::helm::HelmError;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, v_flex};
@@ -88,6 +88,36 @@ impl HelmView {
                 view.refresh(cx);
             });
         });
+    }
+
+    /// Whether every read so far failed: such a tab holds nothing of the definition it opened on.
+    pub(super) fn is_as_good_as_new(&self) -> bool {
+        !self.showed_a_list && matches!(self.releases, Load::Failed(_))
+    }
+
+    /// Opened again by its key: a tab that is as good as new takes the pin a new one would. One
+    /// that has shown a list stays on its own.
+    pub(in crate::ui) fn opened_again(&mut self, cx: &mut Context<Self>) {
+        if self.is_as_good_as_new() {
+            self.pin = None;
+            self.releases = Load::Loading;
+            self._pinning = Self::pin_now(&self.core, &self.cluster, cx);
+            cx.notify();
+        }
+    }
+
+    /// Pins the definition `cluster` has as of this call, and reads once core has answered.
+    pub(super) fn pin_now(core: &CoreHandle, cluster: &str, cx: &mut Context<Self>) -> Task<()> {
+        // Asked here, not in the task, so the pin is of the definition of now.
+        let pinning = core.helm_pin(cluster);
+        cx.spawn(async move |this, cx| {
+            let pin = pinning.await;
+            let _ = this.update(cx, |view, cx| {
+                view.pin = Some(pin);
+                view.feed = view.feed.next(view.telemetry().as_deref());
+                view.refresh(cx);
+            });
+        })
     }
 
     /// Whether `error` is only that the cluster is not connected, and it is connecting now.
@@ -419,6 +449,60 @@ mod tests {
             assert_eq!(tabs, 2);
             t.dispatch(cx, "dock::PrevTab", json!(null)).unwrap();
         }
+    }
+
+    // covers UP-72: a tab that never showed a list is opened again as a new one would be, on the
+    // credentials of now; one that has shown a list never is.
+    #[gpui_kit::test]
+    async fn a_tab_that_never_read_takes_a_new_pin_when_opened_again(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let server = serve("shop");
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("kubeconfig");
+        let t = open_workspace_with(cx, dir.path(), |_, _| {
+            server.write_kubeconfig(&file, Some("demo")).unwrap();
+            vec![file.clone()]
+        })
+        .await;
+        let core = t.model.read_with(cx, |model, _| model.core().clone());
+        let connected = |s: &ConnectionState| matches!(s, ConnectionState::Connected(_));
+        // Another token on the same server.
+        let sign_in_as = async |token: &str| {
+            let mut config = serde_json::to_value(server.kubeconfig(Some("demo"))).unwrap();
+            config["users"][0]["user"]["token"] = token.into();
+            std::fs::write(&file, config.to_string()).unwrap();
+            core.reload_kubeconfig().await.unwrap();
+        };
+        let tabs = |cx: &mut TestAppContext| {
+            t.workspace
+                .read_with(cx, |ws, cx| ws.dock_view().read(cx).tab_count())
+        };
+        show_releases(cx, &t);
+        t.wait_for_element(cx, "helm-error").await;
+        let tab = active_helm(cx, &t);
+
+        sign_in_as("second").await;
+        t.activate(cx, CONTEXT).await;
+        t.wait_for_state(cx, CONTEXT, connected).await;
+        t.wait_for_element(cx, "helm-reopen").await;
+        t.click(cx, "helm-reopen");
+        wait_for_row(cx, &t, "shop in demo, revision 1, deployed").await;
+        assert_eq!(active_helm(cx, &t), tab);
+        assert_eq!(tabs(cx), 1);
+
+        // It has shown a list now: from here on it stays on its definition.
+        let pin = tab.read_with(cx, |view, _| view.pin.clone());
+        sign_in_as("third").await;
+        t.activate(cx, CONTEXT).await;
+        t.wait_for_state(cx, CONTEXT, connected).await;
+        t.dispatch(cx, "workspace::RefreshHelmReleases", json!({}))
+            .unwrap();
+        t.wait_for_element(cx, "helm-reopen").await;
+        t.click(cx, "helm-reopen");
+        t.wait_for_element(cx, "helm-refresh").await;
+        assert_eq!(tabs(cx), 2);
+        assert_ne!(active_helm(cx, &t), tab);
+        assert!(tab.read_with(cx, |view, _| view.pin == pin));
     }
 
     // covers UP-72: a list still shown says that its cluster is connecting too.

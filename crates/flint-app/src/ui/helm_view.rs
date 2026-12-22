@@ -418,6 +418,8 @@ pub struct HelmView {
     releases: Load<Arc<[HelmRelease]>>,
     /// When `releases` was last read successfully.
     read_at: Option<jiff::Timestamp>,
+    /// A list was read, ever: the tab stays on the definition it was read on.
+    showed_a_list: bool,
     /// Why the latest read failed while `releases` still holds the one before it.
     read_error: Option<HelmError>,
     /// A read of the list is in flight.
@@ -473,16 +475,7 @@ pub struct HelmView {
 
 impl HelmView {
     pub fn new(core: CoreHandle, cluster: ClusterId, cx: &mut Context<Self>) -> Self {
-        // Asked here, not in the task, so the pin is of the definition the tab opened on.
-        let pinning = core.helm_pin(&cluster);
-        let _pinning = cx.spawn(async move |this, cx| {
-            let pin = pinning.await;
-            let _ = this.update(cx, |view, cx| {
-                view.pin = Some(pin);
-                view.feed = view.feed.next(view.telemetry().as_deref());
-                view.refresh(cx);
-            });
-        });
+        let _pinning = Self::pin_now(&core, &cluster, cx);
         let mut updates = core.telemetry_updates_of([cluster.as_str()]);
         let _problem_updates = cx.spawn(async move |this, cx| {
             while updates.changed().await {
@@ -506,6 +499,7 @@ impl HelmView {
             focus: cx.focus_handle(),
             releases: Load::Loading,
             read_at: None,
+            showed_a_list: false,
             read_error: None,
             refreshing: false,
             truncated: false,
@@ -741,6 +735,7 @@ impl HelmView {
                     self.list_read_for = caught_up;
                 }
                 self.read_at = Some(jiff::Timestamp::now());
+                self.showed_a_list = true;
                 self.read_error = None;
                 self.truncated = truncated;
                 self.empty = empty_note(&limited, stopped);
@@ -1064,22 +1059,27 @@ impl HelmView {
     }
 
     /// Puts `lines` in place of the pane's content, where the reader is: an open Find goes on at
-    /// the match nearest the one it was at.
+    /// the match of the same number while there are as many, else at the nearest.
     fn show_lines(&mut self, lines: Lines) {
         if matches!(&self.content, Load::Ready(shown) if shown.text == lines.text) {
             return;
         }
         if let Some(Find { matcher, .. }) = &mut self.find {
+            let count = matcher.len();
             let at = matcher
                 .current()
-                .map(|ix| matcher.matched_ranges()[ix].start);
+                .map(|ix| (ix, matcher.matched_ranges()[ix].start));
             matcher.update(&Rope::from(&*lines.text));
             let starts = matcher.matched_ranges();
-            let nearest = at.and_then(|at| {
-                let starts = starts.iter().map(|m| m.start);
-                starts.min_by_key(|start| start.abs_diff(at))
+            let goes_on_at = at.and_then(|(ix, at)| {
+                let mut starts = starts.iter().map(|m| m.start);
+                if starts.len() == count {
+                    starts.nth(ix)
+                } else {
+                    starts.min_by_key(|start| start.abs_diff(at))
+                }
             });
-            if let Some(start) = nearest {
+            if let Some(start) = goes_on_at {
                 // Just inside it: a match that ends where it starts would be taken otherwise.
                 matcher.update_cursor_by_offset(start + 1);
             }
@@ -1212,7 +1212,8 @@ impl HelmView {
         let (scroll, page) = if self.pane == Pane::Details {
             let scroll = self.details_scroll.clone();
             let line = in_pixels(DETAILS_LINE);
-            let page = (scroll.bounds().size.height - line).max(line);
+            let shown = scroll.bounds().size.height;
+            let page = (shown - line).max(line).min(shown);
             (scroll, page)
         } else {
             let scroll = self.pane_scroll.0.borrow().base_handle.clone();
@@ -1754,9 +1755,10 @@ impl DockItem for HelmView {
         false
     }
 
-    /// It reads again, on the definition it opened on, while that is still the cluster's.
+    /// It reads again on the definition it opened on while that is still the cluster's, and on
+    /// the one of now when it never showed a list ([`Self::opened_again`]).
     fn retries_when_opened(&self) -> bool {
-        !self.needs_reopen()
+        !self.needs_reopen() || self.is_as_good_as_new()
     }
 }
 
@@ -3420,28 +3422,55 @@ mod tests {
         wait_for(cx, "helm-pane-release", "demo/shop, revision 1").await;
     }
 
-    // Text that goes or comes above leaves Find at the match nearest the one it was at.
+    // With as many matches as before, Find stays at the same one, however far it moved.
+    #[gpui_kit::test]
+    async fn find_keeps_its_number_while_the_matches_are_as_many(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        let text = |above: usize| numbered(above) + &"needle\n".repeat(5);
+        let view = show_text(cx, &t, Pane::Manifest, &text(100));
+        t.press(cx, "secondary-f");
+        t.type_text(cx, "needle");
+        t.press_key_of(cx, "helm::NextMatchInHelm");
+        for above in [150, 0, 100] {
+            view.update(cx, |view, cx| {
+                view.pane_loaded(Ok((Some(2), Lines::new(text(above)))), cx);
+            });
+            assert_eq!(
+                t.label(cx, "helm-matches").as_deref(),
+                Some("2 of 5"),
+                "{above}"
+            );
+        }
+    }
+
+    // Text that goes or comes above, with a match more or less, leaves Find at the match nearest
+    // the one it was at.
     #[gpui_kit::test]
     async fn find_stays_at_the_nearest_match_of_a_new_text(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let t = open_workspace(cx, dir.path()).await;
-        let text =
-            |above: usize| format!("{}needle: 1\n{}needle: 2\n", numbered(above), numbered(100));
-        let view = show_text(cx, &t, Pane::Manifest, &text(50));
+        // `more` matches follow far below.
+        let text = |above: usize, more: usize| {
+            let far = numbered(100);
+            let more = format!("{far}needle: 3\n").repeat(more);
+            format!("{}needle: 1\n{far}needle: 2\n{more}", numbered(above))
+        };
+        let view = show_text(cx, &t, Pane::Manifest, &text(50, 0));
         t.press(cx, "secondary-f");
         t.type_text(cx, "needle");
-        let read = |cx: &mut TestAppContext, above| {
+        let read = |cx: &mut TestAppContext, above, more| {
             view.update(cx, |view, cx| {
-                view.pane_loaded(Ok((Some(2), Lines::new(text(above)))), cx);
+                view.pane_loaded(Ok((Some(2), Lines::new(text(above, more)))), cx);
             });
             t.label(cx, "helm-matches")
         };
         assert_eq!(t.label(cx, "helm-matches").as_deref(), Some("1 of 2"));
-        assert_eq!(read(cx, 40).as_deref(), Some("1 of 2"), "removed above");
-        assert_eq!(read(cx, 60).as_deref(), Some("1 of 2"), "inserted above");
+        assert_eq!(read(cx, 40, 1).as_deref(), Some("1 of 3"), "removed above");
+        assert_eq!(read(cx, 60, 0).as_deref(), Some("1 of 2"), "inserted above");
         t.press_key_of(cx, "helm::NextMatchInHelm");
-        assert_eq!(read(cx, 50).as_deref(), Some("2 of 2"), "removed above");
-        assert_eq!(read(cx, 60).as_deref(), Some("2 of 2"), "inserted above");
+        assert_eq!(read(cx, 50, 1).as_deref(), Some("2 of 3"), "removed above");
+        assert_eq!(read(cx, 60, 0).as_deref(), Some("2 of 2"), "inserted above");
     }
 
     // The header of a pane that could not be read again keeps to one line, and the window's
@@ -3514,8 +3543,12 @@ mod tests {
                     let (next, ..) = place(cx);
                     let step = next - top;
                     assert!(step > 0., "{pane:?} at {height}: stuck at {top}");
-                    // A pane with no room for two lines still goes on, a line at a time.
-                    let most = (shown - line).max(super::DETAILS_LINE);
+                    let most = match pane {
+                        // Never past what was on screen, however little.
+                        Pane::Details => (shown - line).max(super::DETAILS_LINE).min(shown),
+                        // With no room for two lines it still goes on, a line at a time.
+                        _ => (shown - line).max(line),
+                    };
                     assert!(
                         step <= most + 0.1,
                         "{pane:?} at {height}: {step} of {shown}"

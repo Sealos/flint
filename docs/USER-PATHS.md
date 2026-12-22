@@ -771,7 +771,7 @@ M4 used every number in the 6x block, so its later paths continue at UP-120.
 - After a disconnect the tab says so and goes on, on the same definition, with **Connect**, or with **Refresh** when the
   cluster is connected again: never without that click. After a kubeconfig change, also one that was put back, the
   button is **Reopen**, which shows a tab on the new definition; the old tab keeps its list and never reads the new
-  cluster.
+  cluster. A tab that never showed a list is opened again in place, as a new one would be.
 - Tests: cluster, app (order, filter, missing release, place kept, paging, Connect, Reopen, disconnect).
 
 ### UP-162 See failed and stuck Helm releases
