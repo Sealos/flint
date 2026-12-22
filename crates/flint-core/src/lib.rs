@@ -17,6 +17,8 @@ pub mod autoscaler_hold;
 pub mod blast_radius;
 pub mod bootstrap;
 pub mod cache;
+#[cfg(any(test, feature = "test-support"))]
+pub mod closed_port;
 pub mod cluster;
 pub mod cluster_sets;
 pub mod cluster_status;

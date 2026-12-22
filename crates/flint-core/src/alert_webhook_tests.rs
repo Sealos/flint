@@ -475,11 +475,8 @@ fn times_out_without_blocking_the_caller() {
 
 #[test]
 fn a_closed_port_fails_as_could_not_connect() {
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let closed = crate::closed_port::ClosedPort::hold();
+    let port = closed.port();
     let url = format!("http://127.0.0.1:{port}{SECRET_PATH}");
     let (sender, changes) = sender();
     sender.send(&[consented(Preset::Generic, &url)], &Payload::test(at()));

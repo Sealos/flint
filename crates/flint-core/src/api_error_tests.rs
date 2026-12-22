@@ -10,6 +10,7 @@ use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair}
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 
+use crate::closed_port::ClosedPort;
 use crate::cluster::{self, ClusterError, Target};
 use crate::read::KindInfo;
 use crate::watch::{KubeSource, Source as _};
@@ -72,12 +73,6 @@ async fn answering(response: impl Into<Arc<str>>) -> String {
     .await
 }
 
-/// A local port nothing listens on: one the OS just handed out, released again.
-fn closed_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
-}
-
 /// A server that answers every request with `status` and a JSON `body`.
 async fn answering_json(status: &str, body: &str) -> String {
     answering(format!(
@@ -90,7 +85,8 @@ async fn answering_json(status: &str, body: &str) -> String {
 // covers UP-04
 #[tokio::test]
 async fn refused_connections_name_the_server_without_credentials() {
-    let port = closed_port();
+    let closed = ClosedPort::hold();
+    let port = closed.port();
     assert_eq!(
         connect_error(&format!("https://127.0.0.1:{port}"), None).await,
         format!(

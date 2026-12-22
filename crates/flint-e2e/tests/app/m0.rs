@@ -10,6 +10,7 @@
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use flint_core::closed_port::ClosedPort;
 use flint_e2e::app::{App, AppOptions, WAIT};
 use flint_e2e::backend::{Backend, TestCluster};
 use flint_e2e::fake_api::{Fault, Options};
@@ -19,10 +20,11 @@ use crate::support::*;
 
 const ARN: &str = "arn:aws:eks:us-east-1:123456789012:cluster/payments";
 
-fn unreachable_kubeconfig(contexts: &[&str]) -> String {
+/// `contexts` on a server at `nowhere`, which refuses connections for as long as it is held.
+fn unreachable_kubeconfig(nowhere: &ClosedPort, contexts: &[&str]) -> String {
     let mut text = format!(
         "apiVersion: v1\nkind: Config\nclusters:\n- name: nowhere\n  cluster: {{server: \"https://127.0.0.1:{}\"}}\nusers:\n- name: u\n  user: {{}}\ncontexts:\n",
-        closed_port()
+        nowhere.port()
     );
     for context in contexts {
         text.push_str(&format!(
@@ -39,10 +41,17 @@ fn up_01_launch_and_see_my_clusters() -> Result<()> {
     let two = TwoClusters::start()?;
     // A second file redefines kind-fake-a (at a dead server) and adds an EKS context; a third comes
     // from settings' kubeconfig_paths.
+    let nowhere = ClosedPort::hold();
     let second = two.scratch.path().join("second");
-    write(&second, &unreachable_kubeconfig(&[TwoClusters::A, ARN]))?;
+    write(
+        &second,
+        &unreachable_kubeconfig(&nowhere, &[TwoClusters::A, ARN]),
+    )?;
     let extra = two.scratch.path().join("extra");
-    write(&extra, &unreachable_kubeconfig(&["from-settings"]))?;
+    write(
+        &extra,
+        &unreachable_kubeconfig(&nowhere, &["from-settings"]),
+    )?;
     let list = format!("{}:{}", two.kubeconfig().display(), second.display());
     let app = App::launch(AppOptions::with_kubeconfig_list(&list).settings(&format!(
         "kubeconfig_paths = [{:?}]\n",
@@ -101,7 +110,8 @@ fn up_02_launch_with_no_usable_kubeconfig() -> Result<()> {
         "users:\n- name: x\n  user:\n    token: BROKENSECRET\nclusters: [\n",
     )?;
     let good = scratch.path().join("good");
-    write(&good, &unreachable_kubeconfig(&["still-here"]))?;
+    let nowhere = ClosedPort::hold();
+    write(&good, &unreachable_kubeconfig(&nowhere, &["still-here"]))?;
 
     // No KUBECONFIG, and nothing in (the scratch) ~/.kube: an empty state naming the default
     // path and saying KUBECONFIG is unset.
@@ -211,7 +221,8 @@ fn up_04_connection_fails_with_a_plain_cause_and_retries() -> Result<()> {
     let two = TwoClusters::start()?;
     let (failing, healthy) = (&two.a, &two.b);
     let others = two.scratch.path().join("others");
-    let nowhere = format!("https://127.0.0.1:{}", closed_port());
+    let closed = ClosedPort::hold();
+    let nowhere = format!("https://127.0.0.1:{}", closed.port());
     write(
         &others,
         &format!(

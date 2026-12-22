@@ -170,12 +170,14 @@ mod tests {
             ),
         }
         .unwrap();
-        let (model, wanted) = (t.model.clone(), tag.is_some());
+        // The very tag: the one before it is a tag too.
+        let wanted = tag.map(|tag| serde_json::from_value::<ClusterTag>(json!(tag)).unwrap());
+        let model = t.model.clone();
         cx.wait_for(t.window, WAIT, move |_, cx| {
             let model = model.read(cx);
             let mut clusters = model.clusters.iter();
             let alpha = clusters.find(|c| c.info.name == "kind-alpha").unwrap();
-            model.cluster_tag(alpha).is_some() == wanted
+            model.cluster_tag(alpha) == wanted
         })
         .await;
         draw(cx, t);

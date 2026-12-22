@@ -483,12 +483,9 @@ async fn apply_child(cx: &mut TestAppContext) {
     if std::env::var_os(APPLY_CHILD).is_none() {
         return;
     }
-    // A port nothing listens on: the proxy refuses every connection.
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // The proxy refuses every connection.
+    let closed = flint_core::closed_port::ClosedPort::hold();
+    let port = closed.port();
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
     t.activate(cx, "kind-alpha").await;

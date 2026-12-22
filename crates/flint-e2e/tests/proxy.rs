@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use flint_core::WriteRefusal;
+use flint_core::closed_port::ClosedPort;
 use flint_core::cluster;
 use flint_core::port_forward::{
     ForwardRequest, ForwardState, ForwardTarget, PortForward, wait_for,
@@ -123,9 +124,8 @@ async fn a_proxy_that_leads_to_another_server_fails_tls() {
 #[tokio::test]
 async fn a_proxy_that_is_down_does_not_fall_back_to_a_direct_connection() {
     let api = FakeApiServer::start().await.unwrap();
-    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = closed.local_addr().unwrap().port();
-    drop(closed);
+    let closed = ClosedPort::hold();
+    let port = closed.port();
     let url = format!("http://user:proxy-secret@127.0.0.1:{port}");
     let (kubeconfig, context) = through(api.kubeconfig(None), &url);
 
@@ -468,9 +468,8 @@ async fn settings_proxy_down_child() {
         return;
     }
     let api = FakeApiServer::start().await.unwrap();
-    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = closed.local_addr().unwrap().port();
-    drop(closed);
+    let closed = ClosedPort::hold();
+    let port = closed.port();
     let dir = tempfile::tempdir().unwrap();
     use_proxy_setting(
         dir.path(),
@@ -690,9 +689,8 @@ async fn a_socks5_server_name_that_does_not_resolve_says_so() {
 #[tokio::test]
 async fn a_socks_proxy_that_is_down_does_not_fall_back_to_a_direct_connection() {
     let api = FakeApiServer::start().await.unwrap();
-    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = closed.local_addr().unwrap().port();
-    drop(closed);
+    let closed = ClosedPort::hold();
+    let port = closed.port();
     let url = format!("socks5h://user:proxy-secret@127.0.0.1:{port}");
     let (kubeconfig, context) = through(api.kubeconfig(None), &url);
 
