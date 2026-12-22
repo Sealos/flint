@@ -1193,8 +1193,8 @@ impl ClusterManager {
         let member = self.members.get(cluster).map(|member| member.state());
         matches!(
             self.keep_status(cluster),
-            KeepWatching::SignInNeeded
-        ) || match member.filter(|_| false) {
+            KeepWatching::SignInNeeded | KeepWatching::NeedsConfirming
+        ) || match member {
             Some(MemberState::SignInNeeded { .. }) => true,
             Some(MemberState::Failed { .. }) => self.failed_next(cluster) == FailedNext::SignIn,
             _ => false,

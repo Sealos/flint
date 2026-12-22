@@ -757,7 +757,7 @@ async fn a_click_never_reaches_a_recording_that_moved_under_it(cx: &mut TestAppC
         cx.update_window(t.window, |_, window, _| window.find(id).bounds().center())
             .unwrap()
     };
-    let at = middle(cx, "recording-delete");
+    let at = middle(cx, "recording-delete-1");
     let mouse = |cx: &mut TestAppContext, down: bool| {
         let mut v = VisualTestContext::from_window(t.window, cx);
         v.simulate_mouse_move(at, None, Modifiers::default());
@@ -771,7 +771,7 @@ async fn a_click_never_reaches_a_recording_that_moved_under_it(cx: &mut TestAppC
     mouse(cx, true);
     // As long a name, so its Delete is in the same place.
     list(cx, vec![ended(5, 1_000)]);
-    assert_eq!(middle(cx, "recording-delete"), at);
+    assert_eq!(middle(cx, "recording-delete-5"), at);
     mouse(cx, false);
     let asked = |cx: &mut TestAppContext| {
         cx.update_window(t.window, |_, window, cx| super::confirm::shown(window, cx))
@@ -875,7 +875,7 @@ async fn the_actions_name_their_recording_and_stay_on_it(cx: &mut TestAppContext
     );
     t.press(cx, "down");
     assert_eq!(
-        t.label(cx, "recording-delete").as_deref(),
+        t.label(cx, "recording-delete-1").as_deref(),
         Some("Delete the recording of Deployment web in shop on prod")
     );
     // Asked about recording 1, then the list moves another one to its place and drops it.
@@ -1876,30 +1876,4 @@ async fn a_failing_workload_not_recorded_is_named_with_record(cx: &mut TestAppCo
     view.update(cx, |view, cx| view.set_auto(AutoRecordings::default(), cx));
     cx.run_until_parked();
     assert!(t.label(cx, "recordings-auto-summary").is_none());
-}
-
-#[gpui_kit::test]
-async fn probe_the_filters_by_keyboard(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    let t = open_workspace(cx, dir.path()).await;
-    let view = listed(cx, &t).await;
-    let mut seen = Vec::new();
-    let mut note = |cx: &mut TestAppContext, what: &str| {
-        let on_screen = cx
-            .update_window(t.window, |_, window, cx| {
-                view.read(cx).focus_handle().is_focused(window)
-            })
-            .unwrap();
-        let focused = cx
-            .update_window(t.window, |_, window, cx| format!("{:?}", window.focused(cx)))
-            .unwrap();
-        let v = view.read_with(cx, |v, _| (v.cursor_recording(), v.opened_id()));
-        seen.push(format!("{what}: screen {on_screen} {focused} {v:?}"));
-    };
-    note(cx, "start");
-    for key in ["/", "tab", "enter", "tab", "enter", "down", "enter"] {
-        t.press(cx, key);
-        note(cx, key);
-    }
-    panic!("PROBE {seen:#?}");
 }
