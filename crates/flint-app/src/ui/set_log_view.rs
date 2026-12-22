@@ -457,6 +457,13 @@ impl SetLogView {
             .find_map(|m| m.session.as_ref())
     }
 
+    /// No member's session is at work: nothing more will come from any of them.
+    pub fn has_ended(&self) -> bool {
+        self.members.iter().all(|m| {
+            m.session.is_none() || m.snapshot.as_ref().is_some_and(|s| s.state.has_ended())
+        })
+    }
+
     fn has_failed_streams(&self) -> bool {
         self.members
             .iter()

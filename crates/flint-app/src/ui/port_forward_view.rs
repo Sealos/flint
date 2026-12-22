@@ -45,6 +45,9 @@ pub const EMPTY: &str =
 /// The most rows the panel keeps of one context, so a long session's ended forwards stay bounded.
 const MAX_ROWS: usize = 32;
 
+/// How long after Stop its row's Dismiss ignores a press: a double click's second one.
+const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(500);
+
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Why a Forward Port did not open.
@@ -451,6 +454,8 @@ impl PortForwardsView {
             cluster,
             forward,
             declared,
+            restarted: false,
+            stopped_at: None,
             binding,
             ended_by: None,
             expected: None,
@@ -652,8 +657,13 @@ impl PortForwardsView {
         let Some(ix) = self.rows.iter().position(|row| row.id == id) else {
             return;
         };
+        let now = cx.background_executor().now();
         let row = &mut self.rows[ix];
+        if row.stopped_at.is_some_and(|at| now - at < DOUBLE_CLICK) {
+            return;
+        }
         if row.is_running() {
+            row.stopped_at = Some(now);
             row.ended_by = Some(EndedBy::Panel);
             row.forward.stop();
             cx.notify();
@@ -669,16 +679,24 @@ impl PortForwardsView {
 
     /// Takes the rows of every ended forward away; running ones stay as they are.
     pub fn clear_ended(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let had_focus = self.focus.contains_focused(window, cx);
         while let Some(ix) = self.rows.iter().position(|row| !row.is_running()) {
             self.remove_row(ix, window, cx);
         }
+        // Its button goes with the last ended row, and must not take the focus out of the dock.
+        if had_focus {
+            window.focus(&self.focus, cx);
+        }
     }
 
-    /// The forward to look at first on `cluster`: one that failed, else its first.
+    /// The forward to look at first on `cluster`: one that failed, else one that runs, else its
+    /// first.
     pub fn first_on(&self, cluster: &TabCluster) -> Option<u64> {
         let on_it = |row: &&Row| row.cluster == *cluster;
         let failed = |row: &&Row| on_it(row) && matches!(row.shown.state, ForwardState::Failed(_));
-        let row = self.rows.iter().find(failed);
+        let runs = |row: &&Row| on_it(row) && row.is_running();
+        let mut row = self.rows.iter().find(failed);
+        row = row.or_else(|| self.rows.iter().find(runs));
         row.or_else(|| self.rows.iter().find(on_it))
             .map(|row| row.id)
     }
@@ -851,6 +869,7 @@ impl PortForwardsView {
         self.remove_row(ix, window, cx);
         // In the old row's place, selected if it was.
         let started = self.add_row(forward, declared, Some(binding), Some(ix), window, cx);
+        self.rows[ix].restarted = true;
         if was_selected {
             self.selected = Some(started);
         }
@@ -860,6 +879,12 @@ impl PortForwardsView {
     /// How many forwards have not ended, nor been told to.
     pub fn running(&self) -> usize {
         self.rows.iter().filter(|r| r.is_kept()).count()
+    }
+
+    /// How many connections are open through the forwards [`Self::running`] counts.
+    pub fn connections(&self) -> usize {
+        let running = self.rows.iter().filter(|r| r.is_kept());
+        running.map(|r| r.shown.connections).sum()
     }
 
     /// The local address of forward `id`, while it listens.
@@ -915,6 +940,21 @@ impl PortForwardsView {
     #[cfg(test)]
     pub fn row_ids(&self) -> Vec<u64> {
         self.rows.iter().map(|row| row.id).collect()
+    }
+
+    /// Says what forward `id`'s target declares of its port.
+    #[cfg(test)]
+    pub fn declare_for_tests(&mut self, id: u64, declared: DeclaredPort) {
+        let row = self.rows.iter_mut().find(|row| row.id == id);
+        row.expect("listed").declared = Some(declared);
+    }
+
+    /// Whether forward `id` offers Copy URL while it listens.
+    #[cfg(test)]
+    pub fn may_copy_url(&self, id: u64) -> bool {
+        self.rows
+            .iter()
+            .any(|row| row.id == id && row.declares_http())
     }
 
     /// The local port forward `id` was asked to take.

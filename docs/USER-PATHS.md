@@ -162,7 +162,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - **Then** the old cluster's watches stop. Switching back loads fresh data; a cluster kept watching keeps its recent
   lists (UP-78). Log and exec sessions keep running across the switch; a port-forward keeps running only if its
   cluster has keep watching on. One never starts on a connection a click signed in for a fleet action alone (UP-103).
-- A switch or a closed set that would end a port-forward says in its question that Keep Watching would keep it.
+- A switch or a closed set that would end a port-forward says in its question how Keep Watching would keep it: turned
+  on, or signed in or confirmed again where it is on and waits for that. Where it could not, the question says nothing.
 - A move that would end a running port-forward asks first, naming each one by its quoted cluster and its target, local
   address and remote port; Enter cancels and nothing moves. It asks before a switch (also the first pick, and a pick
   of the selected cluster that leaves a set), Disconnect (which on the selected cluster ends the forwards of every
@@ -787,8 +788,8 @@ M4 used every number in the 6x block, so its later paths continue at UP-120.
   for a cluster that is neither selected, nor in the open set, nor kept watching, as the forward would end at the next
   change of cluster: the refusal says to select it or keep watching it.
 - Every listening row has **Copy Address** (`127.0.0.1:8080`), also in its menu, and **Copy URL** in the menu for a
-  port that says it speaks HTTP. A forward in use says so ("2 connections open"), on its row and in the questions that
-  would end it. **Stop** ends a forward at once and keeps its row as `Stopped`, with Restart (the same target and
+  port that says it speaks HTTP. A forward in use says so ("2 connections open") on its row, and as counted when asked
+  in the questions that would end it, Quit and Close Window among them. **Stop** ends a forward at once and keeps its row as `Stopped`, with Restart (the same target and
   local port, under the same checks) and Dismiss. **Clear Ended** takes every ended row away and touches none that runs.
 - The tab's dot shows its worst forward: red once one failed, amber while one drops connections, green only when all
   is well. The tab list counts them ("2 listening, 1 failed").

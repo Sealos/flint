@@ -611,15 +611,15 @@ impl Dock {
     pub fn ended_tabs(&self, cx: &App) -> Vec<u64> {
         self.tabs
             .iter()
-            .filter(|t| {
-                matches!(
-                    t.tab,
-                    DockTab::Logs(_) | DockTab::Shell(_) | DockTab::SetLogs(_)
-                )
-            })
-            .filter(|t| {
-                let status = t.tab.item(cx).tab_status();
-                matches!(status, TabStatus::Ended | TabStatus::Failed)
+            // By the session: a workload's tab whose streams all failed still follows its pods.
+            .filter(|t| match &t.tab {
+                DockTab::Logs(view) => view.read(cx).has_ended(),
+                DockTab::SetLogs(view) => view.read(cx).has_ended(),
+                DockTab::Shell(view) => {
+                    let status = view.read(cx).tab_status();
+                    matches!(status, TabStatus::Ended | TabStatus::Failed)
+                }
+                DockTab::Compare(_) | DockTab::Forwards(_) | DockTab::Helm(_) => false,
             })
             .map(|t| t.id)
             .collect()

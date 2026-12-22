@@ -13,7 +13,7 @@ use std::rc::Rc;
 
 use flint_core::ClusterId;
 use flint_core::handle::{AdmittedMember, SlotBinding};
-use flint_core::keep_watching::KeepWatching;
+use flint_core::keep_watching::{KeepWatchView, KeepWatching};
 use gpui_kit::*;
 
 use super::super::clusters::ClustersModel;
@@ -54,26 +54,49 @@ pub(in crate::ui) struct ForwardQuestion {
 
 impl ForwardQuestion {
     /// The question before `doing` ends the forwards in `groups`.
-    fn dialog(&self, doing: &str, groups: &Groups) -> confirm::DialogText {
+    fn dialog(&self, doing: &str, groups: &Groups, model: &ClustersModel) -> confirm::DialogText {
         let doing = capitalized(doing);
         let mut dialog =
             port_forward_view::ending_dialog(self.title, &doing, self.ok, self.id, groups);
-        if self.kept_by_watching {
-            dialog.text = format!("{} {}", dialog.text, keep_hint(groups));
+        let watched = |cluster: &str| model.keep_watching(cluster).cloned();
+        if self.kept_by_watching
+            && let Some(hint) = keep_hint(groups, watched)
+        {
+            dialog.text = format!("{} {hint}", dialog.text);
         }
         dialog
     }
 }
 
-/// How to keep the forwards in `groups` across a move that Keep Watching has them survive.
-fn keep_hint(groups: &Groups) -> String {
-    let mut named: Vec<String> = groups.iter().map(|(name, _)| format!("{name:?}")).collect();
-    named.dedup();
-    format!(
-        "To keep them running, cancel and turn on Keep Watching for {} first, for this session \
-         or for good.",
-        named.join(" and ")
-    )
+/// How to keep the forwards in `groups` across a move that Keep Watching has them survive, by
+/// what each cluster's own is waiting for. `None` when one of them could not be kept that way.
+fn keep_hint(groups: &Groups, watched: impl Fn(&str) -> Option<KeepWatchView>) -> Option<String> {
+    let mut steps: Vec<String> = Vec::new();
+    for (cluster, _) in groups {
+        let view = watched(cluster)?;
+        let on = view.session.unwrap_or(view.saved);
+        let step = match view.status {
+            KeepWatching::Off if !on && view.refusal.is_none() => {
+                format!("turn on Keep Watching for {cluster:?}")
+            }
+            KeepWatching::SignInNeeded => {
+                format!("sign in to {cluster:?}, which Keep Watching waits for")
+            }
+            KeepWatching::NeedsConfirming => {
+                format!("confirm Keep Watching for {cluster:?} again")
+            }
+            KeepWatching::Off | KeepWatching::Watching | KeepWatching::Paused => return None,
+        };
+        if !steps.contains(&step) {
+            steps.push(step);
+        }
+    }
+    (!steps.is_empty()).then(|| {
+        format!(
+            "To keep them running, cancel and first {}.",
+            steps.join(" and ")
+        )
+    })
 }
 
 /// The question before a switch of cluster.
@@ -482,7 +505,7 @@ impl Workspace {
             self.sign_in_off_unasked(cluster, SIGN_IN_OFF_BEHIND_QUESTION, cx);
             return;
         }
-        let dialog = SIGN_IN_OFF_QUESTION.dialog(&mv.doing, &groups);
+        let dialog = SIGN_IN_OFF_QUESTION.dialog(&mv.doing, &groups, self.model.read(cx));
         let model = self.model.downgrade();
         let pending = Rc::new(PendingSignInOff::new(cluster, model, cx));
         let kept = pending.clone();
@@ -650,7 +673,7 @@ impl Workspace {
             self.refuse(ANOTHER_QUESTION_OPEN.to_owned(), cx);
             return true;
         }
-        let dialog = question.dialog(&mv.doing, &groups);
+        let dialog = question.dialog(&mv.doing, &groups, self.model.read(cx));
         let view = cx.weak_entity();
         let again = Rc::new(again);
         let marks = self.forward_marks(named.forwards(), cx);
@@ -681,7 +704,7 @@ impl Workspace {
         if confirm::any_open(window, cx) {
             return Err(ANOTHER_QUESTION_OPEN.to_owned());
         }
-        let dialog = SWITCH_QUESTION.dialog(&mv.doing, &groups);
+        let dialog = SWITCH_QUESTION.dialog(&mv.doing, &groups, self.model.read(cx));
         let view = cx.weak_entity();
         let context = context.to_owned();
         let marks = self.forward_marks(named.forwards(), cx);
@@ -721,6 +744,12 @@ impl Workspace {
     /// How many forwards in this window have not ended: what closing it would stop.
     pub fn running_forwards(&self, cx: &App) -> usize {
         self.forwards(cx).map_or(0, |view| view.read(cx).running())
+    }
+
+    /// How many connections are open through them.
+    pub fn forward_connections(&self, cx: &App) -> usize {
+        self.forwards(cx)
+            .map_or(0, |view| view.read(cx).connections())
     }
 
     pub(super) fn any_forward_running(&self, cx: &App) -> bool {

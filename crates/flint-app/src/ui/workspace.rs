@@ -3014,18 +3014,25 @@ impl Workspace {
                     // The sessions open on this cluster: what disconnecting it would end.
                     .when_some(live, |col, LiveBadge { label, tip, failed }| {
                         col.child(
-                            div().pt_0p5().flex().child(
-                                Button::new(SharedString::from(format!("cluster-live-{name}")))
-                                    .accessibility_label(format!("{label}: {tip}"))
-                                    .outline()
-                                    .xsmall()
-                                    .when(failed, |button| button.text_color(theme.danger))
-                                    .label(label)
-                                    .tooltip(tip)
-                                    .on_click(registry::on_click_contained(ShowClusterSessions {
-                                        cluster: name.to_string(),
-                                    })),
-                            ),
+                            // Enter and Space press it, not the row under the sidebar's cursor.
+                            div()
+                                .key_context(registry::SIDEBAR_BUTTON)
+                                .pt_0p5()
+                                .flex()
+                                .child(
+                                    Button::new(SharedString::from(format!("cluster-live-{name}")))
+                                        .accessibility_label(format!("{label}: {tip}"))
+                                        .outline()
+                                        .xsmall()
+                                        .when(failed, |button| button.text_color(theme.danger))
+                                        .label(label)
+                                        .tooltip(tip)
+                                        .on_click(registry::on_click_contained(
+                                            ShowClusterSessions {
+                                                cluster: name.to_string(),
+                                            },
+                                        )),
+                                ),
                         )
                     }),
             )

@@ -3620,6 +3620,51 @@ async fn a_workload_with_no_remaining_reader_shows_the_stream_failure(cx: &mut T
     });
 }
 
+// covers UP-42 (#1459): Close Ended Dock Tabs leaves a workload's tab whose streams all failed, as
+// it still follows its pods, and takes it once its session ended.
+#[gpui_kit::test]
+async fn close_ended_leaves_a_workload_tab_that_still_follows(cx: &mut TestAppContext) {
+    use crate::ui::dock::{Dock, DockTab, TabKey};
+    use crate::ui::dock_model::TabCluster;
+    let (core, _dir) = core();
+    let (window, view) = open_request(cx, core, workload_request());
+    let (dock, tab) = cx
+        .update_window(window, |_, window, cx| {
+            let dock = cx.new(Dock::new);
+            let tab = dock.update(cx, |dock, cx| {
+                let shown = view.clone();
+                let key = TabKey::Logs(workload_request());
+                let cluster = TabCluster::new("kind-alpha", None);
+                dock.open(key, cluster, |_, _| DockTab::Logs(shown), window, cx)
+            });
+            (dock, tab)
+        })
+        .unwrap();
+    let ended = |error: &str| LogState::Ended {
+        error: Some(error.into()),
+        hop: Default::default(),
+        pod_deleted: false,
+    };
+    let mut source = Feed::new(10);
+    let mut failed = source.streaming();
+    Arc::make_mut(&mut failed).pods = Some(Arc::new(PodSetStatus {
+        pods: 1,
+        streams: vec![StreamStatus {
+            source: Arc::new(LineSource::new("web-1", "app")),
+            uid: "uid-web-1".into(),
+            state: ended("Permission denied"),
+            queued: false,
+        }],
+        ..Default::default()
+    }));
+    feed(cx, &view, failed);
+    view.read_with(cx, |v, _| assert_eq!(v.tab_status(), TabStatus::Failed));
+    let none: [u64; 0] = [];
+    assert_eq!(dock.read_with(cx, |d, cx| d.ended_tabs(cx)), none);
+    feed(cx, &view, source.snapshot(ended("gone"), false, 0));
+    assert_eq!(dock.read_with(cx, |d, cx| d.ended_tabs(cx)), [tab]);
+}
+
 // covers #265: a range takes one of a line count, seconds and a time, each above zero.
 #[test]
 fn a_range_action_is_checked() {

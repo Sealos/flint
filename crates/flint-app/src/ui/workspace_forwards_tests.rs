@@ -61,8 +61,17 @@ async fn show_web(cx: &mut TestAppContext, t: &TestWorkspace) {
 
 /// Saves Keep Watching on for kind-alpha, so leaving it ends no forward and asks nothing.
 fn keep_alpha_watched(cx: &mut TestAppContext, t: &TestWorkspace) {
-    let view = KeepWatchView {
-        status: KeepWatching::Watching,
+    let view = watched_view(KeepWatching::Watching);
+    t.model.update(cx, |model, cx| {
+        model.set_keep_watching_for_test(BTreeMap::from([("kind-alpha".to_owned(), view)]));
+        cx.notify();
+    });
+}
+
+/// A cluster saved on, in `status`.
+fn watched_view(status: KeepWatching) -> KeepWatchView {
+    KeepWatchView {
+        status,
         sign_in: BackgroundSignIn::NotNeeded,
         command: None,
         shown_sign_in: None,
@@ -78,11 +87,7 @@ fn keep_alpha_watched(cx: &mut TestAppContext, t: &TestWorkspace) {
         route: None,
         grant_route: None,
         credential: None,
-    };
-    t.model.update(cx, |model, cx| {
-        model.set_keep_watching_for_test(BTreeMap::from([("kind-alpha".to_owned(), view)]));
-        cx.notify();
-    });
+    }
 }
 
 fn panel(cx: &mut TestAppContext, t: &TestWorkspace) -> Option<Entity<PortForwardsView>> {
@@ -215,6 +220,7 @@ async fn keys_select_a_forward_and_open_its_menu(cx: &mut TestAppContext) {
     second_fake.end(ForwardState::Stopped);
     cx.run_until_parked();
     assert!(t.find(cx, ("forward-row", second)).is_some(), "it stays");
+    after_a_double_click(cx);
     t.press(cx, "menu");
     click_menu_item(cx, &t, 0);
     assert!(t.find(cx, ("forward-row", second)).is_none(), "dismissed");
@@ -820,7 +826,7 @@ async fn switching_cluster_asks_when_it_would_end_a_forward(cx: &mut TestAppCont
     assert!(
         asked
             .text
-            .contains("cancel and turn on Keep Watching for \"kind-alpha\" first"),
+            .contains("cancel and first turn on Keep Watching for \"kind-alpha\""),
         "{}",
         asked.text
     );
@@ -2273,6 +2279,12 @@ fn row_ids(cx: &mut TestAppContext, view: &Entity<PortForwardsView>) -> Vec<u64>
     view.read_with(cx, |v, _| v.row_ids())
 }
 
+/// Lets the time pass in which Dismiss ignores the second press of a double click on Stop.
+fn after_a_double_click(cx: &mut TestAppContext) {
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(600));
+}
+
 fn gone(message: &str) -> ForwardState {
     ForwardState::Failed(ForwardFailure {
         kind: ForwardFailureKind::TargetGone,
@@ -3048,4 +3060,215 @@ async fn a_move_claims_no_forward_already_ending(cx: &mut TestAppContext) {
     fakes[0].end(gone("pod/web is gone"));
     cx.run_until_parked();
     assert!(t.find(cx, "forward-failures").is_some());
+}
+
+// covers UP-42, UP-33: Enter on the sidebar's count shows the dock. It does not select the
+// cluster under the sidebar's cursor, which is another one.
+#[gpui_kit::test]
+async fn enter_on_the_live_count_selects_no_cluster(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace_with(cx, dir.path(), alpha_and_beta).await;
+    show_web(cx, &t).await;
+    let view = open_panel(cx, &t);
+    let _alpha = adopt(cx, &t, &view, 1);
+    cx.run_until_parked();
+    t.dispatch(cx, "dock::ToggleDock", Value::Null).unwrap();
+    let sidebar = t
+        .workspace
+        .read_with(cx, |ws, _| ws.sidebar_focus_for_test());
+    cx.update_window(t.window, |_, window, cx| window.focus(&sidebar, cx))
+        .unwrap();
+    t.press(cx, "down");
+    let cursor = t.workspace.read_with(cx, |ws, cx| ws.sidebar_cursor(cx));
+    assert_eq!(cursor.as_deref(), Some("kind-beta"));
+    let badge = ElementId::from(SharedString::from("cluster-live-kind-alpha"));
+    let reached = (0..40).any(|_| {
+        t.press(cx, "tab");
+        t.find(cx, badge.clone()).unwrap().focused() == Some(true)
+    });
+    assert!(reached);
+    t.press(cx, "enter");
+    cx.run_until_parked();
+    assert!(!t.has_dialog(cx), "no switch was asked for");
+    assert_eq!(active(cx, &t).as_deref(), Some("kind-alpha"));
+    assert!(dock_visible(cx, &t));
+}
+
+// covers UP-42, UP-70: Quit and Close Window say how many connections their forwards carry.
+#[gpui_kit::test]
+async fn quitting_says_how_many_connections_are_open(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    show_web(cx, &t).await;
+    let view = open_panel(cx, &t);
+    let fakes = adopt(cx, &t, &view, 2);
+    fakes[0].connect(2);
+    fakes[1].connect(1);
+    cx.run_until_parked();
+    for ask in ["flint::CloseWindow", "flint::Quit"] {
+        t.press_key_of(cx, ask);
+        let asked = shown_dialog(cx, &t).await;
+        assert!(
+            asked
+                .text
+                .contains("stops 2 running port forwards (3 connections open)"),
+            "{ask}: {}",
+            asked.text
+        );
+        t.dispatch(cx, "ui::Cancel", Value::Null).unwrap();
+        closed(cx, &t).await;
+    }
+}
+
+// covers UP-70: Clear Ended goes with the last ended row; pressed by key it leaves the focus in
+// the panel.
+#[gpui_kit::test]
+async fn clear_ended_keeps_the_focus_in_the_panel(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    show_web(cx, &t).await;
+    let view = open_panel(cx, &t);
+    let fakes = adopt(cx, &t, &view, 1);
+    fakes[0].end(ForwardState::Stopped);
+    cx.run_until_parked();
+    let panel_focus = view.read_with(cx, |v, _| v.tab_focus());
+    cx.update_window(t.window, |_, window, cx| {
+        window.focus(&panel_focus, cx);
+        window.render_frame(cx);
+        let stops = crate::ui::focus::tab_stops_within(&panel_focus, window, cx);
+        for stop in stops {
+            window.focus(&stop, cx);
+            window.render_frame(cx);
+            if window.find("forwards-clear-ended").focused() == Some(true) {
+                return;
+            }
+        }
+        panic!("Clear Ended is no tab stop");
+    })
+    .unwrap();
+    t.press(cx, "enter");
+    cx.run_until_parked();
+    assert!(row_ids(cx, &view).is_empty());
+    cx.update_window(t.window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(panel_focus.contains_focused(window, cx));
+    })
+    .unwrap();
+}
+
+// covers UP-70: a double click on Stop does not dismiss the row it stopped.
+#[gpui_kit::test]
+async fn a_double_click_on_stop_keeps_the_row(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    show_web(cx, &t).await;
+    let view = open_panel(cx, &t);
+    let fakes = adopt(cx, &t, &view, 1);
+    cx.run_until_parked();
+    let id = row_ids(cx, &view)[0];
+    t.click(cx, ("forward-stop", id));
+    fakes[0].end(ForwardState::Stopped);
+    cx.run_until_parked();
+    t.click(cx, ("forward-stop", id));
+    assert_eq!(row_ids(cx, &view), [id]);
+    after_a_double_click(cx);
+    t.click(cx, ("forward-stop", id));
+    assert!(row_ids(cx, &view).is_empty(), "dismissed");
+}
+
+// covers UP-70: the sidebar's count goes to a forward that runs before one that ended, and a
+// question names none that is ending by itself.
+#[gpui_kit::test]
+async fn a_running_forward_comes_before_an_ended_one(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    show_web(cx, &t).await;
+    let view = open_panel(cx, &t);
+    let fakes = adopt(cx, &t, &view, 3);
+    fakes[0].end(ForwardState::Stopped);
+    fakes[2].end(ForwardState::Stopping);
+    cx.run_until_parked();
+    let ids = row_ids(cx, &view);
+    t.click(
+        cx,
+        ElementId::from(SharedString::from("cluster-live-kind-alpha")),
+    );
+    cx.run_until_parked();
+    let row = t.find(cx, ("forward-row", ids[1])).unwrap();
+    assert_eq!(row.focused(), Some(true));
+
+    t.dispatch(cx, "port_forward::StopAllPortForwards", Value::Null)
+        .unwrap();
+    let asked = shown_dialog(cx, &t).await;
+    assert!(
+        asked.text.contains("stops 1 running port forward,"),
+        "{}",
+        asked.text
+    );
+    assert!(asked.text.contains("18091"), "{}", asked.text);
+}
+
+// covers UP-74: what a port speaks is known from when its forward was first started, so a
+// restarted one offers no URL to copy.
+#[gpui_kit::test]
+async fn a_restarted_forward_offers_no_url(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    show_web(cx, &t).await;
+    let view = open_panel(cx, &t);
+    let (forward, fake) = FakeForward::new(request());
+    fake.listen(18099);
+    let id = adopt_bound(cx, &t, &view, forward);
+    let declared = DeclaredPort {
+        port: 8080,
+        name: Some("http".into()),
+        app_protocol: None,
+    };
+    view.update(cx, |v, _| v.declare_for_tests(id, declared));
+    assert!(view.read_with(cx, |v, _| v.may_copy_url(id)));
+    fake.end(ForwardState::Stopped);
+    cx.run_until_parked();
+    t.dispatch(cx, "port_forward::RestartPortForward", json!({"id": id}))
+        .unwrap();
+    let again = row_ids(cx, &view)[0];
+    assert_ne!(again, id);
+    assert!(!view.read_with(cx, |v, _| v.may_copy_url(again)));
+}
+
+// covers UP-24: the question says how to keep the forwards by what Keep Watching is waiting for,
+// and says nothing where that would not keep them all.
+#[test]
+fn the_question_says_what_keep_watching_waits_for() {
+    let groups = vec![("dev".to_owned(), vec!["demo/pod/web".to_owned()])];
+    let hint = |view: KeepWatchView| super::keep_hint(&groups, |_| Some(view.clone()));
+    let off = KeepWatchView {
+        saved: false,
+        ..watched_view(KeepWatching::Off)
+    };
+    for (view, says) in [
+        (off.clone(), "turn on Keep Watching for \"dev\""),
+        (
+            watched_view(KeepWatching::SignInNeeded),
+            "sign in to \"dev\", which Keep Watching waits for",
+        ),
+        (
+            watched_view(KeepWatching::NeedsConfirming),
+            "confirm Keep Watching for \"dev\" again",
+        ),
+    ] {
+        let expected = format!("To keep them running, cancel and first {says}.");
+        assert_eq!(hint(view), Some(expected));
+    }
+    // Past the cap though on, not possible for its sign-in, or paused.
+    let refused = KeepWatchView {
+        refusal: Some("Flint can't read its user".into()),
+        ..off
+    };
+    for view in [
+        watched_view(KeepWatching::Off),
+        watched_view(KeepWatching::Paused),
+        refused,
+    ] {
+        assert_eq!(hint(view), None);
+    }
 }

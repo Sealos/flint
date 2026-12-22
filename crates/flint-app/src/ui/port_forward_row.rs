@@ -29,8 +29,16 @@ pub fn state_text(snapshot: &ForwardSnapshot) -> String {
 
 /// How many connections are open through a running forward, if any is.
 fn connections_text(snapshot: &ForwardSnapshot) -> Option<String> {
-    match snapshot.connections {
-        _ if snapshot.state.is_finished() => None,
+    let open = match snapshot.state.is_finished() {
+        true => 0,
+        false => snapshot.connections,
+    };
+    connections_open(open)
+}
+
+/// `2 connections open`; `None` for none.
+pub(super) fn connections_open(open: usize) -> Option<String> {
+    match open {
         0 => None,
         1 => Some("1 connection open".to_owned()),
         n => Some(format!("{n} connections open")),
@@ -142,6 +150,12 @@ pub(super) struct Row {
     pub(super) cluster: TabCluster,
     pub(super) forward: PortForward,
     pub(super) declared: Option<DeclaredPort>,
+    /// It was started again: what `declared` says was read before, and the port may speak
+    /// another protocol since.
+    pub(super) restarted: bool,
+    /// When its Stop was pressed: Dismiss, which takes that button's place, ignores the second
+    /// press of a double click.
+    pub(super) stopped_at: Option<std::time::Instant>,
     /// The connection the forward started on, which a restart starts through again.
     pub(super) binding: Option<FormBinding>,
     /// What ended it, or is about to: this panel (Stop, Stop All), or the move that was going ahead
@@ -182,9 +196,10 @@ impl Row {
         (now.state == ForwardState::Listening).then(|| format!("127.0.0.1:{port}"))
     }
 
-    /// Whether the target declares the port and says it speaks HTTP: its URL is worth copying.
+    /// Whether the target declares the port and says it speaks HTTP, as read when it was
+    /// started: its URL is worth copying.
     pub(super) fn declares_http(&self) -> bool {
-        self.declared.is_some() && self.is_http()
+        self.declared.is_some() && !self.restarted && self.is_http()
     }
 
     /// Whether the port says it speaks HTTP, and so shows the Open in Browser button.
@@ -223,9 +238,10 @@ impl Row {
         !self.shown.state.is_finished()
     }
 
-    /// Whether a question about ending forwards is about it: it runs, and nobody stopped it yet.
+    /// Whether a question about ending forwards is about it: it runs, nobody stopped it yet, and
+    /// it is not ending by itself.
     pub(super) fn is_kept(&self) -> bool {
-        self.is_running() && self.ended_by.is_none()
+        self.is_running() && self.ended_by.is_none() && self.shown.state != ForwardState::Stopping
     }
 
     /// Target, local address and remote port, as questions and notices name it, and how many
