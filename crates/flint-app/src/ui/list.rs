@@ -1085,6 +1085,9 @@ impl ResourceList {
         let namespace_summary = self.namespace_summary.clone();
         let namespaces_list = self.kind == KindId::namespaces();
         let usage_generation = self.usage.generation();
+        // What the drawn columns hold: a failed read says nothing of it, whatever else the job
+        // was started for.
+        let widths_before = self.usage.widths();
         let job_text = self.query.text.clone();
         let namespaces = self.scope().to_vec();
         let job_sort = list_model::resolve_sort(
@@ -1217,7 +1220,8 @@ impl ResourceList {
                     &namespace_summary,
                 );
             } else {
-                list_usage::fit_widths(&mut widths, &job_columns, &usage);
+                let usage_widths = usage.widths().after(widths_before);
+                list_usage::fit_widths(&mut widths, &job_columns, usage_widths);
             }
             let scoped = list_model::rows_in_namespaces(&job_snapshot, &namespaces);
             let position = selected_uid.as_ref().and_then(|uid| {
@@ -3421,6 +3425,7 @@ mod managed;
 
 #[path = "list_layout.rs"]
 mod layout;
+pub(in crate::ui) use layout::text_cells;
 
 #[path = "list_pinned.rs"]
 mod pinned;

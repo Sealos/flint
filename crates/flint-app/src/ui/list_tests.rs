@@ -2807,11 +2807,8 @@ fn usage_bar_width_expands_into_extra_column_width() {
     );
 }
 
-// covers #1209: narrow numeric columns are right-sized and the freed width expands metric bars.
-#[gpui_kit::test]
-async fn narrow_numeric_columns_are_right_sized_and_freed_width_goes_to_metric_bars(
-    cx: &mut TestAppContext,
-) {
+/// A pod `api` with a CPU and a memory limit, and what a metrics read says it uses.
+fn limited_pod() -> (Arc<KindSnapshot>, UsageSource) {
     use flint_core::metrics::{ContainerMetrics, Cpu, Memory, PodBudgetCheck, PodMetrics, Usage};
     use flint_core::telemetry::{PodIndex, PodRecord};
 
@@ -2857,12 +2854,21 @@ async fn narrow_numeric_columns_are_right_sized_and_freed_width_goes_to_metric_b
         rows: vec![Arc::new(row)],
         ..(*template).clone()
     });
-    let (core, _dir) = core();
-    let (window, list) = open_sized(cx, core, "Pods", 1100.);
     let source = super::list_usage::UsageSource::Pods(
         Arc::new(usage),
         Some(PodIndex::for_tests(records, Default::default())),
     );
+    (snapshot, source)
+}
+
+// covers #1209: narrow numeric columns are right-sized and the freed width expands metric bars.
+#[gpui_kit::test]
+async fn narrow_numeric_columns_are_right_sized_and_freed_width_goes_to_metric_bars(
+    cx: &mut TestAppContext,
+) {
+    let (snapshot, source) = limited_pod();
+    let (core, _dir) = core();
+    let (window, list) = open_sized(cx, core, "Pods", 1100.);
     list.update(cx, |list, cx| {
         list.pin_usage_source(source, cx);
         list.set_snapshot(snapshot, cx);
@@ -3246,4 +3252,44 @@ async fn hovering_the_status_header_explains_its_sort_order(cx: &mut TestAppCont
             .any(|tip| tip == &format!("Status: problems last\n{}", super::STATUS_SORT_ORDER)),
         "expected healthy-first Status tooltip when sorted descending, got {desc_tips:?}"
     );
+}
+
+// A namespace chosen while the metrics read fails measures the columns again. The room for bars
+// is as the last good read left it, so CPU and Memory are not squeezed below their headers.
+#[gpui_kit::test]
+async fn choosing_a_namespace_during_a_failed_read_keeps_the_usage_columns(
+    cx: &mut TestAppContext,
+) {
+    let (snapshot, source) = limited_pod();
+    let (core, _dir) = core();
+    let (window, list) = open_sized(cx, core, "Pods", 1100.);
+    list.update(cx, |list, cx| {
+        list.pin_usage_source(source, cx);
+        list.set_snapshot(snapshot, cx);
+    });
+    cx.wait_for(window, WAIT, |window, _| {
+        window.try_find("usage-bar-uid-api-CpuUsage").is_some()
+    })
+    .await;
+    cx.run_until_parked();
+    let usage = |cx: &mut TestAppContext| -> Vec<(String, usize)> {
+        let mut columns = list.read_with(cx, |list, _| list.column_chars());
+        columns.retain(|(name, _)| name == "CPU" || name == "Memory");
+        columns
+    };
+    let before = usage(cx);
+    assert_eq!(before.len(), 2);
+
+    list.update(cx, |list, cx| {
+        list.pin_usage_source(UsageSource::Unknown, cx);
+        list.set_namespaces(vec![NARROW_NAMESPACE.to_owned()], cx);
+    });
+    let scoped = list.clone();
+    cx.wait_for(window, WAIT, move |window, cx| {
+        window.try_find("usage-bar-uid-api-CpuUsage").is_none()
+            && scoped.read(cx).rows_namespaces == [NARROW_NAMESPACE]
+    })
+    .await;
+    cx.run_until_parked();
+    assert_eq!(usage(cx), before);
 }

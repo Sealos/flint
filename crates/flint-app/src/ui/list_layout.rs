@@ -247,9 +247,53 @@ pub(super) fn pins(
     }
 }
 
-/// `names`, each cut to at most `chars` characters, such that different names stay different.
-/// `None` when no cut keeps them apart. The cut leaves the part where they differ.
+/// How many characters' room `c` takes: two for the wide glyphs of East Asian scripts and for
+/// emoji, one for the rest.
+fn glyph_cells(c: char) -> usize {
+    let wide = matches!(
+        u32::from(c),
+        0x1100..=0x115F
+            | 0x2E80..=0x303E
+            | 0x3041..=0xA4CF
+            | 0xA960..=0xA97F
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x3FFFD
+    );
+    if wide { 2 } else { 1 }
+}
+
+/// The room `text` takes, in characters ([`glyph_cells`]).
+pub(in crate::ui) fn text_cells(text: &str) -> usize {
+    text.chars().map(glyph_cells).sum()
+}
+
+fn cells_of(text: &[char]) -> usize {
+    text.iter().copied().map(glyph_cells).sum()
+}
+
+/// How many of `glyphs`, from the first on, fit in the room of `cells` characters.
+fn fitting<'a>(glyphs: impl Iterator<Item = &'a char>, cells: usize) -> usize {
+    let mut taken = 0;
+    glyphs
+        .take_while(|&&c| {
+            taken += glyph_cells(c);
+            taken <= cells
+        })
+        .count()
+}
+
+/// `names`, each cut to the room of `chars` characters, such that different names stay
+/// different. Names that all fit are not cut. `None` when no cut keeps them apart. The cut leaves
+/// the part where they differ.
 pub(super) fn distinct_names(names: &[&str], chars: usize) -> Option<Vec<String>> {
+    if names.iter().all(|name| text_cells(name) <= chars) {
+        return Some(names.iter().map(|name| (*name).to_owned()).collect());
+    }
     let names: Vec<Vec<char>> = names.iter().map(|name| name.chars().collect()).collect();
     let shared = |ends: &dyn Fn(&[char], usize) -> Option<char>, most: usize| {
         (0..most)
@@ -265,16 +309,25 @@ pub(super) fn distinct_names(names: &[&str], chars: usize) -> Option<Vec<String>
         &|name, at| name.len().checked_sub(at + 1).map(|i| name[i]),
         shortest - start,
     );
-    let ends = |name: &[char], head: usize, tail: usize| -> String {
-        let (head, tail) = (&name[..head], &name[name.len() - tail..]);
+    let keep = chars.checked_sub(1).filter(|keep| *keep >= 2)?;
+    // Both ends of a text, in the room of `head` and `tail` characters.
+    let ends = |text: &[char], head: usize, tail: usize| -> String {
+        let head = fitting(text.iter(), head);
+        let tail = fitting(text[head..].iter().rev(), tail);
+        let (head, tail) = (&text[..head], &text[text.len() - tail..]);
         head.iter().chain(['…'].iter()).chain(tail).collect()
     };
-    let keep = chars.checked_sub(1).filter(|keep| *keep >= 2)?;
-    let whole = |name: &[char]| (name.len() <= chars).then(|| name.iter().collect::<String>());
+    let whole = |name: &[char]| cells_of(name) <= chars;
     let apart = |cut: &dyn Fn(&[char]) -> String| {
         let cut: Vec<String> = names
             .iter()
-            .map(|name| whole(name).unwrap_or_else(|| cut(name)))
+            .map(|name| {
+                if whole(name) {
+                    name.iter().collect()
+                } else {
+                    cut(name)
+                }
+            })
             .collect();
         let clash =
             (0..cut.len()).any(|a| (0..a).any(|b| cut[a] == cut[b] && names[a] != names[b]));
@@ -287,12 +340,12 @@ pub(super) fn distinct_names(names: &[&str], chars: usize) -> Option<Vec<String>
         let lead = usize::from(start > 0);
         let trail = usize::from(end > 0);
         let room = chars - lead - trail;
-        let core: String = if core.len() > room {
+        let core: String = if cells_of(core) > room {
             let head = (room - 1) / 2;
             ends(core, head, room - 1 - head)
         } else {
             // Some of what follows, while there is room.
-            let more = (start + room).min(name.len());
+            let more = start + fitting(name[start..].iter(), room);
             let shown: String = name[start..more].iter().collect();
             if more == name.len() {
                 return "…".repeat(lead) + &shown;
@@ -302,9 +355,11 @@ pub(super) fn distinct_names(names: &[&str], chars: usize) -> Option<Vec<String>
         "…".repeat(lead) + &core + &"…".repeat(trail)
     };
     let (head, tail) = (keep / 2, keep - keep / 2);
-    let shows_difference = names
-        .iter()
-        .all(|name| name.len() <= chars || name.len() - end <= head || name.len() - start <= tail);
+    let shows_difference = names.iter().all(|name| {
+        whole(name)
+            || fitting(name.iter(), head) >= name.len() - end
+            || fitting(name.iter().rev(), tail) >= name.len() - start
+    });
     let middle = || apart(&|name| ends(name, head, tail));
     shows_difference
         .then(middle)
@@ -321,7 +376,7 @@ pub(super) fn distinct_names(names: &[&str], chars: usize) -> Option<Vec<String>
 /// need to stay different when cut. `tagged` when some has a colour tag before it.
 pub(super) fn cluster_min(names: &[&str], tagged: bool) -> f32 {
     let tag = if tagged { TAG_CHARS } else { 0 };
-    let longest = names.iter().map(|name| name.chars().count()).max();
+    let longest = names.iter().map(|name| text_cells(name)).max();
     let longest = longest.unwrap_or(0);
     let chars = (CLUSTER_MIN_CHARS - tag..longest)
         .find(|&chars| distinct_names(names, chars).is_some())
@@ -329,8 +384,8 @@ pub(super) fn cluster_min(names: &[&str], tagged: bool) -> f32 {
     width(chars + tag)
 }
 
-/// What the Cluster cells of `names` say in a column `drawn` wide. Names no cut can keep apart
-/// there are numbered, so two clusters never read the same.
+/// What the Cluster cells of `names` say in a column `drawn` wide. Where no cut can keep them
+/// apart, those that do not fit are numbered, so two clusters never read the same.
 pub(super) fn cluster_labels(names: &[&str], tagged: bool, drawn: f32) -> Vec<String> {
     let tag = if tagged { TAG_CHARS } else { 0 };
     // A hair more, as a width narrowed to `n` characters may come out just under it.
@@ -339,7 +394,13 @@ pub(super) fn cluster_labels(names: &[&str], tagged: bool, drawn: f32) -> Vec<St
     distinct_names(names, chars).unwrap_or_else(|| {
         let numbered = names.iter().enumerate();
         numbered
-            .map(|(i, name)| format!("{}·{name}", i + 1))
+            .map(|(i, name)| {
+                if text_cells(name) <= chars {
+                    (*name).to_owned()
+                } else {
+                    format!("{}·{name}", i + 1)
+                }
+            })
             .collect()
     })
 }
@@ -588,6 +649,14 @@ mod tests {
                 "team-a-prod-frontend-west",
                 "team-a-test-frontend-east",
             ],
+            &[
+                "平台生产环境集群美国东部区域",
+                "平台测试环境集群美国东部区域",
+            ],
+            &[
+                "東京リージョン本番クラスター一号",
+                "東京リージョン本番クラスター二号",
+            ],
         ];
         for names in all {
             for tagged in [false, true] {
@@ -598,7 +667,7 @@ mod tests {
                     let tag = if tagged { TAG_CHARS } else { 0 };
                     let room = (drawn - CELL_PADDING) / CHAR_WIDTH - tag as f32 + 0.01;
                     for (i, label) in labels.iter().enumerate() {
-                        assert!(label.chars().count() as f32 <= room, "{label} in {room}");
+                        assert!(text_cells(label) as f32 <= room, "{label} in {room}");
                         assert!(!labels[..i].contains(label), "{labels:?}");
                     }
                 }
@@ -606,8 +675,29 @@ mod tests {
         }
         let labels = cluster_labels(all[0], false, width(CLUSTER_MIN_CHARS));
         assert!(labels[0].contains("prod") && labels[1].contains("test"));
+        // A wide glyph takes two characters' room, and the part that differs is still shown.
+        let labels = cluster_labels(all[5], false, width(CLUSTER_MIN_CHARS));
+        assert!(
+            labels[0].contains("生产") && labels[1].contains("测试"),
+            "{labels:?}"
+        );
         // Too narrow for any cut: numbered, never alike.
         let labels = cluster_labels(all[0], false, width(2));
         assert_ne!(labels[0].chars().next(), labels[1].chars().next());
+    }
+
+    // The column of short names is as narrow as they are: they fit, so nothing cuts them.
+    #[test]
+    fn short_cluster_names_are_shown_whole() {
+        for names in [&["eu", "us"][..], &["a", "b"], &["a", "eu", "东"]] {
+            for tagged in [false, true] {
+                let labels = cluster_labels(names, tagged, cluster_min(names, tagged));
+                assert_eq!(labels, names);
+            }
+        }
+        // Beside one that fits nowhere, a name that fits is not numbered.
+        let labels = cluster_labels(&["eu", "platform-prod"], false, width(2));
+        assert_eq!(labels[0], "eu");
+        assert_ne!(labels[1].chars().next(), Some('e'));
     }
 }

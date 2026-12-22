@@ -1226,7 +1226,9 @@ pub mod combined {
                 let cells = rows
                     .iter()
                     .map(|&at| match source.list.cell(at, col, now) {
-                        CombinedCell::Cluster { name, .. } => name.chars().count() + tag,
+                        CombinedCell::Cluster { name, .. } => {
+                            crate::ui::list::text_cells(name) + tag
+                        }
                         CombinedCell::Value(text) => text.chars().count(),
                         CombinedCell::Masked => crate::ui::object::MASK.chars().count(),
                         CombinedCell::Blank => 0,

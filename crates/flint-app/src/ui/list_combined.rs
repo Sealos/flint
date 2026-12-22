@@ -261,6 +261,8 @@ pub struct CombinedResourceList {
     computes: usize,
     remeasure: bool,
     pub(in super::super) drawn: Vec<(usize, f32)>,
+    /// Which of them stay in view when the table is scrolled sideways, worked out once a frame.
+    pins: layout::Pins,
     width_probe: super::WidthProbe,
     /// The pane width this frame was laid out for, at the default text size.
     laid_out_width: Option<f32>,
@@ -363,6 +365,7 @@ impl CombinedResourceList {
             computes: 0,
             remeasure: false,
             drawn: Vec::new(),
+            pins: layout::Pins::default(),
             width_probe: super::WidthProbe::default(),
             laid_out_width: None,
             zoom: 1.,
@@ -1927,13 +1930,7 @@ impl CombinedResourceList {
                     .into_any_element(),
             );
         }
-        let pins = layout::pins(
-            &self.drawn,
-            columns,
-            Some(CLUSTER_COLUMN),
-            self.laid_out_width,
-        );
-        el.children(pinned::cells(cells, pins, &self.hscroll))
+        el.children(pinned::cells(cells, self.pins, &self.hscroll))
             .child(div().flex_1())
             .children(long_press.map(long_press_area))
             .test_support()
@@ -1985,14 +1982,8 @@ impl CombinedResourceList {
                 .into_any_element(),
             );
         }
-        let pins = layout::pins(
-            &self.drawn,
-            &self.shown.columns,
-            Some(CLUSTER_COLUMN),
-            self.laid_out_width,
-        );
         header
-            .children(pinned::cells(cells, pins, &self.hscroll))
+            .children(pinned::cells(cells, self.pins, &self.hscroll))
             .child(div().flex_1())
     }
 
@@ -2536,6 +2527,12 @@ impl Render for CombinedResourceList {
         let available = self.width_probe.available(self.zoom);
         self.laid_out_width = available;
         self.drawn = self.layout(available);
+        self.pins = layout::pins(
+            &self.drawn,
+            &self.shown.columns,
+            Some(CLUSTER_COLUMN),
+            self.laid_out_width,
+        );
         let open_menu = row_menu::drawn_row_menu(self, window, cx);
         let total_width: f32 = self.drawn.iter().map(|(_, w)| w).sum();
         let lines = self.view.line_count();
