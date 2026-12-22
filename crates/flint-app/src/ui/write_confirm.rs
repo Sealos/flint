@@ -796,7 +796,7 @@ pub(in crate::ui) fn confirmation(
             let followed = cx.update(|cx| {
                 // Only a write that went through: a refused one left the object as it was.
                 if result.is_ok() {
-                    write_notices::written_again(&WriteKey::of(&target), cx);
+                    write_notices::written_again(&Written::by(&target, &action), cx);
                 }
                 let followed = match &result {
                     Ok(outcome) if open || matches!(outcome.stored, Stored::Altered(_)) => {
@@ -964,7 +964,7 @@ fn say_done(
         return Some(write_follow::start(Written::of(target), done, window, cx));
     }
     if altered {
-        write_notices::keep(&Written::of(target), done, Tone::Warning, cx);
+        write_notices::keep(&Written::by(target, action), done, Tone::Warning, cx);
     } else {
         show(done, Tone::Done, Some(DONE_SHOWN), cx);
     }

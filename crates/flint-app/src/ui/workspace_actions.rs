@@ -89,11 +89,11 @@ use super::super::registry::{
     CompareObject, OpenCompare, RefreshCompare, ToggleCompareSame, ToggleCompareVolatile,
 };
 use super::super::registry::{
-    CordonNode, DeleteObject, DismissWriteNotice, DrainNode, HoldReplicas, NamespacePickerNext,
-    NamespacePickerPrevious, OpenNamespaceFilter, OpenWriteNotice, PauseAutoscaler, ProtectNode,
-    RestartObject, ResumeAutoscaler, ResumeCronJob, ScaleObject, ShowDrainReport,
-    StopFollowingRollout, StopFollowingRollouts, SuspendCronJob, TriggerCronJob, UncordonNode,
-    UndoRollout, UnprotectNode,
+    CordonNode, DeleteObject, DismissWriteNotice, DismissWriteNotices, DrainNode, HoldReplicas,
+    NamespacePickerNext, NamespacePickerPrevious, OpenNamespaceFilter, OpenWriteNotice,
+    PauseAutoscaler, ProtectNode, RestartObject, ResumeAutoscaler, ResumeCronJob, ScaleObject,
+    ShowDrainReport, StopFollowingRollout, StopFollowingRollouts, SuspendCronJob,
+    ToggleWriteNotices, TriggerCronJob, UncordonNode, UndoRollout, UnprotectNode,
 };
 use super::super::registry::{
     ForwardPort, OpenForwardedPort, RestartPortForward, ShowPortForwards, StartPortForward,
@@ -356,6 +356,8 @@ impl Workspace {
         .bind::<StopFollowingRollout>(|_, action, window, cx| {
             crate::ui::write_follow::stop_one(action.id, window.window_handle().window_id(), cx)
         })
+        .bind::<DismissWriteNotices>(|_, _, _, cx| crate::ui::write_notices::dismiss_all(cx))
+        .bind::<ToggleWriteNotices>(|_, _, _, cx| crate::ui::write_notices::toggle_all(cx))
         .bind::<OpenWriteNotice>(Self::open_write_notice)
         .bind::<DismissWriteNotice>(|_, action, _, cx| {
             crate::ui::write_notices::dismiss(action.id, cx)
@@ -822,6 +824,8 @@ impl Workspace {
                     crate::ui::write_follow::is_following_in(window.window_handle().window_id(), cx)
                 },
             )
+            .when::<DismissWriteNotices>(|_, cx| crate::ui::write_notices::any(cx))
+            .when::<ToggleWriteNotices>(|_, cx| crate::ui::write_notices::many(cx))
             .when::<OpenWriteNotice>(|_, cx| crate::ui::write_notices::any(cx))
             .when::<DismissWriteNotice>(|_, cx| crate::ui::write_notices::any(cx))
             .when::<OpenCompare>(|ws, cx| ws.compare_check(cx).is_ok())

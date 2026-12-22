@@ -25,7 +25,7 @@ use gpui_kit::component::button::Button;
 use gpui_kit::component::{Sizable as _, Theme};
 use gpui_kit::*;
 
-use super::notice::{notice_stack, notice_with, stacked_notice_with};
+use super::notice::{notice_stack, stacked_notice_with};
 use super::registry::{self, StopFollowingRollout, StopFollowingRollouts};
 use super::resource_actions::WriteKey;
 use super::write_confirm::{DONE_SHOWN, Tone, show};
@@ -121,7 +121,7 @@ pub(in crate::ui) fn start(
     Followed { id, done, written }
 }
 
-/// Ends every follow of `key`, saying nothing: a newer write of it is about to run.
+/// Ends every follow of `key`, saying nothing: a newer write of it is about to run, or ran.
 pub(in crate::ui) fn stop_object(key: &WriteKey, cx: &mut App) {
     remove_where(|_, active| active.key == *key, cx);
 }
@@ -270,6 +270,7 @@ pub(in crate::ui) fn kind_word(kind: &KindId) -> String {
         "deployments" => "Deployment".to_owned(),
         "statefulsets" => "StatefulSet".to_owned(),
         "daemonsets" => "DaemonSet".to_owned(),
+        "jobs" => "Job".to_owned(),
         other => other.to_owned(),
     }
 }
@@ -293,10 +294,9 @@ fn stop_all_label(count: usize) -> Option<String> {
     (count > 1).then(|| format!("Stop all ({count})"))
 }
 
-/// `window`'s strips of the rollouts followed now, under the writes that did not end well: Stop
-/// all once there are several rollouts, then a line for each of those writes and of these
-/// rollouts with its own controls, in one stack that scrolls past its share of the pane. The
-/// stack is `focus`'s scope, so Tab reaches its controls.
+/// `window`'s stack of the writes that did not end well and, under them, the rollouts followed
+/// now, each with its own controls, and Stop all over the rollouts once there are several. It
+/// scrolls past its share of the pane, and is `focus`'s scope, so Tab reaches its controls.
 pub(in crate::ui) fn follow_strips(
     window: WindowId,
     focus: &FocusHandle,
@@ -321,26 +321,25 @@ pub(in crate::ui) fn follow_strips(
                 .into_any_element()
         })
         .collect();
-    let mut strips = Vec::new();
     if let Some(label) = stop_all_label(following.len()) {
         let text = format!("Following {} rollouts.", following.len());
         let stop = Button::new("write-stop-following-all")
             .label(label)
             .xsmall()
             .on_click(registry::on_click(StopFollowingRollouts));
-        strips.push(
-            notice_with("write-following-all", text.clone(), theme.info, stop)
+        rows.push(
+            stacked_notice_with("write-following-all", text.clone(), theme.info, stop)
                 .aria_label(text)
                 .test_support()
                 .into_any_element(),
         );
     }
     rows.extend(following);
-    if !rows.is_empty() {
-        let stack = notice_stack("write-following", rows).track_focus(focus);
-        strips.push(stack.into_any_element());
+    if rows.is_empty() {
+        return Vec::new();
     }
-    strips
+    let stack = notice_stack("write-following", rows).track_focus(focus);
+    vec![stack.into_any_element()]
 }
 
 /// What a followed write's line says while its rollout is on its way. The words are the

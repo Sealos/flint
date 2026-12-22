@@ -484,12 +484,17 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 
 ### UP-53 Destructive actions are deliberate
 - **When** I delete, scale, rollout-restart, cordon, uncordon or drain from a row's context menu.
-- **Then** a confirmation names the cluster, server, namespace and object, after any GitOps warning. Delete, Drain and
-  every change to 0 replicas (a scale to 0, a KEDA hold at 0, an apply whose reviewed object sets a workload's
-  replicas to 0 from another count or holds a KEDA target at 0, an apply to a kind whose replica count can't be
-  located) and every fleet plan (UP-100) take the button: Enter cancels them. In any other confirmation Enter
-  confirms, and it opens with the focus ring on that button; with the ring moved to Cancel, Enter cancels. The footer
-  says which. Scale asks for
+- **Then** a confirmation names the cluster, server, namespace and object, after any GitOps warning. Where the
+  answer can't be taken back, or the question can open by itself for several clusters, its button must be used and
+  Enter cancels: so for Delete, Drain, every change to 0 replicas (a scale to 0, a KEDA hold at 0, an apply whose
+  reviewed object sets a workload's replicas to 0 from another count or holds a KEDA target at 0, an apply to a kind
+  whose replica count can't be located) and every fleet plan (UP-100). Where Enter confirms, the confirmation opens
+  with the focus ring on that button, on its text where the button can be disabled, or in its field; with the ring on
+  Cancel or a third button, Enter presses that one. The footer of each confirmation with a choice says what Enter
+  does, except while its button is disabled or an editor has focus. A confirmation opens once its review is in, so a
+  key meant for something else can reach it. Such a key confirms no write: one that was down already when the dialog
+  was drawn, repeated or let go, or one pressed in the first half second after. Escape, Cancel and the mouse answer at
+  once, and later Space presses the focused button, as everywhere. Scale asks for
   the count first and shows from and to; it applies to Deployments, StatefulSets, ReplicaSets, ReplicationControllers,
   and custom resources whose definition declares a `scale` subresource with replica paths Flint can read (the field
   its definition names at review is patched on the object itself, so the review's field is the one written). A
@@ -515,7 +520,9 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   the window closes. A write that went through says so for a few seconds. One that did not end well (its rollout failed,
   got stuck, was not rolled out or could not be followed to its end, or the cluster stored something else than I
   confirmed) keeps a row of its own in every window, above the rollouts followed, until I dismiss it or the same object
-  is written again: another write neither replaces nor covers it. Its Open shows the object on its cluster, while that
+  is written again on the same server, alone or by a fleet run: another write neither replaces nor covers it, and
+  starting a Job from a CronJob does not write the CronJob. Past five the rest are counted, with Show All and Dismiss
+  All. Its Open shows the object on its cluster, while that
   is at the server the change was made on, and Tab reaches both.
 - Tests: cluster, ui (`write_confirm_tests.rs`), e2e (`rollout_follow.rs`: a rollout that finishes, fails or stalls; a template held by a paused
   Deployment or an OnDelete StatefulSet; metadata-only edits and same-count scales not followed; a disconnect, a new
@@ -1204,7 +1211,8 @@ Deferred until cluster sets are scheduled (#199).
 - **When** I select a HorizontalPodAutoscaler and choose Hold Replicas… or Resume… from its row menu.
 - **Then** Hold Replicas… asks for a count of 1 or more first. A confirmation names the cluster, server, namespace and
   object, after any GitOps warning, and says which workload the HPA scales, by kind and name, that workload's replicas
-  now as the HPA's status reports them, or that it does not, and its range now. The count starts from those replicas.
+  now as the HPA's status reports them, or that it does not, and its range now. The count starts from those replicas, or from the count held if they are not
+  reported.
   Hold sets `minReplicas` and `maxReplicas` to the count and
   saves the range it had in the `flint.dev/held-replicas` annotation, in the same write; holding a held HPA again keeps
   the range saved first. Resume's confirmation shows both the saved range and the current one. While the range is the
@@ -1577,7 +1585,8 @@ Deferred until cluster sets are scheduled (#199).
   disconnected members are left out with that reason, and nothing here unlocks a cluster. The run goes one member at a
   time, waits for each member's rollout to finish before the next, and stops at the first failure or rollout that
   fails or times out, reporting which members were done and which were not. A scale says, under each member, the HPA or
-  KEDA ScaledObject that may set another count there, or that they could not be read, and once for all the members
+  KEDA ScaledObject that may set another count there, or that they could not be read or KEDA could not be looked for,
+  and once for all the members
   that have none. The confirmation opens by itself after the dry runs, so Enter cancels it, whatever the action: only
   its button starts the run.
 - Tests: unit (sequencing, stop on failure, partial result), e2e (`flint-e2e/tests/fleet_actions.rs`), ui

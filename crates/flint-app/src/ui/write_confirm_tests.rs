@@ -1046,3 +1046,209 @@ async fn plain_text_under_a_secrets_data_is_warned_about(cx: &mut TestAppContext
     }
     assert!(server.writes().iter().all(WriteRecord::is_dry_run));
 }
+
+/// Sends one key event: pressed, repeated while held, or let go.
+fn key_event(cx: &mut TestAppContext, t: &TestWorkspace, key: &str, what: &str) {
+    use gpui_kit::{InputEvent as _, KeyDownEvent, KeyUpEvent, Keystroke};
+    let keystroke = Keystroke::parse(key).unwrap();
+    let event = match what {
+        "up" => KeyUpEvent { keystroke }.to_platform_input(),
+        what => KeyDownEvent {
+            keystroke,
+            is_held: what == "repeat",
+            prefer_character_input: false,
+        }
+        .to_platform_input(),
+    };
+    cx.update_window(t.window, |_, window, cx| window.dispatch_event(event, cx))
+        .unwrap();
+    draw(cx, t);
+}
+
+// covers #1404: a confirmation that opens by itself over a focused terminal is confirmed neither by
+// a Space or Enter that was down already, repeated and let go, nor by one pressed right after it
+// was drawn; later one confirms it. Escape and the mouse answer at once.
+#[gpui_kit::test]
+async fn a_key_meant_for_a_terminal_confirms_no_write(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let api = LocalApi::start(&[]);
+    let t = connected(cx, dir.path(), &api).await;
+    let _shell = crate::ui::support_tests::open_fake_shell(cx, &t);
+    draw(cx, &t);
+    let mut sent = 0;
+    for key in ["space", "enter"] {
+        // Down in the terminal before the dialog, repeated and let go long after it was drawn.
+        key_event(cx, &t, key, "down");
+        let flow = open(cx, &t, &api, SCALE, true).await;
+        cx.executor().advance_clock(Duration::from_secs(2));
+        key_event(cx, &t, key, "repeat");
+        key_event(cx, &t, key, "up");
+        assert_eq!(flow.begun.get(), 0, "{key}: held from before");
+        assert!(t.has_confirmation(cx), "{key}: it stays open");
+        t.press(cx, "escape");
+        draw(cx, &t);
+
+        // The next key typed, pressed just after the dialog was drawn, then held.
+        let flow = open(cx, &t, &api, SCALE, true).await;
+        cx.executor().advance_clock(Duration::from_millis(400));
+        key_event(cx, &t, key, "down");
+        assert_eq!(flow.begun.get(), 0, "{key}: pressed too early");
+        cx.executor().advance_clock(Duration::from_secs(2));
+        key_event(cx, &t, key, "repeat");
+        key_event(cx, &t, key, "up");
+        assert_eq!(flow.begun.get(), 0, "{key}: pressed too early, then held");
+        assert_eq!(api.patches(), sent);
+
+        // Pressed for this dialog.
+        key_event(cx, &t, key, "down");
+        key_event(cx, &t, key, "up");
+        wait_done(cx, &flow);
+        sent += 1;
+        assert_eq!((flow.begun.get(), api.patches()), (1, sent), "{key}");
+        draw(cx, &t);
+    }
+    // Escape and a click answer the frame they see.
+    let flow = open(cx, &t, &api, SCALE, true).await;
+    t.press(cx, "escape");
+    draw(cx, &t);
+    assert!(!t.has_confirmation(cx));
+    assert_eq!(flow.begun.get(), 0);
+    let flow = open(cx, &t, &api, SCALE, true).await;
+    t.click(cx, "ok");
+    wait_done(cx, &flow);
+    assert_eq!(api.patches(), sent + 1);
+}
+
+// covers #1416: a write that goes through on a context pointed at another server since does not
+// clear what happened on the server before.
+#[gpui_kit::test]
+async fn a_write_on_another_server_keeps_the_notice(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let server = fake_api_with(Options {
+        rollouts: Rollouts::Finished,
+        ..Options::default()
+    });
+    let t = connected_to_fake(cx, dir.path(), &server).await;
+    let before = WriteTarget {
+        server: Some("https://before.example.invalid".to_owned()),
+        ..act(&server)
+    };
+    fail_rollout(cx, &t, &before, "Scaled demo/act.");
+    let rows = kept_rows(cx, &t);
+    let flow = open_on(cx, &t, act(&server), SCALE, true).await;
+    t.click(cx, "ok");
+    wait_done(cx, &flow);
+    flow.result().expect("the scale went through");
+    assert_eq!(kept_rows(cx, &t), rows);
+}
+
+// covers #1416: Trigger Now creates a Job and writes nothing of its CronJob, so it keeps the
+// notice of an earlier write to that.
+#[gpui_kit::test]
+async fn a_trigger_keeps_its_cron_jobs_notice(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let server = fake_api_with(Options {
+        accept_creates: true,
+        ..Options::default()
+    });
+    let cron_jobs = Gvr::new("batch", "v1", "cronjobs");
+    server.set_object(
+        &cron_jobs,
+        json!({
+            "apiVersion": "batch/v1",
+            "kind": "CronJob",
+            "metadata": {"name": "nightly", "namespace": "demo", "uid": "uid-nightly",
+                         "resourceVersion": "500"},
+            "spec": {
+                "schedule": "0 3 * * *",
+                "concurrencyPolicy": "Forbid",
+                "jobTemplate": {"spec": {"template": {"spec": {
+                    "restartPolicy": "Never",
+                    "containers": [{"name": "report", "image": "busybox"}],
+                }}}},
+            },
+        }),
+    );
+    let t = connected_to_fake(cx, dir.path(), &server).await;
+    let nightly = WriteTarget {
+        kind: KindId::new("batch", "cronjobs"),
+        name: "nightly".to_owned(),
+        uid: None,
+        resource_version: None,
+        ..act(&server)
+    };
+    fail_rollout(cx, &t, &nightly, "Suspended demo/nightly.");
+    let rows = kept_rows(cx, &t);
+    let flow = open_on(cx, &t, nightly, WriteProposal::TriggerNow, true).await;
+    t.click(cx, "ok");
+    wait_done(cx, &flow);
+    flow.result().expect("the Job was created");
+    assert_eq!(kept_rows(cx, &t), rows);
+}
+
+// covers #1416: past five notices the newest are drawn and the rest counted, until Show All;
+// Dismiss All takes them all down. Tab reaches those controls and the followed rollouts' Stop all.
+#[gpui_kit::test]
+async fn many_notices_fold_and_dismiss_together(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let server = fake_api();
+    let t = connected_to_fake(cx, dir.path(), &server).await;
+    for n in 0..7 {
+        let on = WriteTarget {
+            name: format!("web-{n}"),
+            ..act(&server)
+        };
+        fail_rollout(cx, &t, &on, &format!("Scaled demo/web-{n}."));
+    }
+    let drawn = |cx: &mut TestAppContext| {
+        draw(cx, &t);
+        let kept = cx.update(|cx| write_notices::kept(cx));
+        let shown = |cx: &mut TestAppContext, id| t.find(cx, ("write-notice", id)).is_some();
+        kept.into_iter().filter(|(id, _)| shown(cx, *id)).count()
+    };
+    assert_eq!(drawn(cx), 5);
+    assert_eq!(
+        t.label(cx, "write-notices-more").as_deref(),
+        Some("2 more did not end well.")
+    );
+    cx.update(|cx| {
+        for name in ["one", "two"] {
+            let on = WriteTarget {
+                name: name.to_owned(),
+                ..act(&server)
+            };
+            let window = Some(t.window.window_id());
+            write_follow::start(Written::of(&on), format!("Scaled {name}."), window, cx);
+        }
+    });
+    draw(cx, &t);
+    t.focus_workspace(cx);
+    let mut reached = Vec::new();
+    for _ in 0..40 {
+        t.press(cx, "tab");
+        for id in [
+            "write-notices-toggle",
+            "write-notices-dismiss-all",
+            "write-stop-following-all",
+        ] {
+            if t.find(cx, id).is_some_and(|e| e.focused() == Some(true)) && !reached.contains(&id) {
+                reached.push(id);
+            }
+        }
+    }
+    assert_eq!(
+        reached,
+        [
+            "write-notices-toggle",
+            "write-notices-dismiss-all",
+            "write-stop-following-all"
+        ]
+    );
+    t.dispatch(cx, "workspace::ToggleWriteNotices", Value::Null)
+        .unwrap();
+    assert_eq!(drawn(cx), 7);
+    t.dispatch(cx, "workspace::DismissWriteNotices", Value::Null)
+        .unwrap();
+    assert_eq!(drawn(cx), 0);
+    assert!(t.find(cx, "write-notices-more").is_none());
+}

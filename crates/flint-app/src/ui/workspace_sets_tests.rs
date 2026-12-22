@@ -31,7 +31,7 @@ use crate::ui::dashboard::set::SetDashboardView;
 use crate::ui::fleet_plan::FleetChoice;
 use crate::ui::fleet_view;
 use crate::ui::list::combined::row_id;
-use crate::ui::resource_actions::{ResourceAction, available, request, target_of};
+use crate::ui::resource_actions::{ResourceAction, WriteKey, available, request, target_of};
 use crate::ui::support_tests::{
     CURRENT_GENERATION, TestWorkspace, WAIT, discovery, kubeconfig_yaml, objects, open_window_over,
     open_workspace_with, standard_sections,
@@ -2594,6 +2594,89 @@ async fn enter_cancels_a_fleet_restarts_plan(cx: &mut TestAppContext) {
     assert!(t.workspace.read_with(cx, |ws, _| ws.fleet_run.is_none()));
     assert_eq!(row.alpha_writes.load(Ordering::SeqCst), 1, "its dry run");
     assert_eq!(row.beta_writes.load(Ordering::SeqCst), 1, "its dry run");
+}
+
+/// The Deployment `web` on `cluster`, as a write there names it.
+fn web_written(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    cluster: &str,
+) -> crate::ui::write_notices::Written {
+    let server = t.workspace.read_with(cx, |ws, cx| {
+        let summary = ws.cluster_summary(cluster, cx).unwrap();
+        summary.info.server.clone()
+    });
+    let deployments = KindId::new("apps", "deployments");
+    crate::ui::write_notices::Written {
+        key: WriteKey::new(cluster, &deployments, Some("demo"), "web"),
+        server,
+    }
+}
+
+// covers #1416: a fleet write ends the follow of an earlier rollout of the same object, which
+// would otherwise end on this change, and says nothing of it.
+#[gpui_kit::test]
+async fn a_fleet_write_stops_following_its_objects(cx: &mut TestAppContext) {
+    use crate::ui::write_follow;
+    let dir = tempfile::tempdir().unwrap();
+    let row = open_beta_row(cx, dir.path()).await;
+    let t = &row.t;
+    let window = Some(t.window.window_id());
+    for cluster in ["kind-alpha", "kind-beta"] {
+        let written = web_written(cx, t, cluster);
+        cx.update(|cx| write_follow::start(written, "Scaled web.".to_owned(), window, cx));
+    }
+    offer_fleet_restart(cx, t).await;
+    assert!(cx.update(|cx| write_follow::is_following(cx)));
+    t.click(cx, "ok");
+    t.wait_for_label(cx, "fleet-summary", "Finished: 2 done.")
+        .await;
+    assert!(!cx.update(|cx| write_follow::is_following(cx)));
+}
+
+/// Keeps a failed rollout's notice for each member's `web`, runs a fleet restart with alpha
+/// answering its writes with `alpha`, and returns how many notices are left once it ended.
+async fn notices_after_a_fleet_restart(
+    cx: &mut TestAppContext,
+    alpha: &[u16],
+    summary: &'static str,
+) -> usize {
+    use crate::ui::write_confirm::Tone;
+    use crate::ui::write_notices;
+    let dir = tempfile::tempdir().unwrap();
+    let row = open_beta_row_answering(cx, dir.path(), alpha).await;
+    let t = &row.t;
+    for cluster in ["kind-alpha", "kind-beta"] {
+        let written = web_written(cx, t, cluster);
+        let text = "Rollout failed.".to_owned();
+        cx.update(|cx| write_notices::keep(&written, text, Tone::Failed, cx));
+    }
+    offer_fleet_restart(cx, t).await;
+    t.click(cx, "ok");
+    cx.wait_for(t.window, WAIT, move |window, cx| {
+        window.render_frame(cx);
+        window
+            .try_find("fleet-summary")
+            .and_then(|e| e.label().map(str::to_owned))
+            .is_some_and(|said| said.starts_with(summary))
+    })
+    .await;
+    cx.update(|cx| write_notices::kept(cx).len())
+}
+
+// covers #1416: a fleet run takes down the notice of each object it wrote.
+#[gpui_kit::test]
+async fn a_fleet_write_clears_its_objects_notices(cx: &mut TestAppContext) {
+    let left = notices_after_a_fleet_restart(cx, &[], "Finished: 2 done.").await;
+    assert_eq!(left, 0);
+}
+
+// covers #1416: a member whose write was refused, and one the run then never reached, keep theirs.
+#[gpui_kit::test]
+async fn a_failed_fleet_write_keeps_the_notices(cx: &mut TestAppContext) {
+    // Alpha takes its dry run, then refuses the write.
+    let left = notices_after_a_fleet_restart(cx, &[200, 403], "Stopped").await;
+    assert_eq!(left, 2);
 }
 
 // covers #891: the plan closes when the run starts, so closing the results leaves no dialog.

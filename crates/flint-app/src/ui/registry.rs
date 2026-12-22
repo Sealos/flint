@@ -391,6 +391,10 @@ actions!(
         ShowDrainReport,
         /// Stop following every rollout this window follows. Nothing is sent to the cluster.
         StopFollowingRollouts,
+        /// Take down every notice of a write that did not end well.
+        DismissWriteNotices,
+        /// Show every notice of a write that did not end well, or only the newest.
+        ToggleWriteNotices,
         /// Stop the selected autoscaler scaling, after a review and a confirmation.
         PauseAutoscaler,
         /// Ask for a replica count to hold the selected autoscaler's workload at, then review
@@ -5318,6 +5322,17 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::Detail, S::Workspace)
         .hidden(),
+        Spec::unit::<DismissWriteNotices>(
+            "Dismiss All Write Notices",
+            "Take down every notice of a write that did not end well. Nothing is sent to the \
+             cluster.",
+        )
+        .of(C::Detail, S::Workspace),
+        Spec::unit::<ToggleWriteNotices>(
+            "Show All Write Notices",
+            "Show every notice of a write that did not end well, or only the newest five.",
+        )
+        .of(C::Detail, S::Workspace),
         Spec::with_args::<OpenWriteNotice>(
             "Open Written Object…",
             "Open the object of a write that did not end well on its cluster, by its notice.",

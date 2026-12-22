@@ -33,6 +33,7 @@ mod cluster_tag;
 mod clusters;
 mod compare;
 mod confirm;
+mod confirm_keys;
 mod connection_progress;
 mod dashboard;
 #[cfg(test)]

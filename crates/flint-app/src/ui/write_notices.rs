@@ -9,19 +9,26 @@
 
 use std::collections::BTreeMap;
 
-use flint_core::write::WriteTarget;
+use flint_core::KindId;
+use flint_core::write::{ResourceChange, WriteAction, WriteTarget};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::{Sizable as _, Theme, h_flex};
 use gpui_kit::*;
 
 use super::notice::stacked_notice_with;
-use super::registry::{self, DismissWriteNotice, OpenObject, OpenWriteNotice};
+use super::registry::{
+    self, DismissWriteNotice, DismissWriteNotices, OpenObject, OpenWriteNotice, ToggleWriteNotices,
+};
 use super::resource_actions::WriteKey;
 use super::write_confirm::Tone;
 use super::write_follow::kind_word;
 
-/// The object a write was made to, and the server its cluster was at then.
+/// How many notices are drawn until all are asked for: the newest ones.
+const SHOWN: usize = 5;
+
+/// The object a write was made to, and the server its cluster was at then: a context pointed at
+/// another server since names another object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::ui) struct Written {
     pub key: WriteKey,
@@ -34,6 +41,20 @@ impl Written {
             key: WriteKey::of(target),
             server: target.server.clone(),
         }
+    }
+
+    /// What `action` on `target` wrote: the object itself, but for a trigger, which leaves its
+    /// CronJob as it is and creates a Job.
+    pub(in crate::ui) fn by(target: &WriteTarget, action: &WriteAction) -> Self {
+        let mut written = Self::of(target);
+        if let WriteAction::Resource(action) = action
+            && let ResourceChange::TriggerNow { job, .. } = action.change()
+        {
+            let jobs = KindId::new("batch", "jobs");
+            let namespace = target.namespace.as_deref();
+            written.key = WriteKey::new(&target.cluster, &jobs, namespace, job.name());
+        }
+        written
     }
 
     /// "Deployment demo/web on prod", for its controls to name.
@@ -54,6 +75,8 @@ struct Kept {
 struct WriteNotices {
     next: u64,
     kept: BTreeMap<u64, Kept>,
+    /// Whether those past [`SHOWN`] are drawn too.
+    all_shown: bool,
 }
 
 impl Global for WriteNotices {}
@@ -67,18 +90,16 @@ pub(in crate::ui) fn keep(written: &Written, text: String, tone: Tone, cx: &mut 
         tone,
     };
     cx.update_default_global::<WriteNotices, _>(|notices, _| {
-        notices
-            .kept
-            .retain(|_, k| k.written.key != kept.written.key);
+        notices.kept.retain(|_, k| k.written != kept.written);
         notices.next += 1;
         notices.kept.insert(notices.next, kept);
     });
     cx.refresh_windows();
 }
 
-/// Takes down the notice of `key`: it was written again.
-pub(in crate::ui) fn written_again(key: &WriteKey, cx: &mut App) {
-    remove_where(|_, kept| kept.written.key == *key, cx);
+/// Takes down the notice of `written`: that object was written again, on the same server.
+pub(in crate::ui) fn written_again(written: &Written, cx: &mut App) {
+    remove_where(|_, kept| kept.written == *written, cx);
 }
 
 /// Takes down notice `id` (its row's Dismiss), in every window.
@@ -86,10 +107,30 @@ pub(in crate::ui) fn dismiss(id: u64, cx: &mut App) {
     remove_where(|kept, _| kept == id, cx);
 }
 
+/// Takes down every notice, those not drawn too, in every window (Dismiss All).
+pub(in crate::ui) fn dismiss_all(cx: &mut App) {
+    remove_where(|_, _| true, cx);
+}
+
+/// Draws the notices past [`SHOWN`] too, or no longer.
+pub(in crate::ui) fn toggle_all(cx: &mut App) {
+    cx.update_default_global::<WriteNotices, _>(|notices, _| {
+        notices.all_shown = !notices.all_shown;
+    });
+    cx.refresh_windows();
+}
+
+/// Whether there are more notices than are drawn at first.
+pub(in crate::ui) fn many(cx: &App) -> bool {
+    cx.try_global::<WriteNotices>()
+        .is_some_and(|notices| notices.kept.len() > SHOWN)
+}
+
 fn remove_where(gone: impl Fn(u64, &Kept) -> bool, cx: &mut App) {
     let removed = cx.update_default_global::<WriteNotices, _>(|notices, _| {
         let before = notices.kept.len();
         notices.kept.retain(|id, kept| !gone(*id, kept));
+        notices.all_shown &= notices.kept.len() > SHOWN;
         notices.kept.len() != before
     });
     if removed {
@@ -109,15 +150,23 @@ pub(in crate::ui) fn object(id: u64, cx: &App) -> Option<OpenObject> {
     Some(written.key.open_object(written.server.clone()))
 }
 
-/// The rows of the notices kept now, the newest first, each with Open and Dismiss.
+/// The rows of the notices kept now, the newest first, each with Open and Dismiss. Past
+/// [`SHOWN`], the last row says how many more there are and shows or dismisses them all.
 pub(in crate::ui) fn rows(theme: &Theme, cx: &App) -> Vec<AnyElement> {
     let Some(notices) = cx.try_global::<WriteNotices>() else {
         return Vec::new();
     };
-    notices
+    let more = notices.kept.len().saturating_sub(SHOWN);
+    let drawn = if notices.all_shown {
+        notices.kept.len()
+    } else {
+        SHOWN
+    };
+    let mut rows: Vec<AnyElement> = notices
         .kept
         .iter()
         .rev()
+        .take(drawn)
         .map(|(id, kept)| {
             let id = *id;
             let named = kept.written.named();
@@ -147,7 +196,37 @@ pub(in crate::ui) fn rows(theme: &Theme, cx: &App) -> Vec<AnyElement> {
             .test_support()
             .into_any_element()
         })
-        .collect()
+        .collect();
+    if more > 0 {
+        rows.push(more_row(more, notices.all_shown, theme));
+    }
+    rows
+}
+
+/// The row under the notices drawn when there are `more` than [`SHOWN`].
+fn more_row(more: usize, all_shown: bool, theme: &Theme) -> AnyElement {
+    let (text, label) = match all_shown {
+        true => (format!("All {} are shown.", more + SHOWN), "Show Fewer"),
+        false => (format!("{more} more did not end well."), "Show All"),
+    };
+    let controls = h_flex()
+        .gap_1()
+        .child(
+            Button::new("write-notices-toggle")
+                .label(label)
+                .xsmall()
+                .on_click(registry::on_click(ToggleWriteNotices)),
+        )
+        .child(
+            Button::new("write-notices-dismiss-all")
+                .label("Dismiss All")
+                .xsmall()
+                .on_click(registry::on_click(DismissWriteNotices)),
+        );
+    stacked_notice_with("write-notices-more", text.clone(), theme.warning, controls)
+        .aria_label(text)
+        .test_support()
+        .into_any_element()
 }
 
 /// What each notice kept now says, the newest first, with its id.
@@ -167,7 +246,10 @@ mod tests {
     use flint_core::KindId;
     use gpui_kit::TestAppContext;
 
-    use super::{Tone, WriteKey, Written, any, dismiss, keep, kept, object, written_again};
+    use super::{
+        SHOWN, Tone, WriteKey, Written, any, dismiss, dismiss_all, keep, kept, many, object,
+        written_again,
+    };
 
     fn written(cluster: &str, plural: &str) -> Written {
         Written {
@@ -215,11 +297,38 @@ mod tests {
                 ("deployments.apps", Some("demo"), "web")
             );
 
-            written_again(&qa.key, cx);
+            // The same context pointed at another server since: another object.
+            let moved = Written {
+                server: Some("https://moved.example.invalid".to_owned()),
+                ..qa.clone()
+            };
+            written_again(&moved, cx);
+            assert_eq!(texts(cx).len(), 3);
+            keep(&moved, "third".to_owned(), Tone::Failed, cx);
+            assert_eq!(texts(cx).len(), 4, "both servers' notices stay");
+            written_again(&moved, cx);
+
+            written_again(&qa, cx);
             assert_eq!(texts(cx), ["Deployment: second", "StatefulSet: first"]);
             dismiss(id, cx);
             assert_eq!(texts(cx), ["StatefulSet: first"]);
             assert_eq!(object(id, cx), None);
+        });
+    }
+
+    // covers #1416: every notice is kept however many there are, and Dismiss All takes them all.
+    #[gpui_kit::test]
+    fn many_notices_are_all_kept_and_dismissed_together(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            for n in 0..SHOWN + 2 {
+                assert_eq!(many(cx), n > SHOWN, "{n}");
+                let on = written(&format!("cluster-{n}"), "deployments");
+                keep(&on, "failed".to_owned(), Tone::Failed, cx);
+            }
+            assert!(many(cx));
+            assert_eq!(kept(cx).len(), SHOWN + 2);
+            dismiss_all(cx);
+            assert!(!any(cx) && !many(cx));
         });
     }
 

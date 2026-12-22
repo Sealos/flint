@@ -278,6 +278,9 @@ fn up_53_destructive_actions_confirm() -> Result<()> {
     Ok(())
 }
 
+/// Longer than a write's confirmation takes no key for once it is drawn (half a second).
+const KEYS_WAIT: std::time::Duration = std::time::Duration::from_millis(700);
+
 // covers UP-53
 #[test]
 #[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
@@ -293,6 +296,7 @@ fn up_53_enter_confirms_a_reversible_action() -> Result<()> {
     let before = fake.writes().len();
     confirmation(&app, "podinfo", "workspace::RestartObject")?;
     assert_eq!(fake.writes().len(), before, "nothing before Enter");
+    std::thread::sleep(KEYS_WAIT);
     app.press_key("enter")?;
     app.wait_for("/dialog", Equals(Value::Null))?;
     let writes = answered(fake, before + 1)?;
@@ -300,6 +304,7 @@ fn up_53_enter_confirms_a_reversible_action() -> Result<()> {
 
     let before = writes.len();
     scale_review(&app, "podinfo", 5)?;
+    std::thread::sleep(KEYS_WAIT);
     app.press_key("enter")?;
     app.wait_for("/dialog", Equals(Value::Null))?;
     let writes = answered(fake, before + 1)?;

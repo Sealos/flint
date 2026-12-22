@@ -751,7 +751,9 @@ impl CoreHandle {
                         &target,
                         &live,
                         &reviewed.change,
-                        scaled_objects.as_ref(),
+                        scaled_objects
+                            .as_ref()
+                            .map(|kind| kind.as_ref().map_err(Clone::clone)),
                     )
                     .await?
                 }
@@ -878,12 +880,30 @@ impl CoreHandle {
     }
 }
 
-/// The KEDA ScaledObject kind, if `target`'s cluster serves it.
-async fn scaled_object_kind(core: &CoreHandle, target: &WriteTarget) -> Option<KindInfo> {
-    let discovery = core.discovery(&target.cluster).await?;
-    discovery
-        .kind(&KindId::new("keda.sh", "scaledobjects"))
-        .cloned()
+/// The KEDA ScaledObject kind, if `target`'s cluster serves it. Its absence from a discovery that
+/// could not vouch for KEDA's group proves nothing, and is a gap.
+async fn scaled_object_kind(
+    core: &CoreHandle,
+    target: &WriteTarget,
+) -> Option<blast_radius::Reading<KindInfo>> {
+    scaled_objects_in(core.discovery(&target.cluster).await.as_deref())
+}
+
+fn scaled_objects_in(
+    discovery: Option<&crate::discovery::ClusterDiscovery>,
+) -> Option<blast_radius::Reading<KindInfo>> {
+    let unknown = || blast_radius::Gap::failed("whether the cluster serves KEDA is not known");
+    let Some(discovery) = discovery else {
+        return Some(Err(unknown()));
+    };
+    match discovery.kind(&KindId::new("keda.sh", "scaledobjects")) {
+        Some(kind) => Some(Ok(kind.clone())),
+        None => discovery
+            .incomplete_groups
+            .iter()
+            .any(|group| group == "keda.sh")
+            .then(|| Err(unknown())),
+    }
 }
 
 async fn kind_of(core: &CoreHandle, target: &WriteTarget) -> Result<KindInfo, WriteError> {

@@ -78,8 +78,13 @@ async fn run(command: Command, target: &Target, cx: &mut AsyncApp) -> Result<Val
         Command::TypeText { text } => type_text(target, cx, &text).await,
         Command::PressKey { key } => {
             let handled = in_window(target, cx, |window, cx| {
-                Keystroke::parse_with_os(&key, cx.platform_info().os)
-                    .map(|k| window.dispatch_keystroke(keys::with_shift(k), cx))
+                Keystroke::parse_with_os(&key, cx.platform_info().os).map(|k| {
+                    let name = k.key.clone();
+                    let handled = window.dispatch_keystroke(keys::with_shift(k), cx);
+                    // Pressed and let go: the next one is no repeat.
+                    crate::ui::confirm_keys::released(&name, cx);
+                    handled
+                })
             })?
             .map_err(|e| Error::new(ErrorCode::InvalidArgs, format!("press_key: {e}")))?;
             settle(target, cx).await;
@@ -160,7 +165,11 @@ async fn type_text(target: &Target, cx: &mut AsyncApp, text: &str) -> Result<Val
         handled += in_window(target, cx, |window, cx| {
             chunk
                 .iter()
-                .filter(|k| window.dispatch_keystroke((*k).clone(), cx))
+                .filter(|k| {
+                    let handled = window.dispatch_keystroke((*k).clone(), cx);
+                    crate::ui::confirm_keys::released(&k.key, cx);
+                    handled
+                })
                 .count()
         })?;
         cx.background_executor().timer(Duration::ZERO).await;
