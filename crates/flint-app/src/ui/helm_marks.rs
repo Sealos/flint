@@ -150,8 +150,8 @@ pub(super) fn shown(
                 || release.namespace.to_lowercase().contains(&filter)
         })
         .collect();
-    // Stable, so releases of one mark stay in the list's order.
-    shown.sort_by_key(|&ix| marks[ix]);
+    // Stable, so releases of one mark stay in the list's order, as do all that are no problem.
+    shown.sort_by_key(|&ix| marks[ix].min(Mark::Pending));
     shown
 }
 
