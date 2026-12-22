@@ -9,6 +9,11 @@
 //! - **Off by default.** The workspace's key context carries `keymap = terminal` only while the
 //!   setting says so, and every alias applies only under that context. Switching the setting
 //!   switches the keys at once, with no rebinding.
+//! - **Only what is on screen.** The keys that move over the rows or act on the selected object
+//!   apply only while the workspace's key context says `rows = shown` and `object = shown`: not
+//!   on Home, in the Alerts inbox, or wherever else the object is not drawn
+//!   ([`Workspace::shown_detail`](super::workspace::Workspace::shown_detail)). The keys that act
+//!   on the object also stay out of the dock tabs with rows of their own.
 //! - **Plain keys stay out of text.** An alias never fires in a text field or a shell tab, where
 //!   the letters are typed.
 //!
@@ -25,9 +30,26 @@ use super::registry;
 const KEY: &str = "keymap";
 /// The value of [`KEY`] while the terminal-style keymap is on.
 const TERMINAL_VALUE: &str = "terminal";
+/// The key context entry that says whether the selection may move.
+const ROWS: &str = "rows";
+/// The key context entry that says whether the selected object is on screen.
+const OBJECT_KEY: &str = "object";
+/// The value of [`ROWS`] and [`OBJECT_KEY`] while they are.
+const SHOWN_VALUE: &str = "shown";
 
 /// Plain keys in the window: not in a text field, not in a shell tab.
 const PLAIN: &str = "Workspace && keymap == terminal && !Input && !Terminal && !SettingsView && !Compare && !Recordings && !ActionLog";
+/// [`PLAIN`] while the list or its detail is on screen: the keys of the list.
+const LIST: &str = "Workspace && keymap == terminal && rows == shown && !Input && !Terminal && !SettingsView && !Compare && !Recordings && !ActionLog";
+/// [`PLAIN`] while the selected object is on screen, outside the dock tabs with rows of their own: the keys that act on the selected
+/// object, which is not the row selected there.
+const OBJECT: &str = "Workspace && keymap == terminal && object == shown && !Input && !Terminal && !SettingsView && !Compare && !Recordings && !ActionLog && !HelmReleases && !PortForwards";
+/// The rows of the Helm and Port Forwards tabs, also with the dock over the main area.
+const DOCK_ROWS: &str =
+    "((Workspace && keymap == terminal) > (HelmReleases || PortForwards)) && !Input";
+/// A row with its own menu outside the list: a forward, or a problem on Home.
+const ROW_MENU: &str =
+    "((Workspace && keymap == terminal) > (PortForwards || ProblemRow)) && !Input";
 /// Plain keys while focus is in the cluster sidebar, over [`PLAIN`] (deeper, so they win).
 const SIDEBAR: &str = "((Workspace && keymap == terminal) > ClusterSidebar) && !Input";
 /// The same for the navigation.
@@ -68,10 +90,14 @@ const fn alias(
 /// registered actions, which open the confirmation.
 pub static ALIASES: &[Alias] = &[
     // Moving over the rows.
-    alias("resource_list::SelectNext", &["j"], PLAIN),
-    alias("resource_list::SelectPrev", &["k"], PLAIN),
-    alias("resource_list::SelectFirst", &["g"], PLAIN),
-    alias("resource_list::SelectLast", &["shift-g"], PLAIN),
+    alias("resource_list::SelectNext", &["j"], LIST),
+    alias("resource_list::SelectPrev", &["k"], LIST),
+    alias("resource_list::SelectFirst", &["g"], LIST),
+    alias("resource_list::SelectLast", &["shift-g"], LIST),
+    alias("resource_list::SelectNext", &["j"], DOCK_ROWS),
+    alias("resource_list::SelectPrev", &["k"], DOCK_ROWS),
+    alias("resource_list::SelectFirst", &["g"], DOCK_ROWS),
+    alias("resource_list::SelectLast", &["shift-g"], DOCK_ROWS),
     // The same letters in the panes that have their own arrows.
     alias("sidebar::SelectNextCluster", &["j"], SIDEBAR),
     alias("sidebar::SelectPreviousCluster", &["k"], SIDEBAR),
@@ -86,29 +112,43 @@ pub static ALIASES: &[Alias] = &[
     alias("logs::JumpToStart", &["g"], LOG_VIEW),
     alias("logs::JumpToEnd", &["shift-g"], LOG_VIEW),
     // Filter, resource switcher, help.
-    alias("resource_list::FocusFilter", &["/"], PLAIN),
+    alias("resource_list::FocusFilter", &["/"], LIST),
     alias("logs::FocusSearch", &["/"], LOG_VIEW),
     alias("palette::ToggleResourceSwitcher", &[":"], PLAIN),
     alias("palette::ToggleCommandPalette", &["?"], PLAIN),
     alias("workspace::ShowAllNamespaces", &["0"], PLAIN),
     // The selected object.
-    alias("detail::ShowOverview", &["d"], PLAIN),
-    alias("detail::ShowYaml", &["y"], PLAIN),
-    alias("detail::EditYaml", &["e"], PLAIN),
-    alias("detail::OpenLogs", &["l"], PLAIN),
-    alias("detail::OpenPreviousLogs", &["p"], PLAIN),
-    alias("detail::OpenShell", &["s"], PLAIN),
-    alias("resource_list::ShowRowMenu", &["m"], PLAIN),
+    alias("detail::ShowOverview", &["d"], OBJECT),
+    alias("detail::ShowYaml", &["y"], OBJECT),
+    alias("detail::EditYaml", &["e"], OBJECT),
+    alias("detail::OpenLogs", &["l"], OBJECT),
+    alias("detail::OpenPreviousLogs", &["p"], OBJECT),
+    alias("detail::OpenShell", &["s"], OBJECT),
+    alias("resource_list::ShowRowMenu", &["m"], OBJECT),
+    alias("resource_list::ShowRowMenu", &["m"], ROW_MENU),
     // Delete asks first, as the row menu's Delete does.
-    alias("workspace::DeleteObject", &["ctrl-d"], PLAIN),
+    alias("workspace::DeleteObject", &["ctrl-d"], OBJECT),
 ];
 
-/// The workspace's key context under `keymap`.
-pub fn workspace_context(keymap: Keymap) -> KeyContext {
+/// What of the workspace the keys may reach: what is on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reach {
+    pub rows: bool,
+    pub object: bool,
+}
+
+/// The workspace's key context under `keymap`, its keys going as far as `reach`.
+pub fn workspace_context(keymap: Keymap, reach: Reach) -> KeyContext {
     let mut context = KeyContext::default();
     context.add(registry::WORKSPACE);
     if keymap == Keymap::Terminal {
         context.set(KEY, TERMINAL_VALUE);
+    }
+    if reach.rows {
+        context.set(ROWS, SHOWN_VALUE);
+    }
+    if reach.object {
+        context.set(OBJECT_KEY, SHOWN_VALUE);
     }
     context
 }
@@ -174,7 +214,16 @@ pub fn with_aliases(
 mod tests {
     use gpui_kit::{KeyBindingContextPredicate, Keystroke};
 
-    use super::{ALIASES, Keymap, is_on, registry, workspace_context};
+    use super::{ALIASES, Keymap, Reach, is_on, registry, workspace_context};
+
+    const ALL: Reach = Reach {
+        rows: true,
+        object: true,
+    };
+    const NONE: Reach = Reach {
+        rows: false,
+        object: false,
+    };
 
     // covers UP-155
     #[test]
@@ -244,7 +293,7 @@ mod tests {
     #[test]
     fn aliases_do_not_apply_where_something_else_has_the_keyboard() {
         let stack = |inner: &[&str]| {
-            let mut stack = vec![workspace_context(Keymap::Terminal)];
+            let mut stack = vec![workspace_context(Keymap::Terminal, ALL)];
             for name in inner {
                 let mut c = gpui_kit::KeyContext::default();
                 c.add(*name);
@@ -252,7 +301,8 @@ mod tests {
             }
             stack
         };
-        for alias in ALIASES.iter().filter(|a| a.context == super::PLAIN) {
+        let windowed = [super::PLAIN, super::LIST, super::OBJECT];
+        for alias in ALIASES.iter().filter(|a| windowed.contains(&a.context)) {
             let predicate = KeyBindingContextPredicate::parse(alias.context).unwrap();
             assert!(
                 predicate.depth_of(&stack(&["ResourceList"])).is_some(),
@@ -275,12 +325,68 @@ mod tests {
         }
     }
 
+    // covers UP-155: with the list and the detail covered, no key moves over the hidden rows or
+    // acts on the hidden object, wherever focus is; the dock's own rows keep theirs.
+    #[test]
+    fn covered_rows_and_objects_have_no_keys() {
+        let applies = |alias: &super::Alias, shown: Reach, inner: &[&str]| {
+            let mut stack = vec![workspace_context(Keymap::Terminal, shown)];
+            for name in inner {
+                let mut c = gpui_kit::KeyContext::default();
+                c.add(*name);
+                stack.push(c);
+            }
+            KeyBindingContextPredicate::parse(alias.context)
+                .unwrap()
+                .depth_of(&stack)
+                .is_some()
+        };
+        let keys = |shown: Reach, inner: &[&str]| {
+            let mut keys: Vec<_> = ALIASES
+                .iter()
+                .filter(|a| applies(a, shown, inner))
+                .flat_map(|a| a.keys.iter().copied())
+                .collect();
+            keys.sort_unstable();
+            keys.dedup();
+            keys
+        };
+        // A narrow window on a list whose filter hides the selected row.
+        let rows_only = Reach {
+            rows: true,
+            object: false,
+        };
+        assert_eq!(
+            keys(rows_only, &["ResourceList"]),
+            ["/", "0", ":", "?", "g", "j", "k", "shift-g"]
+        );
+        let window = ["0", ":", "?"];
+        for inner in [&["Home"][..], &["Dock"], &[]] {
+            assert_eq!(keys(NONE, inner), window, "{inner:?}");
+        }
+        assert_eq!(keys(NONE, &["Home", "ProblemRow"]), ["0", ":", "?", "m"]);
+        let rows = ["0", ":", "?", "g", "j", "k", "shift-g"];
+        assert_eq!(keys(NONE, &["Dock", "HelmReleases"]), rows);
+        // Beside a list on screen, the dock's rows still do not lend their focus to its object.
+        let rows = ["/", "0", ":", "?", "g", "j", "k", "shift-g"];
+        assert_eq!(keys(ALL, &["Dock", "HelmReleases"]), rows);
+        let rows = ["/", "0", ":", "?", "g", "j", "k", "m", "shift-g"];
+        assert_eq!(keys(ALL, &["Dock", "PortForwards"]), rows);
+        assert_eq!(
+            keys(ALL, &["ResourceList"]),
+            [
+                "/", "0", ":", "?", "ctrl-d", "d", "e", "g", "j", "k", "l", "m", "p", "s",
+                "shift-g", "y"
+            ]
+        );
+    }
+
     // covers UP-155: like the registry's plain-key rule, no alias is bound where typing happens.
     #[test]
     fn aliases_are_plain_keys_only_outside_inputs() {
         for alias in ALIASES {
             assert!(alias.context.contains("!Input"), "{}", alias.action);
-            if alias.context == super::PLAIN {
+            if [super::PLAIN, super::LIST, super::OBJECT].contains(&alias.context) {
                 assert!(alias.context.contains("!Terminal"), "{}", alias.action);
             }
         }
@@ -288,10 +394,10 @@ mod tests {
 
     #[test]
     fn the_context_carries_the_keymap_only_when_on() {
-        let off = workspace_context(Keymap::Default);
+        let off = workspace_context(Keymap::Default, ALL);
         assert!(off.contains(registry::WORKSPACE));
         assert!(!is_on(&[off]));
-        let on = workspace_context(Keymap::Terminal);
+        let on = workspace_context(Keymap::Terminal, NONE);
         assert!(on.contains(registry::WORKSPACE));
         assert!(is_on(&[on]));
     }

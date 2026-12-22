@@ -395,6 +395,8 @@ pub struct ResourceList {
     selected: Option<Selected>,
     /// The selected row's position in `rows`, if it is shown.
     selected_ix: Option<usize>,
+    /// The selected object's details are drawn beside the list or in its place.
+    details_shown: bool,
     /// The selected object disappeared from a synced list; reported once.
     selected_gone: bool,
     /// Scroll the selection into view once its position in the requested order is known.
@@ -625,6 +627,7 @@ impl ResourceList {
             saved_widths: widths,
             selected: None,
             selected_ix: None,
+            details_shown: true,
             selected_gone: false,
             reveal_selected: false,
             pending_select: None,
@@ -1607,6 +1610,28 @@ impl ResourceList {
             .position(|&i| &*self.shown.rows[i as usize].uid == uid)
     }
 
+    /// Whether the row of object `uid` is the selected one, among those listed.
+    pub(in crate::ui) fn lists_selected(&self, uid: &str) -> bool {
+        self.selected_ix
+            .and_then(|ix| self.rows.get(ix))
+            .map(|&ix| &self.shown.rows[ix as usize])
+            .is_some_and(|row| {
+                *row.uid == *uid
+                    && !self.problems.hides(&self.kind, &self.cluster, row)
+                    && !self.revision_excluded(row)
+            })
+    }
+
+    /// Whether the selected object's details are drawn, as the workspace last said.
+    pub(in crate::ui) fn details_shown(&self) -> bool {
+        self.details_shown
+    }
+
+    pub(in crate::ui) fn set_details_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
+        self.details_shown = shown;
+        cx.notify();
+    }
+
     pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
         self.clear_selection_as(ListEvent::Selected(None), cx);
     }
@@ -2445,12 +2470,17 @@ impl ResourceList {
         }
     }
 
-    /// What the list says when a filter hides the selected object's row and its details still
-    /// show: its namespace is outside the namespace filter (opened from the resource switcher),
+    /// What the list says when a filter hides the selected object's row, and whether its details
+    /// still show: its namespace is outside the namespace filter (opened from the resource switcher),
     /// or the rows computed for the current text exclude it.
     pub(in crate::ui) fn filtered_out_text(&self) -> Option<String> {
         let selected = self.selected.as_ref()?;
         let filter = self.scope();
+        let details = if self.details_shown {
+            "; its details are shown"
+        } else {
+            ""
+        };
         if let Some(namespace) = selected.namespace.as_deref()
             && self.namespaced
             && !filter.is_empty()
@@ -2458,7 +2488,7 @@ impl ResourceList {
         {
             return Some(format!(
                 "{} is in namespace {namespace}, outside the namespace filter, so its row is \
-                 hidden; its details are shown.",
+                 hidden{details}.",
                 selected.name
             ));
         }
@@ -2468,7 +2498,7 @@ impl ResourceList {
             && self.hidden_selected.as_deref() == Some(&*selected.uid);
         hidden_by_text.then(|| {
             format!(
-                "{} does not match the text filter, so its row is hidden; its details are shown.",
+                "{} does not match the text filter, so its row is hidden{details}.",
                 selected.name
             )
         })
