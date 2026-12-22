@@ -236,7 +236,7 @@ impl DetailView {
 
     /// The edit bar's note that fields are not checked, with why in its tooltip.
     pub(super) fn render_syntax_only(&self) -> Option<AnyElement> {
-        let (note, why) = self.checked_edit()?.syntax_only.as_ref()?;
+        let &(note, ref why) = self.checked_edit()?.syntax_only.as_ref()?;
         let why = SharedString::from(why.clone());
         Some(
             div()
@@ -244,7 +244,7 @@ impl DetailView {
                 .test_support()
                 .min_w_0()
                 .truncate()
-                .child(*note)
+                .child(note)
                 .tooltip(move |window, cx| Tooltip::new(format!("{note}. {why}")).build(window, cx))
                 .into_any_element(),
         )
@@ -272,8 +272,6 @@ impl DetailView {
         let step = |id: &'static str, label: &'static str| Button::new(id).xsmall().label(label);
         Some(
             h_flex()
-                .id("yaml-edit-problems")
-                .test_support()
                 .flex_none()
                 .gap_1()
                 .px_1()
@@ -309,6 +307,8 @@ impl DetailView {
                             .on_click(registry::on_click(NextYamlProblem)),
                     )
                 })
+                .id("yaml-edit-problems")
+                .test_support()
                 .into_any_element(),
         )
     }

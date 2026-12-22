@@ -1091,7 +1091,7 @@ impl DetailView {
         Self::bind_actions(OnView::new(element, cx)).into_element()
     }
 
-    fn show_tab(&mut self, tab: DetailTab, cx: &mut Context<Self>) {
+    pub(super) fn show_tab(&mut self, tab: DetailTab, cx: &mut Context<Self>) {
         if self.tab != tab {
             self.tab = tab;
             cx.notify();
