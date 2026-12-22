@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 
 use super::super::capture::EARLIER_LOGS_MISSING;
+use super::super::export_read::{PAGE_BYTES, WORK};
 use super::super::identity::ConnectionIdentity;
 use super::super::scrub::LogSource;
 use super::super::store::{Batch, EventRow, Retention, SampleRow, Store};
@@ -772,4 +773,89 @@ fn a_formula_after_a_semicolon_or_a_line_break_is_quoted() {
     assert_eq!(csv("a\n+1"), "\"a\n'+1\"");
     assert_eq!(csv("a\t@b"), "\"a\t'@b\"");
     assert_eq!(csv("a=b, c-d"), "\"a=b, c-d\"");
+}
+
+// A short range late in a long recording reads about as much as in a short recording: neither
+// the rows before it nor the search for losses grows with what is stored.
+#[test]
+fn a_short_range_does_not_read_the_whole_recording() {
+    let work = |count: i64| {
+        let mut f = fixture();
+        lose(&mut f, &LogSource::new("web-0", "app"), 0);
+        let source = LogSource::new("web-1", "app");
+        f.lines(&source, (0..count).map(|n| (n, format!("line {n}"))));
+        lose(&mut f, &source, count + 1_000);
+        WORK.set(0);
+        let exported = f.export(range(count - 10, count));
+        assert_eq!(exported.lines, 10);
+        assert!(says(&exported, "web-0/app") && says(&exported, "web-1/app"));
+        WORK.get()
+    };
+    let (short, long) = (work(3_000), work(30_000));
+    assert!(
+        short > 0 && long < short * 11 / 10,
+        "{short} and {long} steps"
+    );
+}
+
+// A page ends at its bytes too, so long lines do not fill memory.
+#[test]
+fn a_page_is_bounded_by_bytes() {
+    let mut f = fixture();
+    let source = LogSource::new("web-1", "app");
+    let text = "x".repeat(60 * 1024);
+    f.lines(&source, (0..50).map(|n| (n / 25, text.clone())));
+    let reader = Reader::open(f.data.path()).unwrap().unwrap();
+
+    let (mut lines, mut pages) = (Rows::lines(), Vec::new());
+    loop {
+        let page = lines.next(&reader, f.id, range(0, 10)).unwrap();
+        pages.push(page.rows.len());
+        if !page.more {
+            break;
+        }
+    }
+
+    assert_eq!(pages.iter().sum::<usize>(), 50);
+    assert!(pages.len() >= 3, "{pages:?}");
+    assert!(pages.iter().all(|rows| rows * text.len() < 2 * PAGE_BYTES));
+}
+
+#[test]
+fn only_drafts_a_crash_left_are_removed() {
+    let out = tempfile::tempdir().unwrap();
+    let draft = |name: &str| {
+        let path = out.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join(LOGS_FILE), "lines").unwrap();
+        path
+    };
+    let left = draft(".flint-export-left");
+    drop(mark_draft(&left).unwrap());
+    let running = draft(".flint-export-running");
+    let mark = mark_draft(&running).unwrap();
+    let unmarked = draft(".flint-export-unmarked");
+    let other_mark = draft(".flint-export-other");
+    std::fs::write(other_mark.join(DRAFT_FILE), "something else").unwrap();
+    let other_name = draft("export");
+    drop(mark_draft(&other_name).unwrap());
+    let more_in_it = draft(".flint-export-more");
+    drop(mark_draft(&more_in_it).unwrap());
+    std::fs::write(more_in_it.join("notes.txt"), "mine").unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    drop(mark_draft(elsewhere.path()).unwrap());
+    std::os::unix::fs::symlink(elsewhere.path(), out.path().join(".flint-export-link")).unwrap();
+
+    assert_eq!(remove_abandoned_drafts(out.path()).unwrap(), 1);
+
+    assert!(!left.exists());
+    for kept in [&running, &unmarked, &other_mark, &other_name] {
+        assert!(kept.join(LOGS_FILE).exists(), "{}", kept.display());
+    }
+    assert!(more_in_it.join("notes.txt").exists());
+    assert!(elsewhere.path().join(DRAFT_FILE).exists());
+
+    drop(mark);
+    assert_eq!(remove_abandoned_drafts(out.path()).unwrap(), 1);
+    assert!(!running.exists());
 }

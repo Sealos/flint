@@ -2,28 +2,32 @@
 //! and metric samples as CSV, and a README that says what the folder covers and what it lacks.
 //!
 //! An export leaves Flint's data directory, so it holds no more than it needs: what the recording
-//! stored, redacted once more, and the names that say where it came from. It never holds the
-//! server's address. Redaction is best effort, which the README says.
+//! stored, redacted once more, and the names that say where it came from. A context's name that
+//! can be a server's address is hidden. Redaction is best effort, which the README says.
 //!
 //! Rows are read a page at a time through a [`Reader`], so an export never holds a recording in
 //! memory and never blocks what is being recorded. The folder is filled under a hidden name next
 //! to its destination and gets its own name only once it is whole.
 // module-tests: export_tests.rs
 
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions, Permissions};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read as _, Write};
+use std::net::IpAddr;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
 
 use jiff::Timestamp;
 
-use super::read::{Answer, Contents, Gap, MAX_READ_ROWS, Query, Reader, RecordingSummary};
+use super::export_read::{Losses, MAX_NAMED, MissingLog, Page, Rows, StreamLoss};
+use super::read::{Answer, Gap, Query, Reader, RecordingSummary};
 use super::scrub::{CUT_MARKER, scrub};
-use super::store::{EventKind, GapReason, RecordingError, RecordingId, RecordingTarget, now_ms};
-use super::{StoredEvent, StoredLine};
+use super::store::{
+    EventKind, GapReason, RecordingError, RecordingId, RecordingTarget, SampleRow, now_ms,
+};
+use super::{Missed, StoredEvent, StoredLine, TrackReads};
 use crate::display::single_line;
+use crate::incident_history::shared_context;
 use crate::logs::strip_controls;
 
 const README_FILE: &str = "README.txt";
@@ -31,17 +35,23 @@ const LOGS_FILE: &str = "logs.txt";
 const EVENTS_FILE: &str = "events.csv";
 const METRICS_FILE: &str = "metrics.csv";
 
-/// Rows of each kind one page reads. A stored text is at most 64 KiB, so a page stays small
-/// whatever it holds.
-const PAGE_ROWS: usize = 256;
+/// How the hidden folder an export is filled in starts.
+const DRAFT_PREFIX: &str = ".flint-export-";
+/// In every draft, locked while its export runs: what tells a draft left by a crash.
+const DRAFT_FILE: &str = ".flint-export-draft";
+const DRAFT_MARK: &str = "Flint: an unfinished recording export. Safe to delete.\n";
+/// Everything a draft can hold, its mark last.
+const DRAFT_FILES: [&str; 5] = [
+    LOGS_FILE,
+    EVENTS_FILE,
+    METRICS_FILE,
+    README_FILE,
+    DRAFT_FILE,
+];
+
 /// How long nothing may be stored at an end of the range before the README points it out.
 /// Samples come every 15 seconds.
 const QUIET_MS: i64 = 60_000;
-/// How far past the range a loss is looked for: a loss is marked when it is noticed, which is a
-/// little after the lines it took.
-const LATE_MARKER_MS: i64 = 60_000;
-/// Most log streams the README names for a loss outside the range.
-const MAX_NAMED_STREAMS: usize = 100;
 
 /// The time to export: from `from_ms` up to but not including `to_ms`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,8 +87,9 @@ pub enum ExportError {
 
 /// Writes `range` of recording `id` to a new folder at `folder`, readable by its owner only.
 ///
-/// `folder` must not exist and its parent must: nothing is ever replaced. It appears whole or not
-/// at all. `cancelled` is asked before every page and before the folder gets its name.
+/// `folder` must not exist and its parent must: no file is ever replaced, only at most an empty
+/// folder made there in the last moment. It appears whole or not at all. `cancelled` is asked
+/// before every page and before the folder gets its name.
 ///
 /// Reads and writes files for as long as it takes: never call it on the UI or an async thread.
 pub fn export(
@@ -93,56 +104,53 @@ pub fn export(
     }
     refuse_existing(folder)?;
     let exported_ms = now_ms();
-    let summary = summary(reader, id)?;
+    let summary = reader.recording(id)?;
+    let was_running = summary.running();
     let before = bounds(reader, id)?;
 
-    let parent = match folder.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
+    let parent = parent_of(folder);
     // Removed when dropped, so a failed or cancelled export leaves nothing.
     let draft = tempfile::Builder::new()
-        .prefix(".flint-export-")
+        .prefix(DRAFT_PREFIX)
         .permissions(Permissions::from_mode(0o700))
         .tempdir_in(parent)?;
+    let mark = mark_draft(draft.path())?;
 
     let mut files = Files::create(draft.path(), &summary, range)?;
-    let crowded = pages(reader, id, range, &cancelled, |page| files.write(&page))?;
-    let lost_outside = markers_outside(reader, id, range, &cancelled)?;
-    let after = bounds(reader, id)?;
+    files.pauses = reader.pauses(id, range)?;
+    let (mut lines, mut events, mut samples) = (Rows::lines(), Rows::events(), Rows::samples());
+    each_page(reader, id, range, &cancelled, &mut lines, |row| {
+        files.write_line(&row)
+    })?;
+    files.write_pauses(i64::MAX)?;
+    each_page(reader, id, range, &cancelled, &mut events, |row| {
+        files.write_event(&row)
+    })?;
+    each_page(reader, id, range, &cancelled, &mut samples, |row| {
+        files.write_sample(&row)
+    })?;
+    if cancelled() {
+        return Err(ExportError::Cancelled);
+    }
 
-    let mut missing = Vec::new();
+    // Asked last, so what was lost meanwhile is told too. Fails if the recording was deleted,
+    // whose rows then stopped coming.
     let coverage = Coverage {
-        summary: &summary,
+        losses: reader.losses(id, range)?,
+        pauses: reader.pauses(id, range)?,
+        after: bounds(reader, id)?,
+        summary: reader.recording(id)?,
+        was_running,
         range,
         exported_ms,
         before,
-        after,
+        markers: files.markers,
     };
-    coverage.missing(&mut missing);
-    missing.extend(files.gaps.values().map(|gap| gap_note(gap, exported_ms)));
-    if files.markers > 0 {
-        missing.push(format!(
-            "Log lines were lost at {} marked in {LOGS_FILE} with \"{CUT_MARKER}\". After a loss, \
-             that log stream stored nothing until it restarted.",
-            counted(files.markers, "place", "places"),
-        ));
-    }
-    lost_outside.missing(&mut missing);
-    if let Some(first) = crowded.first() {
-        missing.push(format!(
-            "At {} there were {MAX_READ_ROWS} or more rows of one kind within one millisecond, \
-             the first at {}. Rows past the first {MAX_READ_ROWS} of such a moment are left out.",
-            counted(crowded.len() as u64, "moment", "moments"),
-            time(*first),
-        ));
-    }
-
     let exported = Exported {
         lines: files.lines,
         events: files.events,
         samples: files.samples,
-        missing,
+        missing: coverage.missing(),
     };
     files.finish()?;
     let mut readme = create(&draft.path().join(README_FILE))?;
@@ -157,9 +165,104 @@ pub fn export(
     refuse_existing(folder)?;
     std::fs::rename(draft.path(), folder)?;
     let _ = draft.keep();
-    // The export is whole and in place; a parent that cannot be synced does not undo that.
+    // The export is whole and in place: nothing from here on undoes that.
+    let _ = std::fs::remove_file(folder.join(DRAFT_FILE));
+    drop(mark);
     let _ = File::open(parent).and_then(|dir| dir.sync_all());
     Ok(exported)
+}
+
+fn parent_of(folder: &Path) -> &Path {
+    match folder.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+/// Marks `draft` as an export under way, for as long as the file is held.
+fn mark_draft(draft: &Path) -> io::Result<File> {
+    let mut mark = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(draft.join(DRAFT_FILE))?;
+    // Where a file can't be locked, the cleanup can't lock it either and leaves it.
+    let _ = mark.lock();
+    mark.write_all(DRAFT_MARK.as_bytes())?;
+    Ok(mark)
+}
+
+/// Removes from `parent` the drafts that exports left when Flint crashed or was killed, and
+/// returns how many. Drafts can hold logs.
+///
+/// Only a folder that has both a draft's name and the mark Flint writes in it is touched, never
+/// one whose export still runs, and only the files an export writes are deleted: a folder with
+/// anything else in it stays.
+pub fn remove_abandoned_drafts(parent: &Path) -> io::Result<usize> {
+    let mut removed = 0;
+    for entry in std::fs::read_dir(parent)? {
+        let entry = entry?;
+        let named = entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(DRAFT_PREFIX.as_bytes());
+        // Of the entry itself: a link is not followed.
+        if !named || !entry.file_type()?.is_dir() {
+            continue;
+        }
+        match remove_draft(&entry.path()) {
+            Ok(true) => removed += 1,
+            Ok(false) => {}
+            // The others are still tried.
+            Err(error) => tracing::debug!(%error, "an unfinished export was not removed"),
+        }
+    }
+    Ok(removed)
+}
+
+fn remove_draft(draft: &Path) -> io::Result<bool> {
+    let path = draft.join(DRAFT_FILE);
+    match std::fs::symlink_metadata(&path) {
+        Ok(found) if found.is_file() => {}
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    }
+    let mark = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)?;
+    if mark.try_lock().is_err() {
+        return Ok(false);
+    }
+    let mut text = String::new();
+    (&mark)
+        .take(DRAFT_MARK.len() as u64 + 1)
+        .read_to_string(&mut text)?;
+    if text != DRAFT_MARK {
+        return Ok(false);
+    }
+    for entry in std::fs::read_dir(draft)? {
+        let name = entry?.file_name();
+        if !DRAFT_FILES.iter().any(|file| name == *file) {
+            return Ok(false);
+        }
+    }
+    // The mark goes last, so a removal cut short can be finished later.
+    for file in [
+        LOGS_FILE,
+        EVENTS_FILE,
+        METRICS_FILE,
+        README_FILE,
+        DRAFT_FILE,
+    ] {
+        match std::fs::remove_file(draft.join(file)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    std::fs::remove_dir(draft)?;
+    Ok(true)
 }
 
 /// Refuses a destination that names anything already, a dangling link included.
@@ -171,16 +274,6 @@ fn refuse_existing(folder: &Path) -> Result<(), ExportError> {
     }
 }
 
-fn summary(reader: &Reader, id: RecordingId) -> Result<RecordingSummary, RecordingError> {
-    let Answer::List(listed) = reader.query(Query::List)? else {
-        unreachable!("a list answers a list");
-    };
-    listed
-        .into_iter()
-        .find(|summary| summary.id == id)
-        .ok_or(RecordingError::UnknownRecording)
-}
-
 fn bounds(reader: &Reader, id: RecordingId) -> Result<Option<(i64, i64)>, RecordingError> {
     let Answer::Bounds(bounds) = reader.query(Query::Bounds { id })? else {
         unreachable!("bounds answer bounds");
@@ -188,146 +281,31 @@ fn bounds(reader: &Reader, id: RecordingId) -> Result<Option<(i64, i64)>, Record
     Ok(bounds)
 }
 
-/// Gives `each` everything stored in `range`, in time order, a page at a time. Returns the
-/// moments that held as many rows of one kind as a read returns at most: later rows of the same
-/// millisecond cannot be read.
-///
-/// A gap that spans pages is in each of them.
-fn pages(
+/// Gives `each` every row of one kind in `range`, in time order, a page at a time.
+fn each_page<T>(
     reader: &Reader,
     id: RecordingId,
     range: ExportRange,
     cancelled: &impl Fn() -> bool,
-    mut each: impl FnMut(Contents) -> io::Result<()>,
-) -> Result<Vec<i64>, ExportError> {
-    let (mut at, mut limit) = (range.from_ms, PAGE_ROWS);
-    let mut crowded = Vec::new();
-    while at < range.to_ms {
+    rows: &mut Rows<T>,
+    mut each: impl FnMut(T) -> io::Result<()>,
+) -> Result<(), ExportError> {
+    loop {
         if cancelled() {
             return Err(ExportError::Cancelled);
         }
-        let Answer::Contents(mut page) = reader.query(Query::Contents {
-            id,
-            from_ms: at,
-            to_ms: range.to_ms,
-            limit,
-        })?
-        else {
-            unreachable!("contents answer contents");
-        };
-        // A kind that filled the page may have more rows at its last time: only what is before
-        // the earliest such time is whole.
-        let Some(whole_until) = whole_until(&page, limit) else {
-            each(page)?;
-            break;
-        };
-        if whole_until > at {
-            keep_before(&mut page, whole_until);
-            each(page)?;
-            (at, limit) = (whole_until, PAGE_ROWS);
-        } else if limit < MAX_READ_ROWS {
-            // The whole page is one millisecond: read more of it.
-            limit = (limit * 4).min(MAX_READ_ROWS);
-        } else {
-            crowded.push(at);
-            at += 1; // below `to_ms`, so it cannot overflow
-            keep_before(&mut page, at);
-            each(page)?;
-            limit = PAGE_ROWS;
+        let Page { rows: page, more } = rows.next(reader, id, range)?;
+        page.into_iter().try_for_each(&mut each)?;
+        if !more {
+            return Ok(());
         }
     }
-    Ok(crowded)
-}
-
-/// The earliest last time among the kinds that filled a page of `limit`, if any did.
-fn whole_until(page: &Contents, limit: usize) -> Option<i64> {
-    fn last<T>(rows: &[T], limit: usize, at: impl Fn(&T) -> i64) -> Option<i64> {
-        rows.last().filter(|_| rows.len() >= limit).map(at)
-    }
-    [
-        last(&page.lines, limit, |row| row.at_ms),
-        last(&page.events, limit, |row| row.at_ms),
-        last(&page.samples, limit, |row| row.at_ms),
-        last(&page.gaps, limit, |gap| gap.from_ms),
-    ]
-    .into_iter()
-    .flatten()
-    .min()
-}
-
-fn keep_before(page: &mut Contents, until: i64) {
-    page.lines.retain(|row| row.at_ms < until);
-    page.events.retain(|row| row.at_ms < until);
-    page.samples.retain(|row| row.at_ms < until);
-    page.gaps.retain(|gap| gap.from_ms < until);
 }
 
 /// Whether a line is the store's own mark of a loss. Only those are stored as truncated, so a
 /// container that logs the same text is not taken for one.
 fn is_marker(line: &StoredLine) -> bool {
     line.truncated && line.text.starts_with(CUT_MARKER)
-}
-
-/// Log streams with a loss marked outside the range, which can still have cost lines inside it.
-#[derive(Default)]
-struct LostOutside {
-    /// The last such loss of each pod and container.
-    streams: BTreeMap<(String, String), i64>,
-    /// There were more streams than are named.
-    more: bool,
-}
-
-impl LostOutside {
-    fn note(&mut self, line: StoredLine) {
-        let stream = (line.pod, line.container);
-        if self.streams.len() >= MAX_NAMED_STREAMS && !self.streams.contains_key(&stream) {
-            self.more = true;
-            return;
-        }
-        self.streams.insert(stream, line.at_ms);
-    }
-
-    fn missing(&self, missing: &mut Vec<String>) {
-        for ((pod, container), at_ms) in &self.streams {
-            missing.push(format!(
-                "{}/{} lost log lines, marked at {}, outside this range. After a loss a log \
-                 stream stores nothing until it restarts, so its lines in this range can be \
-                 missing.",
-                label(pod),
-                label(container),
-                time(*at_ms),
-            ));
-        }
-        if self.more {
-            missing.push("More log streams than named here lost lines outside this range.".into());
-        }
-    }
-}
-
-/// The losses marked before `range`, whose streams may not have restarted by then, and just
-/// after it, where a loss of its last lines is marked.
-fn markers_outside(
-    reader: &Reader,
-    id: RecordingId,
-    range: ExportRange,
-    cancelled: &impl Fn() -> bool,
-) -> Result<LostOutside, ExportError> {
-    let mut lost = LostOutside::default();
-    let around = [
-        (i64::MIN, range.from_ms),
-        (range.to_ms, range.to_ms.saturating_add(LATE_MARKER_MS)),
-    ];
-    for (from_ms, to_ms) in around {
-        let outside = ExportRange { from_ms, to_ms };
-        pages(reader, id, outside, cancelled, |page| {
-            page.lines
-                .into_iter()
-                .filter(is_marker)
-                .for_each(|line| lost.note(line));
-            Ok(())
-        })?;
-    }
-    Ok(lost)
 }
 
 /// The files being filled, and what went into them.
@@ -340,8 +318,9 @@ struct Files {
     samples: u64,
     /// Loss markers among the lines, not counted as lines.
     markers: u64,
-    /// The pauses met so far, by when they began.
-    gaps: BTreeMap<i64, Gap>,
+    /// The pauses to mark in the logs, and how many are.
+    pauses: Vec<Gap>,
+    paused: usize,
 }
 
 impl Files {
@@ -370,53 +349,42 @@ impl Files {
             events: 0,
             samples: 0,
             markers: 0,
-            gaps: BTreeMap::new(),
+            pauses: Vec::new(),
+            paused: 0,
         })
     }
 
-    fn write(&mut self, page: &Contents) -> io::Result<()> {
-        let mut gaps = Vec::new();
-        for gap in &page.gaps {
-            // The latest read of a gap wins: it can have closed since.
-            if self.gaps.insert(gap.from_ms, *gap).is_none() {
-                gaps.push(gap);
-            }
-        }
-        let mut gaps = gaps.into_iter().peekable();
-        for line in &page.lines {
-            while let Some(gap) = gaps.next_if(|gap| gap.from_ms <= line.at_ms) {
-                self.write_gap(gap)?;
-            }
-            self.write_line(line)?;
-        }
-        gaps.try_for_each(|gap| self.write_gap(gap))?;
-        for event in &page.events {
-            self.write_event(event)?;
-        }
-        for sample in &page.samples {
-            write!(
-                self.metrics_csv,
-                "{},{},{},{}\r\n",
-                time(sample.at_ms),
-                csv(&sample.pod),
-                sample.cpu_millicores,
-                sample.memory_bytes,
+    /// Marks the pauses that began by `until_ms` and are not marked yet.
+    fn write_pauses(&mut self, until_ms: i64) -> io::Result<()> {
+        while let Some(gap) = self.pauses.get(self.paused)
+            && gap.from_ms <= until_ms
+        {
+            writeln!(
+                self.logs,
+                "# {} paused: {}",
+                time(gap.from_ms),
+                reason(gap.reason)
             )?;
-            self.samples += 1;
+            self.paused += 1;
         }
         Ok(())
     }
 
-    fn write_gap(&mut self, gap: &Gap) -> io::Result<()> {
-        writeln!(
-            self.logs,
-            "# {} paused: {}",
-            time(gap.from_ms),
-            reason(gap.reason)
-        )
+    fn write_sample(&mut self, sample: &SampleRow) -> io::Result<()> {
+        write!(
+            self.metrics_csv,
+            "{},{},{},{}\r\n",
+            time(sample.at_ms),
+            csv(&label(&sample.pod)),
+            sample.cpu_millicores,
+            sample.memory_bytes,
+        )?;
+        self.samples += 1;
+        Ok(())
     }
 
     fn write_line(&mut self, line: &StoredLine) -> io::Result<()> {
+        self.write_pauses(line.at_ms)?;
         if is_marker(line) {
             self.markers += 1;
         } else {
@@ -444,8 +412,8 @@ impl Files {
             "{},{kind},{},{},{},{},{}\r\n",
             time(event.at_ms),
             csv(&scrub(&plain(&event.reason))),
-            csv(&event.object_kind),
-            csv(&event.object_name),
+            csv(&label(&event.object_kind)),
+            csv(&label(&event.object_name)),
             event.count,
             csv(&scrub(&plain(&event.message))),
         )?;
@@ -476,18 +444,40 @@ fn finish(file: BufWriter<File>) -> io::Result<()> {
         .sync_all()
 }
 
-/// What the recording covers of the range.
-struct Coverage<'a> {
-    summary: &'a RecordingSummary,
+/// What the recording covers of the range, and what it lost.
+struct Coverage {
+    /// As it was once every row was read.
+    summary: RecordingSummary,
+    /// It still recorded when the export began.
+    was_running: bool,
     range: ExportRange,
     exported_ms: i64,
     /// The first and last time anything was stored, before and after the rows were read.
     before: Option<(i64, i64)>,
     after: Option<(i64, i64)>,
+    pauses: Vec<Gap>,
+    /// Loss markers written to the logs.
+    markers: u64,
+    losses: Losses,
 }
 
-impl Coverage<'_> {
-    fn missing(&self, missing: &mut Vec<String>) {
+impl Coverage {
+    /// Everything known to be missing, a sentence each.
+    fn missing(&self) -> Vec<String> {
+        let mut missing = Vec::new();
+        self.ends(&mut missing);
+        missing.extend(
+            self.pauses
+                .iter()
+                .map(|gap| gap_note(gap, self.exported_ms)),
+        );
+        self.lost_logs(&mut missing);
+        self.uncaptured(&mut missing);
+        missing
+    }
+
+    /// Where the recording does not reach over the range.
+    fn ends(&self, missing: &mut Vec<String>) {
         let (from, to) = (self.range.from_ms, self.range.to_ms);
         let started = self.summary.started_ms;
         if started > from {
@@ -496,19 +486,17 @@ impl Coverage<'_> {
                 time(started)
             ));
         }
-        match self.summary.ended_ms {
-            Some(ended) if ended < to => missing.push(format!(
+        if self.was_running && to > self.exported_ms.saturating_sub(QUIET_MS) {
+            missing.push(format!(
+                "The recording had not ended when it was exported, at {}. What it stored after \
+                 that is not here.",
+                time(self.exported_ms)
+            ));
+        } else if let Some(ended) = self.summary.ended_ms.filter(|ended| *ended < to) {
+            missing.push(format!(
                 "The recording ended at {}, before the end of this range.",
                 time(ended)
-            )),
-            None if self.summary.running() && to > self.exported_ms - QUIET_MS => {
-                missing.push(format!(
-                    "The recording had not ended when it was exported, at {}. What it stored after \
-                 that is not here.",
-                    time(self.exported_ms)
-                ))
-            }
-            _ => {}
+            ));
         }
         if self.summary.abandoned && self.before.is_none_or(|(_, last)| last < to) {
             missing.push(
@@ -521,7 +509,7 @@ impl Coverage<'_> {
         // The part of the range the recording ran in.
         let start = from.max(started);
         let end = to.min(match (self.summary.ended_ms, self.before) {
-            (Some(ended), _) => ended,
+            (Some(ended), _) => ended.min(self.exported_ms),
             (None, Some((_, last))) if self.summary.abandoned => last,
             (None, _) => self.exported_ms,
         });
@@ -558,6 +546,116 @@ impl Coverage<'_> {
             );
         }
     }
+
+    fn lost_logs(&self, missing: &mut Vec<String>) {
+        if self.markers > 0 {
+            missing.push(format!(
+                "Log lines were lost at {} marked in {LOGS_FILE} with \"{CUT_MARKER}\". After a \
+                 loss, that log stream stored nothing until it restarted.",
+                counted(self.markers, "place", "places"),
+            ));
+        }
+        let stream = |loss: &StreamLoss| format!("{}/{}", label(&loss.pod), label(&loss.container));
+        for loss in &self.losses.before {
+            missing.push(format!(
+                "{} lost log lines before this range, noticed at {}. After a loss a log stream \
+                 stores nothing until it restarts, and it is not known to have restarted before \
+                 this range.",
+                stream(loss),
+                time(loss.at_ms),
+            ));
+        }
+        for loss in &self.losses.after {
+            missing.push(format!(
+                "{} lost log lines, noticed at {}, after this range. They may include lines of \
+                 this range.",
+                stream(loss),
+                time(loss.at_ms),
+            ));
+        }
+        for MissingLog { pod, at_ms } in &self.losses.unread {
+            missing.push(format!(
+                "The log of a failed container of {} could not be read, noticed at {}. It may \
+                 include lines of this range.",
+                label(pod),
+                time(*at_ms),
+            ));
+        }
+        if self.losses.more {
+            missing.push(format!(
+                "More log lines were lost than the {MAX_NAMED} losses of each kind nearest to \
+                 this range that are named here."
+            ));
+        }
+    }
+
+    /// What the store counts for the whole recording.
+    fn uncaptured(&self, missing: &mut Vec<String>) {
+        let lost = self.summary.uncaptured;
+        if lost.dropped_rows > 0 {
+            missing.push(format!(
+                "{} of logs, events or usage could not be stored over the whole recording. When \
+                 is not known for all of them, so some may be of this range.",
+                counted(lost.dropped_rows, "row", "rows"),
+            ));
+        }
+        if let Some(full) = lost.full_ms.filter(|full| *full < self.range.to_ms) {
+            missing.push(format!(
+                "The recording reached its size limit at {} and stored nothing after.",
+                time(full)
+            ));
+        }
+        if lost.pods_left_out > 0 {
+            missing.push(format!(
+                "Up to {} at once left out at the recording's pod limit.",
+                counted(lost.pods_left_out, "pod was", "pods were"),
+            ));
+        }
+        for (what, reads) in [("events", lost.events), ("CPU and memory", lost.usage)] {
+            missing.extend(reads.and_then(|reads| self.unread(what, reads)));
+        }
+    }
+
+    /// What checks that could not read a track cost the range. Checks that failed only before it
+    /// cost it nothing: one within it read the track again.
+    fn unread(&self, what: &str, reads: TrackReads) -> Option<String> {
+        let (why, at_ms) = reads
+            .last_missed
+            .filter(|(_, at)| *at >= self.range.from_ms || reads.missing_since_ms.is_some())?;
+        let why = match why {
+            Missed::Denied => "access denied",
+            Missed::Failed => "the read failed",
+            Missed::NotInstalled => "the cluster has no metrics-server",
+            Missed::TooMany => "the list was too long to read whole",
+        };
+        let since = reads.missing_since_ms.map_or(String::new(), |since| {
+            format!(" No check has read them since {}.", time(since))
+        });
+        Some(format!(
+            "The {what} of the recording could not be read in {} of {}, last at {}: {why}.{since}",
+            reads.missed,
+            counted(reads.missed.saturating_add(reads.read), "check", "checks"),
+            time(at_ms),
+        ))
+    }
+
+    /// What this export cannot tell.
+    fn unknown(&self) -> Vec<&'static str> {
+        let lost = self.summary.uncaptured;
+        let mut unknown = Vec::new();
+        if lost.events.is_none() {
+            unknown
+                .push("Whether the events could be read. None here does not mean there were none.");
+        }
+        if lost.usage.is_none() {
+            unknown.push(
+                "Whether CPU and memory could be read. None here does not mean there was none.",
+            );
+        }
+        unknown.push("Rows lost while the recordings file could not be written, until Flint has saved their count.");
+        unknown.push("The oldest pauses, when a recording paused very often.");
+        unknown
+    }
 }
 
 fn gap_note(gap: &Gap, exported_ms: i64) -> String {
@@ -579,8 +677,8 @@ fn reason(reason: GapReason) -> &'static str {
     }
 }
 
-fn readme_text(coverage: &Coverage<'_>, exported: &Exported) -> String {
-    let summary = coverage.summary;
+fn readme_text(coverage: &Coverage, exported: &Exported) -> String {
+    let summary = &coverage.summary;
     let mut text = String::new();
     let _ = write!(
         text,
@@ -602,11 +700,11 @@ fn readme_text(coverage: &Coverage<'_>, exported: &Exported) -> String {
          - {LOGS_FILE}: {}\n\
          - {EVENTS_FILE}: {}\n\
          - {METRICS_FILE}: {}\n\
-         In the CSV files, text that a spreadsheet could run as a formula starts with an added '.\n\
+         In the CSV files, a ' is added before text that a spreadsheet could run as a formula.\n\
          \n\
          Known to be missing\n",
         target(&summary.target),
-        label(&summary.context),
+        cluster(&summary.context),
         label(&summary.namespace),
         time(coverage.range.from_ms),
         time(coverage.range.to_ms),
@@ -625,15 +723,10 @@ fn readme_text(coverage: &Coverage<'_>, exported: &Exported) -> String {
     for sentence in &exported.missing {
         let _ = writeln!(text, "- {sentence}");
     }
-    text.push_str(
-        "\n\
-         Not known to this export\n\
-         - Whether events and usage could be read all the time. None here does not mean there \
-         were none.\n\
-         - Rows that were not stored because the recording was full or the disk was busy.\n\
-         - Pods left out at a recording's pod limit.\n\
-         - The oldest pauses, when a recording paused very often.\n",
-    );
+    text.push_str("\nNot known to this export\n");
+    for sentence in coverage.unknown() {
+        let _ = writeln!(text, "- {sentence}");
+    }
     text
 }
 
@@ -643,7 +736,7 @@ fn subject(summary: &RecordingSummary) -> String {
         "{} in {} on {}",
         target(&summary.target),
         label(&summary.namespace),
-        label(&summary.context)
+        cluster(&summary.context)
     )
 }
 
@@ -655,7 +748,30 @@ fn target(target: &RecordingTarget) -> String {
     }
 }
 
-/// A name on one line. A context's name can be anything, a URL with a password included.
+/// A context's name, hidden when it can be the server's address: by the rule of the incident
+/// handover, and when a part of it reads as a host.
+fn cluster(context: &str) -> String {
+    let shown = shared_context(context);
+    if shown != context || shown.split(['/', '@']).any(is_host) {
+        return "[redacted] (its name can be the server's address)".to_owned();
+    }
+    label(shown)
+}
+
+/// Whether `text` reads as a host: an address, a name with a port, or a dotted name that ends as
+/// a domain does.
+fn is_host(text: &str) -> bool {
+    let port =
+        |port: &str| (1..=5).contains(&port.len()) && port.bytes().all(|b| b.is_ascii_digit());
+    if text.parse::<IpAddr>().is_ok() || text.rsplit_once(':').is_some_and(|(_, end)| port(end)) {
+        return true;
+    }
+    text.trim_end_matches('.')
+        .rsplit_once('.')
+        .is_some_and(|(_, end)| end.len() >= 2 && end.bytes().all(|b| b.is_ascii_alphabetic()))
+}
+
+/// A name on one line, redacted as log text is.
 fn label(name: &str) -> String {
     single_line(&scrub(name))
 }
@@ -681,20 +797,26 @@ fn plain(text: &str) -> String {
 }
 
 /// `text` as one CSV field (RFC 4180). Events hold text that anyone who can write to the cluster
-/// chose, so one that a spreadsheet would run as a formula gets a quote before it.
+/// chose, so a quote goes before whatever a spreadsheet would run as a formula: at the start, and
+/// after each character that some spreadsheets split fields or rows at, whatever is quoted.
 fn csv(text: &str) -> String {
     const FORMULA: [char; 8] = [
         '=', '+', '-', '@', '\u{ff1d}', '\u{ff0b}', '\u{ff0d}', '\u{ff20}',
     ];
-    let quote = if text.trim_start().starts_with(FORMULA) {
-        "'"
+    let mut field = String::with_capacity(text.len() + 2);
+    let mut starts = true;
+    for c in text.chars() {
+        if starts && FORMULA.contains(&c) {
+            field.push('\'');
+        }
+        starts = matches!(c, ';' | '\t' | '\n' | '\r' | '|')
+            || (starts && (c.is_whitespace() || c == '"'));
+        field.push(c);
+    }
+    if field.contains([',', '"', '\n', '\r', ';', '\t']) {
+        format!("\"{}\"", field.replace('"', "\"\""))
     } else {
-        ""
-    };
-    if text.contains([',', '"', '\n', '\r']) {
-        format!("\"{quote}{}\"", text.replace('"', "\"\""))
-    } else {
-        format!("{quote}{text}")
+        field
     }
 }
 

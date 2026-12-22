@@ -13,6 +13,7 @@
 
 pub(crate) mod capture;
 mod export;
+mod export_read;
 mod identity;
 mod read;
 mod schema;
@@ -24,7 +25,7 @@ pub(crate) mod trigger;
 mod uncaptured;
 mod writer;
 
-pub use export::{ExportError, ExportRange, Exported, export};
+pub use export::{ExportError, ExportRange, Exported, export, remove_abandoned_drafts};
 pub use identity::{ConnectionIdentity, IdentityMaterial};
 pub use read::{
     Answer, Contents, Gap, MAX_LISTED, MAX_READ_ROWS, MAX_USAGE_SLOTS, Query, Reader,
