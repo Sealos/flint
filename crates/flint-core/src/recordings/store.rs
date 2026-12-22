@@ -18,6 +18,7 @@ use rusqlite::{
 use super::identity::ConnectionIdentity;
 use super::schema::{self, ROW_TABLES};
 use super::scrub::{CUT_MARKER, LogSource, gap_text, scrub};
+use super::uncaptured::{CheckReads, save_reads};
 
 /// The database, in Flint's data directory.
 pub const DATABASE_FILE: &str = "recordings.sqlite";
@@ -57,6 +58,9 @@ const MIN_RECORDING_BYTES: u64 = 16 * 1024;
 /// that its oldest closed gaps go. At most half a recording's budget goes to gaps.
 const GAP_COST: u64 = ROW_OVERHEAD;
 const MAX_GAPS: u64 = 1024;
+/// What of its budget a recording's rows leave free, for the gap marker that says where a starred
+/// one stopped storing: a marker with the usual pod and container names.
+const MARKER_RESERVE: u64 = 1024;
 /// How long SQLite waits for a lock, and how many times a write tries before giving up.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_ATTEMPTS: u32 = 3;
@@ -64,7 +68,8 @@ const WRITE_ATTEMPTS: u32 = 3;
 const MAX_DEFERRED_COUNTS: usize = 4096;
 
 /// How long recorded data is kept, and how much of it. Starred recordings are exempt from age and
-/// are never evicted: once they hold the whole budget, new rows are dropped and counted.
+/// are never evicted: once they hold the whole budget, new rows are dropped and counted. A starred
+/// recording that reaches its own budget stores nothing more until it is unstarred.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Retention {
     pub max_age: Duration,
@@ -190,6 +195,8 @@ struct Part<'a> {
     lines: &'a [LogRow],
     events: &'a [EventRow],
     samples: &'a [SampleRow],
+    /// How the check these rows are of went, for a check's part.
+    reads: Option<&'a CheckReads>,
 }
 
 impl Part<'_> {
@@ -892,11 +899,14 @@ impl Store {
         Ok(())
     }
 
-    /// Stars a recording, keeping it past retention, or unstars it.
+    /// Stars a recording, keeping it past retention, or unstars it. One still running that had
+    /// reached its size limit starred records again once unstarred, dropping its oldest rows.
     pub fn set_starred(&mut self, id: RecordingId, starred: bool) -> Result<(), RecordingError> {
         self.ensure_wal_room()?;
         let changed = self.conn.execute(
-            "UPDATE recordings SET starred = ?2 WHERE id = ?1",
+            "UPDATE recordings SET starred = ?2,
+                 full_ms = CASE WHEN ?2 = 0 AND ended_ms IS NULL THEN NULL ELSE full_ms END
+             WHERE id = ?1",
             params![id.0, starred],
         )?;
         if changed == 0 {
@@ -1043,6 +1053,17 @@ impl Store {
         current: &ConnectionIdentity,
         batch: Batch,
     ) -> Result<Appended, RecordingError> {
+        self.append_check(id, current, batch, CheckReads::default())
+    }
+
+    /// [`Self::append_whole`] of one check's rows, with how its reads went.
+    pub(crate) fn append_check(
+        &mut self,
+        id: RecordingId,
+        current: &ConnectionIdentity,
+        batch: Batch,
+        reads: CheckReads,
+    ) -> Result<Appended, RecordingError> {
         if !batch.lines.is_empty() {
             return Err(RecordingError::HasLines);
         }
@@ -1053,6 +1074,7 @@ impl Store {
             lines: &[],
             events: &clean.events,
             samples: &clean.samples,
+            reads: Some(&reads),
         };
         if !self.wal_has_room(self.part_frames_bytes(&part)) {
             return Err(RecordingError::LogFull);
@@ -1160,8 +1182,19 @@ impl Store {
     /// Adds to a recording's count of rows that were never stored, now or once the database takes
     /// writes again.
     pub(super) fn count_dropped(&mut self, id: RecordingId, rows: u64) {
+        if rows == 0 {
+            return;
+        }
         if !self.wal_has_room(self.small_write_bytes()) || self.save_dropped(id.0, rows).is_err() {
             self.defer_dropped(id.0, rows);
+        }
+    }
+
+    /// Adds the dropped rows not saved yet to a list of recordings.
+    pub(super) fn add_deferred_drops(&self, listed: &mut [super::RecordingSummary]) {
+        for summary in listed {
+            let deferred = self.deferred_drops.get(&summary.id.0).copied();
+            summary.uncaptured.dropped_rows += deferred.unwrap_or(0);
         }
     }
 
@@ -1450,13 +1483,20 @@ impl Store {
         current: &ConnectionIdentity,
         batch: Part<'_>,
     ) -> Result<Appended, RecordingError> {
-        let budget = self.retention.max_recording_bytes;
+        let budget = self.retention.max_recording_bytes - MARKER_RESERVE;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (starred, before) = check_on(&tx, id, current)?;
-        // A starred recording keeps what it has, so its budget limits what comes in.
-        let mut room = if starred {
+        let Accepting {
+            starred,
+            bytes: before,
+            full,
+        } = check_on(&tx, id, current)?;
+        // A starred recording keeps what it has, so its budget limits what comes in. Once a row
+        // did not fit nothing more goes in, however small: it says it stopped there.
+        let mut room = if starred && full {
+            0
+        } else if starred {
             budget.saturating_sub(before)
         } else {
             budget
@@ -1464,8 +1504,14 @@ impl Store {
         let mut added = 0u64;
         let mut outcome = Appended::default();
         let mut refused: Vec<&LogSource> = Vec::new();
+        let mut out_of_room = 0u64;
         let mut admit = |cost: u64| {
             if cost > room {
+                if starred {
+                    // From here on nothing fits, so what is kept has no hole before its end.
+                    room = 0;
+                    out_of_room += 1;
+                }
                 outcome.dropped += 1;
                 return false;
             }
@@ -1546,6 +1592,15 @@ impl Store {
         // Lines skipped for an earlier refusal in this part are dropped rows too.
         let dropped = outcome.stored + outcome.dropped;
         outcome.dropped += batch.rows().saturating_sub(dropped);
+        if out_of_room > 0 && !full {
+            tx.execute(
+                "UPDATE recordings SET full_ms = ?2 WHERE id = ?1",
+                params![id.0, now_ms()],
+            )?;
+        }
+        if let Some(reads) = batch.reads {
+            save_reads(&tx, id, reads)?;
+        }
         tx.execute(
             "UPDATE recordings SET bytes = ?2, dropped_rows = dropped_rows + ?3 WHERE id = ?1",
             params![id.0, total as i64, outcome.dropped as i64],
@@ -1709,17 +1764,26 @@ impl Store {
     }
 }
 
-/// Whether `id` may take rows from `current` now: its starred flag and bytes if so.
+/// What a recording that may take rows holds.
+struct Accepting {
+    starred: bool,
+    bytes: u64,
+    /// Starred, it reached its size limit.
+    full: bool,
+}
+
+/// Whether `id` may take rows from `current` now, and what it holds if so.
 fn check_on(
     conn: &Connection,
     id: RecordingId,
     current: &ConnectionIdentity,
-) -> Result<(bool, u64), RecordingError> {
-    type Row = (Vec<u8>, bool, Option<i64>, bool, i64, bool);
+) -> Result<Accepting, RecordingError> {
+    type Row = (Vec<u8>, bool, Option<i64>, bool, i64, bool, bool);
     let row: Option<Row> = conn
         .query_row(
             "SELECT c.identity, c.enabled, r.ended_ms, r.starred, r.bytes,
-                    EXISTS (SELECT 1 FROM gaps g WHERE g.recording_id = r.id AND g.to_ms IS NULL)
+                    EXISTS (SELECT 1 FROM gaps g WHERE g.recording_id = r.id AND g.to_ms IS NULL),
+                    r.full_ms IS NOT NULL
              FROM recordings r JOIN clusters c ON c.id = r.cluster_id WHERE r.id = ?1",
             [id.0],
             |row| {
@@ -1730,11 +1794,12 @@ fn check_on(
                     row.get(3)?,
                     row.get(4)?,
                     row.get(5)?,
+                    row.get(6)?,
                 ))
             },
         )
         .optional()?;
-    let Some((identity, enabled, ended, starred, bytes, paused)) = row else {
+    let Some((identity, enabled, ended, starred, bytes, paused, full)) = row else {
         return Err(RecordingError::UnknownRecording);
     };
     if identity != current.as_bytes() {
@@ -1749,7 +1814,11 @@ fn check_on(
     if paused {
         return Err(RecordingError::Paused);
     }
-    Ok((starred, bytes as u64))
+    Ok(Accepting {
+        starred,
+        bytes: bytes as u64,
+        full,
+    })
 }
 
 /// Where a recording's rows to evict are, oldest first across all of them: the row tables, then

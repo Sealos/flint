@@ -2,8 +2,9 @@
 //! its keys, that it reads no cluster, and that closing it releases what it made.
 
 use flint_core::recordings::{
-    Contents, EventKind, MAX_READ_ROWS, RecordingId, RecordingSummary, RecordingTarget,
-    StoredEvent, StoredLine, UsageSlot,
+    AutoRecordings, Contents, EventKind, MAX_READ_ROWS, Missed, NotRecorded, RecordingId,
+    RecordingSummary, RecordingTarget, StoredEvent, StoredLine, TrackReads, Uncaptured, Unrecorded,
+    UsageSlot,
 };
 use gpui_kit::component::Selectable as _;
 use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
@@ -14,6 +15,7 @@ use super::recordings::{
     LineRead, LineUpdate, Load, RecordingsView, Stretch, line_read, state_color,
 };
 use super::recordings_model::{LinesRead, TimeAxis, Timeline};
+use super::recordings_uncaptured::{FULL, NO_EVENTS};
 use super::registry::Scope;
 use super::registry::tests::assert_binds_scope;
 use super::support_tests::{TestWorkspace, WAIT, open_workspace};
@@ -43,6 +45,7 @@ fn summary(
         server: None,
         object: None,
         abandoned: false,
+        uncaptured: Default::default(),
     }
 }
 
@@ -1012,6 +1015,7 @@ fn state_colors_map_live_paused_and_starred() {
     assert_eq!(state_color("Paused", &theme), theme.warning);
     assert_eq!(state_color("Paused · Starred", &theme), theme.warning);
     assert_eq!(state_color("Starred", &theme), theme.muted_foreground);
+    assert_eq!(state_color(FULL, &theme), theme.warning);
 }
 
 #[gpui_kit::test]
@@ -1111,4 +1115,152 @@ async fn live_deltas_keep_only_the_newest_page_and_follow_same_time_lines(cx: &m
         assert_eq!(lines.last().unwrap().text, "next");
         assert_eq!(v.logs_drawn_at_end(), Some(true));
     });
+}
+
+/// The screen with one recording of `web`, running and starred, that misses `uncaptured`, opened
+/// on a minute with neither events nor usage.
+async fn opened_with(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    uncaptured: Uncaptured,
+) -> Entity<RecordingsView> {
+    let view = open_screen(cx, t).await;
+    let recording = RecordingSummary {
+        starred: true,
+        uncaptured,
+        ..summary(1, "prod", "web", 0, None)
+    };
+    view.update(cx, |view, cx| view.set_list(Ok(vec![recording]), cx));
+    cx.run_until_parked();
+    view
+}
+
+fn open_empty(cx: &mut TestAppContext, t: &TestWorkspace, view: &Entity<RecordingsView>) {
+    t.dispatch(cx, "recordings::OpenRecording", json!({"id": 1}))
+        .unwrap();
+    let mut empty = stretch(minute());
+    empty.timeline = Timeline::new(axis(), Contents::default(), &[]);
+    view.update(cx, |view, cx| {
+        view.set_stretch(RecordingId(1), Ok(empty), cx)
+    });
+    cx.run_until_parked();
+}
+
+// covers UP-113: a starred recording at its limit is shown full, not live, with what it lost,
+// in the list and on its timeline.
+#[gpui_kit::test]
+async fn a_full_starred_recording_is_not_shown_as_live(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let full = Uncaptured {
+        dropped_rows: 1_234,
+        full_ms: Some(30_000),
+        ..Uncaptured::default()
+    };
+    let view = opened_with(cx, &t, full).await;
+    let row = t.label(cx, ("recording-row", 1usize)).unwrap();
+    assert!(
+        row.ends_with("full: no longer recording, capture incomplete: 1,234 rows lost"),
+        "{row}"
+    );
+    open_empty(cx, &t, &view);
+    assert_eq!(t.label(cx, "recordings-state").as_deref(), Some(FULL));
+    assert_eq!(
+        t.label(cx, "recordings-incomplete").as_deref(),
+        Some("Capture incomplete: 1,234 rows lost")
+    );
+    let note = t.label(cx, ("recording-missing", 0usize)).unwrap();
+    assert!(note.starts_with("Full since "), "{note}");
+}
+
+// covers UP-112: events and usage the cluster refused are said on their tracks, never as an
+// empty stretch.
+#[gpui_kit::test]
+async fn tracks_that_could_not_be_read_say_so(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let denied = Some(TrackReads {
+        read: 0,
+        missed: 4,
+        last_missed: Some((Missed::Denied, 60_000)),
+        missing_since_ms: Some(0),
+    });
+    let read = Some(TrackReads {
+        read: 4,
+        missed: 0,
+        last_missed: None,
+        missing_since_ms: None,
+    });
+    let missing = Uncaptured {
+        events: denied,
+        usage: denied,
+        ..Uncaptured::default()
+    };
+    let view = opened_with(cx, &t, missing).await;
+    open_empty(cx, &t, &view);
+    assert_eq!(
+        t.label(cx, "recording-selected-event").as_deref(),
+        Some("Events could not be read: access denied")
+    );
+    for track in ["recording-cpu", "recording-memory"] {
+        assert_eq!(
+            t.label(cx, track).as_deref(),
+            Some("Usage could not be read: access denied")
+        );
+    }
+    assert!(t.label(cx, "recordings-incomplete").is_none());
+
+    let read = Uncaptured {
+        events: read,
+        ..Uncaptured::default()
+    };
+    let view = opened_with(cx, &t, read).await;
+    open_empty(cx, &t, &view);
+    assert_eq!(
+        t.label(cx, "recording-selected-event").as_deref(),
+        Some(NO_EVENTS)
+    );
+}
+
+// covers UP-111: a failing workload automatic recording left out is named above the list, with
+// why and a Record that asks the core, which refuses one it no longer tells.
+#[gpui_kit::test]
+async fn a_failing_workload_not_recorded_is_named_with_record(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let view = open_screen(cx, &t).await;
+    assert!(t.label(cx, "recordings-auto-summary").is_none());
+    let auto = AutoRecordings {
+        in_use: 4,
+        unrecorded: vec![Unrecorded {
+            cluster: "kind-alpha".into(),
+            definition: 1,
+            namespace: "shop".into(),
+            target: RecordingTarget::Workload {
+                kind: "Deployment".into(),
+                name: "web".into(),
+            },
+            why: NotRecorded::AllInUse,
+        }],
+    };
+    view.update(cx, |view, cx| view.set_auto(auto, cx));
+    cx.run_until_parked();
+    assert_eq!(
+        t.label(cx, "recordings-auto-summary").as_deref(),
+        Some("4 of 4 automatic recordings in use; 1 failing workload not recorded")
+    );
+    let named = t.label(cx, ("recordings-not-recorded", 0usize)).unwrap();
+    assert!(named.starts_with("Deployment web in shop on "), "{named}");
+    assert!(named.contains("all 4 automatic recordings"), "{named}");
+
+    t.click(cx, "recordings-record-0");
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        let refused = workspace.read(cx).action_error();
+        refused.is_some_and(|why| why.contains("Can't record Deployment web in shop"))
+    })
+    .await;
+    view.update(cx, |view, cx| view.set_auto(AutoRecordings::default(), cx));
+    cx.run_until_parked();
+    assert!(t.label(cx, "recordings-auto-summary").is_none());
 }

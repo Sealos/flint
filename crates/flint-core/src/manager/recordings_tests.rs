@@ -918,6 +918,7 @@ fn a_recording_whose_end_was_not_stored_lists_as_interrupted() {
         server: None,
         object: None,
         abandoned: false,
+        uncaptured: Default::default(),
     };
     let listed = |shared: &RecordingsShared| match shared
         .with_servers(crate::recordings::Answer::List(vec![open.clone()]))

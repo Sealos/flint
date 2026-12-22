@@ -89,7 +89,8 @@ them and replay one as a timeline of events, CPU and memory tracks and logs: cli
 jumps the logs to that moment, with **Zoom In**, **Zoom Out**, **Earlier** and **Later** to move through the
 recording. Replay works offline, and you can stop, star or delete recordings. Per-cluster **Record trouble**
 (Settings > Cluster overrides, off by default, only while the cluster is kept watching) starts a recording on its own
-when a workload hits `CrashLoopBackOff`, `OOMKilled` or a failed Job (at most 10 pods, 4 such recordings at once) and
+when a workload hits `CrashLoopBackOff`, `OOMKilled` or a failed Job (at most 10 pods and 4 hours, 4 such recordings at
+once; **Recordings** names any failing workload left out) and
 stops it once it has been healthy for 30 minutes, with one notification when it starts.
 
 **Change things, carefully.** On an unlocked cluster: YAML editing with a server dry-run and diff, Secret editing

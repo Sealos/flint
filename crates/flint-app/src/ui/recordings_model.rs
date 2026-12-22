@@ -13,6 +13,8 @@ use flint_core::recordings::{
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
+use super::recordings_uncaptured::{FULL, incomplete_text};
+
 /// How often a recording samples its pods' usage: one slot of a track per sample.
 pub const SAMPLE_STEP_MS: i64 = 15_000;
 /// Most slots a track holds: a longer recording widens each slot instead.
@@ -56,7 +58,7 @@ pub fn time_range_text(summary: &RecordingSummary, today: Timestamp, zone: &Time
 }
 
 /// The state a row or header shows next to the time: still recording, paused, starred, or both;
-/// or interrupted, when the Flint recording it is gone.
+/// full, when a starred one stores nothing more though it runs; or interrupted, when the Flint recording it is gone.
 pub fn state_text(summary: &RecordingSummary) -> Option<&'static str> {
     // Ended at the last it stored once a writer opened, it still says so.
     if summary.abandoned {
@@ -65,6 +67,9 @@ pub fn state_text(summary: &RecordingSummary) -> Option<&'static str> {
         } else {
             "Interrupted"
         });
+    }
+    if summary.full() {
+        return Some(FULL);
     }
     match (summary.ended_ms, summary.paused, summary.starred) {
         (None, true, true) => Some("Paused · Starred"),
@@ -119,6 +124,10 @@ pub fn row_label(
         label.push_str(", ");
         label.push_str(&state.to_lowercase());
     }
+    if let Some(missing) = incomplete_text(summary) {
+        label.push_str(", ");
+        label.push_str(&missing.to_lowercase());
+    }
     label
 }
 
@@ -126,7 +135,7 @@ pub fn row_label(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListRow {
     Cluster(String),
-    Recording(RecordingSummary),
+    Recording(Box<RecordingSummary>),
 }
 
 /// The recordings under their clusters, clusters by name, each cluster's newest first. A
@@ -157,7 +166,11 @@ pub fn list_rows(recordings: &[RecordingSummary], names: &ClusterNames) -> Vec<L
         } else {
             format!("{shown} (connection {nth})")
         }));
-        rows.extend(recordings.into_iter().cloned().map(ListRow::Recording));
+        rows.extend(
+            recordings
+                .into_iter()
+                .map(|r| ListRow::Recording(Box::new(r.clone()))),
+        );
     }
     rows
 }
@@ -452,6 +465,11 @@ impl Timeline {
             memory,
         }
     }
+
+    /// Whether no pod's usage was sampled in the stretch.
+    pub fn has_no_samples(&self) -> bool {
+        self.cpu.iter().chain(&self.memory).all(Option::is_none)
+    }
 }
 
 #[cfg(test)]
@@ -478,6 +496,7 @@ mod tests {
             server: None,
             object: None,
             abandoned: false,
+            uncaptured: Default::default(),
         }
     }
 
@@ -551,7 +570,7 @@ mod tests {
         let zone = TimeZone::UTC;
         let rows = list_rows(std::slice::from_ref(&recording), &names);
         assert_eq!(rows[0], ListRow::Cluster("blue".into()));
-        assert_eq!(rows[1], ListRow::Recording(recording.clone()));
+        assert_eq!(rows[1], ListRow::Recording(Box::new(recording.clone())));
         assert_eq!(
             row_label(&recording, &names, today, &zone),
             "Deployment web-1 in shop on blue, 00:01:00 – 00:02:00"
@@ -620,6 +639,18 @@ mod tests {
             state_text(&ended_interrupted),
             Some("Interrupted · Starred")
         );
+        // Starred and at its size limit: it runs, and is never shown as live.
+        let mut full = live_starred;
+        full.uncaptured.full_ms = Some(90_000);
+        full.uncaptured.dropped_rows = 12;
+        assert_eq!(state_text(&full), Some(FULL));
+        assert_eq!(
+            row_label(&full, &ClusterNames::default(), today, &zone),
+            "Deployment web-1 in shop on dev, since 00:01:00, full: no longer recording, \
+             capture incomplete: 12 rows lost"
+        );
+        full.ended_ms = Some(120_000);
+        assert_eq!(state_text(&full), Some("Starred"));
         assert_eq!(
             target_label(&RecordingTarget::Selector {
                 selector: "app=db".into()

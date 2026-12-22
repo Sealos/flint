@@ -37,8 +37,8 @@ use crate::recordings::trigger::{
     self, AutoRecorder, Culprit, Decision, Eligibility, MAX_AUTO_PODS, Trouble, troubles_of,
 };
 use crate::recordings::{
-    Answer, ConnectionIdentity, Contents, IdentityMaterial, Query, Reader, Recorder,
-    RecordingError, RecordingId, RecordingTarget, Retention, RunningRecording, Store,
+    Answer, AutoRecordings, ConnectionIdentity, Contents, IdentityMaterial, Query, Reader,
+    Recorder, RecordingError, RecordingId, RecordingTarget, Retention, RunningRecording, Store,
 };
 
 /// The key a recording's connection identity is made with.
@@ -101,6 +101,8 @@ pub(crate) struct RecordingsShared {
     /// still open in the file, though nothing records them. Listed as interrupted, never as
     /// running.
     unstored: Arc<Mutex<HashSet<RecordingId>>>,
+    /// How automatic recording stands, published after every pass and every start.
+    auto: Arc<watch::Sender<AutoRecordings>>,
 }
 
 /// The running recordings as last published, oldest first.
@@ -230,6 +232,22 @@ impl RecordingsShared {
     /// its workload replaced, its context changed, an automatic recording), is sent at once.
     pub(crate) fn watch(&self) -> watch::Receiver<Arc<[RunningRecording]>> {
         self.published.0.subscribe()
+    }
+
+    /// How automatic recording stands, as it changes: how many run, and what fails now and is
+    /// not recorded.
+    pub(crate) fn watch_auto(&self) -> watch::Receiver<AutoRecordings> {
+        self.auto.subscribe()
+    }
+
+    fn publish_auto(&self, now: AutoRecordings) {
+        self.auto.send_if_modified(|published| {
+            let changed = *published != now;
+            if changed {
+                *published = now;
+            }
+            changed
+        });
     }
 
     /// Publishes `running`, if it changed.
@@ -429,6 +447,45 @@ impl ClusterManager {
             previous: Vec::new(),
         };
         let object = Expected { uid: read.uid };
+        self.begin_recording(cluster, namespace, target, (reading, object), started);
+        tokio::spawn(async move {
+            let answer = answer
+                .await
+                .unwrap_or_else(|_| Err("the recording ended".into()));
+            let _ = reply.send(answer.map(|(id, _)| id));
+        });
+    }
+
+    /// Starts recording what automatic recording told as failing and not recorded
+    /// ([`crate::recordings::Unrecorded`]), as a recording made by hand: without its pod limit,
+    /// and never ended by it. As an automatic start it reads the lead-up and the failed
+    /// instances' logs, and is bound to the object found under the name now. Refused unless it is
+    /// still told, on the same connection definition.
+    pub(super) fn record_unrecorded(
+        &mut self,
+        cluster: String,
+        definition: u64,
+        namespace: String,
+        target: RecordingTarget,
+        reply: oneshot::Sender<Result<RecordingId, String>>,
+    ) {
+        let on = Eligibility::Recording { definition };
+        let culprits = (self.recordings.auto)
+            .culprits_of_unrecorded(&cluster, definition, &namespace, &target)
+            .filter(|_| self.auto_eligibility(&cluster) == on);
+        let Some(previous) = culprits else {
+            let _ = reply.send(Err(
+                "it recovered, is recorded by now, or its cluster changed".into(),
+            ));
+            return;
+        };
+        let reading = Reading {
+            since: lead_up(),
+            max_pods: usize::MAX,
+            previous,
+        };
+        let (started, answer) = oneshot::channel();
+        let object = Expected { uid: None };
         self.begin_recording(cluster, namespace, target, (reading, object), started);
         tokio::spawn(async move {
             let answer = answer
@@ -828,6 +885,12 @@ impl ClusterManager {
                 }
             }
         }
+        self.publish_auto();
+    }
+
+    fn publish_auto(&self) {
+        let now = self.recordings.auto.recordings();
+        self.recordings.shared.publish_auto(now);
     }
 
     /// Whether `cluster`'s trouble may be recorded now: opted in at the exact server it is
@@ -890,12 +953,8 @@ impl ClusterManager {
         let (reply, answer) = oneshot::channel();
         let internal = self.internal_tx.clone();
         let (namespace, target) = (trouble.namespace.clone(), trouble.target());
-        // What the cluster still keeps of the lead-up: a failed Job has stopped writing.
-        let since = Timestamp::now()
-            .checked_sub(trigger::BACKFILL)
-            .unwrap_or_else(|_| Timestamp::now());
         let reading = Reading {
-            since,
+            since: lead_up(),
             max_pods: MAX_AUTO_PODS,
             previous: culprits,
         };
@@ -956,6 +1015,7 @@ impl ClusterManager {
         self.recordings
             .auto
             .started(&cluster, &trouble, token, result, Instant::now());
+        self.publish_auto();
         let Some(id) = new else {
             return;
         };
@@ -1040,6 +1100,13 @@ impl ClusterManager {
             _ => Unavailable::Disconnected,
         })
     }
+}
+
+/// From when a recording of trouble reads logs: what the cluster still keeps of the lead-up, as a
+/// failed Job has stopped writing.
+fn lead_up() -> Timestamp {
+    let now = Timestamp::now();
+    now.checked_sub(trigger::BACKFILL).unwrap_or(now)
 }
 
 /// Refuses what can't be recorded before anything is read: a namespace or name that is not one,

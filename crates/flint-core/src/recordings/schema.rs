@@ -9,13 +9,16 @@ pub(super) const VERSION: i64 = MIGRATIONS.len() as i64;
 
 /// Each schema change, in order. Version `n` is the database after the first `n`. Only ever
 /// append: a database already at some version has had every step up to it.
-const MIGRATIONS: &[&str] = &[TABLES, OWNERS, INTERRUPTED];
+const MIGRATIONS: &[&str] = &[TABLES, OWNERS, INTERRUPTED, UNCAPTURED];
 
 /// The first version whose recordings name their writer ([`OWNERS`]).
 pub(super) const OWNERS_VERSION: i64 = 2;
 
 /// The first version that marks recordings a gone writer left open ([`INTERRUPTED`]).
 pub(super) const INTERRUPTED_VERSION: i64 = 3;
+
+/// The first version that says what a recording did not capture ([`UNCAPTURED`]).
+pub(super) const UNCAPTURED_VERSION: i64 = 4;
 
 /// The tables holding a recording's rows, each with `id`, `recording_id`, `at_ms` and `bytes`.
 pub(super) const ROW_TABLES: [&str; 3] = ["log_lines", "events", "metric_samples"];
@@ -102,6 +105,31 @@ const OWNERS: &str = "ALTER TABLE recordings ADD COLUMN owner TEXT NOT NULL DEFA
 /// than by its own: it then ends at the last it stored, and still lists as interrupted.
 const INTERRUPTED: &str = "ALTER TABLE recordings
     ADD COLUMN interrupted INTEGER NOT NULL DEFAULT 0 CHECK (interrupted IN (0, 1));";
+
+/// What a recording did not capture, besides its dropped rows and its gaps:
+///
+/// - `full_ms`: when a starred recording reached its size limit and stopped storing.
+/// - `pods_left_out`: the most pods left out at once at an automatic recording's pod limit.
+/// - `track_reads`: how reading its events and its usage went, check by check. A recording from
+///   before this has no row: how its reads went is not known.
+const UNCAPTURED: &str = "
+ALTER TABLE recordings ADD COLUMN full_ms INTEGER;
+ALTER TABLE recordings
+    ADD COLUMN pods_left_out INTEGER NOT NULL DEFAULT 0 CHECK (pods_left_out >= 0);
+
+CREATE TABLE track_reads (
+    recording_id INTEGER NOT NULL REFERENCES recordings (id) ON DELETE CASCADE,
+    track TEXT NOT NULL CHECK (track IN ('events', 'usage')),
+    read_checks INTEGER NOT NULL CHECK (read_checks >= 0),
+    missed_checks INTEGER NOT NULL CHECK (missed_checks >= 0),
+    -- Of the last check that missed: why, and when.
+    missed_why TEXT CHECK (missed_why IN ('denied', 'failed', 'not_installed', 'too_many')),
+    missed_ms INTEGER,
+    -- When the checks missing now began to; NULL once one reads again.
+    missing_since_ms INTEGER,
+    PRIMARY KEY (recording_id, track)
+) STRICT, WITHOUT ROWID;
+";
 
 /// Brings a database up to the newest version, each step in a savepoint of its own with its
 /// version, so a step that fails leaves the database at the version before it. A database of a

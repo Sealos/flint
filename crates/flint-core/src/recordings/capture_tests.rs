@@ -990,7 +990,11 @@ async fn events_and_samples_are_remembered_only_once_stored() {
         .unwrap();
     let (batch, next) = check(&seen);
     assert_eq!(batch.rows(), 2);
-    assert!(!capture.record(batch, &mut seen, next).await);
+    assert!(
+        !capture
+            .record(batch, CheckReads::default(), &mut seen, next, &mut None)
+            .await
+    );
 
     // The next check finds the same rows, and stores them.
     recorder
@@ -1000,7 +1004,11 @@ async fn events_and_samples_are_remembered_only_once_stored() {
         .unwrap();
     let (batch, next) = check(&seen);
     assert_eq!(batch.rows(), 2, "read again after the refused write");
-    assert!(capture.record(batch, &mut seen, next).await);
+    assert!(
+        capture
+            .record(batch, CheckReads::default(), &mut seen, next, &mut None)
+            .await
+    );
     assert_eq!(check(&seen).0.rows(), 0, "recorded once");
 
     let stored = contents(&recorder, id).await;
@@ -1140,7 +1148,11 @@ async fn a_check_is_stored_whole_or_not_at_all() {
         .unwrap()
         .unwrap();
     let (batch, next) = check(&seen);
-    assert!(!capture.record(batch, &mut seen, next).await);
+    assert!(
+        !capture
+            .record(batch, CheckReads::default(), &mut seen, next, &mut None)
+            .await
+    );
     assert!(
         contents(&recorder, id).await.events.is_empty(),
         "nothing of it"
@@ -1152,7 +1164,207 @@ async fn a_check_is_stored_whole_or_not_at_all() {
         .unwrap()
         .unwrap();
     let (batch, next) = check(&seen);
-    assert!(capture.record(batch, &mut seen, next).await);
+    assert!(
+        capture
+            .record(batch, CheckReads::default(), &mut seen, next, &mut None)
+            .await
+    );
     let stored = contents(&recorder, id).await;
     assert_eq!((stored.events.len(), stored.samples.len()), (1, 1));
+}
+
+/// One new event for `capture`'s pod, with what remembers it.
+fn one_event(seen: &Seen, watched: &Watched) -> (Batch, Seen) {
+    let pods = Pods {
+        names: HashSet::from(["p".to_owned()]),
+        uids: HashSet::new(),
+    };
+    let mut next = seen.clone();
+    let list = [event("1", "Pod", "p", 1)];
+    let batch = Batch {
+        events: next.events(&list, watched, &pods, true, 0),
+        ..Batch::default()
+    };
+    (batch, next)
+}
+
+// A writer busy with what was queued before does not hold a check back for long. Its write stays
+// queued: the next check first asks what became of it, so the rows are stored, and once.
+#[tokio::test]
+async fn a_busy_writer_bounds_a_checks_wait_and_its_rows_are_stored_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let answer = Arc::new(Mutex::new(Ok(())));
+    let capture = capture(dir.path(), &answer).await;
+    let (id, recorder) = (capture.id, capture.recorder.clone());
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let blocked = recorder.call(move |_| {
+        let _ = wait.recv();
+    });
+    let (mut seen, mut late) = (Seen::default(), None);
+
+    let (batch, next) = one_event(&seen, &capture.watched);
+    let reads = CheckReads::default();
+    let record = capture.record(batch, reads, &mut seen, next, &mut late);
+    let stored = tokio::time::timeout(WRITE_WAIT * 3, record).await;
+    assert_eq!(stored, Ok(false), "the wait is bounded");
+    assert!(!settle(&mut late, &mut seen), "the store has not said yet");
+    assert_eq!(seen.remembered(), 0);
+
+    drop(release);
+    blocked.await.unwrap();
+    eventually("the write", async || {
+        settle(&mut late, &mut seen).then_some(())
+    })
+    .await;
+    assert_eq!(seen.remembered(), 1);
+    let (batch, _) = one_event(&seen, &capture.watched);
+    assert_eq!(batch.rows(), 0, "stored already");
+    assert_eq!(contents(&recorder, id).await.events.len(), 1);
+}
+
+// A late write the store refused is read again, and stored by a later check.
+#[tokio::test]
+async fn a_late_write_that_failed_is_read_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let answer = Arc::new(Mutex::new(Ok(())));
+    let capture = capture(dir.path(), &answer).await;
+    let id = capture.id;
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let blocked = capture.recorder.call(move |s| {
+        let _ = wait.recv();
+        s.pause(id, GapReason::Disconnected, 1)
+    });
+    let (mut seen, mut late) = (Seen::default(), None);
+    let (batch, next) = one_event(&seen, &capture.watched);
+    let reads = CheckReads::default();
+    assert!(
+        !capture
+            .record(batch, reads, &mut seen, next, &mut late)
+            .await
+    );
+    drop(release);
+    blocked.await.unwrap().unwrap();
+    eventually("the refusal", async || {
+        settle(&mut late, &mut seen).then_some(())
+    })
+    .await;
+    let (batch, _) = one_event(&seen, &capture.watched);
+    assert_eq!(batch.rows(), 1, "not remembered as recorded");
+}
+
+// Lines dropped while they waited count on the recording, not only on their stream's marker.
+#[test]
+fn lines_lost_before_they_are_rows_are_counted() {
+    let a = tag("web-1", "app");
+    let mut buffer = LogBuffer::new(1000);
+    let mut streams = Streams::new(LineSource::new("", ""));
+    let mut rows = Vec::new();
+    for text in ["a1", "a2", "a3"] {
+        buffer.push(line(&a, text));
+    }
+    // Only the newest is left of three.
+    streams.take(&buffer.view().trimmed(2), &mut rows, 0, Room::ANY);
+    assert_eq!(streams.take_lost(), 2);
+    assert_eq!(streams.take_lost(), 0, "counted once");
+
+    let new = tag("web-2", "app");
+    let mut streams = Streams::new(LineSource::new("", ""));
+    streams.bind();
+    let mut buffer = LogBuffer::new(PARKED_LINES + 10);
+    for n in 0..PARKED_LINES + 3 {
+        buffer.push(line(&new, &format!("l{n}")));
+    }
+    streams.take(&buffer.view(), &mut rows, 0, Room::ANY);
+    assert_eq!(streams.take_lost(), 3);
+}
+
+/// A server that has the pod `p` and answers `status` to every list of events and of usage.
+#[allow(clippy::disallowed_methods)] // No cluster and no credentials: a stub transport.
+fn refusing_client(status: u16) -> kube::Client {
+    let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+        let path = request.uri().path().to_owned();
+        let (status, body) = if path.ends_with("/pods/p") {
+            let pod = r#"{"apiVersion":"meta.k8s.io/v1","kind":"PartialObjectMetadata",
+                          "metadata":{"name":"p","namespace":"demo","uid":"u"}}"#;
+            (200, pod.to_owned())
+        } else {
+            let reason = if status == 403 {
+                "Forbidden"
+            } else {
+                "InternalError"
+            };
+            let body = format!(
+                r#"{{"apiVersion":"v1","kind":"Status","status":"Failure","message":"no",
+                     "reason":"{reason}","code":{status}}}"#
+            );
+            (status, body)
+        };
+        std::future::ready(Ok::<_, std::convert::Infallible>(
+            http::Response::builder()
+                .status(status)
+                .body(kube::client::Body::from(body.into_bytes()))
+                .unwrap(),
+        ))
+    });
+    kube::Client::new(service, "default")
+}
+
+// Events and usage the cluster refuses, or fails to answer, are told as that, each on its track.
+#[tokio::test]
+async fn a_check_says_why_events_and_usage_were_not_read() {
+    for (status, why) in [(403, Missed::Denied), (500, Missed::Failed)] {
+        let dir = tempfile::tempdir().unwrap();
+        let answer = Arc::new(Mutex::new(Ok(())));
+        let mut capture = capture(dir.path(), &answer).await;
+        capture.clients =
+            Arc::new(move || Box::pin(std::future::ready(Ok(refusing_client(status)))));
+        let sampled = capture.sample(Known::default(), &mut Seen::default()).await;
+        let (batch, reads) = sampled.unwrap().expect("the pod is there");
+        assert_eq!(batch.rows(), 0);
+        assert_eq!(reads.events, Some(Err(why)), "{status}");
+        assert_eq!(reads.usage, Some(Err(why)), "{status}");
+    }
+}
+
+// While a workload's pods are not known, a read that matched nothing says nothing.
+#[test]
+fn reads_with_no_pods_known_say_nothing() {
+    assert_eq!(PodsTold::Yes.read(false), Some(Ok(())));
+    assert_eq!(PodsTold::NotYet.read(false), None);
+    let denied = PodsTold::No(Missed::Denied);
+    assert_eq!(denied.read(false), Some(Err(Missed::Denied)));
+    assert_eq!(denied.read(true), Some(Ok(())), "those known before match");
+}
+
+// covers UP-111: a check of a workload with more pods than its limit says how many it left out.
+#[tokio::test]
+#[allow(clippy::disallowed_methods)] // No cluster and no credentials: a stub transport.
+async fn a_check_counts_the_pods_past_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let answer = Arc::new(Mutex::new(Ok(())));
+    let mut capture = capture(dir.path(), &answer).await;
+    let service = tower::service_fn(|request: http::Request<kube::client::Body>| {
+        let items: Vec<_> = (0..12)
+            .map(|n| serde_json::json!({"metadata": {"name": format!("web-{n}"), "uid": n.to_string()}}))
+            .collect();
+        let pods = request.uri().path() == "/api/v1/namespaces/demo/pods";
+        let list = serde_json::json!({
+            "apiVersion": "meta.k8s.io/v1",
+            "kind": "PartialObjectMetadataList",
+            "metadata": {},
+            "items": if pods { items } else { Vec::new() },
+        });
+        std::future::ready(Ok::<_, std::convert::Infallible>(http::Response::new(
+            kube::client::Body::from(list.to_string().into_bytes()),
+        )))
+    });
+    let client = kube::Client::new(service, "default");
+    capture.clients = Arc::new(move || Box::pin(std::future::ready(Ok(client.clone()))));
+    capture.watched = Watched::Selector("app=web".into());
+    capture.max_pods = 10;
+
+    let sampled = capture.sample(Known::default(), &mut Seen::default()).await;
+    let (_, reads) = sampled.unwrap().expect("a check");
+    assert_eq!(reads.pods_left_out, Some(2));
+    assert_eq!(reads.events, Some(Ok(())), "read, with none of its own");
 }
