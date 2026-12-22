@@ -264,7 +264,7 @@ pub struct NamespaceWatch {
 impl NamespaceWatch {
     pub async fn open(core: CoreHandle, cluster: ClusterId) -> Self {
         let pods = core.subscribe(&cluster, &KindId::pods());
-        let metrics = core.telemetry_updates();
+        let metrics = core.telemetry_updates_of([cluster.as_str()]);
         let usage = core.want_side_reads(&cluster, SideNeed::PodUsage);
         let (requests, limited_problems) = tokio::join!(
             core.open_namespace_requests(&cluster),
