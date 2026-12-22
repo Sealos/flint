@@ -1596,6 +1596,7 @@ fn an_unknown_owner_in_another_cluster_changes_nothing() {
         unchecked: &[],
         unverified: &[],
         partial: &[],
+        hidden: &[],
     };
     let coverage = Coverage::of(&cluster(), &pass, &HashSet::new());
     assert!(coverage.unchecked.is_empty());
