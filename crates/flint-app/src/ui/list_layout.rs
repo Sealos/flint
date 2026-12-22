@@ -10,7 +10,7 @@ use super::super::list_model::{
 use super::super::list_usage::{self, UsageWidths};
 use super::{
     SCROLLBAR_TRACK, SQUEEZED_NAMESPACE_CHARS, SQUEEZED_STATUS_CHARS, USAGE_BAR_GAP,
-    USAGE_GROUP_GAP, fit_beside_detail,
+    USAGE_GROUP_GAP, column_width, fit_beside_detail,
 };
 
 /// The least the Cluster column of a set's list keeps, in characters, its colour tag included,
@@ -42,6 +42,20 @@ pub(super) struct Fit<'a> {
     pub beside_detail: bool,
     pub rules: ShedRules,
     pub usage: UsageWidths,
+    /// The most markers a row draws beside its name, which keeps its own least width.
+    pub name_markers: usize,
+}
+
+/// The room `markers` markers take in a name cell.
+fn markers_width(markers: usize) -> f32 {
+    (markers * list_model::MARKER_CHARS) as f32 * CHAR_WIDTH
+}
+
+/// The Name column's drawn width at `chars` measured characters, `markers` markers included:
+/// the cap is on the name.
+pub(super) fn name_width(column: &Column, chars: usize, markers: usize) -> f32 {
+    let marked = markers * list_model::MARKER_CHARS;
+    column_width(column, chars.saturating_sub(marked)) + markers_width(markers)
 }
 
 fn width(chars: usize) -> f32 {
@@ -53,7 +67,7 @@ impl Fit<'_> {
     /// rows are sorted by, which stays.
     pub(super) fn apply(&self, drawn: &mut Vec<(usize, f32)>, sorted: impl Fn(usize) -> bool) {
         let columns = self.columns;
-        let name_min = width(list_model::NAME_MIN_CHARS);
+        let name_min = width(list_model::NAME_MIN_CHARS) + markers_width(self.name_markers);
         let namespace_min = width(SQUEEZED_NAMESPACE_CHARS);
         let room = self.room - SCROLLBAR_TRACK;
         let cluster = self.cluster.map(|cluster| cluster.at);
@@ -409,7 +423,6 @@ pub(super) fn cluster_labels(names: &[&str], tagged: bool, drawn: f32) -> Vec<St
 mod tests {
     use flint_core::ColumnType;
 
-    use super::super::column_width;
     use super::*;
 
     fn column(name: &str, role: ColumnRole, ty: ColumnType) -> Column {
@@ -471,6 +484,7 @@ mod tests {
             beside_detail,
             rules: MANY_NAMESPACES,
             usage,
+            name_markers: 0,
         }
         .apply(&mut drawn, |_| false);
         drawn
@@ -546,6 +560,25 @@ mod tests {
         }
     }
 
+    // Two markers take 85 points: they come on top of what the name keeps.
+    #[test]
+    fn markers_do_not_eat_into_the_name() {
+        let (columns, mut drawn) = pods(None, [48, 18, 7, 16, 10, 6, 5, 8]);
+        drawn[0].1 = name_width(&columns[0], 48, 2);
+        assert_eq!(drawn[0].1, width(36) + markers_width(2));
+        Fit {
+            columns: &columns,
+            cluster: None,
+            room: 700.,
+            beside_detail: false,
+            rules: MANY_NAMESPACES,
+            usage: UsageWidths::for_tests([4, 5], false),
+            name_markers: 2,
+        }
+        .apply(&mut drawn, |_| false);
+        assert!(drawn[0].1 - markers_width(2) >= width(list_model::NAME_MIN_CHARS));
+    }
+
     #[test]
     fn the_columns_through_the_name_are_pinned() {
         let (columns, drawn) = pods(Some(10), [16; 8]);
@@ -587,6 +620,7 @@ mod tests {
                 beside_detail: false,
                 rules: MANY_NAMESPACES,
                 usage: bars,
+                name_markers: 0,
             }
             .apply(&mut drawn, |_| false);
             let pins = pins(&drawn, &columns, at, Some(room));

@@ -20,6 +20,7 @@ use super::{
 use crate::alerts::AlertKey;
 use crate::dashboard::{ProblemCategory, ProblemSnapshot, ProblemSummariser};
 use crate::external_secrets::{EsKind, health::needs_target_check};
+use crate::held::{self, HeldKind, HeldObjects};
 use crate::problems::{
     Classifier, HelmIssue, Problem, ProblemKind, ProblemWaits, ReplicaSetIndex, ReplicaSetRead,
     Scaler, ScalerHistory, ScalingIssue,
@@ -326,6 +327,26 @@ fn evaluate(
         WatchedKind::ClusterSecretStores,
         stores.cluster_secret_stores.current(),
     );
+    let held = HeldObjects::from_fn(|kind| {
+        let check = &kinds[kind.watched() as usize].1;
+        match kind {
+            HeldKind::ScaledObjects => {
+                let items = stores.scaled_objects.current();
+                let held = items.map(|items| items.into_iter().filter_map(held::scaled_object));
+                held::read_of(kind, check, readable, held)
+            }
+            HeldKind::Hpas => {
+                let items = stores.hpas.current();
+                let held = items.map(|items| items.into_iter().filter_map(held::hpa));
+                held::read_of(kind, check, readable, held)
+            }
+            HeldKind::Nodes => {
+                let items = stores.nodes.current();
+                let held = items.map(|items| items.into_iter().filter_map(held::node));
+                held::read_of(kind, check, readable, held)
+            }
+        }
+    });
     TelemetrySnapshot {
         cluster: Arc::clone(cluster),
         at: now,
@@ -350,6 +371,7 @@ fn evaluate(
         checked: Arc::new(checked),
         grouped_external_secrets: grouped_external_secrets.into(),
         metrics,
+        held: Arc::new(held),
         capacity: capacity_of(stores),
         pods: PodIndex::of(&stores.pods, &stores.replica_sets, &stores.jobs),
         inventory: Inventory::of(stores),
@@ -1295,6 +1317,73 @@ mod tests {
         stores.node_pools.replace(vec![(full, ())]);
         assert_eq!(pass_at(&stores, 110), Some(0), "the wait starts over");
         assert_eq!(pass_at(&stores, 180), Some(1));
+    }
+
+    // #1428: holds are listed from the objects as a watch keeps them, and change no problem.
+    #[test]
+    fn holds_are_listed_apart_from_problems() {
+        use crate::held::{HeldKind, HeldRead};
+        fn kept<K: Tracked<Extra = ()> + serde::de::DeserializeOwned>(
+            object: serde_json::Value,
+        ) -> (K, ()) {
+            let mut object: K = serde_json::from_value(object).unwrap();
+            object.trim();
+            (object, ())
+        }
+        let mut stores = all_current();
+        let before = pass(&stores);
+        stores.scaled_objects.replace(vec![
+            kept(
+                serde_json::json!({"metadata": {"name": "paused", "namespace": "ns",
+                "uid": "so", "annotations": {"autoscaling.keda.sh/paused": "true"}}}),
+            ),
+            kept(serde_json::json!({"metadata": {"name": "scaling", "namespace": "ns"}})),
+        ]);
+        let saved = r#"{"minReplicas":2,"maxReplicas":10,"heldReplicas":3}"#;
+        stores.hpas.replace(vec![kept(serde_json::json!({
+            "metadata": {"name": "held", "namespace": "ns", "uid": "hpa",
+                         "annotations": {"flint.dev/held-replicas": saved}},
+            "spec": {"minReplicas": 3, "maxReplicas": 3,
+                     "scaleTargetRef": {"kind": "Deployment", "name": "web"}},
+        }))]);
+        stores.nodes.replace(vec![kept(serde_json::json!({
+            "metadata": {"name": "n", "uid": "node",
+                         "labels": {"karpenter.sh/nodepool": "general"},
+                         "annotations": {"karpenter.sh/do-not-disrupt": "true"}},
+            "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+        }))]);
+        let snapshot = pass(&stores);
+        for kind in HeldKind::ALL {
+            let HeldRead::Known(held) = snapshot.held.get(kind) else {
+                panic!("{kind:?} was read");
+            };
+            assert_eq!(held.len(), 1, "{kind:?}");
+        }
+        assert!(snapshot.problems.is_empty(), "{:?}", snapshot.problems);
+        assert_eq!(snapshot.counts, before.counts);
+        assert!(!snapshot.same_as(&before), "a new hold is published");
+
+        stores.hpas.invalidate(failure(FailureCause::Forbidden));
+        let snapshot = pass(&stores);
+        assert_eq!(*snapshot.held.get(HeldKind::Hpas), HeldRead::Unchecked);
+    }
+
+    // Without KEDA nothing is paused, as long as the cluster can be read at all: while it can't,
+    // KEDA may have been installed since.
+    #[test]
+    fn an_absent_kind_holds_nothing_only_while_the_cluster_is_read() {
+        use crate::held::{HeldKind, HeldRead};
+        let absent = || failure(FailureCause::NotServed);
+        let mut stores = all_current();
+        stores.scaled_objects.invalidate(absent());
+        let held = |stores: &Stores| pass(stores).held.get(HeldKind::ScaledObjects).clone();
+        assert_eq!(held(&stores), HeldRead::Known(Vec::new()));
+
+        let mut stores = Stores::default();
+        stores.scaled_objects.invalidate(absent());
+        stores.pods.invalidate(failure(FailureCause::LoginFailed));
+        stores.hpas.invalidate(failure(FailureCause::LoginFailed));
+        assert_eq!(held(&stores), HeldRead::Unchecked);
     }
 
     #[test]

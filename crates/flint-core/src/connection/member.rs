@@ -192,6 +192,11 @@ impl Member {
         self.failures
     }
 
+    /// Whether the person canceled its connection: no backoff retries it.
+    pub fn retries_stopped(&self) -> bool {
+        self.retries_stopped
+    }
+
     /// A reason the member is paused, if any.
     pub fn paused(&self) -> Option<Pause> {
         if self.held {

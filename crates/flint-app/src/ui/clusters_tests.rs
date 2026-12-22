@@ -1066,6 +1066,7 @@ fn sidebar_counts_only_settled_problems_in_a_covered_feed() {
         objects: Arc::default(),
         counts: ProblemSummariser::default().summarise(&ProblemSnapshot::unavailable(), at),
         metrics: Default::default(),
+        held: Default::default(),
         capacity: None,
         pods: None,
         inventory: Default::default(),

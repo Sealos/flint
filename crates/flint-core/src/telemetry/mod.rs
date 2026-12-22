@@ -77,6 +77,7 @@ pub use self::checked::CheckedObjects;
 use crate::alerts::{AlertKey, ClusterSnapshot};
 use crate::cluster::{SafeErrorText, Target};
 use crate::dashboard::{ProblemCategory, ProblemCounts, ProblemSnapshot, ProblemSummariser};
+use crate::held::HeldObjects;
 use crate::metrics::MetricsError;
 use crate::metrics_trend::TrendStore;
 use crate::problem_objects::{KindTally, ObjectKind, ProblemObjects, SeverityCounts};
@@ -334,6 +335,8 @@ pub struct TelemetrySnapshot {
     pub grouped_external_secrets: Arc<[crate::external_secrets::Subject]>,
     pub counts: ProblemCounts,
     pub metrics: MetricsCheck,
+    /// What is paused, held or protected. No problem: nothing here counts, ranks or alerts.
+    pub held: Arc<HeldObjects>,
     /// `None` while nodes cannot be relied on.
     pub capacity: Option<ClusterCapacity>,
     /// Each pod's requests, limits, node and owner. `None` while pods cannot be relied on.
@@ -390,6 +393,7 @@ impl TelemetrySnapshot {
             grouped_external_secrets: Arc::default(),
             counts: summariser.summarise(&ProblemSnapshot::unavailable(), at),
             metrics: MetricsCheck::Waiting,
+            held: Arc::default(),
             capacity: None,
             pods: None,
             inventory: Inventory::default(),
@@ -503,6 +507,7 @@ impl TelemetrySnapshot {
             && self.grouped_external_secrets == other.grouped_external_secrets
             && self.counts == other.counts
             && self.metrics == other.metrics
+            && self.held == other.held
             && self.capacity == other.capacity
             && self.pods == other.pods
             && self.inventory == other.inventory

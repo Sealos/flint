@@ -672,6 +672,7 @@ fn waiting_snapshot(cluster: &str, now: Timestamp) -> TelemetrySnapshot {
         objects: Arc::default(),
         counts: ProblemSummariser::default().summarise(&ProblemSnapshot::unavailable(), now),
         metrics: MetricsCheck::Waiting,
+        held: Arc::default(),
         capacity: None,
         pods: None,
         inventory: Inventory::default(),

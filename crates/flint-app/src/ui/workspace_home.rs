@@ -676,6 +676,11 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(super) fn toggle_home_held_filter(&mut self, cx: &mut Context<Self>) {
+        self.home.filter.held = !self.home.filter.held;
+        cx.notify();
+    }
+
     pub(super) fn cycle_home_set_filter(&mut self, cx: &mut Context<Self>) {
         let names: Vec<String> = self
             .sets
@@ -1200,6 +1205,7 @@ impl Workspace {
             self.scoped_problems(&watched, &names)
         };
         let versions = home::versions(&watched);
+        let held_clusters = home_table::HeldClusters::of(&watched);
         let mut coverage = home::FleetCoverage::of(&watched);
         if counts_set && let Some(pins) = set_members {
             coverage.not_watched = pins.len().saturating_sub(watched.len());
@@ -1270,6 +1276,7 @@ impl Workspace {
             set_names,
             fleet,
             problems,
+            held_clusters,
             since_last_looked,
             error: self.home.sign_in_error.clone(),
             sign_ins,

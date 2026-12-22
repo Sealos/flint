@@ -62,6 +62,7 @@ fn card_with(cluster: &str, state: CardState, failing: Option<u32>, feed: &str) 
         cpu: None,
         memory: None,
         metrics_notice: None,
+        held: Default::default(),
         version: None,
         short_kinds: vec!["deployments"],
         feed: counting.then(|| FeedId::for_test(feed)),
@@ -1078,6 +1079,52 @@ async fn a_count_opens_the_combined_list_of_exactly_what_it_counted(cx: &mut Tes
     assert!(!dashboard_open(cx, &t));
     assert!(shown_label(cx, &t).unwrap().contains("kind-beta"));
     assert_eq!(matched(cx, &t), 1);
+}
+
+// #1428: a held count opens exactly the held objects, and ranks and warns about nothing.
+#[gpui_kit::test]
+async fn a_held_count_opens_the_objects_it_counted(cx: &mut TestAppContext) {
+    use super::super::held::{HELD_KINDS, tests::held};
+    let dir = tempfile::tempdir().unwrap();
+    let (t, view) = open_set(cx, dir.path()).await;
+    let quiet = view.read_with(cx, |view, _| view.model.card("kind-alpha").unwrap().clone());
+    let mut holding = quiet.clone();
+    holding.held = Arc::new(held([Some(2), None, Some(0)]));
+    assert_eq!(holding.worry(), quiet.worry());
+    assert_eq!(holding.tone(), quiet.tone());
+    view.update(cx, |view, cx| {
+        let beta = view.model.card("kind-beta").unwrap().clone();
+        view.set_model(assemble(vec![holding, beta]), cx);
+    });
+    cx.run_until_parked();
+    let id = format!("set-card-kind-alpha-held-{}", HELD_KINDS[0]);
+    let label = cx
+        .update_window(t.window, |_, window, _| {
+            window.find(id).label().map(str::to_owned)
+        })
+        .unwrap();
+    assert_eq!(
+        label.as_deref(),
+        Some("kind-alpha, Paused or held ScaledObjects: 2. Open the list")
+    );
+    assert_eq!(
+        t.label(cx, "set-card-held-unchecked-kind-alpha").as_deref(),
+        Some("Holds could not be checked: HPAs.")
+    );
+    assert!(t.find(cx, "set-card-held-unchecked-kind-beta").is_none());
+
+    t.dispatch(
+        cx,
+        OPEN_PROBLEM,
+        json!({"category": "held", "cluster": "kind-alpha", "kind": HELD_KINDS[0]}),
+    )
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!dashboard_open(cx, &t));
+    assert_eq!(
+        shown_label(cx, &t).as_deref(),
+        Some("paused or held ScaledObjects on kind-alpha")
+    );
 }
 
 // covers UP-136: a member's KEDA count opens ScaledObjects filtered to what it counted.
