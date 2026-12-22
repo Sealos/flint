@@ -135,14 +135,8 @@ async fn open_dialog(cx: &mut TestAppContext, t: &TestWorkspace) {
     draw(cx, t);
 }
 
-/// Waits until the dialog is closed and its exit animation has ended: drawn until then, it would
-/// stand beside the next one.
 async fn wait_for_no_dialog(cx: &mut TestAppContext, t: &TestWorkspace) {
-    cx.wait_for(t.window, WAIT, |window, cx| {
-        window.render_frame(cx);
-        !window.has_active_dialog(cx) && window.try_find("shell-command-input").is_none()
-    })
-    .await;
+    t.wait_for_closed_dialog(cx, 0).await;
     draw(cx, t);
 }
 
