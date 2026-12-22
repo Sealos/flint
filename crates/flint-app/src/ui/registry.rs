@@ -4857,7 +4857,7 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .hidden(),
         Spec::with_args::<ShowProblemRowMenu>(
             "Show Problem Row Menu…",
-            "Open the menu of a problem row on Home or the set dashboard.",
+            "Open the menu of a problem row on Home, the set dashboard or the Overview.",
             PROBLEM_ROW_ARG,
         )
         .of(C::View, S::Workspace)

@@ -10,7 +10,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::cluster_card::{level_color, sparkline_color};
-use super::cross_cluster::{showing, view_all_label};
+use super::cross_cluster::{CrossClusterProblems, showing, view_all_label};
 use super::overview::{
     CAPACITY_UNKNOWN, CapacityCard, CapacityPanel, InventoryCount, InventoryPanel, MAX_NODE_ROWS,
     MAX_PROBLEM_ROWS, NO_PROBLEMS, NO_PROBLEMS_SO_FAR, NodeRow, PROBLEMS_UNKNOWN, ProblemRow,
@@ -408,6 +408,7 @@ fn metric_tile(
 /// The individual problems, each opening its object on this cluster.
 pub fn problems_section(
     panel: &ProblemsPanel,
+    actions: &CrossClusterProblems,
     expanded: bool,
     links: &DrawnLinks,
     starting: bool,
@@ -447,9 +448,10 @@ pub fn problems_section(
                     el.child(note("dashboard-problems-empty", empty, muted))
                 })
                 .children(rows[..shown].iter().enumerate().map(|(index, row)| {
+                    let button = problem_row(index, row, actions, links, theme);
                     reveals.block(
-                        format!("problem-{index}"),
-                        problem_row(index, row, links, theme),
+                        row.id.clone(),
+                        actions.with_row_actions(&row.id, button, &links.focus),
                         cx,
                     )
                 }))
@@ -516,16 +518,22 @@ const fn incomplete_or_clear(incomplete: bool) -> &'static str {
 fn problem_row(
     index: usize,
     row: &ProblemRow,
+    actions: &CrossClusterProblems,
     links: &DrawnLinks,
     theme: &Theme,
-) -> impl IntoElement {
+) -> Button {
     let color = crate::ui::theme::severity_color(Some(row.severity), theme);
     let severity = match row.severity {
         ProblemSeverity::Critical => "Critical",
         ProblemSeverity::Warning => "Warning",
     };
     let description = row.description().into_owned();
-    Button::new(("dashboard-problem", index))
+    let mut button = Button::new(("dashboard-problem", index));
+    // The focus is the problem's, so it stays on that one as others rank above it.
+    if let Some(handle) = actions.focus_of(&row.id) {
+        button = button.track_focus(&handle);
+    }
+    button
         .accessibility_label(format!("Open {}", row.label()))
         .tooltip(description.clone())
         .ghost()
@@ -559,7 +567,15 @@ fn problem_row(
                         .truncate()
                         .text_color(theme.muted_foreground)
                         .child(description),
-                ),
+                )
+                .when_some(row.since.clone(), |el, since| {
+                    el.child(
+                        div()
+                            .flex_none()
+                            .text_color(theme.muted_foreground)
+                            .child(since),
+                    )
+                }),
         )
         .on_click(links.on_click(
             row.open.clone(),

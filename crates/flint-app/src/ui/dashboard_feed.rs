@@ -274,6 +274,7 @@ impl DashboardView {
             .settings
             .thresholds_for(&cluster, active.info.server.as_deref());
         let server = active.info.server.clone();
+        let identity = super::rows::Identity::of(active, model.names().exact(&cluster));
         let telemetry = self.feed.interest.as_ref().and_then(|i| i.telemetry());
         let feed = telemetry.as_ref().map(FeedId::of);
         let stalled = telemetry.is_none()
@@ -294,6 +295,7 @@ impl DashboardView {
             if stalled {
                 model.could_not_start_reading();
             }
+            model.actions = identity.rows(telemetry.as_ref(), &thresholds, Timestamp::now());
             (model, lists)
         });
         self.feed._read = Some(cx.spawn(async move |this, cx| {

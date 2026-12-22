@@ -15,7 +15,7 @@ use flint_core::problems::{
 use flint_core::telemetry::{ClusterCapacity, Inventory, NodeCapacity, UsageRead, VersionCheck};
 
 use super::super::registry::{OpenObject, OpenView};
-use super::cross_cluster::problem_target;
+use super::cross_cluster::{age, problem_target, row_container, row_id};
 use super::{NO_VALUE, cleaned, format_cpu, format_memory};
 
 /// The most nodes in the allocation table.
@@ -73,6 +73,10 @@ pub struct ProblemRow {
     pub affected: usize,
     /// How many problems the row stands for.
     pub problems: usize,
+    /// The row's element id, as [`row_id`] gives it.
+    pub id: String,
+    /// How long ago its newest problem started, when the object says.
+    pub since: Option<String>,
 }
 
 impl ProblemRow {
@@ -82,7 +86,14 @@ impl ProblemRow {
             ProblemSeverity::Critical => "Critical",
             ProblemSeverity::Warning => "Warning",
         };
-        format!("{severity}: {} on {}", self.description(), self.object)
+        match &self.since {
+            Some(since) => format!(
+                "{severity}: {} on {}, {since}",
+                self.description(),
+                self.object
+            ),
+            None => format!("{severity}: {} on {}", self.description(), self.object),
+        }
     }
 
     /// The summary with its detail, cleaned for display, and the count of affected objects or of
@@ -212,6 +223,8 @@ pub fn problems_panel(
                 let (object, open) = problem_target(&row, scope.server.clone());
                 let external_secrets = matches!(row.kind, ProblemKind::ExternalSecrets(..));
                 ProblemRow {
+                    id: row_id(row.kind, &open, row_container(&row).as_deref()),
+                    since: since_words(&row),
                     severity: row.severity,
                     summary: row.summary,
                     detail: row.detail,
@@ -226,6 +239,19 @@ pub fn problems_panel(
         suppressed,
         incomplete,
     }
+}
+
+/// How long ago `row` started, in Home's form, or `None` when its object does not say. A crash
+/// loop or OOM kill is dated by its latest exit, and a row of several problems by the newest, so
+/// each says which it is.
+fn since_words(row: &problem_list::ProblemRow) -> Option<String> {
+    let age = age(row.age?);
+    let restarts = matches!(row.kind, ProblemKind::CrashLoop | ProblemKind::OomKilled);
+    Some(match (restarts, row.count > 1) {
+        (true, _) => format!("last exit {age} ago"),
+        (false, true) => format!("newest {age}"),
+        (false, false) => age,
+    })
 }
 
 /// "2 suppressed.": what a view says beside counts that leave suppressed problems out.

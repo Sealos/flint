@@ -10,6 +10,7 @@ use flint_core::problems::{
     Problem, ProblemId, ProblemKind, ProblemSeverity, ProblemSubject, WORKLOAD_HOLD_DOWN,
     WorkloadKind,
 };
+use flint_core::telemetry::{Availability, ClusterTelemetry, KindCheck};
 use flint_core::{ClusterDiscovery, ConnectionState, Event, ObjectDetail, ServerVersion};
 use gpui_kit::test::TestAppContextExt as _;
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
@@ -18,7 +19,8 @@ use serde_json::{Value, json};
 
 use super::dashboard::{
     DashboardModel, DashboardView, FeedId, HistoryRange, Missing, ProblemList, ProblemLists,
-    ProblemRow, ProblemTile, ProblemsPanel, WarningRow, WarningsPanel, lists_of, slot_to_read,
+    ProblemRow, ProblemTile, ProblemsPanel, WarningRow, WarningsPanel, lists_of, overview_for_test,
+    slot_to_read,
 };
 use super::list::{CountedObjects, ObjectFilter};
 use super::registry::{OpenObject, Scope, tests::assert_binds_scope};
@@ -504,6 +506,8 @@ fn show_problem_row(
         severity: ProblemSeverity::Critical,
         summary: "Container keeps crashing and restarting",
         detail: None,
+        id: "row".to_owned(),
+        since: None,
         object: "Pod demo/web-0 (app)".to_owned(),
         open: OpenObject {
             kind: "pods".to_owned(),
@@ -1613,4 +1617,107 @@ async fn views_of_one_cluster_follow_only_its_telemetry(cx: &mut TestAppContext)
     .unwrap();
     assert!(t.list(cx).is_some());
     assert_eq!(followers(cx), (2, 0, all), "the list and the Helm tab");
+}
+
+/// A telemetry read of kind-alpha with a crash loop of each pod, since so many seconds ago.
+fn crash_loops(pods: &[(&str, i64)], now: Timestamp) -> ClusterTelemetry {
+    let mut telemetry =
+        ClusterTelemetry::for_tests(Availability::Checked, Default::default(), false);
+    let snapshot = Arc::make_mut(&mut telemetry.snapshot);
+    snapshot.cluster = "kind-alpha".into();
+    snapshot.problems = pods
+        .iter()
+        .map(|&(pod, ago)| Problem {
+            id: ProblemId {
+                cluster: "kind-alpha".into(),
+                kind: ProblemKind::CrashLoop,
+                subject: ProblemSubject::Container {
+                    namespace: "demo".into(),
+                    pod: pod.into(),
+                    pod_uid: Some(format!("uid-{pod}")),
+                    container: "app".into(),
+                },
+            },
+            owner: None,
+            owner_known: true,
+            configured_hold_down: None,
+            affected: 0,
+            reason: None,
+            detail: None,
+            since: Some(now - jiff::SignedDuration::from_secs(ago)),
+        })
+        .collect();
+    snapshot.unchecked.clear();
+    for (_, check) in &mut snapshot.kinds {
+        *check = KindCheck::Current;
+    }
+    snapshot.recount_problems();
+    snapshot.counts = *snapshot.objects.counts();
+    telemetry
+}
+
+fn show_crash_loops(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    view: &Entity<DashboardView>,
+    pods: &[(&str, i64)],
+) -> Vec<String> {
+    let now = Timestamp::now();
+    let telemetry = crash_loops(pods, now);
+    let summary = t.workspace.read_with(cx, |ws, cx| {
+        ws.cluster_summary("kind-alpha", cx)
+            .cloned()
+            .expect("a cluster")
+    });
+    let (model, lists) = overview_for_test(&telemetry, &summary, now);
+    view.update(cx, |view, cx| {
+        view.finish_read_for_test(Some(FeedId::for_test("kind-alpha")), model, lists, cx);
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| match &view.model().problems {
+        ProblemsPanel::Rows { rows, .. } => rows.iter().map(ProblemRow::label).collect(),
+        ProblemsPanel::Unknown => Vec::new(),
+    })
+}
+
+// A problem's row keeps the focus as others rank above it, says how long ago it started, and has
+// the menu its row on Home has.
+#[gpui_kit::test]
+async fn an_overview_problem_row_has_the_menu_and_keeps_its_focus(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let view = open_held(cx, &t).await;
+    let labels = show_crash_loops(cx, &t, &view, &[("web-1", 190)]);
+    assert!(labels[0].ends_with(", last exit 3m ago"), "{labels:?}");
+
+    let row = view.read_with(cx, |view, _| view.actions().row_ids()[0].clone());
+    let handle = view
+        .read_with(cx, |view, _| view.actions().focus_of(&row))
+        .expect("rows have handles");
+    cx.update_window(t.window, |_, window, cx| window.focus(&handle, cx))
+        .unwrap();
+    cx.run_until_parked();
+
+    let labels = show_crash_loops(cx, &t, &view, &[("web-1", 190), ("web-2", 5)]);
+    assert!(labels[0].contains("demo/web-2"), "{labels:?}");
+    let focused = cx
+        .update_window(t.window, |_, window, _| handle.is_focused(window))
+        .unwrap();
+    assert!(focused, "focus stays on web-1");
+
+    t.press(cx, "shift-f10");
+    let owner = gpui_kit::ElementId::from(gpui_kit::SharedString::from(format!("row-menu-{row}")));
+    assert!(
+        t.find(cx, "popup-menu")
+            .is_some_and(|popup| popup.path().contains(&owner)),
+        "the row-menu key opens web-1's menu"
+    );
+    // Its label, then Open, then Logs.
+    t.press(cx, "down");
+    t.press(cx, "down");
+    t.press(cx, "enter");
+    t.workspace.read_with(cx, |ws, _| {
+        assert_eq!(ws.action_error, None);
+        assert_eq!(ws.shown_cluster(), Some("kind-alpha"));
+    });
 }

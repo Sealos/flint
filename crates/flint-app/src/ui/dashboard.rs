@@ -46,6 +46,8 @@ pub(in crate::ui) mod held;
 #[path = "dashboard_overview.rs"]
 pub(in crate::ui) mod overview;
 pub(in crate::ui) use overview::HELM_RELEASES_KIND;
+#[path = "dashboard_rows.rs"]
+mod rows;
 #[path = "set_dashboard.rs"]
 pub(in crate::ui) mod set;
 #[cfg(any(test, feature = "automation"))]
@@ -76,6 +78,8 @@ pub(in crate::ui) use overview::ProblemsPanel;
 use overview::{
     CapacityPanel, InventoryPanel, OpenScope, capacity_panel, inventory_panel, problems_panel,
 };
+#[cfg(test)]
+pub(in crate::ui) use rows::overview_for_test;
 use sparkline::SparklineShape;
 
 /// Home cards and the cluster overview resolve a count to the same resource list.
@@ -423,6 +427,8 @@ pub struct DashboardModel {
     pub status: DashboardStatus,
     pub tiles: Vec<ProblemTile>,
     pub problems: ProblemsPanel,
+    /// The problem rows as their menu needs them: the same list Home draws, of this cluster.
+    pub actions: cross_cluster::CrossClusterProblems,
     pub warnings: WarningsPanel,
     pub capacity: CapacityPanel,
     pub unready: unready::UnreadyNodes,
@@ -689,6 +695,7 @@ impl DashboardModel {
                 &scope,
                 input.now,
             ),
+            actions: Default::default(),
             warnings: warnings(input, &scope),
             capacity,
             unready,
@@ -1561,7 +1568,8 @@ impl DashboardView {
     }
 
     /// Shows `model`, redrawing only if it differs.
-    pub fn set_model(&mut self, model: DashboardModel, cx: &mut Context<Self>) {
+    pub fn set_model(&mut self, mut model: DashboardModel, cx: &mut Context<Self>) {
+        model.actions = model.actions.with_focus(&self.model.actions, cx);
         if self.model != model {
             self.model = model;
             cx.notify();
@@ -1584,6 +1592,11 @@ impl DashboardView {
         } else {
             cx.propagate();
         }
+    }
+
+    /// The problem rows drawn, for their menu.
+    pub(in crate::ui) fn actions(&self) -> &cross_cluster::CrossClusterProblems {
+        &self.model.actions
     }
 
     #[cfg(test)]
@@ -1695,6 +1708,7 @@ impl Render for DashboardView {
             ))
             .child(tiles::problems_section(
                 &self.model.problems,
+                &self.model.actions,
                 self.problems_expanded,
                 &links,
                 starting,
