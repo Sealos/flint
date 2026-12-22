@@ -1256,10 +1256,13 @@ Deferred until cluster sets are scheduled (#199).
   until I unlock or trust the cluster. Logs are read-only and open on a protected cluster.
 - A text field and a shell tab keep their letters: `j`, `l` and `Ctrl-D` there are typed or sent to the shell, never
   run as commands.
-- No action takes its target from a list or detail pane that another view covers (Home, Alerts, Settings, Recordings,
-  the Action Log, an overview, External Secrets, a maximized dock): the menus disable it, the command palette leaves it
-  out and its keys do nothing, with either keymap. It works again once the object is back on screen. A detail shown
-  alone in a narrow window is on screen, and a dialog already open stays on the object it names. In the Helm releases
+- No action takes its target from the selection unless the object is on screen, as its details or as its row in a
+  list: not behind Home, Alerts, Settings, Recordings, the Action Log, an overview, External Secrets or a maximized
+  dock, not while a failed or paused connection is shown instead, and not for a row a filter hides in a narrow window
+  that shows only the list. The menus disable it, the command palette leaves it out and its keys do nothing, with
+  either keymap; the arrows and Escape leave a hidden selection alone too. It works again once the object is back on
+  screen. A Shell or Logs still waiting for its object is dropped when it leaves the screen, and so is a review that
+  comes back then; a line says so. A dialog already open stays on the object it names. In the Helm releases
   and Port Forwards tabs the keys move over the tab's own rows and never act on the object behind them.
 - The setting is one typed key, `keymap = "terminal"`, in `settings.toml`.
 - Tests: unit (`crates/flint-core/src/settings.rs`, `crates/flint-app/src/ui/keymap.rs`), ui

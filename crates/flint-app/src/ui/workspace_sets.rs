@@ -46,7 +46,7 @@ use super::super::list_model::combined::CombinedSource;
 use super::super::port_forward_view;
 use super::super::registry::{
     self, ActionError, ActivateSelectedCluster, Bind, CloseClusterSet, CloseDetail,
-    DeleteClusterSet, EditClusterSet, FocusFilter, Forward, Guards, OpenClusterSet,
+    DeleteClusterSet, EditClusterSet, FocusFilter, ForwardCurrent, Guards, OpenClusterSet,
     OpenClusterSetDashboard, OpenPickedClusters, OpenSelectedRow, RenameClusterSet, SaveClusterSet,
     SelectFirst, SelectLast, SelectNext, SelectPrev, ShowClusterSetList, ShowRowMenu,
     ToggleClusterPicking, TogglePickedCluster, ToggleSelectedClusterInChoice, WatchClusterSet,
@@ -65,6 +65,7 @@ use super::super::view_state::{
 use super::WRITES_PAUSED;
 use super::forwards::{ANOTHER_QUESTION_OPEN, Confirmed, LEAVE_SET_QUESTION};
 use super::keys::Pane;
+use super::on_screen::Without;
 use super::{Workspace, takes_focus, writes_paused_reason};
 
 /// How often the running set's members are asked for what the connection state leaves out.
@@ -195,9 +196,6 @@ pub(super) struct RunningSet {
     _reports: Task<()>,
     _list_events: Subscription,
 }
-
-/// Why an action on the selected object is refused while another view covers it.
-const SELECTION_COVERED: &str = "another screen covers the detail pane";
 
 impl RunningSet {
     /// Whether a screen of the set (its dashboard or External Secrets) is shown in place of the
@@ -466,9 +464,9 @@ fn member_note(
 impl Workspace {
     /// The set actions' checks, and the list actions' while a combined list is open.
     pub(super) fn set_guards(guards: Guards<Self>) -> Guards<Self> {
-        // The combined list kept behind the dashboard takes no keys.
-        fn list_open(ws: &Workspace, _: &App) -> bool {
-            ws.list.is_some() || ws.sets.running.as_ref().is_some_and(|r| !r.covers_list())
+        // A list that is not on screen, nor its detail, takes no keys.
+        fn list_open(ws: &Workspace, cx: &App) -> bool {
+            ws.rows_reachable(cx)
         }
         fn dashboard_open(ws: &Workspace, _: &App) -> bool {
             ws.home.dashboard.is_none() && ws.set_dashboard().is_some()
@@ -489,21 +487,13 @@ impl Workspace {
                 .and_then(|view| view.read(cx).row_navigation_available_in(focus, window, cx))
                 .unwrap_or_else(|| list_open(ws, cx))
         }
-        // A single cluster's list, or the set's while it is drawn: not behind another view,
-        // nor behind a row's detail in a narrow window, where its menu would not show.
+        // A list while it is drawn: anywhere else its menu would not show.
         fn list_row_menu(ws: &Workspace, cx: &App) -> bool {
-            if ws.selection_covered(cx) {
-                return false;
-            }
-            ws.list
-                .as_ref()
+            ws.drawn_list(cx)
                 .is_some_and(|list| list.read(cx).can_show_row_menu())
                 || ws
-                    .sets
-                    .running
-                    .as_ref()
-                    .filter(|_| !ws.set_detail_alone())
-                    .is_some_and(|run| run.list.read(cx).can_show_row_menu())
+                    .drawn_set_list(cx)
+                    .is_some_and(|list| list.read(cx).can_show_row_menu())
         }
         fn list_covered(ws: &Workspace, _: &App) -> bool {
             ws.sets
@@ -561,7 +551,8 @@ impl Workspace {
                         .read(cx)
                         .active_forwards()
                         .and_then(|view| view.read(cx).row_menu_available_in(focus, window, cx))
-                        .unwrap_or_else(|| list_row_menu(ws, cx))
+                        // A problem's row opens its own menu, whatever is selected behind it.
+                        .unwrap_or_else(|| ws.is_problem_row(focus, cx) || list_row_menu(ws, cx))
                 },
             )
             .when::<CloseClusterSet>(|ws, _| ws.sets.is_open())
@@ -637,10 +628,15 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> E {
         let element = Self::bind_set_actions(registry::OnView::new(element, cx)).into_element();
-        let list = self.sets.running.as_ref().map(|run| &run.list);
-        let element =
-            CombinedResourceList::bind_actions(Forward::new(element, list)).into_element();
-        CombinedResourceList::bind_list_actions(Forward::new(element, list)).into_element()
+        let open = self.sets.is_open();
+        let rows = ForwardCurrent::new(element, open, cx, Self::reachable_set_list);
+        let rows = CombinedResourceList::bind_actions(rows);
+        let element = CombinedResourceList::bind_list_actions(Without::<_, ShowRowMenu>::new(rows))
+            .into_inner()
+            .into_element();
+        ForwardCurrent::new(element, open, cx, Self::drawn_set_list)
+            .bind::<ShowRowMenu>(CombinedResourceList::show_selected_row_menu)
+            .into_element()
     }
 
     /// Reads the saved sets once, when the window opens.
@@ -1667,33 +1663,6 @@ impl Workspace {
         self.rebuild_combined(cx);
         self.refresh_set_kinds(cx);
         self.refuse(why, cx);
-    }
-
-    /// Whether another view covers the list and the detail pane, so the selected object is not
-    /// what the person is looking at: a dashboard, External Secrets, Home, the Alerts inbox, a
-    /// local screen, a maximized dock, or Settings. A set's list then computes nothing, and no
-    /// action takes its target from the selection ([`Self::shown_detail`]).
-    ///
-    /// The list and the detail do not cover each other in a narrow window: the detail depends on
-    /// the list for whether its object is gone, for stepping and for reopening a row, and the
-    /// list in front shows the same object as its selected row.
-    pub(in crate::ui) fn selection_covered(&self, cx: &App) -> bool {
-        self.usage_panes_covered(cx) || self.settings_page.open
-    }
-
-    /// The detail pane, for an action that takes its target from it: refused, saying why, while
-    /// nothing is selected or another view covers the selection. Every such action asks this, in
-    /// its guard and in its handler. What is already bound to a target (an open dialog, a review)
-    /// reads [`Self::detail_view`] instead.
-    pub(in crate::ui) fn shown_detail(
-        &self,
-        cx: &App,
-    ) -> Result<&Entity<DetailView>, &'static str> {
-        let detail = self.detail.as_ref().ok_or("no object is selected")?;
-        if self.selection_covered(cx) {
-            return Err(SELECTION_COVERED);
-        }
-        Ok(detail)
     }
 
     /// Tells the running set's list whether it is covered, as the workspace draws. A list shown

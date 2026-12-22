@@ -620,6 +620,11 @@ fn previewed(
         ws.refuse_held(connection_changed_text(), cx);
         return;
     }
+    // Nor over a view that covers the set it was asked for in. Home's own runs start on Home.
+    if matches!(planned.origin, Origin::Set(_)) && ws.selection_covered(cx) {
+        ws.refuse(resource_actions::review_dropped(&object.name), cx);
+        return;
+    }
     if lists_targets(&planned, &preview) {
         choose_targets(ws, planned, object, preview, window, cx);
         return;

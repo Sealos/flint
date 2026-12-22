@@ -751,6 +751,48 @@ mod tests {
         );
     }
 
+    // The rule for a set's list and detail agrees with the frame, and a covered set's selection
+    // stays, whatever key is pressed.
+    #[gpui_kit::test]
+    async fn a_covered_sets_selection_stays(cx: &mut TestAppContext) {
+        for cover in [Cover::Home, Cover::Dashboard, Cover::Settings] {
+            let dir = tempfile::tempdir().unwrap();
+            let t = open_quiet_workspace(cx, dir.path()).await;
+            for cluster in ["kind-alpha", "kind-beta"] {
+                connect(cx, &t, cluster);
+            }
+            open_both(cx, &t).await;
+            select_row(cx, &t, "kind-beta");
+            redraw(cx, &t);
+            let state = |cx: &mut TestAppContext| {
+                t.workspace.read_with(cx, |ws, cx| {
+                    let run = ws.sets.running.as_ref().unwrap();
+                    (
+                        ws.drawn_panes(cx).list,
+                        ws.shown_detail(cx).is_ok(),
+                        run.list.read(cx).selected().cloned(),
+                    )
+                })
+            };
+            let before = state(cx);
+            assert!(before.0 && before.1 && before.2.is_some());
+            cover_the_set_list(cx, &t, cover).await;
+            if !matches!(cover, Cover::Settings) {
+                t.focus_workspace(cx);
+                for key in ["home", "end", "up", "down", "escape"] {
+                    t.press(cx, key);
+                }
+            }
+            for action in ["SelectFirst", "SelectLast", "CloseDetail"] {
+                let name = format!("resource_list::{action}");
+                assert!(t.dispatch(cx, &name, Value::Null).is_err(), "{name}");
+            }
+            let after = state(cx);
+            assert!(!after.1, "{cover:?} leaves the object out of reach");
+            assert_eq!(after.2, before.2, "{cover:?} moved the selection");
+        }
+    }
+
     // Home, End and the arrows step through a set's rows one after another with only the detail on
     // screen, with no focus set by hand between them.
     #[gpui_kit::test]

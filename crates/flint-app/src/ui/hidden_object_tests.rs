@@ -347,3 +347,278 @@ async fn the_keys_in_helm_and_forwards_leave_the_selected_pod_alone(cx: &mut Tes
     // The object is on screen, so the palette still offers its actions from there.
     assert!(!enabled(cx, &POD_ACTIONS).is_empty());
 }
+
+fn resize(cx: &mut TestAppContext, t: &TestWorkspace, width: f32) {
+    use gpui_kit::{VisualTestContext, px, size};
+    VisualTestContext::from_window(t.window, cx).simulate_resize(size(px(width), px(600.)));
+    draw(cx, t);
+    draw(cx, t);
+}
+
+/// Whether the list and the detail pane are in the frame, and what the rule says of them.
+fn drawn_and_ruled(cx: &mut TestAppContext, t: &TestWorkspace) -> ((bool, bool), (bool, bool)) {
+    draw(cx, t);
+    let drawn = (
+        t.find(cx, "list-filter").is_some(),
+        t.find(cx, "detail").is_some(),
+    );
+    let ruled = t.workspace.read_with(cx, |ws, cx| {
+        (ws.drawn_list(cx).is_some(), ws.drawn_panes(cx).detail)
+    });
+    (drawn, ruled)
+}
+
+fn fail_alpha(cx: &mut TestAppContext, t: &TestWorkspace) {
+    let why = flint_core::SafeErrorText::reduced("no route");
+    t.stop_core_events(cx);
+    t.model.update(cx, |model, cx| {
+        model.set_presence_for_test("kind-alpha", flint_core::Coverage::Failed(why));
+        cx.notify();
+    });
+    draw(cx, t);
+}
+
+fn pause_alpha(cx: &mut TestAppContext, t: &TestWorkspace) {
+    t.stop_core_events(cx);
+    t.model.update(cx, |model, cx| {
+        let paused = flint_core::Coverage::Paused { connected: false };
+        model.set_presence_for_test("kind-alpha", paused);
+        cx.notify();
+    });
+    draw(cx, t);
+}
+
+// The rule and the frame agree in every layout, so a layout that draws neither pane leaves no
+// action a target.
+#[gpui_kit::test]
+async fn the_rule_follows_what_is_drawn(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = web_shown(cx, dir.path()).await;
+    let split = drawn_and_ruled(cx, &t);
+    assert_eq!(split, ((true, true), (true, true)));
+    for with in [Cover::Home, Cover::Alerts, Cover::MaximizedDock] {
+        cover(cx, &t, with);
+        assert_eq!(
+            drawn_and_ruled(cx, &t),
+            ((false, false), (false, false)),
+            "{with:?}"
+        );
+        uncover(cx, &t, with);
+    }
+    resize(cx, &t, 760.);
+    let (drawn, ruled) = drawn_and_ruled(cx, &t);
+    assert_eq!(drawn, ruled, "narrow");
+    assert_ne!(drawn.0, drawn.1, "one of the two in a narrow window");
+    t.workspace.update(cx, |ws, cx| {
+        ws.list_in_front = !ws.list_in_front;
+        cx.notify();
+    });
+    let (drawn, ruled) = drawn_and_ruled(cx, &t);
+    assert_eq!(drawn, ruled, "narrow, the other one in front");
+    assert_ne!(drawn.0, drawn.1);
+    fail_alpha(cx, &t);
+    assert_eq!(
+        drawn_and_ruled(cx, &t),
+        ((false, false), (false, false)),
+        "connection failed"
+    );
+}
+
+// covers UP-155: in a narrow window on the list, an object whose row a filter hides is nowhere on
+// screen, so no key reaches it; the list does not say its details are shown.
+#[gpui_kit::test]
+async fn nothing_acts_on_a_filtered_out_row_with_only_the_list_in_front(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = web_shown(cx, dir.path()).await;
+    resize(cx, &t, 760.);
+    t.workspace.update(cx, |ws, cx| {
+        ws.list_in_front = true;
+        cx.notify();
+    });
+    draw(cx, &t);
+    focus_list(cx, &t);
+    assert!(
+        enabled(cx, &POD_ACTIONS).contains(&"detail::OpenShell"),
+        "its row is on screen"
+    );
+    t.click(cx, "list-filter");
+    t.type_text(cx, "api");
+    let list = t.list(cx).unwrap();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        list.read(cx).filtered_out_text().is_some()
+    })
+    .await;
+    draw(cx, &t);
+    assert!(t.find(cx, "row-uid-web").is_none() && t.find(cx, "detail").is_none());
+    let list = t.list(cx).unwrap();
+    let text = list.read_with(cx, |l, _| l.filtered_out_text()).unwrap();
+    assert!(text.ends_with("so its row is hidden."), "{text}");
+    focus_list(cx, &t);
+    draw(cx, &t);
+    assert_eq!(enabled(cx, &POD_ACTIONS), [""; 0]);
+    let tabs = dock_tabs(cx, &t).0;
+    for key in OBJECT_KEYS {
+        t.press(cx, key);
+    }
+    draw(cx, &t);
+    assert_eq!(dock_tabs(cx, &t).0, tabs);
+    assert!(!t.has_confirmation(cx));
+    assert!(t.find(cx, "detail").is_none(), "no key brought it forward");
+}
+
+// covers UP-155: a failed or a paused connection draws neither the list nor the detail.
+#[gpui_kit::test]
+async fn nothing_acts_on_an_object_behind_a_stopped_connection(cx: &mut TestAppContext) {
+    for stop in [fail_alpha, pause_alpha] {
+        let dir = tempfile::tempdir().unwrap();
+        let t = web_shown(cx, dir.path()).await;
+        stop(cx, &t);
+        assert!(t.find(cx, "detail").is_none(), "the detail is not drawn");
+        assert_eq!(enabled(cx, &POD_ACTIONS), [""; 0]);
+        let tabs = dock_tabs(cx, &t).0;
+        for key in ["s", "l", "e", "ctrl-d", "j", "k"] {
+            t.press(cx, key);
+        }
+        draw(cx, &t);
+        assert_eq!(dock_tabs(cx, &t).0, tabs);
+        assert!(!t.has_confirmation(cx));
+        assert_eq!(selected(cx, &t).as_deref(), Some("web"));
+    }
+}
+
+/// The actions that move or clear a list's selection.
+const MOVES: [&str; 6] = [
+    "resource_list::SelectNext",
+    "resource_list::SelectPrev",
+    "resource_list::SelectFirst",
+    "resource_list::SelectLast",
+    "resource_list::CloseDetail",
+    "resource_list::SelectRow",
+];
+
+// covers UP-155: Flint's own arrows and the palette leave a hidden list's selection alone, and an
+// unapplied edit asks nothing over Home.
+#[gpui_kit::test]
+async fn a_hidden_lists_selection_stays(cx: &mut TestAppContext) {
+    use super::super::unapplied_tests::type_edit;
+    let dir = tempfile::tempdir().unwrap();
+    let t = web_shown(cx, dir.path()).await;
+    assert_eq!(enabled(cx, &MOVES), MOVES);
+    let detail = t.detail(cx).unwrap();
+    type_edit(cx, &t, &detail, "demo", "web");
+    for with in COVERS {
+        cover(cx, &t, with);
+        assert_eq!(enabled(cx, &MOVES), [""; 0], "{with:?}");
+        if with != Cover::Settings {
+            t.focus_workspace(cx);
+            for key in ["up", "home", "down", "end", "escape"] {
+                t.press(cx, key);
+            }
+            draw(cx, &t);
+            assert!(!t.has_dialog(cx), "{with:?} asked about the edit");
+        }
+        assert_eq!(selected(cx, &t).as_deref(), Some("web"), "{with:?}");
+        assert_eq!(t.detail(cx).as_ref(), Some(&detail), "{with:?}");
+        uncover(cx, &t, with);
+    }
+}
+
+// covers UP-155, UP-47: a Shell or Logs that waits for its object opens nothing once the object
+// left the screen, and says so.
+#[gpui_kit::test]
+async fn a_wait_ends_when_its_object_leaves_the_screen(cx: &mut TestAppContext) {
+    use super::row_actions_tests::show_loading;
+    for (action, cant) in [
+        ("detail::OpenShell", "Can't open a shell: "),
+        ("detail::OpenLogs", "Can't open the logs: "),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let t = web_shown(cx, dir.path()).await;
+        show_loading(cx, &t);
+        t.dispatch(cx, action, Value::Null).unwrap();
+        let waits = |cx: &mut TestAppContext| {
+            t.detail(cx)
+                .unwrap()
+                .read_with(cx, |detail, _| detail.waiting().is_some())
+        };
+        assert!(waits(cx), "{action} waits for the pod to load");
+        cover(cx, &t, Cover::Home);
+        assert!(!waits(cx), "{action} still waits behind Home");
+        let why = t
+            .workspace
+            .read_with(cx, |ws, _| ws.action_error().map(str::to_owned))
+            .unwrap_or_default();
+        assert!(
+            why.starts_with(cant) && why.contains("it left the screen while waiting"),
+            "{why}"
+        );
+        show_fetched(cx, &t, pod_detail("web"));
+        assert!(dock_tabs(cx, &t).0.is_empty(), "{action} opened over Home");
+    }
+}
+
+// Cancel from Settings closes Settings and brings the edit forward, where its question opens.
+#[gpui_kit::test]
+async fn cancel_edit_from_settings_brings_the_edit_forward(cx: &mut TestAppContext) {
+    use super::super::unapplied_tests::{asked, type_edit};
+    let dir = tempfile::tempdir().unwrap();
+    let t = web_shown(cx, dir.path()).await;
+    cx.update_window(t.window, |_, window, _| window.activate_window())
+        .unwrap();
+    let detail = t.detail(cx).unwrap();
+    type_edit(cx, &t, &detail, "demo", "web");
+    cover(cx, &t, Cover::Settings);
+    cx.update_window(t.window, |_, window, cx| {
+        let focus = t.workspace.read(cx).focus_handle_for_tests();
+        let _ = registry::dispatch_in(&focus, &registry::CancelYamlEdit, window, cx);
+    })
+    .unwrap();
+    asked(cx, &t).await;
+    let open = t.workspace.read_with(cx, |ws, _| ws.settings_page.open);
+    assert!(!open, "Settings gave way to the edit");
+    assert!(
+        t.workspace
+            .read_with(cx, |ws, cx| ws.shown_detail(cx).is_ok())
+    );
+}
+
+// In a narrow window YAML and Overview bring the detail in front, and a row's menu opens only with
+// its list drawn.
+#[gpui_kit::test]
+async fn narrow_keys_show_what_they_act_on(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = web_shown(cx, dir.path()).await;
+    resize(cx, &t, 760.);
+    let front = |cx: &mut TestAppContext, list: bool| {
+        t.workspace.update(cx, |ws, cx| {
+            ws.list_in_front = list;
+            cx.notify();
+        });
+        draw(cx, &t);
+        t.focus_workspace(cx);
+        draw(cx, &t);
+    };
+    for key in ["y", "d"] {
+        front(cx, true);
+        assert!(t.find(cx, "detail").is_none());
+        t.press(cx, key);
+        draw(cx, &t);
+        assert!(t.find(cx, "detail").is_some(), "{key} shows the detail");
+    }
+    front(cx, false);
+    let menu = "resource_list::ShowRowMenu";
+    assert_eq!(enabled(cx, &[menu]), [""; 0]);
+    t.press(cx, "m");
+    draw(cx, &t);
+    let open = |cx: &mut TestAppContext| {
+        t.list(cx)
+            .unwrap()
+            .read_with(cx, |list, _| list.has_open_row_menu())
+    };
+    assert!(!open(cx), "no menu behind the detail");
+    front(cx, true);
+    assert_eq!(enabled(cx, &[menu]), [menu]);
+    t.press(cx, "m");
+    draw(cx, &t);
+    assert!(open(cx));
+}

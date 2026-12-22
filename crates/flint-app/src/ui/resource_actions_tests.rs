@@ -1417,6 +1417,29 @@ async fn the_terminal_keymaps_delete_key_asks_first(cx: &mut TestAppContext) {
     .await;
 }
 
+// covers UP-155: a review that comes back once Home covers its object opens no question there, and
+// says that it was dropped.
+#[gpui_kit::test]
+async fn a_review_that_returns_over_home_is_dropped(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, api) = web_selected_on_local_api(cx, dir.path(), "keymap = \"terminal\"\n").await;
+    api.hold(true);
+    t.press(cx, "ctrl-d");
+    t.dispatch(cx, "workspace::OpenHome", Value::Null).unwrap();
+    api.hold(false);
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        workspace
+            .read(cx)
+            .action_error()
+            .is_some_and(|why| why.contains("no longer on screen"))
+    })
+    .await;
+    draw(cx, &t);
+    assert!(!t.has_confirmation(cx));
+    assert_eq!(api.deletes(), 0);
+}
+
 /// Gives the real API call a moment to arrive, as a key that wrongly started a review would.
 fn settle(cx: &mut TestAppContext, t: &TestWorkspace) {
     std::thread::sleep(Duration::from_millis(300));

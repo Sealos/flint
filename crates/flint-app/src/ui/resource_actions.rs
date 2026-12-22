@@ -730,6 +730,11 @@ fn reviewed(
         ws.refuse(why, cx);
         return;
     }
+    // Nor over a view that covers it: the question would be about something out of sight.
+    if ws.shown_detail(cx).is_err() {
+        ws.refuse(review_dropped(&request.target.name), cx);
+        return;
+    }
     match result {
         Ok(review) => confirm_review(ws, request, review, note, asked, window, cx),
         // Another object has the name now: this review is of that one, and says so.
@@ -744,6 +749,11 @@ fn reviewed(
             cx,
         ),
     }
+}
+
+/// What is said of a review that came back after its object left the screen.
+pub(in crate::ui) fn review_dropped(name: &str) -> String {
+    format!("{name} is no longer on screen, so its review was not opened. Nothing was applied.")
 }
 
 /// A refused action as it is said here: the core's wording for a context that moved is about a

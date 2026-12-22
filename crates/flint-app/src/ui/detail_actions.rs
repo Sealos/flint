@@ -330,6 +330,35 @@ impl DetailView {
     }
 
     fn give_up(&mut self, cx: &mut Context<Self>) {
+        let seconds = PENDING_TIMEOUT.as_secs();
+        self.end_wait(cx, |what| {
+            format!("gave up waiting for {what} ({seconds} s)")
+        });
+    }
+
+    /// Whether a Logs or Shell waits that was asked for on what the pane shows. A command whose
+    /// dialog named its pod is bound to that pod, not to the pane.
+    pub(in crate::ui) fn waits_for_the_pane(&self) -> bool {
+        self.pending.as_ref().is_some_and(|waiting| {
+            !matches!(
+                &waiting.action,
+                Pending::Shell {
+                    pod: Some(PickedPod::Bound(..)),
+                    ..
+                }
+            )
+        })
+    }
+
+    /// Drops what waits: its object left the screen, so what opened would be out of the blue.
+    pub(in crate::ui) fn drop_wait(&mut self, cx: &mut Context<Self>) {
+        self.end_wait(cx, |what| {
+            format!("it left the screen while waiting for {what}")
+        });
+    }
+
+    /// Ends the wait, saying `why` of what it waited for.
+    fn end_wait(&mut self, cx: &mut Context<Self>, why: impl FnOnce(&str) -> String) {
         let Some(waiting) = self.pending.take() else {
             return;
         };
@@ -339,10 +368,9 @@ impl DetailView {
             self.current_wanted = false;
         }
         let what = self.waiting_for(&waiting.action);
-        let seconds = PENDING_TIMEOUT.as_secs();
         cx.emit(DetailEvent::Refused(refused(
             Opening::from(&waiting.action),
-            &format!("gave up waiting for {what} ({seconds} s)"),
+            &why(&what),
         )));
         cx.notify();
     }

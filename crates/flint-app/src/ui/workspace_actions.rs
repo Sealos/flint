@@ -105,6 +105,7 @@ use super::super::shell_dialog;
 use super::super::terminal_view::TerminalView;
 use super::super::ui_state;
 use super::forwards::{Confirmed, STOP_WATCHING_QUESTION, SWITCH_QUESTION};
+use super::on_screen::Without;
 use super::recording::RecordingOffer;
 use super::{MainPanes, Pane, Workspace, confirm_trust, confirm_unlock};
 
@@ -120,12 +121,12 @@ macro_rules! view_open {
     };
 }
 
-/// [`Forward`] without the list's Enter: it opens the selected row only when the rows have focus,
+/// A list's handlers without its Enter: it opens the selected row only when the rows have focus,
 /// so with focus in the navigation or the detail pane the action is not available (and Enter
 /// propagates), rather than reported as done when nothing opens.
 struct NotOnRows<B>(B);
 
-impl<E: InteractiveElement> Bind<ResourceList> for NotOnRows<Forward<E, ResourceList>> {
+impl<B: Bind<ResourceList>> Bind<ResourceList> for NotOnRows<B> {
     fn bind<A: Action>(self, handler: Handler<ResourceList, A>) -> Self {
         if std::any::TypeId::of::<A>() == std::any::TypeId::of::<OpenSelectedRow>() {
             return self;
@@ -422,10 +423,20 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> E {
         let element = Self::bind_actions(OnView::new(element, cx)).into_element();
-        let element =
-            ResourceList::bind_actions(NotOnRows(Forward::new(element, self.list.as_ref())))
-                .0
-                .into_element();
+        let listed = self.list.is_some();
+        let rows = NotOnRows(ForwardCurrent::new(
+            element,
+            listed,
+            cx,
+            Self::reachable_list,
+        ));
+        let element = ResourceList::bind_actions(Without::<_, ShowRowMenu>::new(rows))
+            .into_inner()
+            .0
+            .into_element();
+        let element = ForwardCurrent::new(element, listed, cx, Self::drawn_list)
+            .bind::<ShowRowMenu>(ResourceList::show_selected_row_menu)
+            .into_element();
         // The detail pane follows the selected row, which may change between frames.
         let open = self.detail.is_some();
         let shown = ForwardCurrent::new(element, open, cx, |ws, cx| ws.shown_detail(cx).ok());
@@ -591,24 +602,20 @@ impl Workspace {
             .when::<FocusFilter>(view_open!(list_wide))
             .when::<ToggleWide>(|ws, cx| list_wide(ws, cx) == Some(true))
             .when::<ToggleOldRevisions>(|ws, cx| {
-                ws.list
-                    .as_ref()
+                ws.reachable_list(cx)
                     .is_some_and(|list| list.read(cx).has_old_revision_toggle())
             })
             .when::<ToggleProblemsOnly>(|ws, cx| {
-                ws.list
-                    .as_ref()
+                ws.reachable_list(cx)
                     .is_some_and(|list| list.read(cx).has_problem_filter())
             })
             .when::<super::super::list::combined::ToggleCombinedOldRevisions>(|ws, cx| {
-                ws.set_list_shown(cx)
-                    .is_some_and(|run| run.list.read(cx).has_old_revisions_toggle())
+                ws.reachable_set_list(cx)
+                    .is_some_and(|list| list.read(cx).has_old_revisions_toggle())
             })
             .when::<super::super::list::combined::ToggleCombinedProblems>(|ws, cx| {
-                ws.sets
-                    .running
-                    .as_ref()
-                    .is_some_and(|run| run.list.read(cx).has_problem_filter())
+                ws.reachable_set_list(cx)
+                    .is_some_and(|list| list.read(cx).has_problem_filter())
             })
             .add::<SelectRow>(view_open!(list_wide), |ws, a, cx| match &ws.list {
                 Some(l) => l.read(cx).check_select_row(a),
@@ -2681,9 +2688,9 @@ pub(in crate::ui) fn about_dialog() -> DialogText {
     }
 }
 
-/// Whether a list is open, and whether its kind has `-o wide` columns.
+/// Whether a list is open and in reach, and whether its kind has `-o wide` columns.
 fn list_wide(ws: &Workspace, cx: &App) -> Option<bool> {
-    ws.list.as_ref().map(|l| l.read(cx).has_wide_columns())
+    ws.reachable_list(cx).map(|l| l.read(cx).has_wide_columns())
 }
 
 /// A namespace name, trimmed, must not be empty.

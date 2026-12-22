@@ -61,9 +61,9 @@ use super::registry::{
     self, AddNamespace, BackToList, CancelYamlEdit, CopyKubeconfigPath, DefaultWatchAllKinds,
     DefaultWatchOpenViewsOnly, DisconnectCluster, EditYaml, FocusFilter, LockCluster, OnView,
     OpenClusterOverview, OpenExternalSecrets, OpenObject, OpenView, RenameCluster, RetryConnection,
-    SelectCluster, SelectRow, ShowAllNamespaces, ShowHelmReleases, ShowRowMenu,
-    ShowSettingsSection, ToggleKeepWatching, ToggleNamespace, TrustCluster, UnlockCluster,
-    UntrustCluster, UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
+    SelectCluster, SelectRow, ShowAllNamespaces, ShowHelmReleases, ShowOverview, ShowRowMenu,
+    ShowSettingsSection, ShowYaml, ToggleKeepWatching, ToggleNamespace, TrustCluster,
+    UnlockCluster, UntrustCluster, UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
 };
 use super::registry::{KeepWatchingForSession, StopWatchingForSession, UseSavedKeepWatching};
 use super::resource_actions;
@@ -3801,6 +3801,13 @@ impl Workspace {
         }
     }
 
+    /// Brings the detail in front of the list in a narrow window, for an action on it that runs.
+    fn show_detail_in_front(&mut self, cx: &App) {
+        if self.shown_detail(cx).is_ok() {
+            self.list_in_front = false;
+        }
+    }
+
     /// Brings the list in front of the detail, which stays open with its selection.
     fn back_to_list(&mut self, _: &BackToList, window: &mut Window, cx: &mut Context<Self>) {
         // A key reaches this without the registry's guard.
@@ -5222,6 +5229,7 @@ impl Render for Workspace {
         self.sync_narrow_layout(window_width, window, cx);
         self.sync_usage_visibility(cx);
         self.follow_set_list(cx);
+        self.follow_screen(cx);
         self.two_row_header = self.header_has_two_rows(window_width, cx);
         let names = self.cluster_names(cx);
         self.sync_menus(&names, cx);
@@ -5252,7 +5260,7 @@ impl Render for Workspace {
             .id("workspace")
             .key_context(super::keymap::workspace_context(
                 self.model.read(cx).settings.keymap,
-                !self.selection_covered(cx),
+                self.keys_reach(cx),
             ))
             .map(|el| self.register_actions(el, cx))
             .map(|el| self.register_set_actions(el, cx))
@@ -5289,14 +5297,25 @@ impl Render for Workspace {
                 this.list_in_front = false;
                 this.leave_home();
             }))
-            .capture_action(cx.listener(|this, _: &EditYaml, _, _| this.list_in_front = false))
+            // What shows in the detail brings it in front of the list in a narrow window.
+            .capture_action(cx.listener(|this, _: &EditYaml, _, cx| this.show_detail_in_front(cx)))
+            .capture_action(
+                cx.listener(|this, _: &ShowOverview, _, cx| this.show_detail_in_front(cx)),
+            )
+            .capture_action(cx.listener(|this, _: &ShowYaml, _, cx| this.show_detail_in_front(cx)))
             // A changed draft's Cancel asks (#1328): the edit comes to the front first, so the
             // question opens over it and Keep editing returns there.
-            .capture_action(cx.listener(|this, _: &CancelYamlEdit, _, cx| {
+            .capture_action(cx.listener(|this, _: &CancelYamlEdit, window, cx| {
                 if this
                     .unapplied_edit(cx)
                     .is_some_and(|detail| detail.read(cx).can_cancel_edit())
                 {
+                    this.close_settings(window, cx);
+                    if this.settings_page.open {
+                        // Its own unsaved edits are asked about first: the YAML edit stays.
+                        cx.stop_propagation();
+                        return;
+                    }
                     this.list_in_front = false;
                     this.leave_home();
                 }
@@ -5500,6 +5519,8 @@ mod actions;
 
 #[path = "workspace_disconnect.rs"]
 mod disconnect;
+#[path = "workspace_on_screen.rs"]
+mod on_screen;
 
 #[path = "workspace_external_secrets.rs"]
 mod external_secrets_entry;

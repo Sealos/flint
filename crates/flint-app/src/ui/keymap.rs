@@ -10,10 +10,10 @@
 //!   setting says so, and every alias applies only under that context. Switching the setting
 //!   switches the keys at once, with no rebinding.
 //! - **Only what is on screen.** The keys that move over the rows or act on the selected object
-//!   apply only while the workspace's key context says `selection = shown`: not on Home, in the
-//!   Alerts inbox, or behind anything else that covers the list and the detail pane
-//!   ([`Workspace::selection_covered`](super::workspace::Workspace::selection_covered)). The keys
-//!   that act on the object also stay out of the dock tabs with rows of their own.
+//!   apply only while the workspace's key context says `rows = shown` and `object = shown`: not
+//!   on Home, in the Alerts inbox, or wherever else the object is not drawn
+//!   ([`Workspace::shown_detail`](super::workspace::Workspace::shown_detail)). The keys that act
+//!   on the object also stay out of the dock tabs with rows of their own.
 //! - **Plain keys stay out of text.** An alias never fires in a text field or a shell tab, where
 //!   the letters are typed.
 //!
@@ -30,18 +30,20 @@ use super::registry;
 const KEY: &str = "keymap";
 /// The value of [`KEY`] while the terminal-style keymap is on.
 const TERMINAL_VALUE: &str = "terminal";
-/// The key context entry that says whether the list and the detail pane are on screen.
-const SELECTION: &str = "selection";
-/// The value of [`SELECTION`] while nothing covers them.
+/// The key context entry that says whether the selection may move.
+const ROWS: &str = "rows";
+/// The key context entry that says whether the selected object is on screen.
+const OBJECT_KEY: &str = "object";
+/// The value of [`ROWS`] and [`OBJECT_KEY`] while they are.
 const SHOWN_VALUE: &str = "shown";
 
 /// Plain keys in the window: not in a text field, not in a shell tab.
 const PLAIN: &str = "Workspace && keymap == terminal && !Input && !Terminal && !SettingsView && !Compare && !Recordings && !ActionLog";
-/// [`PLAIN`] while the list and the detail pane are on screen: the keys of the list.
-const LIST: &str = "Workspace && keymap == terminal && selection == shown && !Input && !Terminal && !SettingsView && !Compare && !Recordings && !ActionLog";
-/// [`LIST`] outside the dock tabs with rows of their own: the keys that act on the selected
+/// [`PLAIN`] while the list or its detail is on screen: the keys of the list.
+const LIST: &str = "Workspace && keymap == terminal && rows == shown && !Input && !Terminal && !SettingsView && !Compare && !Recordings && !ActionLog";
+/// [`PLAIN`] while the selected object is on screen, outside the dock tabs with rows of their own: the keys that act on the selected
 /// object, which is not the row selected there.
-const OBJECT: &str = "Workspace && keymap == terminal && selection == shown && !Input && !Terminal && !SettingsView && !Compare && !Recordings && !ActionLog && !HelmReleases && !PortForwards";
+const OBJECT: &str = "Workspace && keymap == terminal && object == shown && !Input && !Terminal && !SettingsView && !Compare && !Recordings && !ActionLog && !HelmReleases && !PortForwards";
 /// The rows of the Helm and Port Forwards tabs, also with the dock over the main area.
 const DOCK_ROWS: &str =
     "((Workspace && keymap == terminal) > (HelmReleases || PortForwards)) && !Input";
@@ -128,16 +130,25 @@ pub static ALIASES: &[Alias] = &[
     alias("workspace::DeleteObject", &["ctrl-d"], OBJECT),
 ];
 
-/// The workspace's key context under `keymap`. `selection_shown`: nothing covers the list and the
-/// detail pane.
-pub fn workspace_context(keymap: Keymap, selection_shown: bool) -> KeyContext {
+/// What of the workspace the keys may reach: what is on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reach {
+    pub rows: bool,
+    pub object: bool,
+}
+
+/// The workspace's key context under `keymap`, its keys going as far as `reach`.
+pub fn workspace_context(keymap: Keymap, reach: Reach) -> KeyContext {
     let mut context = KeyContext::default();
     context.add(registry::WORKSPACE);
     if keymap == Keymap::Terminal {
         context.set(KEY, TERMINAL_VALUE);
     }
-    if selection_shown {
-        context.set(SELECTION, SHOWN_VALUE);
+    if reach.rows {
+        context.set(ROWS, SHOWN_VALUE);
+    }
+    if reach.object {
+        context.set(OBJECT_KEY, SHOWN_VALUE);
     }
     context
 }
@@ -203,7 +214,16 @@ pub fn with_aliases(
 mod tests {
     use gpui_kit::{KeyBindingContextPredicate, Keystroke};
 
-    use super::{ALIASES, Keymap, is_on, registry, workspace_context};
+    use super::{ALIASES, Keymap, Reach, is_on, registry, workspace_context};
+
+    const ALL: Reach = Reach {
+        rows: true,
+        object: true,
+    };
+    const NONE: Reach = Reach {
+        rows: false,
+        object: false,
+    };
 
     // covers UP-155
     #[test]
@@ -273,7 +293,7 @@ mod tests {
     #[test]
     fn aliases_do_not_apply_where_something_else_has_the_keyboard() {
         let stack = |inner: &[&str]| {
-            let mut stack = vec![workspace_context(Keymap::Terminal, true)];
+            let mut stack = vec![workspace_context(Keymap::Terminal, ALL)];
             for name in inner {
                 let mut c = gpui_kit::KeyContext::default();
                 c.add(*name);
@@ -309,7 +329,7 @@ mod tests {
     // acts on the hidden object, wherever focus is; the dock's own rows keep theirs.
     #[test]
     fn covered_rows_and_objects_have_no_keys() {
-        let applies = |alias: &super::Alias, shown: bool, inner: &[&str]| {
+        let applies = |alias: &super::Alias, shown: Reach, inner: &[&str]| {
             let mut stack = vec![workspace_context(Keymap::Terminal, shown)];
             for name in inner {
                 let mut c = gpui_kit::KeyContext::default();
@@ -321,7 +341,7 @@ mod tests {
                 .depth_of(&stack)
                 .is_some()
         };
-        let keys = |shown: bool, inner: &[&str]| {
+        let keys = |shown: Reach, inner: &[&str]| {
             let mut keys: Vec<_> = ALIASES
                 .iter()
                 .filter(|a| applies(a, shown, inner))
@@ -331,20 +351,29 @@ mod tests {
             keys.dedup();
             keys
         };
+        // A narrow window on a list whose filter hides the selected row.
+        let rows_only = Reach {
+            rows: true,
+            object: false,
+        };
+        assert_eq!(
+            keys(rows_only, &["ResourceList"]),
+            ["/", "0", ":", "?", "g", "j", "k", "shift-g"]
+        );
         let window = ["0", ":", "?"];
         for inner in [&["Home"][..], &["Dock"], &[]] {
-            assert_eq!(keys(false, inner), window, "{inner:?}");
+            assert_eq!(keys(NONE, inner), window, "{inner:?}");
         }
-        assert_eq!(keys(false, &["Home", "ProblemRow"]), ["0", ":", "?", "m"]);
+        assert_eq!(keys(NONE, &["Home", "ProblemRow"]), ["0", ":", "?", "m"]);
         let rows = ["0", ":", "?", "g", "j", "k", "shift-g"];
-        assert_eq!(keys(false, &["Dock", "HelmReleases"]), rows);
+        assert_eq!(keys(NONE, &["Dock", "HelmReleases"]), rows);
         // Beside a list on screen, the dock's rows still do not lend their focus to its object.
         let rows = ["/", "0", ":", "?", "g", "j", "k", "shift-g"];
-        assert_eq!(keys(true, &["Dock", "HelmReleases"]), rows);
+        assert_eq!(keys(ALL, &["Dock", "HelmReleases"]), rows);
         let rows = ["/", "0", ":", "?", "g", "j", "k", "m", "shift-g"];
-        assert_eq!(keys(true, &["Dock", "PortForwards"]), rows);
+        assert_eq!(keys(ALL, &["Dock", "PortForwards"]), rows);
         assert_eq!(
-            keys(true, &["ResourceList"]),
+            keys(ALL, &["ResourceList"]),
             [
                 "/", "0", ":", "?", "ctrl-d", "d", "e", "g", "j", "k", "l", "m", "p", "s",
                 "shift-g", "y"
@@ -365,10 +394,10 @@ mod tests {
 
     #[test]
     fn the_context_carries_the_keymap_only_when_on() {
-        let off = workspace_context(Keymap::Default, true);
+        let off = workspace_context(Keymap::Default, ALL);
         assert!(off.contains(registry::WORKSPACE));
         assert!(!is_on(&[off]));
-        let on = workspace_context(Keymap::Terminal, false);
+        let on = workspace_context(Keymap::Terminal, NONE);
         assert!(on.contains(registry::WORKSPACE));
         assert!(is_on(&[on]));
     }

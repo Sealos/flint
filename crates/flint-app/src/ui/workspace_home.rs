@@ -121,7 +121,7 @@ pub(in crate::ui) struct HomePage {
     last_read: std::collections::HashMap<String, Timestamp>,
     /// The cards last read, in sidebar order.
     cards: Vec<HomeCard>,
-    problems: CrossClusterProblems,
+    pub(super) problems: CrossClusterProblems,
     /// Moves whenever `cards` are read again.
     cards_read: u64,
     /// The problem list of part of `cards`, such as a large set's members, kept until the
