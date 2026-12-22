@@ -1422,9 +1422,11 @@ async fn the_terminal_keymaps_delete_key_asks_first(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 async fn a_review_that_returns_over_home_is_dropped(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let (t, api) = web_selected_on_local_api(cx, dir.path(), "keymap = \"terminal\"\n").await;
+    let (t, api) = web_selected_on_local_api(cx, dir.path(), "").await;
+    // The server answers a restart's dry run only once Home is open.
     api.hold(true);
-    t.press(cx, "ctrl-d");
+    t.dispatch(cx, "workspace::RestartObject", Value::Null)
+        .unwrap();
     t.dispatch(cx, "workspace::OpenHome", Value::Null).unwrap();
     api.hold(false);
     let workspace = t.workspace.clone();
@@ -1437,7 +1439,7 @@ async fn a_review_that_returns_over_home_is_dropped(cx: &mut TestAppContext) {
     .await;
     draw(cx, &t);
     assert!(!t.has_confirmation(cx));
-    assert_eq!(api.deletes(), 0);
+    assert_eq!(api.patches(), 1, "only the dry run was sent");
 }
 
 /// Gives the real API call a moment to arrive, as a key that wrongly started a review would.
