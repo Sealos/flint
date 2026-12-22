@@ -396,19 +396,33 @@ async fn the_workspace_opens_and_closes_a_group(cx: &mut TestAppContext) {
         root.expect("a root cause").id.clone()
     });
     let open = rows(cx);
-    t.dispatch(
-        cx,
-        "workspace::ToggleExternalSecretsGroup",
-        json!({"row": root}),
-    )
-    .unwrap();
-    assert!(rows(cx) < open);
+    let toggle = |t: &TestWorkspace, cx: &mut TestAppContext| {
+        t.dispatch(
+            cx,
+            "workspace::ToggleExternalSecretsGroup",
+            json!({"row": root}),
+        )
+        .unwrap();
+    };
+    toggle(&t, cx);
+    assert_eq!(rows(cx), open - 2, "the two behind vault are hidden");
+    toggle(&t, cx);
+    assert_eq!(rows(cx), open);
+
+    let many = (0..150)
+        .map(|n| es(&format!("es{n:03}"), "quiet", false, 600))
+        .collect();
+    let mut noisy = inventory();
+    noisy.external_secrets = KindRead::Listed(many);
+    view.update(cx, |view, cx| view.apply(Ok(noisy), now(), cx));
+    assert_eq!(rows(cx), 100);
     t.dispatch(
         cx,
         "workspace::ShowMoreExternalSecrets",
         json!({"list": "attention"}),
     )
     .unwrap();
+    assert_eq!(rows(cx), 150);
 }
 
 // covers UP-131: the screen draws each Refresh, named for what it refreshes, and a click takes

@@ -508,6 +508,55 @@ fn a_set_with_a_gap_anywhere_does_not_say_all_is_well() {
     assert_eq!(set.notes, ["Not read: three."]);
 }
 
+/// `count` stores that are not ready.
+fn broken_stores(count: usize) -> Inventory {
+    let stores = (0..count)
+        .map(|n| store(&format!("s{n:03}"), false))
+        .collect();
+    inventory(Vec::new(), stores)
+}
+
+// covers UP-129: one member's broken stores do not push out another's.
+#[test]
+fn a_noisy_members_stores_do_not_push_out_anothers() {
+    let model = set_model(&[
+        fact("one", read("one", broken_stores(150))),
+        fact("two", read("two", broken_stores(1))),
+    ]);
+    assert_eq!(model.stores.len(), MAX_ROWS);
+    assert!(model.stores.iter().any(|store| store.cluster == "two"));
+    assert_eq!(model.stores_left_out, [("one".to_owned(), 51)]);
+}
+
+// covers UP-129: a member with a target that could not be checked, or with rows from an
+// earlier read, is no all-clear.
+#[test]
+fn a_member_unchecked_or_out_of_date_is_not_an_all_clear() {
+    let mut unchecked = healthy();
+    unchecked.secrets.insert(
+        "shop",
+        "web",
+        external_secrets::TargetPresence::Unknown(ReadGap::Forbidden),
+    );
+    let set = set_model(&[fact("one", read("one", unchecked))]);
+    assert_eq!(set.empty_text(), NOTHING_FOUND);
+    assert!(set.notes[0].starts_with("one: 1 target Secret"), "{set:?}");
+
+    let loaded = Loaded::new(healthy(), now());
+    let stale = screen_of("one", Some(&loaded), |input| {
+        input.read_error = Some("boom")
+    });
+    let set = set_model(&[fact(
+        "one",
+        Source::Screen {
+            model: stale,
+            down: None,
+        },
+    )]);
+    assert_eq!(set.empty_text(), NOTHING_FOUND);
+    assert!(set.notes[0].contains("boom"), "{:?}", set.notes);
+}
+
 // Views
 
 fn pin(server: &str) -> ReadPin {
@@ -1157,4 +1206,58 @@ async fn a_member_that_left_its_server_is_not_read(cx: &mut TestAppContext) {
     assert_eq!(after.members[1].state, "blocked");
     assert!(after.attention.iter().all(|row| row.cluster != "kind-beta"));
     assert!(view.read_with(cx, |view, _| view.member_view("kind-beta").is_none()));
+}
+
+// covers UP-129: the group and "Show More" controls can be revealed as the rows are.
+#[gpui_kit::test]
+async fn the_group_and_more_controls_are_blocks_of_the_screen(cx: &mut TestAppContext) {
+    let (window, view) = open_screen(cx, vec![readable("alpha", "https://alpha.example", None)]);
+    let many = (0..150)
+        .map(|n| es(&format!("es{n:03}"), "vault", false))
+        .collect();
+    let mut both = broken_stores(150);
+    both.external_secrets = KindRead::Listed(many);
+    both.secret_stores = KindRead::Listed(
+        std::iter::once(store("vault", false))
+            .chain((0..150).map(|n| store(&format!("z{n:03}"), false)))
+            .collect(),
+    );
+    feed(cx, &view, "alpha", both);
+    cx.run_until_parked();
+    label(cx, window, "external-secrets-set-members");
+    view.read_with(cx, |view, _| {
+        for key in [
+            "external-secrets-set-attention-0-secretstores/shop/vault/toggle",
+            "external-secrets-set-attention-more",
+            "external-secrets-set-stores-more",
+        ] {
+            assert!(view.blocks.handle(key).is_some(), "{key}");
+        }
+    });
+}
+
+// covers UP-129: "Show More" draws the rows left out.
+#[gpui_kit::test]
+async fn show_more_draws_the_rest_from_its_button(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    open_set(cx, &t).await;
+    discovered(cx, &t, "kind-alpha", true);
+    discovered(cx, &t, "kind-beta", false);
+    cx.run_until_parked();
+    t.dispatch(cx, OPEN, Value::Null).unwrap();
+    let view = screen(cx, &t).expect("the screen is open in the set");
+    let many = (0..150)
+        .map(|n| es(&format!("es{n:03}"), "good", false))
+        .collect();
+    feed(cx, &view, "kind-alpha", inventory(many, Vec::new()));
+    assert_eq!(state(cx, &view).attention.len(), MAX_ROWS);
+    view.update(cx, |view, cx| {
+        view.scroll.scroll_to_bottom();
+        cx.notify();
+    });
+    let button = "external-secrets-set-attention-more/show";
+    t.find(cx, button);
+    t.click(cx, button);
+    assert_eq!(state(cx, &view).attention.len(), 150);
 }

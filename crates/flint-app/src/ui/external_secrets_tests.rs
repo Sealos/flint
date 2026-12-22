@@ -1598,3 +1598,110 @@ async fn the_stores_table_fits_the_minimum_window_width(cx: &mut TestAppContext)
         assert!(at.size.width >= px(40.), "{id} is readable: {at:?}");
     }
 }
+
+// covers UP-129: rows read before a disconnect are no all-clear until they are read again.
+#[gpui_kit::test]
+async fn rows_from_before_a_disconnect_are_not_an_all_clear(cx: &mut TestAppContext) {
+    let healthy = || inventory(vec![es("db", json!({}), json!({}))], Vec::new());
+    let (_, view) = open(cx, Some(Ok(healthy())), true);
+    view.update(cx, |view, cx| view.set_connected(false, cx));
+    view.update(cx, |view, cx| view.set_connected(true, cx));
+    let model = view.read_with(cx, |view, _| view.model_at(now()));
+    assert!(model.stale.is_some(), "the rows count as old");
+    view.update(cx, |view, cx| view.apply(Ok(healthy()), now(), cx));
+    let model = view.read_with(cx, |view, _| view.model_at(now()));
+    assert_eq!(model.stale, None, "read again in full");
+    assert_eq!(model.empty_text(), NOTHING_TO_ATTEND);
+}
+
+// covers UP-129: a kind discovery adds is read at once.
+#[gpui_kit::test]
+async fn a_kind_discovery_adds_is_read_at_once(cx: &mut TestAppContext) {
+    let mut before = stores_only();
+    before.cluster_external_secrets = KindRead::NotServed;
+    before.cluster_secret_stores = KindRead::NotServed;
+    let reads = FakeReads::answering(vec![Ok(before)]);
+    let (_, view) = reading(cx, &reads);
+    assert_eq!(reads.list_calls.get(), 1);
+    let more = discovery(vec![section(
+        GROUP,
+        SectionKind::ApiGroup,
+        vec![
+            entry(
+                GROUP,
+                "externalsecrets",
+                "ExternalSecret",
+                "External Secrets",
+                true,
+            ),
+            entry(GROUP, "secretstores", "SecretStore", "Secret Stores", true),
+            entry(
+                GROUP,
+                "clustersecretstores",
+                "ClusterSecretStore",
+                "Cluster Secret Stores",
+                false,
+            ),
+        ],
+    )]);
+    let Detection::Served(more) = external_secrets::detect(&more) else {
+        panic!("served");
+    };
+    view.update(cx, |view, cx| {
+        view.set_kinds(more);
+        view.set_connected(true, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(reads.list_calls.get(), 2);
+}
+
+// covers UP-129: a failed target check is over once there is no target to check.
+#[gpui_kit::test]
+async fn a_failed_target_check_ends_with_its_external_secrets(cx: &mut TestAppContext) {
+    let (_, view) = open(cx, Some(Ok(stores_only())), true);
+    view.update(cx, |view, cx| {
+        view.targets_error = Some("boom".into());
+        view.apply(Ok(stores_only()), now(), cx);
+    });
+    let model = view.read_with(cx, |view, _| view.model_at(now()));
+    assert_eq!(model.empty_text(), NOTHING_TO_ATTEND, "{:?}", model.notes);
+}
+
+// covers UP-129: a group that was open stays open as it grows.
+#[gpui_kit::test]
+async fn an_open_group_stays_open_when_one_more_fails(cx: &mut TestAppContext) {
+    let (_, view) = open(cx, Some(Ok(broken_store(5))), true);
+    let rows = |cx: &mut TestAppContext| {
+        view.read_with(cx, |view, _| view.model_at(now()).attention.len())
+    };
+    assert_eq!(rows(cx), 6);
+    view.update(cx, |view, cx| view.apply(Ok(broken_store(6)), now(), cx));
+    assert_eq!(rows(cx), 7);
+}
+
+// covers UP-129: the stale gap is said in the needs-attention section, under the counts.
+#[gpui_kit::test]
+async fn the_stale_gap_is_drawn_in_needs_attention(cx: &mut TestAppContext) {
+    let (window, view) = open(cx, Some(Ok(mixed())), true);
+    view.update(cx, |view, cx| {
+        view.apply(Err(PinnedReadError::Failed("boom".into())), now(), cx)
+    });
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let stale = window.find("external-secrets-stale").bounds();
+        let count = window
+            .find(("external-secrets-count", EsKind::ExternalSecret as usize))
+            .bounds();
+        assert!(stale.origin.y > count.origin.y, "{stale:?} {count:?}");
+    })
+    .unwrap();
+}
+
+// covers UP-129: the view tree says how many rows a closed group hides.
+#[test]
+fn the_view_state_counts_the_rows_a_closed_group_hides() {
+    let model = build(Some(&read(broken_store(8))), None, true);
+    let state = serde_json::to_value(model.view_state()).unwrap();
+    assert_eq!(state["attention"][0]["hidden_behind"], json!(8));
+}
