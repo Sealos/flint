@@ -500,6 +500,7 @@ async fn connected_for_an_action(
 // nothing of the action's connection.
 #[tokio::test]
 async fn nothing_asked_once_the_action_ended_gets_its_connection() {
+    let mut given = Vec::new();
     for asked in ["shell", "write", "forward", "logs"] {
         let (plugin, config) = (FakePlugin::hanging(), tempfile::tempdir().unwrap());
         let (manager, opened) = connected_for_an_action(&plugin, &config).await;
@@ -518,10 +519,13 @@ async fn nothing_asked_once_the_action_ended_gets_its_connection() {
 
         // What dropping it does first; its message to the manager comes after.
         opened.end.end();
-        let refused = ask().await.expect_err(asked);
-        assert!(refused.contains("connected"), "{asked}: {refused}");
+        match ask().await {
+            Ok(()) => given.push(asked),
+            Err(refused) => assert!(refused.contains("connected"), "{asked}: {refused}"),
+        }
         drop(opened);
     }
+    assert_eq!(given, [""; 0], "given the ended action's connection");
 }
 
 // The same through the drop itself: the lookup is in the queue already, before the message.
@@ -563,8 +567,10 @@ async fn the_end_of_an_action_leaves_a_connection_that_is_needed() {
             "selected" => {
                 let select = Command::Activate("plain".to_owned());
                 running.commands.try_send(select).unwrap();
-                // The queues have no order between them.
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                // The queues have no order between them: it is taken before the next request.
+                while !running.commands.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
             }
             "selected as shown" => {
                 let selected = running.ask(|reply| Request::ActivatePinned {
