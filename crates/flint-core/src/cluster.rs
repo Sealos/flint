@@ -40,7 +40,7 @@ pub enum ClusterError {
     #[error("invalid kubeconfig for context \"{context}\": {message}")]
     Config { context: String, message: String },
     /// The kubeconfig entry's route through its proxy is one Flint refuses, before anything is sent
-    /// ([`proxy::ProxyRefused`]). Worded as [`ClusterError::Config`], since the entry is at fault.
+    /// (`proxy::ProxyRefused`). Worded as [`ClusterError::Config`], since the entry is at fault.
     #[error("invalid kubeconfig for context \"{context}\": {message}")]
     ProxyRoute { context: String, message: String },
     /// The cluster would take the proxy setting, but `settings.toml` could not be read when
@@ -52,7 +52,7 @@ pub enum ClusterError {
     #[error("{0}")]
     Kube(String),
     /// The sign-in gave no credential: an auth error of kube's or of the exec plugin's own (an exit
-    /// status, unreadable output), in words that quote neither ([`auth_error_message`]).
+    /// status, unreadable output), in words that quote neither (`auth_error_message`).
     #[error("{0}")]
     SignIn(String),
     /// A `Status` the API server sent that explains itself (`"NotFound: pods \"x\" not
@@ -457,7 +457,7 @@ impl SafeErrorText {
         &self.text
     }
 
-    /// What kind of failure it tells of, from the error it was made from ([`FailureKind::of`]).
+    /// What kind of failure it tells of, from the error it was made from.
     pub fn kind(&self) -> FailureKind {
         self.kind
     }
