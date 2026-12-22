@@ -12,6 +12,7 @@ use gpui_kit::*;
 
 use super::super::alert_center::{AlertObject, AlertOverview, Alerts, Followed, Following};
 use super::super::dashboard::HELM_RELEASES_KIND;
+use super::super::list::ResourceList;
 use super::super::list::problems::{ClusterProblems, nav_badges};
 use super::super::registry::OpenObject;
 use super::Workspace;
@@ -236,6 +237,18 @@ impl Workspace {
             run.list
                 .update(cx, |list, cx| list.set_problems(values, cx));
         } else if let Some(list) = &self.list {
+            list.update(cx, |list, cx| list.set_problems(values, cx));
+        }
+    }
+
+    /// Tells a list just opened on the selected cluster what is known of its problems, so its rows
+    /// do not wait for the next tick to say it and then grow a line.
+    pub(super) fn show_problems_in(&self, list: &Entity<ResourceList>, cx: &mut App) {
+        let Some(cluster) = &self.cluster else {
+            return;
+        };
+        if let Some(known) = self.problem_feed.values.get(cluster).cloned() {
+            let values = HashMap::from([(cluster.clone(), known)]);
             list.update(cx, |list, cx| list.set_problems(values, cx));
         }
     }

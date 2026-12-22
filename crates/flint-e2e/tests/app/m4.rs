@@ -331,10 +331,19 @@ fn up_65_the_failing_pods_count_opens_the_failing_pods() -> Result<()> {
     let failing = rows.iter().find(|row| row["name"] == "failing-one");
     let failing = failing.and_then(|row| row["id"].as_str()).unwrap_or("none");
     let reason = failing.replacen("row-", "reason-", 1);
-    app.wait_for_stable_bounds(&reason)?;
+    until(
+        "the reason under a row",
+        || app.bounds(&reason).is_ok(),
+        |drawn| *drawn,
+    )?;
     app.screenshot_themes("up122-why-each-row")?;
     app.select_row(Some("demo"), "failing-one")?;
-    app.wait_for_stable_bounds("list-selected-reason")?;
+    // Drawn with the first frame after the selection, which this may come before.
+    until(
+        "the selected row's reason",
+        || app.bounds("list-selected-reason").is_ok(),
+        |drawn| *drawn,
+    )?;
     app.screenshot("up122-why-the-selected-row")?;
     assert!(
         cluster

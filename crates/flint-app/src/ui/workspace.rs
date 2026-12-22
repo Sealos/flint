@@ -2187,6 +2187,7 @@ impl Workspace {
         }
         // The closed list's filter, if it had focus.
         release_unfocused_input(window, cx);
+        self.show_problems_in(&list, cx);
         self.list = Some(list);
         self.push_list_thresholds(cx);
         let save = self.ui_state.set_last_view(&cluster, entry.id.as_str());
