@@ -189,7 +189,8 @@ async fn up_131_one_refresh_sends_only_the_force_sync_annotation() {
     let core = Core::start_with(&server, None, Settings::default()).await;
     let pin = core.read_pin().await;
     let mut synced = live(&server, "api");
-    synced["status"]["refreshTime"] = json!("2026-11-30T12:00:00Z");
+    // Ten minutes before the fixtures' now, which the server serves as ten minutes ago.
+    synced["status"]["refreshTime"] = json!("2025-12-31T23:50:00Z");
     server.set_object(&externalsecrets(), synced);
     let read = live(&server, "api")["metadata"]["resourceVersion"].clone();
     let review = core
@@ -224,11 +225,13 @@ async fn up_131_one_refresh_sends_only_the_force_sync_annotation() {
 
     let outcome = core.handle.run_write(review.into_intent()).await.unwrap();
     assert!(!matches!(outcome.stored, Stored::Altered(_)), "{outcome:?}");
-    assert_eq!(
-        outcome.synced_before.map(|at| at.to_string()).as_deref(),
-        Some("2026-11-30T12:00:00Z"),
-        "when it had last synced as the refresh was stored"
-    );
+    let before = outcome
+        .synced_before
+        .expect("when it had last synced as the refresh was stored");
+    let ago = k8s_openapi::jiff::Timestamp::now()
+        .duration_since(before)
+        .as_secs();
+    assert!((590..700).contains(&ago), "{ago} s ago");
     let sent = patches(&server, 0);
     assert_eq!(sent.len(), 2, "{sent:?}");
     let (at, dry_run, content_type, body) = &sent[1];
@@ -327,7 +330,10 @@ async fn up_131_a_store_refresh_reports_a_result_per_target() {
         .iter()
         .map(|(target, result)| {
             let said = match result {
-                RefreshResult::Refreshed(_) => "refreshed",
+                RefreshResult::Refreshed(outcome) => {
+                    assert_eq!(outcome.synced_before, None, "it never synced");
+                    "refreshed"
+                }
                 RefreshResult::Failed(WriteError::Conflict) => "conflict",
                 RefreshResult::Failed(_) => "failed",
                 RefreshResult::NotReviewed(WriteError::Gone) => "gone",

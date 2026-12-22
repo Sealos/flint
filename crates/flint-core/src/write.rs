@@ -226,10 +226,13 @@ pub enum ResourceChange {
         force: bool,
     },
     /// From the state the review read: another pause, hold or range by then is a conflict, so a
-    /// resume never removes a pause or hold set after its review.
+    /// resume never removes a pause or hold set after its review. `workload`: what it scales,
+    /// read from the same object, for the confirmation to name. Its `scaleTargetRef` is bound
+    /// as reviewed, so another target by then is a conflict too.
     Autoscaler {
         change: HoldChange,
         from: HoldState,
+        workload: crate::autoscaler_hold::ScaledWorkload,
     },
     /// From the protection the review read: another raw annotation by then is a conflict.
     /// `disrupting`: Karpenter had already chosen the node for disruption when the review read
@@ -387,6 +390,8 @@ pub struct ReviewedEdit {
     /// What it changes of the object's `spec`, live against the dry run: what a rollout after it
     /// waits for.
     spec_change: SpecChange,
+    /// The `data` values it sets of a Secret, as base64: their keys and sizes, never a value.
+    secret_data: Vec<secret_edit::DataTaken>,
     before: String,
     after: String,
 }
@@ -408,6 +413,12 @@ impl ReviewedEdit {
     /// object reviewed.
     pub fn spec_change(&self) -> SpecChange {
         self.spec_change
+    }
+
+    /// The `data` keys it sets of a Secret, each as the server decodes it from base64: nothing
+    /// for a value kept, for one `stringData` replaces, or for another kind.
+    pub fn secret_data(&self) -> &[secret_edit::DataTaken] {
+        &self.secret_data
     }
 
     /// The live object as YAML, without `managedFields`, Secret values hidden, and with `status`
@@ -744,7 +755,9 @@ impl CoreHandle {
                         &target,
                         &live,
                         &reviewed.change,
-                        scaled_objects.as_ref(),
+                        scaled_objects
+                            .as_ref()
+                            .map(|kind| kind.as_ref().map_err(Clone::clone)),
                     )
                     .await?
                 }
@@ -871,12 +884,30 @@ impl CoreHandle {
     }
 }
 
-/// The KEDA ScaledObject kind, if `target`'s cluster serves it.
-async fn scaled_object_kind(core: &CoreHandle, target: &WriteTarget) -> Option<KindInfo> {
-    let discovery = core.discovery(&target.cluster).await?;
-    discovery
-        .kind(&KindId::new("keda.sh", "scaledobjects"))
-        .cloned()
+/// The KEDA ScaledObject kind, if `target`'s cluster serves it. Its absence from a discovery that
+/// could not vouch for KEDA's group proves nothing, and is a gap.
+async fn scaled_object_kind(
+    core: &CoreHandle,
+    target: &WriteTarget,
+) -> Option<blast_radius::Reading<KindInfo>> {
+    scaled_objects_in(core.discovery(&target.cluster).await.as_deref())
+}
+
+fn scaled_objects_in(
+    discovery: Option<&crate::discovery::ClusterDiscovery>,
+) -> Option<blast_radius::Reading<KindInfo>> {
+    let unknown = || blast_radius::Gap::failed("whether the cluster serves KEDA is not known");
+    let Some(discovery) = discovery else {
+        return Some(Err(unknown()));
+    };
+    match discovery.kind(&KindId::new("keda.sh", "scaledobjects")) {
+        Some(kind) => Some(Ok(kind.clone())),
+        None => discovery
+            .incomplete_groups
+            .iter()
+            .any(|group| group == "keda.sh")
+            .then(|| Err(unknown())),
+    }
 }
 
 async fn kind_of(core: &CoreHandle, target: &WriteTarget) -> Result<KindInfo, WriteError> {
@@ -1044,6 +1075,11 @@ async fn prepare_create(
         },
         reviewed_metadata: (!secret).then(|| reviewed_metadata(&body, None, &result)),
         spec_change: SpecChange::Template,
+        secret_data: if secret {
+            secret_edit::data_taken(&body, &Value::Null)
+        } else {
+            Vec::new()
+        },
         body,
         secret,
         creates: true,
@@ -1214,6 +1250,11 @@ async fn prepare(
         },
         reviewed_metadata: (!secret).then(|| reviewed_metadata(&body, Some(live), &result)),
         spec_change: spec_change(live, &result),
+        secret_data: if secret {
+            secret_edit::data_taken(&body, live)
+        } else {
+            Vec::new()
+        },
         body,
         secret,
         creates: false,

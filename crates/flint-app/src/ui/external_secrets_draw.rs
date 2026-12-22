@@ -356,7 +356,7 @@ fn attention_row(item: &Item<'_, AttentionRow>, theme: &Theme) -> impl IntoEleme
             .id(SharedString::from(format!("{}/message", item.id)))
             .aria_label(row.message.clone())
             .whitespace_normal()
-            .line_clamp(3)
+            .line_clamp(4)
             .child(row.message.clone())
             .test_support(),
     );

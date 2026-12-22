@@ -25,10 +25,10 @@ use std::rc::{Rc, Weak};
 
 use flint_core::ClusterId;
 use flint_core::display::single_line;
-use flint_core::external_secrets::StoreKey;
 use flint_core::external_secrets::refresh::{
     MAX_TARGETS, RefreshResult, RefreshReview, RefreshTarget,
 };
+use flint_core::external_secrets::{EsKind, StoreKey};
 use flint_core::write::{ReadBinding, Stored, WriteError, WriteProposal};
 use futures::StreamExt as _;
 use futures::channel::mpsc;
@@ -43,9 +43,10 @@ use super::super::external_secrets_follow::{Asked as AskedFor, Subject};
 use super::super::registry::{
     ActionError, RefreshExternalSecret, RefreshExternalSecretsBehindStore,
 };
-use super::super::resource_actions::error_text;
+use super::super::resource_actions::{WriteKey, error_text};
 use super::super::write_binding::{ConnectionGuard, connection_changed_text};
 use super::super::write_confirm;
+use super::super::write_notices::{self, Written};
 use super::Workspace;
 
 /// What one refresh from the screen is asked on: the screen's cluster, the read its rows came
@@ -69,6 +70,18 @@ pub(super) struct StoreRun {
     cluster: ClusterId,
     server: Option<String>,
     store: StoreKey,
+}
+
+impl StoreRun {
+    /// Takes down the notice of an earlier write of each target this run refreshed.
+    fn written_again(&self, results: &[(RefreshTarget, RefreshResult)], cx: &mut App) {
+        for (target, _) in results.iter().filter(|(_, result)| refreshed(result)) {
+            let kind = EsKind::ExternalSecret.id();
+            let key = WriteKey::new(&self.cluster, &kind, Some(&target.namespace), &target.name);
+            let server = self.server.clone();
+            write_notices::written_again(&Written { key, server }, cx);
+        }
+    }
 }
 
 /// How far a store refresh is.
@@ -521,6 +534,7 @@ impl Workspace {
                 };
                 let (results, ()) = futures::join!(running, progress);
                 drop(alive);
+                cx.update(|cx| run.written_again(&results, cx));
                 let _ = cx.update_window(handle, |_, window, cx| {
                     let _ = this.update(cx, |ws, cx| {
                         let shown = ws.cluster_names(cx).with_real(&run.cluster);

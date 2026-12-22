@@ -56,7 +56,8 @@ fn clusters(fixtures: &Path) -> Result<TwoClusters> {
         ..Options::default()
     };
     let two = TwoClusters::with_options(options(), options())?;
-    seed(&two.a, BEHIND_A, false);
+    // Its many failures stay behind the closed store, so the stores table is in view.
+    seed(&two.a, BEHIND_A, true);
     seed(&two.b, 3, true);
     Ok(two)
 }
@@ -79,7 +80,10 @@ fn up_129_external_secrets_of_one_cluster() -> Result<()> {
     connect(&app, A)?;
     app.dispatch("workspace::OpenExternalSecrets", Value::Null)?;
     app.wait_for("/external_secrets/status", Equals("ready".into()))?;
-    app.wait_for("/external_secrets/attention", Test::at_least(100))?;
+    app.wait_for(
+        "/external_secrets/attention",
+        Any(json!({"name": "vault", "hidden_behind": BEHIND_A})),
+    )?;
     shots(&app, "up129-external-secrets")?;
 
     app.dispatch(
