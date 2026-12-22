@@ -4,8 +4,8 @@
 use flint_core::SectionKind;
 use flint_core::external_secrets::refresh::{MAX_TARGETS, RefreshResult, RefreshTarget};
 use flint_core::external_secrets::{
-    ExternalSecret, GROUP, Inventory, KindRead, Readiness, SecretPresence, SecretStore, StoreKey,
-    StoreScope,
+    EsKind, ExternalSecret, GROUP, Inventory, KindRead, Readiness, SecretPresence, SecretStore,
+    StoreKey, StoreScope,
 };
 use flint_core::handle::PinnedReadError;
 use flint_core::write::WriteError;
@@ -673,7 +673,10 @@ async fn the_screen_is_walked_from_the_keyboard(cx: &mut TestAppContext) {
     };
     assert!(tab_to_screen(cx), "Tab reaches the screen");
     let row = |n: usize| format!("external-secrets-attention-externalsecrets/shop/es{n:03}");
-    t.press(cx, "down");
+    // The four count tiles come first.
+    for _ in 0..5 {
+        t.press(cx, "down");
+    }
     assert_eq!(t.find(cx, row(0)).unwrap().focused(), Some(true));
     t.press(cx, "down");
     let refresh = format!("{}/refresh", row(0));
@@ -753,7 +756,6 @@ async fn paused_writes_turn_each_refresh_off(cx: &mut TestAppContext) {
 // behind its store, and once it ran the next takes the target it left out.
 #[gpui_kit::test]
 async fn a_confirmed_refresh_is_remembered_and_runs_alone(cx: &mut TestAppContext) {
-    use flint_core::external_secrets::EsKind;
     use flint_e2e::fake_api::{CONTEXT, FakeApiServer, Fault, Options, Verb, fixtures};
 
     let dir = tempfile::tempdir().unwrap();
@@ -934,4 +936,58 @@ async fn a_replaced_review_is_not_under_way(cx: &mut TestAppContext) {
     assert_eq!(under_way(cx), 0);
     t.workspace
         .read_with(cx, |ws, _| assert!(ws.busy_with(&run).is_none()));
+}
+
+// covers UP-129 (#1445): Read by opens exactly the ExternalSecrets it counts, healthy ones too, and
+// a tile opens its kind: the failing ones when some fail, else all.
+#[gpui_kit::test]
+async fn counts_open_the_list_of_what_they_count(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let opened = |cx: &mut TestAppContext| {
+        let list = t.list(cx).expect("the kind's list");
+        list.read_with(cx, |list, _| {
+            (
+                list.kind().to_string(),
+                list.only().map(|only| {
+                    (
+                        only.label.clone(),
+                        only.objects.len(),
+                        only.objects.namespaces().to_vec(),
+                    )
+                }),
+            )
+        })
+    };
+    screen(cx, &t).await;
+    t.click(cx, "external-secrets-store-secretstores/shop/vault/read-by");
+    let (kind, only) = opened(cx);
+    assert_eq!(kind, "externalsecrets.external-secrets.io");
+    assert_eq!(
+        only,
+        Some((
+            "External Secrets that read from SecretStore shop/vault".to_owned(),
+            3,
+            vec!["shop".to_owned()]
+        ))
+    );
+
+    screen(cx, &t).await;
+    t.click(
+        cx,
+        ("external-secrets-count", EsKind::ExternalSecret as usize),
+    );
+    let (_, only) = opened(cx);
+    assert_eq!(
+        only.map(|(label, count, _)| (label, count)),
+        Some(("failing External Secrets".to_owned(), 2))
+    );
+
+    screen(cx, &t).await;
+    t.click(cx, ("external-secrets-count", EsKind::SecretStore as usize));
+    assert_eq!(
+        opened(cx),
+        ("secretstores.external-secrets.io".to_owned(), None),
+        "no store fails"
+    );
 }

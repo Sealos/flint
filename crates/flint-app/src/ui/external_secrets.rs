@@ -49,7 +49,10 @@ pub use super::external_secrets_rows::Opened;
 use super::external_secrets_rows::{OPEN_GROUP_UP_TO, grouped};
 use super::external_secrets_tiles::{Tile, Tone, tiles};
 use super::focus::{RevealBlocks, Reveals, link_focus_then};
-use super::registry::{OpenObject, RefreshExternalSecret, RefreshExternalSecretsBehindStore};
+use super::list::CountedObjects;
+use super::registry::{
+    OpenExternalSecretsReadBy, OpenObject, RefreshExternalSecret, RefreshExternalSecretsBehindStore,
+};
 use super::write_binding::ConnectionGuard;
 
 /// How often the open screen reads the cluster again.
@@ -405,6 +408,8 @@ pub struct StoreRow {
     /// `None` when the `ExternalSecret`s could not be listed.
     pub readers: Option<usize>,
     /// `Ready`, `Not ready` or `Unknown`.
+    /// Opens those: none when they could not be listed.
+    pub open_readers: Option<OpenExternalSecretsReadBy>,
     pub ready: StoreStatus,
     /// How long it has not been ready (`5m`), where the operator says.
     pub not_ready_for: Option<String>,
@@ -915,6 +920,15 @@ fn store_rows(loaded: &Loaded, input: &Input, refreshes: bool) -> Vec<StoreRow> 
                     .clone()
                     .unwrap_or_else(|| NO_VALUE.to_owned()),
                 readers: readers(&store.key, inventory),
+                open_readers: inventory.external_secrets.is_listed().then(|| {
+                    OpenExternalSecretsReadBy {
+                        kind: kind.kind().to_owned(),
+                        namespace: namespace.map(str::to_owned),
+                        name: store.key.name.clone(),
+                        cluster: Some(scope.cluster.clone()),
+                        server: scope.server.clone(),
+                    }
+                }),
                 refresh_off: None,
                 ready: match &store.ready {
                     flint_core::external_secrets::Readiness::Ready { .. } => StoreStatus::Ready,
@@ -1557,6 +1571,39 @@ impl ExternalSecretsView {
             })
     }
 
+    /// The failing objects of `kind`, as last read: those its count counts.
+    pub(in crate::ui) fn failing(&self, kind: EsKind) -> CountedObjects {
+        let mut objects = CountedObjects::default();
+        let findings = self.loaded.iter().flat_map(|l| &l.assessment.findings);
+        for subject in findings.map(|finding| &finding.subject) {
+            if subject.kind == kind {
+                objects.insert(
+                    subject.namespace.as_deref(),
+                    &subject.name,
+                    subject.uid.as_deref(),
+                );
+            }
+        }
+        objects
+    }
+
+    /// The `ExternalSecret`s that read from `store`, healthy ones too, as last read: those Read by
+    /// counts. `None` when they could not be listed.
+    pub(in crate::ui) fn readers(&self, store: &StoreKey) -> Option<CountedObjects> {
+        let secrets = &self.loaded.as_ref()?.inventory.external_secrets;
+        secrets.is_listed().then(|| {
+            let mut objects = CountedObjects::default();
+            for es in secrets
+                .items()
+                .iter()
+                .filter(|es| es.stores.contains(store))
+            {
+                objects.insert(Some(&es.namespace), &es.name, es.uid.as_deref());
+            }
+            objects
+        })
+    }
+
     /// Whether the `ExternalSecret` `namespace`/`name` reads from `store`, as last read.
     pub(in crate::ui) fn reads_from(&self, namespace: &str, name: &str, store: &StoreKey) -> bool {
         self.loaded.as_ref().is_some_and(|loaded| {
@@ -1895,7 +1942,7 @@ impl Render for ExternalSecretsView {
                 tiles(
                     "external-secrets-count",
                     model.counts.iter().map(CountRow::tile).collect(),
-                    theme,
+                    &mut on,
                 ),
                 attention_section(&model, &mut on),
                 stores_section(&model, &mut on),

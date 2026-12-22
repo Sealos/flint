@@ -391,6 +391,8 @@ pub struct ExternalSecretsSetState {
     pub stores: Vec<ExternalSecretsSetStoreState>,
     pub stores_more: usize,
     pub notes: Vec<String>,
+    /// The one cluster the lists are narrowed to.
+    pub only: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

@@ -280,6 +280,8 @@ pub enum FoundBy {
     /// A problem tile of the overview.
     #[default]
     Overview,
+    /// A count of an External Secrets screen.
+    ExternalSecrets,
     /// The Show Pods entry of a workload's row: the workload's name.
     Workload(String),
 }
@@ -2551,6 +2553,11 @@ impl ResourceList {
             let text = match &only.found_by {
                 FoundBy::Overview => format!(
                     "Showing the {} the overview found{across}. Open {} in the navigation to see all.",
+                    only.label, self.label
+                ),
+                FoundBy::ExternalSecrets => format!(
+                    "Showing the {} the External Secrets screen counted{across}. Open {} in the \
+                     navigation to see all.",
                     only.label, self.label
                 ),
                 FoundBy::Workload(name) => format!(

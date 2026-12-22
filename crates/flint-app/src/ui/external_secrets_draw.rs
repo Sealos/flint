@@ -34,11 +34,21 @@ pub struct Drawing<'a, 'b> {
 }
 
 impl Drawing<'_, '_> {
-    fn block(&mut self, key: impl Into<SharedString>, child: impl IntoElement) -> Stateful<Div> {
+    pub fn block(
+        &mut self,
+        key: impl Into<SharedString>,
+        child: impl IntoElement,
+    ) -> Stateful<Div> {
         self.reveals.block(key, child, self.cx)
     }
 
-    fn list(&self, name: &str, columns: &[Column], room: Room) -> Stateful<Div> {
+    fn list(
+        &self,
+        name: &str,
+        columns: &[Column],
+        after: Option<Div>,
+        room: Room,
+    ) -> Stateful<Div> {
         let cluster = self.set.then_some(CLUSTER_COLUMN);
         let columns: Vec<Column> = cluster.into_iter().chain(columns.iter().copied()).collect();
         v_flex()
@@ -46,7 +56,20 @@ impl Drawing<'_, '_> {
             .w_full()
             .min_w_0()
             .gap_px()
-            .child(with_refresh(heading(&columns, self.theme), None, room))
+            .child(with_refresh(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(heading(&columns, self.theme)),
+                    )
+                    .children(after),
+                None,
+                room,
+            ))
     }
 }
 
@@ -264,7 +287,7 @@ pub fn attention_list(
         button: if refreshes { 96. } else { 0. },
         row: 220.,
     };
-    let mut list = on.list("attention", &ATTENTION_COLUMNS, room);
+    let mut list = on.list("attention", &ATTENTION_COLUMNS, None, room);
     // The group whose "show more" comes after its last child.
     let mut open_group: Option<(&str, usize)> = None;
     let mut rows = items.iter().peekable();
@@ -405,13 +428,15 @@ fn more_rows(id: String, list: &str, left: Left, theme: &Theme) -> impl IntoElem
         )
 }
 
-const STORE_COLUMNS: [Column; 6] = [
+/// The width of the Read by buttons, after the rows of the stores table.
+const READ_BY_WIDTH: f32 = 72.;
+
+const STORE_COLUMNS: [Column; 5] = [
     column("Kind", Some(150.), 0.),
     column("Name", None, 90.),
     column("Namespace", Some(130.), 0.),
     column("Provider", Some(110.), 0.),
     column("Status", Some(115.), 80.),
-    column("Read by", Some(100.), 60.),
 ];
 
 /// The stores table.
@@ -432,7 +457,14 @@ pub fn stores_table(
         },
         row: 300.,
     };
-    let mut list = on.list("stores", &STORE_COLUMNS, room);
+    let read_by = div()
+        .flex_none()
+        .w(px(READ_BY_WIDTH))
+        .px_1()
+        .text_xs()
+        .text_color(on.theme.muted_foreground)
+        .child("Read by");
+    let mut list = on.list("stores", &STORE_COLUMNS, Some(read_by), room);
     for item in items {
         let row = item.row;
         let refresh = row.refresh.clone().map(|(takes, action)| {
@@ -449,7 +481,17 @@ pub fn stores_table(
                 on.read_only.or(row.refresh_off.as_deref()),
             )
         });
-        let drawn = with_refresh(store_row(item, on.theme), refresh, room);
+        let row = h_flex()
+            .w_full()
+            .min_w_0()
+            .child(div().flex_1().min_w_0().child(store_row(item, on.theme)))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(READ_BY_WIDTH))
+                    .child(read_by_button(item)),
+            );
+        let drawn = with_refresh(row, refresh, room);
         list = list.child(on.block(item.id.to_owned(), drawn));
     }
     list.children(more_of_list("stores", STORES_LIST, left, on))
@@ -457,7 +499,7 @@ pub fn stores_table(
 }
 
 fn store_row(item: &Item<'_, StoreRow>, theme: &Theme) -> impl IntoElement + use<> {
-    let [kind, name, namespace, provider, status, readers] = STORE_COLUMNS;
+    let [kind, name, namespace, provider, status] = STORE_COLUMNS;
     let row = item.row;
     Button::new(SharedString::from(item.id.to_owned()))
         .accessibility_label(format!("Open {}", item.description))
@@ -489,14 +531,32 @@ fn store_row(item: &Item<'_, StoreRow>, theme: &Theme) -> impl IntoElement + use
                         })
                         .id(SharedString::from(format!("{}/status", item.id)))
                         .test_support(),
-                )
-                .child(
-                    cell(readers, row.readers_text(), theme)
-                        .id(SharedString::from(format!("{}/read-by", item.id)))
-                        .test_support(),
                 ),
             item.id,
             item.description.clone(),
         ))
         .on_click(registry::on_click(row.open.clone()))
+}
+
+/// How many `ExternalSecret`s read from the store `item`, as a button that opens their list. Off
+/// where they could not be listed.
+fn read_by_button(item: &Item<'_, StoreRow>) -> impl IntoElement + use<> {
+    let row = item.row;
+    let on = item
+        .member
+        .map_or_else(String::new, |member| format!(" on {}", member.shown));
+    Button::new(SharedString::from(format!("{}/read-by", item.id)))
+        .label(row.readers_text())
+        .accessibility_label(format!(
+            "Read by {}: open the ExternalSecrets that read from {} {}{on}",
+            row.readers_text(),
+            row.kind.kind(),
+            row.name
+        ))
+        .ghost()
+        .xsmall()
+        .disabled(row.open_readers.is_none())
+        .when_some(row.open_readers.clone(), |el, open| {
+            el.on_click(registry::on_click(open))
+        })
 }

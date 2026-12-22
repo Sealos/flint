@@ -1067,6 +1067,43 @@ pub struct RefreshExternalSecretsBehindStore {
     pub server: Option<String>,
 }
 
+/// Open the list of one of the operator's kinds from its count on the External Secrets screen: its
+/// failing objects when some fail, else all of them.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct OpenExternalSecretsKind {
+    /// `ExternalSecret`, `ClusterExternalSecret`, `SecretStore` or `ClusterSecretStore`.
+    pub kind: String,
+}
+
+/// Open the list of the `ExternalSecret`s that read from a store the External Secrets screen shows.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct OpenExternalSecretsReadBy {
+    /// `SecretStore` or `ClusterSecretStore`.
+    pub kind: String,
+    #[serde(default)]
+    pub namespace: Option<String>,
+    pub name: String,
+    /// Only while the screen shows this cluster, as for [`OpenView`].
+    #[serde(default)]
+    pub cluster: Option<String>,
+    #[serde(default)]
+    pub server: Option<String>,
+}
+
+/// Narrow the lists of a set's External Secrets screen to one cluster, or show every cluster's.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct ShowExternalSecretsOf {
+    /// The cluster; every cluster when left out.
+    #[serde(default)]
+    pub cluster: Option<String>,
+}
+
 /// Show or hide what fails behind a root cause on the External Secrets screen.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
 #[action(namespace = workspace, no_json)]
@@ -3258,6 +3295,22 @@ const HOME_FLEET: &[Arg] = &[
     ),
 ];
 const SUPPRESSION: &[Arg] = &[arg("suppression", "the suppression's id", ArgKind::Text)];
+const EXTERNAL_SECRETS_KIND: &[Arg] = &[arg(
+    "kind",
+    "which of the operator's kinds",
+    ArgKind::Choice(&[
+        "ExternalSecret",
+        "ClusterExternalSecret",
+        "SecretStore",
+        "ClusterSecretStore",
+    ]),
+)];
+const EXTERNAL_SECRETS_CLUSTER: &[Arg] = &[Arg {
+    name: "cluster",
+    description: "kubeconfig context name; every cluster of the set when left out",
+    required: false,
+    kind: ArgKind::Cluster,
+}];
 const EXTERNAL_SECRETS_ROW: &[Arg] =
     &[arg("row", "the root cause row's element id", ArgKind::Text)];
 const EXTERNAL_SECRETS_LIST: &[Arg] = &[arg(
@@ -4765,6 +4818,30 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             SECRET_STORE,
         )
         .of(C::Detail, S::Workspace)
+        .hidden(),
+        Spec::with_args::<OpenExternalSecretsKind>(
+            "Open External Secrets Count…",
+            "Open the list behind a count of the External Secrets screen: the failing objects when \
+             some fail, else all.",
+            EXTERNAL_SECRETS_KIND,
+        )
+        .of(C::View, S::Workspace)
+        .hidden(),
+        Spec::with_args::<OpenExternalSecretsReadBy>(
+            "Open External Secrets Reading From Store…",
+            "Open the list of the ExternalSecrets that read from a store the External Secrets \
+             screen shows.",
+            SECRET_STORE,
+        )
+        .of(C::View, S::Workspace)
+        .hidden(),
+        Spec::with_args::<ShowExternalSecretsOf>(
+            "Show External Secrets of Cluster…",
+            "Narrow the lists of a set's External Secrets screen to one cluster, or show every \
+             cluster's.",
+            EXTERNAL_SECRETS_CLUSTER,
+        )
+        .of(C::View, S::Workspace)
         .hidden(),
         Spec::with_args::<ToggleExternalSecretsGroup>(
             "Toggle External Secrets Group…",

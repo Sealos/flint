@@ -143,7 +143,7 @@ fn read(cluster: &str, inventory: Inventory) -> Source {
 
 /// The set's model with the lists as they open.
 fn set_model(facts: &[MemberFacts]) -> SetModel {
-    SetModel::build(facts, MAX_ROWS, MAX_ROWS)
+    SetModel::build(facts, MAX_ROWS, MAX_ROWS, None)
 }
 
 fn fact(cluster: &str, source: Source) -> MemberFacts {
@@ -712,6 +712,108 @@ async fn a_kind_a_member_has_not_read_yet_does_not_look_healthy(cx: &mut TestApp
     let stores = count(&model, EsKind::SecretStore);
     assert_eq!(stores.text, "1 on 1 of 2 clusters; 1 cluster not read");
     assert_eq!(stores.tile().tone, Tone::Unsure);
+}
+
+// covers UP-129: narrowed to one cluster, the lists hold its rows alone; the counts, the clusters
+// and the notes stay the whole set's. One that is not counted any more brings the others back.
+#[test]
+fn the_lists_narrow_to_one_cluster() {
+    let mut partial = healthy();
+    partial.secret_stores = KindRead::Unreadable(ReadGap::Forbidden);
+    let facts = [
+        fact("one", read("one", failing())),
+        fact("two", read("two", partial)),
+        fact("three", Source::Closed(Closed::Waiting("…".into()))),
+    ];
+    let all = set_model(&facts);
+    let of = |cluster: &str| SetModel::build(&facts, MAX_ROWS, MAX_ROWS, Some(&cluster.to_owned()));
+    let two = of("two");
+    assert!(two.attention.is_empty() && two.stores.is_empty());
+    assert_eq!(two.empty_text(), NOTHING_FOUND, "what it could not list");
+    assert_eq!(
+        (&two.counts, &two.members, &two.notes),
+        (&all.counts, &all.members, &all.notes)
+    );
+    assert_eq!(of("one").attention.len(), all.attention.len());
+    let gone = of("three");
+    assert_eq!(gone.only, None);
+    assert_eq!(gone.attention.len(), all.attention.len());
+}
+
+// covers UP-129: a cluster's line narrows the lists to it and back.
+#[gpui_kit::test]
+async fn a_clusters_line_narrows_the_lists(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    open_set(cx, &t).await;
+    discovered(cx, &t, "kind-alpha", true);
+    discovered(cx, &t, "kind-beta", true);
+    t.dispatch(cx, OPEN, Value::Null).unwrap();
+    let view = screen(cx, &t).unwrap();
+    feed(cx, &view, "kind-alpha", failing());
+    feed(cx, &view, "kind-beta", failing());
+    let clusters = |cx: &mut TestAppContext| {
+        let rows = state(cx, &view).stores;
+        rows.into_iter()
+            .map(|row| row.cluster)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(clusters(cx).len(), 2);
+    let beta = "external-secrets-set-member-1/only";
+    t.click(cx, beta);
+    assert_eq!(clusters(cx), ["kind-beta".to_owned()].into());
+    assert_eq!(
+        t.label(cx, "external-secrets-set-only").as_deref(),
+        Some("The lists show only kind-beta.")
+    );
+    t.click(cx, beta);
+    assert_eq!(clusters(cx).len(), 2);
+}
+
+// covers UP-129 (#1445): Read by and a tile open the combined list, narrowed to what they count.
+#[gpui_kit::test]
+async fn counts_open_the_combined_list_of_what_they_count(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    open_set(cx, &t).await;
+    discovered(cx, &t, "kind-alpha", true);
+    discovered(cx, &t, "kind-beta", true);
+    let open = |cx: &mut TestAppContext| {
+        t.dispatch(cx, OPEN, Value::Null).unwrap();
+        let view = screen(cx, &t).unwrap();
+        feed(cx, &view, "kind-alpha", failing());
+        feed(cx, &view, "kind-beta", healthy());
+        cx.run_until_parked();
+        view
+    };
+    let label = |cx: &mut TestAppContext| {
+        assert!(screen(cx, &t).is_none(), "the list takes its place");
+        t.workspace.read_with(cx, |ws, cx| {
+            let list = ws.set_list_for_test().unwrap();
+            list.read(cx).objects_label().map(str::to_owned)
+        })
+    };
+    open(cx);
+    t.click(
+        cx,
+        "external-secrets-set-store-1-secretstores/shop/good/read-by",
+    );
+    assert_eq!(
+        label(cx).as_deref(),
+        Some("External Secrets that read from SecretStore shop/good on kind-beta")
+    );
+    open(cx);
+    t.click(
+        cx,
+        (
+            "external-secrets-set-count",
+            EsKind::ExternalSecret as usize,
+        ),
+    );
+    assert_eq!(
+        label(cx).as_deref(),
+        Some("failing External Secrets on kind-alpha")
+    );
 }
 
 // covers UP-129: what a total leaves out is apart from its number.
@@ -1312,7 +1414,10 @@ async fn a_row_is_reached_and_opened_from_the_keyboard(cx: &mut TestAppContext) 
         .read_with(cx, |view, cx| view.model_at(now(), cx))
         .attention
         .remove(0);
-    t.press(cx, "down");
+    // Before the rows: alpha's Show Only and the four count tiles.
+    for _ in 0..6 {
+        t.press(cx, "down");
+    }
     assert_eq!(t.find(cx, row.id.clone()).unwrap().focused(), Some(true));
     assert!(t.find(cx, RING).is_none(), "the row rings itself");
 

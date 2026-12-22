@@ -5638,6 +5638,8 @@ mod recordings_entry;
 #[path = "action_log_workspace.rs"]
 mod action_log_entry;
 
+#[path = "workspace_es_lists.rs"]
+mod es_lists;
 #[path = "workspace_es_refresh.rs"]
 mod es_refresh;
 

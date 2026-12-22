@@ -23,8 +23,9 @@ use flint_core::external_secrets::{EsKind, EsoKinds};
 use flint_core::handle::ReadPin;
 use flint_core::settings::ClusterTag;
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, Theme, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jiff::Timestamp;
@@ -40,6 +41,7 @@ use super::external_secrets_draw::{
 use super::external_secrets_rows::{ATTENTION_LIST, STORES_LIST, kind_rank};
 use super::external_secrets_tiles::{OUT_OF_DATE, Tile, Tone, tiles};
 use super::focus::{RevealBlocks, Reveals, link_focus_then};
+use super::registry::{self, ShowExternalSecretsOf};
 use super::tooltip_text::{SHOW_DELAY, cap_width};
 
 pub const NO_MEMBER_COUNTS: &str = "No cluster in this set can show External Secrets yet.";
@@ -344,6 +346,8 @@ pub struct SetModel {
     pub stores_left_out: Vec<(String, usize)>,
     /// What could not be read or checked, said above what needs attention.
     pub notes: Vec<String>,
+    /// The one cluster the lists are narrowed to, as shown.
+    pub only: Option<(ClusterId, String)>,
 }
 
 impl SetModel {
@@ -361,8 +365,15 @@ impl SetModel {
         }
     }
 
-    /// The model of `facts`, drawing at most `attention` root causes and `stores` stores.
-    pub fn build(facts: &[MemberFacts], attention: usize, stores: usize) -> SetModel {
+    /// The model of `facts`, drawing at most `attention` root causes and `stores` stores: of every
+    /// cluster, or of `only` while it is counted. The counts, the clusters and the notes are always
+    /// the whole set's.
+    pub fn build(
+        facts: &[MemberFacts],
+        attention: usize,
+        stores: usize,
+        only: Option<&ClusterId>,
+    ) -> SetModel {
         let members: Vec<(MemberLine, Option<&ScreenModel>)> = facts
             .iter()
             .enumerate()
@@ -395,6 +406,11 @@ impl SetModel {
             })
             .collect();
         let of = members.len();
+        // One that is not counted any more has no rows: the others' come back.
+        let only = members.iter().find_map(|(line, model)| {
+            let chosen = Some(&line.cluster) == only && model.is_some();
+            chosen.then(|| (line.cluster.clone(), line.shown.clone()))
+        });
         let counts = EsKind::ALL
             .into_iter()
             .filter_map(|kind| count_of(kind, &members, of))
@@ -413,6 +429,18 @@ impl SetModel {
                 }
                 continue;
             };
+            if let Some(stale) = &model.stale {
+                notes.push(format!("{}: {stale}", line.shown));
+            }
+            notes.extend(
+                model
+                    .notes
+                    .iter()
+                    .map(|note| format!("{}: {note}", line.shown)),
+            );
+            if only.as_ref().is_some_and(|(only, _)| *only != line.cluster) {
+                continue;
+            }
             let out_of_date = model.stale.is_some();
             attention_hidden.insert(index, model.attention_more);
             stores_hidden.insert(index, model.stores_more);
@@ -453,15 +481,6 @@ impl SetModel {
                 };
                 (fair.key(row.ready.rank()), store)
             }));
-            if let Some(stale) = &model.stale {
-                notes.push(format!("{}: {stale}", line.shown));
-            }
-            notes.extend(
-                model
-                    .notes
-                    .iter()
-                    .map(|note| format!("{}: {note}", line.shown)),
-            );
         }
         if !not_read.is_empty() {
             notes.push(format!("Not read: {}.", not_read.join(", ")));
@@ -488,6 +507,7 @@ impl SetModel {
             stores_more: stores_hidden.values().sum(),
             stores_left_out,
             notes,
+            only,
             members,
         }
     }
@@ -720,6 +740,8 @@ pub struct ExternalSecretsSetView {
     shown: bool,
     focus: FocusHandle,
     scroll: ScrollHandle,
+    /// The cluster the person narrowed the lists to.
+    only: Option<ClusterId>,
     /// How far the person has opened the lists.
     opened: Opened,
     /// As `opened`, for what is behind each member's root causes.
@@ -753,6 +775,7 @@ impl ExternalSecretsSetView {
             shown: true,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
+            only: None,
             opened: Opened::default(),
             groups: BTreeMap::new(),
             blocks: RevealBlocks::default(),
@@ -855,6 +878,33 @@ impl ExternalSecretsSetView {
         })
     }
 
+    /// Narrows the lists to `cluster`, or shows every cluster's.
+    pub(in crate::ui) fn show_only(&mut self, cluster: Option<ClusterId>, cx: &mut Context<Self>) {
+        self.only = cluster;
+        cx.notify();
+    }
+
+    /// The members whose objects are counted, each with the screen that reads it.
+    pub(in crate::ui) fn counted_views(
+        &self,
+        cx: &App,
+    ) -> Vec<(ClusterId, Entity<ExternalSecretsView>)> {
+        let model = self.model_at(Timestamp::now(), cx);
+        let counted = |cluster: &ClusterId| {
+            let mut lines = model.members.iter();
+            lines.any(|line| line.cluster == *cluster && line.state.counts())
+        };
+        self.members
+            .iter()
+            .filter_map(|member| match &member.access {
+                MemberAccess::Reading { view, .. } if counted(&member.cluster) => {
+                    Some((member.cluster.clone(), view.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Shows or hides what is behind the root cause drawn as `row`.
     pub(in crate::ui) fn toggle_group(&mut self, row: &str, cx: &mut Context<Self>) {
         let model = self.model_at(Timestamp::now(), cx);
@@ -909,7 +959,12 @@ impl ExternalSecretsSetView {
                 },
             })
             .collect();
-        SetModel::build(&facts, self.opened.attention, self.opened.stores)
+        SetModel::build(
+            &facts,
+            self.opened.attention,
+            self.opened.stores,
+            self.only.as_ref(),
+        )
     }
 }
 
@@ -979,6 +1034,9 @@ fn members_section(model: &SetModel, theme: &Theme) -> impl IntoElement {
                     .when(!line.detail.is_empty(), |el| {
                         el.child(part(line.detail.clone(), theme.muted_foreground))
                     })
+                    .when(line.state.counts() && model.members.len() > 1, |el| {
+                        el.child(only_button(line, model.only.as_ref()))
+                    })
                     .tooltip({
                         let text = line.description();
                         move |window, cx| cap_width(Tooltip::new(text.clone())).build(window, cx)
@@ -987,6 +1045,31 @@ fn members_section(model: &SetModel, theme: &Theme) -> impl IntoElement {
                     .test_support()
             })),
     )
+}
+
+/// Narrows the lists to the cluster of `line`, or shows every cluster's again.
+fn only_button(line: &MemberLine, only: Option<&(ClusterId, String)>) -> impl IntoElement + use<> {
+    let chosen = only.is_some_and(|(only, _)| *only == line.cluster);
+    let (label, described, cluster) = if chosen {
+        (
+            "Show All Clusters",
+            "Show every cluster's rows in the lists below".to_owned(),
+            None,
+        )
+    } else {
+        (
+            "Show Only",
+            format!("Show only the rows of {} in the lists below", line.shown),
+            Some(line.cluster.clone()),
+        )
+    };
+    Button::new(SharedString::from(format!("{}/only", line.id)))
+        .label(label)
+        .accessibility_label(described)
+        .ghost()
+        .xsmall()
+        .selected(chosen)
+        .on_click(registry::on_click(ShowExternalSecretsOf { cluster }))
 }
 
 fn attention_section(model: &SetModel, on: &mut Drawing<'_, '_>) -> impl IntoElement + use<> {
@@ -1016,6 +1099,13 @@ fn attention_section(model: &SetModel, on: &mut Drawing<'_, '_>) -> impl IntoEle
         attention_list(&items, left, on)
     };
     section("Needs attention", theme)
+        .children(model.only.as_ref().map(|(_, shown)| {
+            note(
+                "external-secrets-set-only",
+                format!("The lists show only {shown}."),
+                theme.foreground,
+            )
+        }))
         .children(model.notes.iter().enumerate().map(|(i, text)| {
             note(
                 ("external-secrets-set-note", i),
@@ -1080,7 +1170,7 @@ impl Render for ExternalSecretsSetView {
                 tiles(
                     "external-secrets-set-count",
                     model.counts.iter().map(SetCount::tile).collect(),
-                    theme,
+                    &mut on,
                 ),
                 attention_section(&model, &mut on),
                 stores_section(&model, &mut on),
@@ -1198,6 +1288,7 @@ impl SetModel {
                 .collect(),
             stores_more: self.stores_more,
             notes: self.notes.clone(),
+            only: self.only.as_ref().map(|(cluster, _)| cluster.clone()),
         }
     }
 }

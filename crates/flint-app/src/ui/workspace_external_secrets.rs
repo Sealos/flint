@@ -170,6 +170,20 @@ impl Workspace {
         drawn.then(|| view.read(cx).focus_handle(cx))
     }
 
+    /// The screens that show clusters now, each with its cluster: the active cluster's, or that of
+    /// each member the open set's screen counts.
+    pub(super) fn shown_screens(&self, cx: &App) -> Vec<(String, Entity<ExternalSecretsView>)> {
+        if self.sets.is_open() {
+            return self
+                .set_external_secrets()
+                .map_or_else(Vec::new, |view| view.read(cx).counted_views(cx));
+        }
+        self.external_secrets
+            .iter()
+            .map(|view| (view.read(cx).scope().0.to_owned(), view.clone()))
+            .collect()
+    }
+
     /// Whether an External Secrets screen, the active cluster's or the open set's, is what the
     /// header is about: it lists every namespace, whatever the namespace filter says.
     pub(in crate::ui) fn external_secrets_open(&self) -> bool {
