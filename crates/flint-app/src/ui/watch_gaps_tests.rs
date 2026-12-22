@@ -456,3 +456,57 @@ async fn the_removal_of_the_selected_cluster_stays_until_dismissed(cx: &mut Test
     list(cx, &t, snapshot);
     assert!(t.find(cx, "cluster-removed-notice").is_none(), "it is back");
 }
+
+/// Puts `cluster` on for this session, watching.
+fn watch_for_session(cx: &mut TestAppContext, t: &TestWorkspace, cluster: &str) {
+    let mut on = views(&[(cluster, KeepWatching::Watching)]);
+    let view = on.get_mut(cluster).unwrap();
+    (view.session, view.saved) = (Some(true), false);
+    t.feed(cx, Event::KeepWatchingChanged(Arc::new(on)));
+}
+
+// covers UP-12, UP-139: a watch for this session goes on while settings.toml can't be read, so what
+// is said to be paused is the saved ones, and it is named.
+#[gpui_kit::test]
+async fn a_session_watch_is_not_said_to_be_paused(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = fed(cx, dir.path()).await;
+    settings(cx, &t, &["kind-alpha"], None);
+    watch_for_session(cx, &t, "kind-beta");
+    settings(cx, &t, &[], Some(BROKEN));
+    let home = label(cx, &t, "home-settings-paused").unwrap();
+    assert!(
+        home.starts_with("Saved watches and alerts are paused"),
+        "{home}"
+    );
+    assert!(
+        home.contains("Still watched for this session: kind-beta"),
+        "{home}"
+    );
+    let card = t.find(cx, "settings-error").unwrap();
+    let said = format!("{} {}", card.label().unwrap(), card.description().unwrap());
+    assert!(!said.contains("background watching"), "{said}");
+    assert!(
+        said.contains("saved watches and alerts are paused"),
+        "{said}"
+    );
+    assert!(said.contains("kind-beta"), "{said}");
+    let tray = t.model.read_with(cx, |model, _| model.blocked_watches());
+    assert_eq!(tray, 1, "only the saved one");
+}
+
+// covers UP-06: a missing cluster that an unreadable file may define names that file.
+#[gpui_kit::test]
+async fn a_cluster_that_may_be_in_a_broken_file_names_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = fed(cx, dir.path()).await;
+    settings(cx, &t, &["prod"], None);
+    let snapshot = ClustersSnapshot {
+        clusters: clusters(cx, &t),
+        errors: vec![(PathBuf::from("/k/broken.yaml"), "bad".to_owned())],
+        ..Default::default()
+    };
+    list(cx, &t, snapshot);
+    let note = home(cx, &t).1[0].note.clone().unwrap();
+    assert!(note.contains("broken.yaml"), "{note}");
+}

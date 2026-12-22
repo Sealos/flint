@@ -333,3 +333,62 @@ async fn the_item_follows_problems_from_the_feed(cx: &mut TestAppContext) {
     server.force_delete_pod("demo", "crash-loop");
     wait(" 1 problem", cx).await;
 }
+
+/// What the item says of `model` now.
+fn summary(cx: &mut TestAppContext, t: &crate::ui::support_tests::TestWorkspace) -> Option<String> {
+    t.model.read_with(cx, |model, _| {
+        super::snapshot(model).map(|item| item.summary)
+    })
+}
+
+// covers UP-159: with settings.toml unreadable since launch nobody knows whether anything was
+// watched, so the item names the file and does not claim that monitoring is blocked. A watch
+// stopped for this session is not blocked either, for the item and for the last window alike.
+#[gpui_kit::test]
+async fn the_item_claims_no_block_it_does_not_know_of(cx: &mut TestAppContext) {
+    use flint_core::keep_watching::{KeepWatching, WatchedCluster};
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("settings.toml"), "appearance = [").unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let said = summary(cx, &t).expect("the item says so");
+    assert!(!said.contains("blocked"), "{said}");
+    assert!(said.contains("settings.toml can't be read"), "{said}");
+    assert_eq!(t.model.read_with(cx, |model, _| model.blocked_watches()), 0);
+
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.model.update(cx, |model, _| model.stop_core_events());
+    let settings =
+        |watched: Vec<WatchedCluster>, error: Option<&str>| flint_core::Event::SettingsChanged {
+            settings: std::sync::Arc::new(flint_core::Settings {
+                watched_clusters: watched,
+                ..Default::default()
+            }),
+            error: error.map(str::to_owned),
+            restart_needed: false,
+            trust_settled: 0,
+        };
+    let watched = vec![WatchedCluster::new("kind-beta", t.server.clone())];
+    t.feed(cx, settings(watched.clone(), None));
+    let mut stopped = crate::ui::background_tests::views(&[("kind-beta", KeepWatching::Off)]);
+    stopped.get_mut("kind-beta").unwrap().session = Some(false);
+    t.feed(
+        cx,
+        flint_core::Event::KeepWatchingChanged(std::sync::Arc::new(stopped)),
+    );
+    t.feed(cx, settings(Vec::new(), Some("bad")));
+    assert_eq!(summary(cx, &t), None, "stopped, then settings.toml broke");
+    t.feed(cx, settings(watched, None));
+    let mut clusters = t.model.read_with(cx, |model, _| model.clusters.clone());
+    clusters.retain(|c| c.info.name != "kind-beta");
+    let snapshot = flint_core::ClustersSnapshot {
+        clusters,
+        ..Default::default()
+    };
+    t.feed(
+        cx,
+        flint_core::Event::ClustersChanged(std::sync::Arc::new(snapshot)),
+    );
+    assert_eq!(summary(cx, &t), None, "stopped, then its context left");
+    assert_eq!(t.model.read_with(cx, |model, _| model.blocked_watches()), 0);
+}
