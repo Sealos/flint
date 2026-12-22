@@ -375,14 +375,16 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - **When** I follow a pod's logs and turn timestamps on and off.
 - **Then** error lines are marked in the error color and warning lines in the warning color, in both themes.
   A level the line states decides: a JSON or logfmt `level` or `severity` field (by name, such as `err`, `crit` or
-  `warn`, or by the syslog or pino number; of several, the most severe) and klog's leading `E`, `F`, `W` or `I`. A
-  number from 0 to 3 is read as syslog's unless the line has a verbosity field `v`; zap's numeric levels, which
-  Flint cannot tell apart from these, are read as syslog too. A JSON line that states no level is judged by its
-  message and error fields only, a non-empty error field being an error. Any other line that states none is judged
-  by its words, ignoring case and on whole words: `ERROR`, `FATAL`, `panic`, and words ending in `Exception` or
-  `Error` are errors, `WARN` and `WARNING` are warnings; `CRITICAL`, `crit`, `alert`, `emerg` and logrus' `ERRO`
-  count where they stand as a level (`[crit]`, `CRITICAL:root:`), not in running text. An `error` or `hasError`
-  field whose whole value is null, empty, false or 0, and "no error found", are not errors. When in doubt a line
+  `warn`, colour codes aside, or by the syslog or pino number; of several, the most severe) and klog's leading `E`,
+  `F`, `W` or `I`. A number from 0 to 3 is read as syslog's unless the line has a verbosity field `v`; zap's numeric
+  levels, which Flint cannot tell apart from these, are read as syslog too. A JSON line that states no level is
+  judged by its message and error fields only, a non-empty error field being an error. Any other line that states
+  none is judged by its words, ignoring case and on whole words: `ERROR`, `FATAL`, `panic`, words ending in
+  `Exception` or `Error`, and a non-empty `err=` field are errors, `WARN` and `WARNING` are warnings. `CRITICAL`,
+  `crit`, `alert`, `emerg`, `EMERGENCY`, `DPANIC`, `SEVERE` and logrus' `ERRO` count where they stand as a level
+  (`[crit]`, `CRITICAL:root:`), not in running text, and so do `INFO`, `DEBUG`, `TRACE` and `NOTICE`, which anywhere
+  else say nothing about the line. An error field whose whole value is null, empty, false or 0, and "no error
+  found", are not errors. A level field Flint does not understand never makes a line harmless. When in doubt a line
   is an error, or has no level and is counted (UP-48). Timestamps appear and disappear without reloading the
   stream; they show muted, in local time to the millisecond (the toggle's tooltip names the zone), all one width,
   with the full timestamp on hover and in copies and saves, and a dated separator where a day begins. Wrapped lines hang past the timestamp. Searching keeps the highlighting, and the current match
