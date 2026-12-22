@@ -716,7 +716,13 @@ M4 used every number in the 6x block, so its later paths continue at UP-120.
 - **Then** the list is read-only: releases with details, history, masked values and manifest. Flint has no roll back,
   upgrade or uninstall. No `helm` needs to be installed: Flint reads Helm's own records. Works with releases
   made by Helm v3 and v4.
-- Tests: cluster.
+- Failed and stuck releases come first and the header counts them ("214 releases, 2 failed, 1 stuck"). A filter
+  narrows the list by name or namespace (Esc clears it), and **Problems Only** keeps failed and stuck releases.
+  Details start with the status and why, wrapped, and say how long a problem has lasted and whether it is
+  suppressed. Long lines scroll sideways, also with Shift-Left and Shift-Right.
+- A release that is selected or asked for is never swapped for another: once it is gone from the list, nothing is
+  selected and the tab says so.
+- Tests: cluster, app (order, filter, missing release).
 
 ### UP-162 See failed and stuck Helm releases
 - **When** a watched cluster has a Helm release whose latest revision failed, or has been `pending-install`,
@@ -725,7 +731,7 @@ M4 used every number in the 6x block, so its later paths continue at UP-120.
   dashboard, hidden at zero, and it raises an alert like other problems. Only the latest revision counts: a failed
   upgrade fixed by a later one is not a problem, and nor is a release being uninstalled. Clicking its row opens the
   cluster's Helm releases on the server it was read from with that release selected, or nothing if the cluster now
-  points elsewhere.
+  points elsewhere. Clicking the count opens them with **Problems Only** on and a problem release selected.
 - Watching reads only the labels and times of Helm's Secrets and ConfigMaps, never a release's contents. A server
   that answers with whole objects is refused, and the count shows as cannot be checked. A cluster where either kind
   cannot be listed shows the count as cannot be checked, never as zero; while only the ConfigMaps cannot be read,

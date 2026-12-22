@@ -680,6 +680,8 @@ actions!(
     [
         /// Read the releases in the Helm releases tab again.
         RefreshHelmReleases,
+        /// Show only the failed and stuck releases in the Helm releases tab, or all again.
+        ToggleHelmProblemsOnly,
         /// Start each failed pod stream of the merged log tab shown again.
         RetrySetLogStreams,
         /// Show the selected Helm release's details.
@@ -4234,6 +4236,11 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<RefreshHelmReleases>(
             "Refresh Helm Releases",
             "Read the releases in the Helm releases tab again.",
+        )
+        .of(C::Cluster, S::Workspace),
+        Spec::unit::<ToggleHelmProblemsOnly>(
+            "Show Only Helm Problems",
+            "Show only the failed and stuck releases in the Helm releases tab, or all again.",
         )
         .of(C::Cluster, S::Workspace),
         Spec::unit::<ShowHelmDetails>("Show Helm Details", "Show the selected release's details.")
