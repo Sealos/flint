@@ -9,7 +9,7 @@
 //! that is refused, at once or once loaded, says why ([`DetailEvent::Refused`]).
 
 use flint_core::action_kinds::ScalePaths;
-use flint_core::autoscaler_hold::{self, HoldState};
+use flint_core::autoscaler_hold::{self, HoldState, ScaledWorkload};
 use flint_core::cronjob_suspend;
 use flint_core::karpenter_protect::{self, Protection};
 use flint_core::port_forward::{DeclaredPort, ForwardTarget, declared_ports};
@@ -933,6 +933,16 @@ impl DetailView {
             Fetch::Loaded { detail, .. } => {
                 Ok(autoscaler_hold::state(&self.object.kind, &detail.object))
             }
+        }
+    }
+
+    /// What the autoscaler shown scales, as last fetched: nothing known until then.
+    pub(in crate::ui) fn scaled_workload(&self) -> ScaledWorkload {
+        match &self.fetch {
+            Fetch::Loaded { detail, .. } => {
+                autoscaler_hold::workload(&self.object.kind, &detail.object)
+            }
+            _ => ScaledWorkload::default(),
         }
     }
 
