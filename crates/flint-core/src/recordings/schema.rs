@@ -110,6 +110,9 @@ const INTERRUPTED: &str = "ALTER TABLE recordings
 ///
 /// - `full_ms`: when a starred recording reached its size limit and stopped storing.
 /// - `pods_left_out`: the most pods left out at once at an automatic recording's pod limit.
+/// - `events_evicted_ms`, `usage_evicted_ms`: rows up to here made room for newer ones or passed
+///   their age, so nothing can be said of that time any more.
+/// - `read_spans`: the times over which every check read a track whole.
 /// - `track_reads`: how reading its events and its usage went, check by check. A recording from
 ///   before this has no row: how its reads went is not known.
 const UNCAPTURED: &str = "
@@ -117,13 +120,27 @@ ALTER TABLE recordings ADD COLUMN full_ms INTEGER;
 ALTER TABLE recordings
     ADD COLUMN pods_left_out INTEGER NOT NULL DEFAULT 0 CHECK (pods_left_out >= 0);
 
+ALTER TABLE recordings ADD COLUMN events_evicted_ms INTEGER;
+ALTER TABLE recordings ADD COLUMN usage_evicted_ms INTEGER;
+
+CREATE TABLE read_spans (
+    id INTEGER PRIMARY KEY,
+    recording_id INTEGER NOT NULL REFERENCES recordings (id) ON DELETE CASCADE,
+    track TEXT NOT NULL CHECK (track IN ('events', 'usage')),
+    from_ms INTEGER NOT NULL,
+    to_ms INTEGER NOT NULL
+) STRICT;
+CREATE INDEX read_spans_by_time ON read_spans (recording_id, track, from_ms);
+
 CREATE TABLE track_reads (
     recording_id INTEGER NOT NULL REFERENCES recordings (id) ON DELETE CASCADE,
     track TEXT NOT NULL CHECK (track IN ('events', 'usage')),
     read_checks INTEGER NOT NULL CHECK (read_checks >= 0),
     missed_checks INTEGER NOT NULL CHECK (missed_checks >= 0),
     -- Of the last check that missed: why, and when.
-    missed_why TEXT CHECK (missed_why IN ('denied', 'failed', 'not_installed', 'too_many')),
+    missed_why TEXT CHECK (missed_why IN
+        ('denied', 'failed', 'not_installed', 'too_many', 'pods_denied', 'pods_failed',
+         'workload_denied', 'workload_failed')),
     missed_ms INTEGER,
     -- When the checks missing now began to; NULL once one reads again.
     missing_since_ms INTEGER,

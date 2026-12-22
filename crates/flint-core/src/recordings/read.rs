@@ -11,7 +11,7 @@ use super::store::{
     DATABASE_FILE, EventKind, GapReason, OWNERS_DIR, Probe, RecordingError, RecordingId,
     RecordingTarget, SampleRow, Store, abandoned,
 };
-use super::uncaptured::{Uncaptured, uncaptured};
+use super::uncaptured::{ReadWhole, Uncaptured, read_whole, uncaptured};
 
 /// A stored log line. Its text is stored redacted, or is a gap marker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,6 +250,13 @@ pub enum Query {
     /// The first and last time anything of the recording was stored, a pause's ends included:
     /// what an interrupted recording's timeline spans.
     Bounds { id: RecordingId },
+    /// Whether events and usage were read over the whole time from `from_ms` to `to_ms`: only
+    /// then does finding none mean there were none.
+    ReadWhole {
+        id: RecordingId,
+        from_ms: i64,
+        to_ms: i64,
+    },
 }
 
 /// What a [`Query`] found.
@@ -264,6 +271,7 @@ pub enum Answer {
     },
     Usage(Vec<UsageSlot>),
     Bounds(Option<(i64, i64)>),
+    ReadWhole(ReadWhole),
 }
 
 impl Answer {
@@ -337,6 +345,14 @@ fn answer(
             slot_ms,
         } => Answer::Usage(usage(conn, id, from_ms, to_ms, slot_ms)?),
         Query::Bounds { id } => Answer::Bounds(bounds(conn, id)?),
+        Query::ReadWhole { id, .. } if version < schema::UNCAPTURED_VERSION => {
+            known(conn, id)?;
+            Answer::ReadWhole(ReadWhole::default())
+        }
+        Query::ReadWhole { id, from_ms, to_ms } => {
+            known(conn, id)?;
+            Answer::ReadWhole(read_whole(conn, id, (from_ms, to_ms))?)
+        }
     })
 }
 

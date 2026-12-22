@@ -1686,8 +1686,9 @@ Deferred until cluster sets are scheduled (#199).
   hours. A workload that fails now and is not recorded, because of a limit or a start that failed, is named above the
   list on the Recordings screen with its cluster, why, and Record. That Record starts a recording by hand: with the
   logs that led up to the failure, with no pod limit, until I stop it. As an automatic start it is bound to the object
-  found under the name when it starts, and it is refused once the workload is no longer left out or its cluster's
-  definition changed. A recording that left pods out at its limit says how many.
+  found under the name when it starts, and it is refused when that object can't be read, once the workload is no longer
+  left out, or when its cluster's definition changed. It reads the logs of up to 100 failed instances and an automatic
+  recording up to 10; the timeline says how many more there were. A recording that left pods out at its limit says how many.
   The notification follows the cluster's alert choice; with alerts off, the recording is still made and listed. It
   shows at once on the Recordings screen, the detail pane and the row menu.
 - Tests: unit (`recordings/trigger.rs`, `logs/workload.rs` pod cap, `recordings/capture_tests.rs`, `settings.rs`
@@ -1714,10 +1715,11 @@ Deferred until cluster sets are scheduled (#199).
   ends or changes it. Its timeline ends at the last it stored or paused, not now; once another Flint writes to the
   store it is ended there, and still lists as Interrupted. So does one whose end this Flint could not store (a
   full disk); Stop ends it there. With no recording yet, the screen says how to record one and offers Home's problems and the
-  automatic recording settings. "No events" shows only when every check read the events and none matched. A recording
-  that could not read its events or usage says so in their place, with "access denied" or a missing metrics-server
-  named; when only some checks failed, a note under the tracks says how many. A recording an older Flint made, whose
-  checks are not known, says "No events recorded".
+  automatic recording settings. "No events" shows only when Flint read the events over the whole stretch shown (but for
+  the last check still due) and none matched. After a pause, a missed or skipped check, pods that could not be listed
+  or were left out, or events removed for room, it says "No events recorded", as for a recording an older Flint made.
+  A recording that could never read its events or usage says so in their place, naming what failed: the events, its
+  pods, the workload or a missing metrics-server. When only some checks failed, a note under the tracks says how many.
 - Tests: unit (`recordings_model` an interrupted axis, `recordings_uncaptured.rs`, `recordings/uncaptured.rs`, `recordings/read.rs`, `recordings/store_tests.rs` gone writers,
   `manager/recordings_tests.rs`), ui (`ui/recordings_tests.rs`, leaks too), e2e (`tests/recordings.rs`: a recording a
   gone Flint left, one made where events are forbidden), app e2e (`tests/app/recordings.rs`: open a seeded recording and
@@ -1727,8 +1729,9 @@ Deferred until cluster sets are scheduled (#199).
 - **When** recordings reach their age or size limits.
 - **Then** the oldest data is removed first, starred recordings are kept, and the file is owner-only. A starred
   recording that reaches its own size limit while it runs stores nothing more: it shows "Full: no longer recording",
-  never Live, and since when. Unstarring it lets it record again in place of its oldest data. Whenever rows were lost,
-  the list and the timeline say "Capture incomplete" with how many.
+  never Live, and since when, on the open list as soon as it fills. The log ends with a line saying that nothing more
+  is kept from any container. Unstarring it lets the same log streams record again in place of its oldest data, each
+  after a marker with what it missed. Whenever rows were lost, the list and the timeline say "Capture incomplete" with how many.
 - Tests: unit (`recordings/store_tests.rs`, `recordings/uncaptured.rs`), view (`ui/recordings_tests.rs`).
 
 ### UP-114 Credentials expire while recording

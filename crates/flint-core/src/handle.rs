@@ -2641,6 +2641,12 @@ impl CoreHandle {
         self._runtime.1.watch()
     }
 
+    /// Counts up whenever what a recording did not capture has changed (rows lost, a starred
+    /// recording full, pods left out), so a list on screen can be read again.
+    pub fn recording_losses(&self) -> tokio::sync::watch::Receiver<u64> {
+        self._runtime.1.watch_losses()
+    }
+
     /// How automatic recording stands, as it changes: how many of its recordings run, and the
     /// workloads that fail now and are not recorded, with why.
     pub fn auto_recordings(

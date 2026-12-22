@@ -289,6 +289,7 @@ async fn a_start_without_the_objects_uid_is_refused() {
 fn a_pod_is_bound_to_the_uid_it_was_read_with() {
     let mut expected = recordings::Expected {
         uid: Some("uid-a".into()),
+        must_bind: true,
     };
     let pin = crate::logs::PodPin::default();
     assert!(expected.pod("p", Some("uid-b".into()), &pin).is_err());
@@ -297,11 +298,20 @@ fn a_pod_is_bound_to_the_uid_it_was_read_with() {
     assert!(expected.pod("p", Some("uid-a".into()), &pin).is_ok());
     assert_eq!(pin.get(), Some(&Some("uid-a".to_owned())));
     // An automatic start is bound to the pod found when it starts.
-    let mut automatic = recordings::Expected { uid: None };
+    let mut automatic = recordings::Expected {
+        uid: None,
+        must_bind: false,
+    };
     let found = crate::logs::PodPin::default();
     assert!(automatic.pod("p", Some("uid-b".into()), &found).is_ok());
     assert_eq!(found.get(), Some(&Some("uid-b".to_owned())));
     assert_eq!(automatic.uid.as_deref(), Some("uid-b"));
+    // One that must be bound is refused when the pod says no uid.
+    let mut by_hand = recordings::Expected {
+        uid: None,
+        must_bind: true,
+    };
+    assert!(by_hand.pod("p", None, &Default::default()).is_err());
 }
 
 async fn recorded_earlier(dir: &std::path::Path) -> crate::recordings::RecordingId {
@@ -667,6 +677,7 @@ fn a_running_recording_answers_only_a_start_of_its_own_object() {
     ];
     let read_on = |uid: Option<&str>| recordings::Expected {
         uid: uid.map(Into::into),
+        must_bind: false,
     };
 
     assert!(

@@ -482,6 +482,7 @@ async fn capture(dir: &std::path::Path, answer: &Arc<Mutex<Result<(), Unavailabl
         every: Duration::from_millis(20),
         max_pods: usize::MAX,
         pod_pin: PodPin::default(),
+        earlier_left_out: 0,
     }
 }
 
@@ -1309,6 +1310,14 @@ fn refusing_client(status: u16) -> kube::Client {
     kube::Client::new(service, "default")
 }
 
+async fn read_one(capture: &Capture, seen: &mut Seen) -> (Batch, CheckReads) {
+    match capture.sample(Known::default(), seen).await {
+        Ok(Sampled::Read(batch, reads)) => (batch, reads),
+        Ok(Sampled::Skipped(why)) => panic!("skipped: {why:?}"),
+        Err(why) => panic!("no client: {why:?}"),
+    }
+}
+
 // Events and usage the cluster refuses, or fails to answer, are told as that, each on its track.
 #[tokio::test]
 async fn a_check_says_why_events_and_usage_were_not_read() {
@@ -1318,53 +1327,218 @@ async fn a_check_says_why_events_and_usage_were_not_read() {
         let mut capture = capture(dir.path(), &answer).await;
         capture.clients =
             Arc::new(move || Box::pin(std::future::ready(Ok(refusing_client(status)))));
-        let sampled = capture.sample(Known::default(), &mut Seen::default()).await;
-        let (batch, reads) = sampled.unwrap().expect("the pod is there");
+        let (batch, reads) = read_one(&capture, &mut Seen::starting(now_ms())).await;
         assert_eq!(batch.rows(), 0);
         assert_eq!(reads.events, Some(Err(why)), "{status}");
         assert_eq!(reads.usage, Some(Err(why)), "{status}");
+        assert_eq!((reads.events_since, reads.usage_since), (None, None));
     }
 }
 
-// While a workload's pods are not known, a read that matched nothing says nothing.
-#[test]
-fn reads_with_no_pods_known_say_nothing() {
-    assert_eq!(PodsTold::Yes.read(false), Some(Ok(())));
-    assert_eq!(PodsTold::NotYet.read(false), None);
-    let denied = PodsTold::No(Missed::Denied);
-    assert_eq!(denied.read(false), Some(Err(Missed::Denied)));
-    assert_eq!(denied.read(true), Some(Ok(())), "those known before match");
+/// How a stubbed server answers a list of pods, of events and of usage: after a delay in
+/// seconds, with a status.
+#[derive(Clone, Copy)]
+struct Answers {
+    pods: (u64, u16),
+    events: (u64, u16),
+    usage: (u64, u16),
 }
 
-// covers UP-111: a check of a workload with more pods than its limit says how many it left out.
-#[tokio::test]
+/// A server with the pods `web-0` to `web-11` and one event, of `web-0`.
 #[allow(clippy::disallowed_methods)] // No cluster and no credentials: a stub transport.
-async fn a_check_counts_the_pods_past_the_limit() {
+fn answering(answers: Answers) -> Clients {
+    let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+        let path = request.uri().path().to_owned();
+        let pods = (0..12).map(|n| {
+            serde_json::json!({"metadata": {"name": format!("web-{n}"), "uid": format!("u{n}")}})
+        });
+        let event = serde_json::json!({
+            "metadata": {"name": "e", "namespace": "demo", "uid": "e"},
+            "involvedObject": {"kind": "Pod", "name": "web-0", "uid": "u0"},
+            "reason": "BackOff", "message": "m", "type": "Warning", "count": 1,
+        });
+        let ((wait, status), kind, items) = if path.starts_with("/apis/metrics.k8s.io") {
+            (answers.usage, "PodMetricsList", Vec::new())
+        } else if path.ends_with("/events") {
+            (answers.events, "EventList", vec![event])
+        } else {
+            (answers.pods, "PartialObjectMetadataList", pods.collect())
+        };
+        let body = if status == 200 {
+            serde_json::json!({"apiVersion": "v1", "kind": kind, "metadata": {}, "items": items})
+        } else {
+            serde_json::json!({
+                "apiVersion": "v1", "kind": "Status", "status": "Failure", "message": "no",
+                "reason": "Forbidden", "code": status,
+            })
+        };
+        async move {
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+            Ok::<_, std::convert::Infallible>(
+                http::Response::builder()
+                    .status(status)
+                    .body(kube::client::Body::from(body.to_string().into_bytes()))
+                    .unwrap(),
+            )
+        }
+    });
+    let client = kube::Client::new(service, "default");
+    Arc::new(move || Box::pin(std::future::ready(Ok(client.clone()))))
+}
+
+async fn following_web(dir: &std::path::Path, answers: Answers) -> Capture {
+    let answer = Arc::new(Mutex::new(Ok(())));
+    Capture {
+        clients: answering(answers),
+        watched: Watched::Selector("app=web".into()),
+        ..capture(dir, &answer).await
+    }
+}
+
+// A refused pod list leaves out a new pod's events though the events were read: they were not
+// read whole, and what failed is the pods, not the events.
+#[tokio::test]
+async fn a_refused_pod_list_is_told_as_that() {
+    let dir = tempfile::tempdir().unwrap();
+    let refused = Answers {
+        pods: (0, 403),
+        events: (0, 200),
+        usage: (0, 200),
+    };
+    let capture = following_web(dir.path(), refused).await;
+    let mut seen = Seen::starting(now_ms());
+    // Another pod is known from before.
+    let before = Pods {
+        names: HashSet::new(),
+        uids: HashSet::from(["old".to_owned()]),
+    };
+    seen.events(&[], &capture.watched, &before, true, now_ms());
+    let (batch, reads) = read_one(&capture, &mut seen).await;
+    assert!(batch.events.is_empty(), "the new pod's event is left out");
+    assert_eq!(reads.events, Some(Err(Missed::PodsDenied)));
+    assert_eq!(reads.usage, Some(Err(Missed::PodsDenied)));
+    assert_eq!(reads.events_since, None);
+}
+
+// Slow pods and a metrics API that hangs do not cost the check its events.
+#[tokio::test]
+async fn a_slow_read_never_costs_the_check_the_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let slow = Answers {
+        pods: (3, 200),
+        events: (1, 200),
+        usage: (3600, 200),
+    };
+    let capture = following_web(dir.path(), slow).await;
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    let (batch, reads) = read_one(&capture, &mut Seen::starting(now_ms())).await;
+    assert!(started.elapsed() <= READ_TIMEOUT);
+    assert_eq!(batch.events.len(), 1);
+    assert_eq!(reads.events, Some(Ok(())));
+    assert!(matches!(reads.events_since, Some(Since::Start(_))));
+    assert_eq!(reads.usage, Some(Err(Missed::Failed)));
+}
+
+// A run of checks that read a track covers the time between them. A miss, a skipped check, pods
+// left out or a long sleep start it anew.
+#[test]
+fn a_run_of_checks_covers_the_time_between_them() {
+    let ok = Some(Ok(()));
+    let mut to = Some(Since::Start(0));
+    assert_eq!(covered(&mut to, ok, true, 10), Some(Since::Start(0)));
+    assert_eq!(covered(&mut to, None, true, 20), None, "pods not known yet");
+    assert_eq!(covered(&mut to, ok, true, 15_000), Some(Since::At(10)));
+    let late = 15_000 + SPAN_STEP_MS + 1;
+    assert_eq!(covered(&mut to, ok, true, late), Some(Since::At(late)));
+    let missed = Some(Err(Missed::Failed));
+    assert_eq!(covered(&mut to, missed, true, late + 1), None);
+    assert_eq!(
+        covered(&mut to, ok, true, late + 2),
+        Some(Since::At(late + 2))
+    );
+    assert_eq!(covered(&mut to, ok, false, late + 3), None, "pods left out");
+    assert_eq!(to, None);
+}
+
+// What the writer's queue had no room for is told with the next call, not lost.
+#[tokio::test]
+async fn what_a_full_queue_refused_is_told_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let answer = Arc::new(Mutex::new(Ok(())));
+    let capture = capture(dir.path(), &answer).await;
+    let (id, recorder) = (capture.id, capture.recorder.clone());
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let (entered, running) = tokio::sync::oneshot::channel();
+    drop(recorder.call(move |_| {
+        let _ = entered.send(());
+        let _ = wait.recv();
+    }));
+    running.await.unwrap();
+    // Calls until none more is taken.
+    let mut full = false;
+    for _ in 0..10_000 {
+        if let Some(Err(RecorderError::Busy)) = recorder.call(|_| ()).now_or_never() {
+            full = true;
+            break;
+        }
+    }
+    assert!(full);
+    let mut owed = Owed {
+        lost: 7,
+        missed: vec![CheckReads::missed(5, Missed::Failed)],
+    };
+    capture.pay(&mut owed);
+    assert_eq!(owed.lost, 7, "still owed");
+    owed.lost += 1;
+
+    drop(release);
+    // Room again, once the writer has taken what waited.
+    eventually("room in the queue", async || {
+        recorder.call(|_| ()).await.ok()
+    })
+    .await;
+    capture.pay(&mut owed);
+    assert!(owed.is_empty());
+    let listed = recorder.call(|s| s.recordings()).await.unwrap().unwrap();
+    let missing = listed.into_iter().find(|s| s.id == id).unwrap().uncaptured;
+    assert_eq!(missing.dropped_rows, 8);
+    assert_eq!(missing.events.map(|e| e.missed), Some(1));
+}
+
+// Failed instances past the most one recording reads are told on the timeline.
+#[tokio::test]
+async fn failed_instances_left_out_are_marked() {
     let dir = tempfile::tempdir().unwrap();
     let answer = Arc::new(Mutex::new(Ok(())));
     let mut capture = capture(dir.path(), &answer).await;
-    let service = tower::service_fn(|request: http::Request<kube::client::Body>| {
-        let items: Vec<_> = (0..12)
-            .map(|n| serde_json::json!({"metadata": {"name": format!("web-{n}"), "uid": n.to_string()}}))
-            .collect();
-        let pods = request.uri().path() == "/api/v1/namespaces/demo/pods";
-        let list = serde_json::json!({
-            "apiVersion": "meta.k8s.io/v1",
-            "kind": "PartialObjectMetadataList",
-            "metadata": {},
-            "items": if pods { items } else { Vec::new() },
-        });
-        std::future::ready(Ok::<_, std::convert::Infallible>(http::Response::new(
-            kube::client::Body::from(list.to_string().into_bytes()),
-        )))
-    });
-    let client = kube::Client::new(service, "default");
-    capture.clients = Arc::new(move || Box::pin(std::future::ready(Ok(client.clone()))));
-    capture.watched = Watched::Selector("app=web".into());
-    capture.max_pods = 10;
+    capture.earlier_left_out = 3;
+    let (id, recorder) = (capture.id, capture.recorder.clone());
+    assert!(run(capture, Vec::new(), async { Ending::Stop }).await);
+    let events = contents(&recorder, id).await.events;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].reason, EARLIER_LOGS_MISSING);
+    assert!(
+        events[0].message.contains("3 more"),
+        "{}",
+        events[0].message
+    );
+}
 
-    let sampled = capture.sample(Known::default(), &mut Seen::default()).await;
-    let (_, reads) = sampled.unwrap().expect("a check");
+// covers UP-111: a check of a workload with more pods than its limit says how many it left out,
+// and never that their events were read.
+#[tokio::test]
+async fn a_check_counts_the_pods_past_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let fine = Answers {
+        pods: (0, 200),
+        events: (0, 200),
+        usage: (0, 200),
+    };
+    let mut capture = following_web(dir.path(), fine).await;
+    capture.max_pods = 10;
+    let (_, reads) = read_one(&capture, &mut Seen::starting(now_ms())).await;
     assert_eq!(reads.pods_left_out, Some(2));
-    assert_eq!(reads.events, Some(Ok(())), "read, with none of its own");
+    assert_eq!(reads.events, Some(Ok(())));
+    assert_eq!(reads.events_since, None);
 }

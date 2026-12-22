@@ -5,7 +5,7 @@
 use anyhow::{Context as _, Result};
 use flint_e2e::app::{App, AppOptions};
 use flint_e2e::backend::TestCluster;
-use flint_e2e::fake_api::{FakePod, Fault, Options};
+use flint_e2e::fake_api::{ContainerLog, FakePod, Fault, Options};
 use serde_json::{Value, json};
 
 use crate::support::*;
@@ -449,6 +449,51 @@ fn up_111_a_failing_workload_past_the_limit_is_named_and_recorded() -> Result<()
         Any(json!({"target": target, "running": true})),
     )?;
     app.wait_for("/main/not_recorded", Equals(json!([])))?;
+    app.quit()?;
+    Ok(())
+}
+
+// covers UP-113: a starred recording that fills while the list is on screen turns from Live to
+// full there, with no action in the app.
+#[test]
+#[ignore = "app e2e: needs a GUI session (see docs/TESTING.md)"]
+fn up_113_a_recording_that_fills_shows_on_the_open_list() -> Result<()> {
+    let cluster = TestCluster::fake(Options::default())?;
+    let fake = cluster.fake_server().expect("a fake server");
+    let app = App::launch(
+        AppOptions::new(&cluster.kubeconfig).settings("[recordings]\nrecording_mb = 10\n"),
+    )?;
+    connect(&app, &cluster.context)?;
+    app.dispatch("workspace::SetNamespaces", json!({"namespaces": ["demo"]}))?;
+    let state = open_live(&app, "pods", 1)?;
+    let pod = row_names(&state)
+        .into_iter()
+        .find(|name| name.starts_with("web-"))
+        .context("a pod of web")?;
+    show(&app, &pod)?;
+    app.wait_for("/detail/record", Equals("record".into()))?;
+    app.click("detail-record")?;
+    app.wait_for("/detail/record", Equals("stop".into()))?;
+    let target = format!("Pod {pod}");
+    let state = listed(&app, &target, json!({"running": true}))?;
+    let id = recording_id(&state, &target)?;
+    app.dispatch("recordings::StarSelectedRecording", Value::Null)?;
+    app.wait_for(
+        "/main/listed",
+        Any(json!({"id": id, "state": "Live · Starred"})),
+    )?;
+
+    let log = ContainerLog::new("demo", &pod);
+    let lines = format!("{}\n", "x".repeat(40 * 1024)).repeat(10);
+    for _ in 0..30 {
+        fake.append_log(&log, &lines);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    app.wait_for(
+        "/main/listed",
+        Any(json!({"id": id, "state": "Full: no longer recording"})),
+    )?;
+    app.screenshot("up113-full")?;
     app.quit()?;
     Ok(())
 }

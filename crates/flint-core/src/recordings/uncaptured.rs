@@ -19,6 +19,14 @@ pub enum Missed {
     NotInstalled,
     /// The list was longer than one check reads.
     TooMany,
+    /// It was read, but the cluster refused the list of pods it is matched with.
+    PodsDenied,
+    /// It was read, but the pods it is matched with could not be.
+    PodsFailed,
+    /// The cluster refused the read of the workload recorded, so nothing could be told its own.
+    WorkloadDenied,
+    /// The workload recorded could not be read.
+    WorkloadFailed,
 }
 
 impl Missed {
@@ -28,6 +36,10 @@ impl Missed {
             Missed::Failed => "failed",
             Missed::NotInstalled => "not_installed",
             Missed::TooMany => "too_many",
+            Missed::PodsDenied => "pods_denied",
+            Missed::PodsFailed => "pods_failed",
+            Missed::WorkloadDenied => "workload_denied",
+            Missed::WorkloadFailed => "workload_failed",
         }
     }
 
@@ -36,6 +48,10 @@ impl Missed {
             "denied" => Missed::Denied,
             "not_installed" => Missed::NotInstalled,
             "too_many" => Missed::TooMany,
+            "pods_denied" => Missed::PodsDenied,
+            "pods_failed" => Missed::PodsFailed,
+            "workload_denied" => Missed::WorkloadDenied,
+            "workload_failed" => Missed::WorkloadFailed,
             _ => Missed::Failed,
         }
     }
@@ -44,6 +60,22 @@ impl Missed {
         match ApiError::from_kube(error).map(|api| api.kind()) {
             Some(ApiErrorKind::Forbidden) => Missed::Denied,
             _ => Missed::Failed,
+        }
+    }
+
+    /// Why a track was missed when the pods could not be read.
+    pub(super) fn of_pods(error: &kube::Error) -> Self {
+        match Missed::of_kube(error) {
+            Missed::Denied => Missed::PodsDenied,
+            _ => Missed::PodsFailed,
+        }
+    }
+
+    /// Why a check was missed when the workload could not be read.
+    pub(super) fn of_workload(error: &kube::Error) -> Self {
+        match Missed::of_kube(error) {
+            Missed::Denied => Missed::WorkloadDenied,
+            _ => Missed::WorkloadFailed,
         }
     }
 
@@ -56,6 +88,24 @@ impl Missed {
     }
 }
 
+/// The longest a check that read a track whole may come after the one before and still say that
+/// nothing happened between them: a few intervals. A computer that slept is longer.
+pub(super) const SPAN_STEP_MS: i64 = 60_000;
+/// How much of a stretch's end may be past the last check that read it, and of its start before
+/// the recording's: a check's interval and what it takes.
+const EDGE_MS: i64 = 30_000;
+/// Most read spans one recording keeps of a track: the newest.
+const MAX_SPANS: i64 = 256;
+
+/// From when a check that read a track whole says all that happened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Since {
+    /// From the recording's start, which was at about this time.
+    Start(i64),
+    /// From this time: the last check that did too.
+    At(i64),
+}
+
 /// How one check went. A track that is `None` says nothing: the recording's pods were not known
 /// yet, so there was nothing to match what was read with.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -63,18 +113,22 @@ pub(crate) struct CheckReads {
     pub at_ms: i64,
     pub events: Option<Result<(), Missed>>,
     pub usage: Option<Result<(), Missed>>,
+    /// From when on, up to this check, every event of the recording was read. `None` when that
+    /// can't be said, though events may have been read.
+    pub events_since: Option<Since>,
+    pub usage_since: Option<Since>,
     /// Pods left out at the recording's pod limit, when they were listed.
     pub pods_left_out: Option<usize>,
 }
 
 impl CheckReads {
     /// A check of which nothing could be kept.
-    pub(super) fn failed(at_ms: i64) -> Self {
+    pub(super) fn missed(at_ms: i64, why: Missed) -> Self {
         CheckReads {
             at_ms,
-            events: Some(Err(Missed::Failed)),
-            usage: Some(Err(Missed::Failed)),
-            pods_left_out: None,
+            events: Some(Err(why)),
+            usage: Some(Err(why)),
+            ..CheckReads::default()
         }
     }
 }
@@ -107,13 +161,153 @@ pub struct Uncaptured {
     pub usage: Option<TrackReads>,
 }
 
-/// Adds how a check went to its recording, in the caller's transaction.
+/// Which tracks were read over the whole of a stretch of time: only then does none mean that
+/// nothing happened.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReadWhole {
+    pub events: bool,
+    pub usage: bool,
+}
+
+/// Whether each track of `id` was read whole from `from_ms` to `to_ms`: one unbroken run of
+/// checks covers it, and nothing in it was removed since. A pause, a check skipped, failed or
+/// partly stored, and a recording that was full all break the run.
+pub(super) fn read_whole(
+    conn: &Connection,
+    id: RecordingId,
+    (from_ms, to_ms): (i64, i64),
+) -> Result<ReadWhole, RecordingError> {
+    Ok(ReadWhole {
+        events: track_whole(conn, id, "events", from_ms, to_ms)?,
+        usage: track_whole(conn, id, "usage", from_ms, to_ms)?,
+    })
+}
+
+fn track_whole(
+    conn: &Connection,
+    id: RecordingId,
+    track: &str,
+    from_ms: i64,
+    to_ms: i64,
+) -> Result<bool, RecordingError> {
+    let found: Option<(i64, Option<i64>)> = conn
+        .prepare_cached(&format!(
+            "SELECT started_ms, {track}_evicted_ms FROM recordings WHERE id = ?1"
+        ))?
+        .query_row([id.0], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    let Some((started, evicted)) = found else {
+        return Ok(false);
+    };
+    if evicted.is_some_and(|upto| upto >= from_ms) || from_ms < started - EDGE_MS {
+        return Ok(false);
+    }
+    let from_ms = from_ms.max(started);
+    let read_to: Option<i64> = conn
+        .prepare_cached(
+            "SELECT to_ms FROM read_spans WHERE recording_id = ?1 AND track = ?2 AND from_ms <= ?3
+             ORDER BY from_ms DESC, id DESC LIMIT 1",
+        )?
+        .query_row(params![id.0, track, from_ms], |row| row.get(0))
+        .optional()?;
+    let Some(read_to) = read_to else {
+        return Ok(false);
+    };
+    if read_to >= to_ms {
+        return Ok(true);
+    }
+    if to_ms - read_to > EDGE_MS {
+        return Ok(false);
+    }
+    // The end no check has reached yet: nothing may have broken the run there.
+    let broken: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM read_spans WHERE recording_id = ?1 AND track = ?2
+                                AND from_ms > ?3 AND from_ms <= ?4)
+                 OR EXISTS (SELECT 1 FROM gaps WHERE recording_id = ?1 AND from_ms <= ?4
+                                AND (to_ms IS NULL OR to_ms > ?3))
+                 OR EXISTS (SELECT 1 FROM track_reads WHERE recording_id = ?1 AND track = ?2
+                                AND missed_ms > ?3)
+                 OR EXISTS (SELECT 1 FROM recordings WHERE id = ?1 AND full_ms IS NOT NULL)",
+        )?
+        .query_row(params![id.0, track, read_to, to_ms], |row| row.get(0))?;
+    Ok(!broken)
+}
+
+/// Adds the time a check covered to the run of checks it goes on, or starts a new one.
+fn save_span(
+    conn: &Connection,
+    id: RecordingId,
+    track: &str,
+    since: Since,
+    at_ms: i64,
+) -> Result<(), RecordingError> {
+    let from = match since {
+        Since::At(from) => {
+            let longer = conn
+                .prepare_cached(
+                    "UPDATE read_spans SET to_ms = ?4
+                     WHERE recording_id = ?1 AND track = ?2 AND to_ms = ?3 AND ?4 >= ?3",
+                )?
+                .execute(params![id.0, track, from, at_ms])?;
+            if longer > 0 {
+                return Ok(());
+            }
+            from
+        }
+        Since::Start(_) => conn
+            .prepare_cached("SELECT started_ms FROM recordings WHERE id = ?1")?
+            .query_row([id.0], |row| row.get(0))?,
+    };
+    conn.prepare_cached(
+        "INSERT INTO read_spans (recording_id, track, from_ms, to_ms) VALUES (?1, ?2, ?3, ?4)",
+    )?
+    .execute(params![id.0, track, from.min(at_ms), at_ms])?;
+    conn.prepare_cached(
+        "DELETE FROM read_spans WHERE id IN
+         (SELECT id FROM read_spans WHERE recording_id = ?1 AND track = ?2
+          ORDER BY id DESC LIMIT -1 OFFSET ?3)",
+    )?
+    .execute(params![id.0, track, MAX_SPANS])?;
+    Ok(())
+}
+
+/// Rows of `table` up to `upto_ms` were removed from a recording: of a track, nothing can be said
+/// of that time any more.
+pub(super) fn note_evicted(
+    conn: &Connection,
+    recording: i64,
+    table: &str,
+    upto_ms: i64,
+) -> Result<(), RecordingError> {
+    let track = match table {
+        "events" => "events",
+        "metric_samples" => "usage",
+        _ => return Ok(()),
+    };
+    conn.prepare_cached(&format!(
+        "UPDATE recordings SET {track}_evicted_ms = MAX(COALESCE({track}_evicted_ms, ?2), ?2)
+         WHERE id = ?1"
+    ))?
+    .execute(params![recording, upto_ms])?;
+    Ok(())
+}
+
+/// Adds how a check went to its recording, in the caller's transaction. `kept` says its rows
+/// were all stored. Says whether it adds to what a list shows as missing.
 pub(super) fn save_reads(
     conn: &Connection,
     id: RecordingId,
     reads: &CheckReads,
-) -> Result<(), RecordingError> {
-    for (track, outcome) in [("events", reads.events), ("usage", reads.usage)] {
+    kept: bool,
+) -> Result<bool, RecordingError> {
+    for (track, outcome, since) in [
+        ("events", reads.events, reads.events_since),
+        ("usage", reads.usage, reads.usage_since),
+    ] {
+        if let Some(since) = since.filter(|_| kept) {
+            save_span(conn, id, track, since, reads.at_ms)?;
+        }
         let Some(outcome) = outcome else {
             continue;
         };
@@ -140,13 +334,15 @@ pub(super) fn save_reads(
             missed_at,
         ])?;
     }
-    if let Some(left_out) = reads.pods_left_out.filter(|left_out| *left_out > 0) {
-        conn.prepare_cached(
-            "UPDATE recordings SET pods_left_out = MAX(pods_left_out, ?2) WHERE id = ?1",
+    let Some(left_out) = reads.pods_left_out else {
+        return Ok(false);
+    };
+    let more = conn
+        .prepare_cached(
+            "UPDATE recordings SET pods_left_out = ?2 WHERE id = ?1 AND pods_left_out < ?2",
         )?
         .execute(params![id.0, i64::try_from(left_out).unwrap_or(i64::MAX)])?;
-    }
-    Ok(())
+    Ok(more > 0)
 }
 
 /// What recording `id` did not capture. `known` says whether the store keeps more than the
@@ -208,7 +404,9 @@ fn track(
 #[cfg(test)]
 mod tests {
     use super::super::identity::ConnectionIdentity;
-    use super::super::store::{DATABASE_FILE, RecordingTarget, Retention, Store};
+    use super::super::store::{
+        DATABASE_FILE, EventKind, EventRow, FULL_TEXT, RecordingTarget, Retention, Store,
+    };
     use super::super::{Answer, Batch, LogSource, Query, Reader, schema};
     use super::*;
 
@@ -258,7 +456,7 @@ mod tests {
             at_ms,
             events: Some(Err(why)),
             usage: Some(Ok(())),
-            pods_left_out: None,
+            ..CheckReads::default()
         };
         check(&mut store, id, missed(10, Missed::Failed));
         check(&mut store, id, missed(20, Missed::Denied));
@@ -331,9 +529,16 @@ mod tests {
         assert!(full.full_ms.is_some());
         assert_eq!(full.dropped_rows, 40 - stored);
         assert!(stored > 0 && full.dropped_rows > 0);
-        let marker = format!("{} lines not recorded", full.dropped_rows);
-        let last = store.contents(id, 0, 100, 1000).unwrap().lines.pop();
-        assert!(last.unwrap().text.contains(&marker), "room for the marker");
+        let ending = |store: &Store| -> Vec<String> {
+            let lines = store.contents(id, 0, 100, 1000).unwrap().lines;
+            let texts = lines.into_iter().map(|l| l.text);
+            texts.filter(|t| !t.starts_with('x')).collect()
+        };
+        let marker = format!(
+            "[REDACTED:cut-off] {} lines not recorded while the recording was full",
+            full.dropped_rows
+        );
+        assert_eq!(ending(&store), [FULL_TEXT.to_owned(), marker]);
         assert!(store.info(id).unwrap().bytes <= 32 * 1024);
 
         let other = LogSource::new("p", "tiny");
@@ -342,30 +547,208 @@ mod tests {
         assert_eq!(listed(&store, id).full_ms, full.full_ms, "since the first");
     }
 
-    // Unstarred while it runs, it makes room and records again; what was lost stays counted. One
-    // that ended keeps saying where its capture stopped.
+    // Unstarred while it runs, it records again from the very streams it was full with, each
+    // saying first what is missing; a key split over the full time is still redacted.
     #[test]
-    fn unstarring_a_full_recording_lets_it_record_again() {
+    fn unstarring_a_full_recording_lets_its_streams_record_again() {
         let dir = tempfile::tempdir().unwrap();
         let (mut store, id) = started(dir.path(), small());
+        store.set_starred(id, true).unwrap();
+        let (app, web) = (LogSource::new("p", "app"), LogSource::new("p", "web"));
+        let big = "x".repeat(64 * 1024);
+        store.append(id, &on(), lines(&app, 1, &big)).unwrap();
+        assert!(listed(&store, id).full_ms.is_some());
+        store.append(id, &on(), lines(&web, 2, "lost")).unwrap();
+        let header = "-----BEGIN PRIVATE KEY-----";
+        store.append(id, &on(), lines(&app, 3, header)).unwrap();
+
+        store.set_starred(id, false).unwrap();
+        assert_eq!(listed(&store, id).full_ms, None);
+        for (source, at, text) in [
+            (&app, 4, "MIIEsecretbody"),
+            (&app, 5, "-----END PRIVATE KEY-----"),
+            (&app, 6, "app again"),
+            (&web, 7, "web again"),
+        ] {
+            let done = store.append(id, &on(), lines(source, at, text)).unwrap();
+            assert_eq!((done.stored, done.dropped), (1, 0), "{text}");
+        }
+        let kept = store.contents(id, 0, 100, 100).unwrap().lines;
+        let of = |container: &str| -> Vec<&str> {
+            let lines = kept.iter().filter(|l| l.container == container);
+            lines.map(|l| l.text.as_str()).collect()
+        };
+        assert!(of("app").iter().all(|t| !t.contains("secretbody")));
+        assert_eq!(of("app").last(), Some(&"app again"));
+        let app_gap = "2 lines not recorded while the recording was full";
+        assert!(of("app").iter().any(|t| t.contains(app_gap)), "{kept:?}");
+        assert!(of("web")[0].contains("1 lines not recorded"), "{kept:?}");
+        assert_eq!(of("web").last(), Some(&"web again"));
+        assert_eq!(listed(&store, id).dropped_rows, 3);
+
+        // Full again: another marker, not the first one's count.
+        store.set_starred(id, true).unwrap();
+        store.append(id, &on(), lines(&web, 8, &big)).unwrap();
+        let kept = store.contents(id, 8, 100, 100).unwrap().lines;
+        assert!(kept.iter().any(|l| l.text.contains("1 lines not recorded")));
+        store.stop(id, 9).unwrap();
+        store.set_starred(id, false).unwrap();
+        assert!(
+            listed(&store, id).full_ms.is_some(),
+            "an ended one keeps it"
+        );
+    }
+
+    // Every change a list shows as missing is told, so an open list can follow it.
+    #[test]
+    fn each_loss_is_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, id) = started(dir.path(), small());
+        store.set_starred(id, true).unwrap();
+        let source = LogSource::new("p", "app");
+        let before = store.losses();
+        store.append(id, &on(), lines(&source, 1, "kept")).unwrap();
+        assert_eq!(store.losses(), before, "nothing was lost");
+        let big = "x".repeat(64 * 1024);
+        store.append(id, &on(), lines(&source, 2, &big)).unwrap();
+        assert!(store.losses() > before);
+    }
+
+    fn covering(at_ms: i64, since: Since) -> CheckReads {
+        CheckReads {
+            at_ms,
+            events: Some(Ok(())),
+            usage: Some(Ok(())),
+            events_since: Some(since),
+            usage_since: Some(since),
+            pods_left_out: None,
+        }
+    }
+
+    const MINUTE: i64 = 60_000;
+
+    /// A recording checked every 15 s for five minutes.
+    fn five_minutes(dir: &std::path::Path) -> (Store, RecordingId) {
+        let (mut store, id) = started(dir, small());
+        check(&mut store, id, covering(100, Since::Start(5)));
+        let mut last = 100;
+        while last < 5 * MINUTE {
+            check(&mut store, id, covering(last + 15_000, Since::At(last)));
+            last += 15_000;
+        }
+        (store, id)
+    }
+
+    fn whole(store: &Store, id: RecordingId, from_ms: i64, to_ms: i64) -> bool {
+        read_whole(&store.conn, id, (from_ms, to_ms))
+            .unwrap()
+            .events
+    }
+
+    #[test]
+    fn a_stretch_is_whole_only_when_every_moment_of_it_was_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, id) = five_minutes(dir.path());
+        assert!(whole(&store, id, 0, 5 * MINUTE), "from its very start");
+        assert!(whole(&store, id, MINUTE, 2 * MINUTE));
+        assert!(
+            whole(&store, id, 0, 5 * MINUTE + 20_000),
+            "the next check is due"
+        );
+        assert!(!whole(&store, id, 0, 6 * MINUTE));
+        assert!(
+            !whole(&store, id, -10 * MINUTE, 5 * MINUTE),
+            "before it began"
+        );
+
+        // A run that broke and began again leaves the time between unread.
+        check(&mut store, id, covering(7 * MINUTE, Since::At(7 * MINUTE)));
+        let next = covering(7 * MINUTE + 15_000, Since::At(7 * MINUTE));
+        check(&mut store, id, next);
+        assert!(!whole(&store, id, 0, 7 * MINUTE + 15_000));
+        assert!(whole(&store, id, 7 * MINUTE, 7 * MINUTE + 15_000));
+    }
+
+    #[test]
+    fn a_pause_a_miss_and_a_full_recording_leave_the_end_unread() {
+        let end = 5 * MINUTE + 20_000;
+        for case in ["pause", "miss", "full"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut store, id) = five_minutes(dir.path());
+            assert!(whole(&store, id, 0, end));
+            let at = 5 * MINUTE + 10_000;
+            match case {
+                "pause" => store
+                    .pause(id, super::super::GapReason::Disconnected, at)
+                    .unwrap(),
+                "miss" => {
+                    let missed = CheckReads::missed(at, Missed::Failed);
+                    store.note_checks(id, &[missed]).unwrap();
+                }
+                _ => {
+                    store.set_starred(id, true).unwrap();
+                    let big = "x".repeat(64 * 1024);
+                    let source = LogSource::new("p", "app");
+                    store.append(id, &on(), lines(&source, at, &big)).unwrap();
+                }
+            }
+            assert!(!whole(&store, id, 0, end), "{case}");
+            assert!(whole(&store, id, 0, 4 * MINUTE), "{case}: before it");
+        }
+    }
+
+    #[test]
+    fn a_check_a_full_recording_could_not_keep_does_not_cover_its_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, id) = five_minutes(dir.path());
         store.set_starred(id, true).unwrap();
         let big = "x".repeat(64 * 1024);
         let source = LogSource::new("p", "app");
         store.append(id, &on(), lines(&source, 1, &big)).unwrap();
-        assert!(listed(&store, id).full_ms.is_some());
-
+        let last = 5 * MINUTE + 100;
+        check(&mut store, id, covering(last + 15_000, Since::At(last)));
         store.set_starred(id, false).unwrap();
-        assert_eq!(listed(&store, id).full_ms, None);
-        assert_eq!(listed(&store, id).dropped_rows, 1);
-        let next = LogSource::new("p", "next");
-        let done = store.append(id, &on(), lines(&next, 2, "again")).unwrap();
-        assert_eq!(done.stored, 1);
+        let next = covering(last + 30_000, Since::At(last + 15_000));
+        check(&mut store, id, next);
+        assert!(!whole(&store, id, 0, last + 30_000));
+    }
 
-        store.set_starred(id, true).unwrap();
-        store.append(id, &on(), lines(&next, 3, &big)).unwrap();
-        store.stop(id, 4).unwrap();
-        store.set_starred(id, false).unwrap();
-        assert!(listed(&store, id).full_ms.is_some());
+    // Events that made room for newer rows are gone: that time is no longer known.
+    #[test]
+    fn evicted_events_leave_their_time_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, id) = five_minutes(dir.path());
+        let event = EventRow {
+            at_ms: MINUTE,
+            kind: EventKind::Warning,
+            reason: "BackOff".into(),
+            object_kind: "Pod".into(),
+            object_name: "p".into(),
+            message: String::new(),
+            count: 1,
+        };
+        let batch = Batch {
+            events: vec![event],
+            ..Batch::default()
+        };
+        store.append(id, &on(), batch).unwrap();
+        assert!(whole(&store, id, 0, 5 * MINUTE));
+        let source = LogSource::new("p", "app");
+        let text = "x".repeat(1024);
+        for n in 0..40 {
+            store
+                .append(id, &on(), lines(&source, 2 * MINUTE + n, &text))
+                .unwrap();
+        }
+        assert!(
+            store
+                .contents(id, 0, MINUTE + 1, 9)
+                .unwrap()
+                .events
+                .is_empty()
+        );
+        assert!(!whole(&store, id, 0, 5 * MINUTE));
+        assert!(whole(&store, id, 2 * MINUTE, 5 * MINUTE));
     }
 
     // A store of the version before is listed as it is, how its reads went not known, and

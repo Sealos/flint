@@ -6,10 +6,12 @@ use std::time::Duration;
 
 use flint_core::handle::{Command, Event, RecordingRead};
 use flint_core::recordings::{
-    Contents, EventKind, MAX_AUTO_RECORDINGS, Missed, NotRecorded, RecordingId, RecordingTarget,
-    Uncaptured,
+    Answer, Contents, EventKind, MAX_AUTO_RECORDINGS, Missed, NotRecorded, Query, RecordingId,
+    RecordingTarget, Uncaptured,
 };
-use flint_e2e::fake_api::{CONTEXT, ContainerLog, FakeApiServer, FakePod, Fault, MetricsTarget};
+use flint_e2e::fake_api::{
+    CONTEXT, ContainerLog, FakeApiServer, FakePod, Fault, MetricsTarget, Verb,
+};
 
 #[allow(dead_code)]
 mod core_support;
@@ -945,4 +947,169 @@ async fn a_failing_workload_past_the_limit_is_told_and_can_be_recorded() {
             .any(|r| r.id == id && r.target == left_out.target)
     );
     assert!(server.writes().is_empty(), "a recording reads only");
+}
+
+/// Settings of a cluster kept watching that records its trouble.
+fn records_trouble(server: &FakeApiServer) -> flint_core::Settings {
+    flint_core::Settings {
+        watched_clusters: vec![flint_core::keep_watching::WatchedCluster::new(
+            CONTEXT.to_owned(),
+            server.url(),
+        )],
+        auto_record_clusters: vec![flint_core::settings::AutoRecordCluster {
+            context: CONTEXT.to_owned(),
+            server: server.url(),
+        }],
+        ..flint_core::Settings::default()
+    }
+}
+
+// covers UP-111: a workload left out whose object can't be read is not recorded by name, which
+// could follow a replacement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_left_out_workload_that_cannot_be_read_is_not_recorded() {
+    let server = FakeApiServer::start().await.unwrap();
+    let failing = |name: &str| {
+        let mut pod = FakePod::new("demo", name, &["app"]);
+        for _ in 0..4 {
+            pod = pod.restarted("app");
+        }
+        pod.waiting("app", "CrashLoopBackOff")
+    };
+    let sets = ["a", "b", "c", "d", "e"];
+    for name in sets {
+        server.add_pod(failing(&format!("{name}-0")).owner("StatefulSet", name));
+    }
+    // No such StatefulSet can be read: each automatic start goes on by name.
+    server.inject(
+        Fault::forbidden()
+            .on(&server.gvr("statefulsets"))
+            .verb(Verb::Get),
+    );
+    let core = Core::start_with(&server, Some("demo"), records_trouble(&server)).await;
+    let mut auto = core.handle.auto_recordings();
+    let is_set = |target: &RecordingTarget| matches!(target, RecordingTarget::Workload { kind, .. } if kind == "StatefulSet");
+    let told = tokio::time::timeout(
+        Duration::from_secs(90),
+        auto.wait_for(|a| a.unrecorded.iter().any(|u| is_set(&u.target))),
+    )
+    .await
+    .expect("a StatefulSet is left out")
+    .expect("the core runs")
+    .clone();
+    let left_out = told.unrecorded.iter().find(|u| is_set(&u.target)).unwrap();
+    let answer = core
+        .handle
+        .record_unrecorded(
+            CONTEXT,
+            left_out.definition,
+            &left_out.namespace,
+            left_out.target.clone(),
+        )
+        .await;
+    assert!(answer.is_err(), "not recorded by name: {answer:?}");
+    let running = core.handle.running_recordings().borrow().clone();
+    assert!(running.iter().all(|r| r.target != left_out.target));
+}
+
+async fn events_read_whole(core: &Core, id: RecordingId, from_ms: i64, to_ms: i64) -> bool {
+    let query = Query::ReadWhole { id, from_ms, to_ms };
+    match core.handle.query_recordings(query).await {
+        Ok(Answer::ReadWhole(whole)) => whole.events,
+        other => panic!("not an answer: {other:?}"),
+    }
+}
+
+// covers UP-112: a recording that read its events all along says so, and one whose pods could not
+// be listed does not, though the events themselves were read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn events_count_as_read_only_with_the_pods_they_belong_to() {
+    for pods_denied in [false, true] {
+        let server = FakeApiServer::start().await.unwrap();
+        let core = Core::start_with(&server, Some("demo"), Default::default()).await;
+        let read = web_read(&core, &server).await;
+        if pods_denied {
+            server.inject(Fault::forbidden().on(&server.gvr("pods")).verb(Verb::List));
+        }
+        let id = core
+            .handle
+            .start_recording(CONTEXT, read, "demo", web())
+            .await
+            .expect("recording starts");
+        // The log feed can't list the pods either, but a selector is known: a check says.
+        let missing = uncaptured_until(&core, id, |u| u.events.is_some()).await;
+        let listed = core.handle.list_recordings().await.expect("a list");
+        let started = listed.iter().find(|s| s.id == id).unwrap().started_ms;
+        let whole = events_read_whole(&core, id, started, started + 1_000).await;
+        assert_eq!(whole, !pods_denied, "{missing:?}");
+        if pods_denied {
+            let why = missing
+                .events
+                .and_then(|e| e.last_missed)
+                .map(|(why, _)| why);
+            assert_eq!(why, Some(Missed::PodsDenied));
+        }
+    }
+}
+
+// covers UP-113: the core tells when a starred recording fills, with no list read or action; once
+// unstarred, the very streams that were open record again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_starred_recording_that_fills_is_told_and_records_again_unstarred() {
+    let server = FakeApiServer::start().await.unwrap();
+    let settings = flint_core::Settings {
+        recordings: flint_core::settings::RecordingSettings {
+            recording_mb: 10,
+            ..Default::default()
+        },
+        ..flint_core::Settings::default()
+    };
+    let core = Core::start_with(&server, Some("demo"), settings).await;
+    let read = web_read(&core, &server).await;
+    let id = core
+        .handle
+        .start_recording(CONTEXT, read, "demo", web())
+        .await
+        .expect("recording starts");
+    server.wait_for_log_streams(2, WAIT).await.unwrap();
+    core.handle.star_recording(id, true).await.expect("starred");
+    let mut losses = core.handle.recording_losses();
+    losses.mark_unchanged();
+
+    let log = ContainerLog::new("demo", A);
+    let line = "x".repeat(40 * 1024);
+    for _ in 0..30 {
+        server.append_log(&log, &format!("{line}\n").repeat(10));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::timeout(WAIT, losses.changed())
+        .await
+        .expect("the loss is told")
+        .expect("the core runs");
+    let full = uncaptured_until(&core, id, |u| u.full_ms.is_some()).await;
+    assert!(full.dropped_rows > 0);
+
+    core.handle
+        .star_recording(id, false)
+        .await
+        .expect("unstarred");
+    let opened = server.log_requests().len();
+    server.append_log(&log, "recorded again\n");
+    let start = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+        - 60_000;
+    let again = tokio::time::timeout(WAIT, async {
+        loop {
+            let read = core.handle.read_recording(id, start, i64::MAX, 5_000).await;
+            if texts(&read.expect("reads back")).contains(&format!("{A}/nginx recorded again")) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(again.is_ok(), "the stream records again");
+    assert_eq!(server.log_requests().len(), opened, "the same stream");
 }

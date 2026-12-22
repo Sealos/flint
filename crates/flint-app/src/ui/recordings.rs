@@ -32,7 +32,7 @@ use super::confirm::{self, DialogText};
 use super::list_usage::{cpu_amount, memory_amount};
 use super::recordings_model::{
     LinesRead, ListRow, MAX_GAP_NOTES, TimeAxis, Timeline, bars, clock, event_text, gap_text,
-    header_detail, line_at, line_text, list_rows, row_label, state_text, target_label,
+    header_detail, line_at, line_text, list_rows, row_label, shown_name, state_text, target_label,
     time_range_text,
 };
 use super::recordings_uncaptured::{
@@ -70,6 +70,8 @@ const EVENT_MARK_WIDTH: f32 = 6.;
 const AUTO_MAX_HEIGHT: f32 = 160.;
 /// How often an open timeline of a recording still running is read again.
 const LIVE_REFRESH: Duration = Duration::from_secs(15);
+/// How often, at most, the list is read again for recordings losing rows.
+const LOSS_REFRESH: Duration = Duration::from_secs(2);
 /// Most lines a read around a moment takes on each side of it.
 const HALF_READ: usize = MAX_READ_ROWS / 2;
 
@@ -168,6 +170,8 @@ pub struct RecordingsView {
     /// How automatic recording stands, as the core last published it.
     auto: AutoRecordings,
     _follow_auto: Task<()>,
+    /// Reads the list again as recordings lose rows or fill.
+    _follow_losses: Task<()>,
 }
 
 impl RecordingsView {
@@ -180,6 +184,21 @@ impl RecordingsView {
                 if this.update(cx, |view, cx| view.set_auto(now, cx)).is_err() {
                     break;
                 }
+            }
+        });
+        let mut losses = core.recording_losses();
+        losses.mark_unchanged();
+        let follow_losses = cx.spawn(async move |this, cx| {
+            while losses.changed().await.is_ok() {
+                losses.mark_unchanged();
+                if this
+                    .update(cx, |view, cx| view.refresh_running(cx))
+                    .is_err()
+                {
+                    break;
+                }
+                // A full recording loses rows every second: read it now and then.
+                cx.background_executor().timer(LOSS_REFRESH).await;
             }
         });
         let mut view = Self {
@@ -199,6 +218,7 @@ impl RecordingsView {
             calls: Vec::new(),
             auto,
             _follow_auto: follow_auto,
+            _follow_losses: follow_losses,
         };
         view.read_list(cx);
         view
@@ -382,10 +402,10 @@ impl RecordingsView {
         };
         let mut notes = Vec::new();
         if timeline.events.is_empty() {
-            notes.push(no_events_text(&opened.summary));
+            notes.push(no_events_text(&opened.summary, timeline.whole.events));
         }
         if timeline.has_no_samples() {
-            notes.push(no_samples_text(&opened.summary));
+            notes.push(no_samples_text(&opened.summary, timeline.whole.usage));
         }
         notes.extend(opened.notes(timeline, Timestamp::now(), &TimeZone::system()));
         notes
@@ -1079,9 +1099,10 @@ impl RecordingsView {
                             .xsmall()
                             .label("Record")
                             .accessibility_label(format!(
-                                "Record {} on {}",
+                                "Record {} in {} on {}",
                                 target_label(&left_out.target),
-                                left_out.cluster
+                                left_out.namespace,
+                                shown_name(&self.names, &left_out.cluster)
                             ))
                             .tooltip(
                                 "Record it by hand, with the logs that led up to its failure. \
@@ -1172,7 +1193,7 @@ impl RecordingsView {
             Load::Ready(timeline) => {
                 let moment = opened.moment.map(|at| timeline.axis.fraction(at));
                 let selected = opened.selected_event().map(event_text);
-                let no_samples = no_samples_text(&opened.summary);
+                let no_samples = no_samples_text(&opened.summary, timeline.whole.usage);
                 v_flex()
                     .id("recording-tracks")
                     .flex_none()
@@ -1284,7 +1305,7 @@ impl RecordingsView {
                             .map(|el| {
                                 let text = selected.unwrap_or_else(|| {
                                     if timeline.events.is_empty() {
-                                        no_events_text(&opened.summary)
+                                        no_events_text(&opened.summary, timeline.whole.events)
                                     } else {
                                         "Pick an event to move the logs to its moment \
                                          (Tab, then Return)."
@@ -1827,6 +1848,17 @@ async fn read_stretch(core: &CoreHandle, ask: StretchAsk) -> Result<Stretch, Str
         Answer::Usage(usage) => usage,
         _ => return Err(OTHER_ANSWER.to_owned()),
     };
+    let whole = match core
+        .query_recordings(Query::ReadWhole {
+            id,
+            from_ms: shown.from_ms,
+            to_ms: shown.to_ms,
+        })
+        .await?
+    {
+        Answer::ReadWhole(whole) => whole,
+        _ => return Err(OTHER_ANSWER.to_owned()),
+    };
     let lines = match read {
         LineRead::Keep => LineUpdate::Keep,
         LineRead::Around(at_ms) => LineUpdate::Replace(read_around(core, id, at_ms, shown).await?),
@@ -1856,7 +1888,7 @@ async fn read_stretch(core: &CoreHandle, ask: StretchAsk) -> Result<Stretch, Str
     Ok(Stretch {
         span,
         view,
-        timeline: Timeline::new(shown, contents, &usage),
+        timeline: Timeline::new(shown, contents, &usage).read(whole),
         refresh: ask.previous.is_some(),
         lines,
     })

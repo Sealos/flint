@@ -2,9 +2,9 @@
 //! its keys, that it reads no cluster, and that closing it releases what it made.
 
 use flint_core::recordings::{
-    AutoRecordings, Contents, EventKind, MAX_READ_ROWS, Missed, NotRecorded, RecordingId,
-    RecordingSummary, RecordingTarget, StoredEvent, StoredLine, TrackReads, Uncaptured, Unrecorded,
-    UsageSlot,
+    AutoRecordings, Contents, EventKind, MAX_READ_ROWS, Missed, NotRecorded, ReadWhole,
+    RecordingId, RecordingSummary, RecordingTarget, StoredEvent, StoredLine, TrackReads,
+    Uncaptured, Unrecorded, UsageSlot,
 };
 use gpui_kit::component::Selectable as _;
 use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
@@ -1135,11 +1135,23 @@ async fn opened_with(
     view
 }
 
-fn open_empty(cx: &mut TestAppContext, t: &TestWorkspace, view: &Entity<RecordingsView>) {
+fn open_empty(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    view: &Entity<RecordingsView>,
+    whole_events: bool,
+) {
     t.dispatch(cx, "recordings::OpenRecording", json!({"id": 1}))
         .unwrap();
     let mut empty = stretch(minute());
+    let whole = ReadWhole {
+        events: true,
+        usage: false,
+    };
     empty.timeline = Timeline::new(axis(), Contents::default(), &[]);
+    if whole_events {
+        empty.timeline = empty.timeline.read(whole);
+    }
     view.update(cx, |view, cx| {
         view.set_stretch(RecordingId(1), Ok(empty), cx)
     });
@@ -1163,7 +1175,7 @@ async fn a_full_starred_recording_is_not_shown_as_live(cx: &mut TestAppContext) 
         row.ends_with("full: no longer recording, capture incomplete: 1,234 rows lost"),
         "{row}"
     );
-    open_empty(cx, &t, &view);
+    open_empty(cx, &t, &view, false);
     assert_eq!(t.label(cx, "recordings-state").as_deref(), Some(FULL));
     assert_eq!(
         t.label(cx, "recordings-incomplete").as_deref(),
@@ -1197,7 +1209,7 @@ async fn tracks_that_could_not_be_read_say_so(cx: &mut TestAppContext) {
         ..Uncaptured::default()
     };
     let view = opened_with(cx, &t, missing).await;
-    open_empty(cx, &t, &view);
+    open_empty(cx, &t, &view, false);
     assert_eq!(
         t.label(cx, "recording-selected-event").as_deref(),
         Some("Events could not be read: access denied")
@@ -1215,7 +1227,7 @@ async fn tracks_that_could_not_be_read_say_so(cx: &mut TestAppContext) {
         ..Uncaptured::default()
     };
     let view = opened_with(cx, &t, read).await;
-    open_empty(cx, &t, &view);
+    open_empty(cx, &t, &view, true);
     assert_eq!(
         t.label(cx, "recording-selected-event").as_deref(),
         Some(NO_EVENTS)
