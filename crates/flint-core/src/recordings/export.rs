@@ -23,6 +23,7 @@ use jiff::Timestamp;
 use super::export_read::{Losses, MAX_NAMED, Page, Rows, StreamLoss, is_full_marker};
 use super::markers::{EARLIER_LOGS_MISSING, Missing};
 use super::read::{Answer, Gap, Query, Reader, RecordingSummary};
+use super::schema::LOSSES_VERSION;
 use super::scrub::{CUT_MARKER, scrub};
 use super::store::{
     EventKind, FULL_TEXT, GapReason, RecordingError, RecordingId, RecordingTarget, SampleRow,
@@ -119,6 +120,16 @@ pub fn export(
         .tempdir_in(parent)?;
     let mark = mark_draft(draft.path())?;
 
+    // The part of the range the recording ran in, and whether its events and usage were read there.
+    // Asked before the rows, for rows stored later can't be here, and again after them, for rows
+    // removed meanwhile can't either. One read transaction for all of it would tell the same, but
+    // the writer stores nothing while a reader holds back its log.
+    let ran = ran(&summary, range, exported_ms, before);
+    let whole = match ran {
+        Some(_) => ReadWhole { events: true, usage: true },
+        None => ReadWhole::default(),
+    };
+
     let mut files = Files::create(draft.path(), &summary, range)?;
     files.pauses = reader.pauses(id, range)?;
     let (mut lines, mut events, mut samples) = (Rows::lines(), Rows::events(), Rows::samples());
@@ -136,10 +147,16 @@ pub fn export(
         return Err(ExportError::Cancelled);
     }
 
+    let losses = if reader.version >= LOSSES_VERSION {
+        let found = reader.losses(id, range, &cancelled)?;
+        Some(found.ok_or(ExportError::Cancelled)?)
+    } else {
+        None
+    };
     // Asked last, so what was lost meanwhile is told too. Fails if the recording was deleted,
     // whose rows then stopped coming.
     let mut coverage = Coverage {
-        losses: reader.losses(id, range)?,
+        losses,
         pauses: reader.pauses(id, range)?,
         after: bounds(reader, id)?,
         summary: reader.recording(id)?,
@@ -149,10 +166,14 @@ pub fn export(
         before,
         markers: files.markers,
         full_markers: files.full_markers,
-        whole: ReadWhole::default(),
+        first_line: files.first_line,
+        ran,
+        whole,
     };
-    if let Some((from_ms, to_ms)) = coverage.ran() {
-        coverage.whole = read_whole(reader, id, from_ms, to_ms)?;
+    if let Some((from_ms, to_ms)) = ran {
+        let still = read_whole(reader, id, from_ms, to_ms)?;
+        coverage.whole.events &= still.events;
+        coverage.whole.usage &= still.usage;
     }
     let exported = Exported {
         lines: files.lines,
@@ -334,6 +355,8 @@ struct Files {
     events_csv: BufWriter<File>,
     metrics_csv: BufWriter<File>,
     lines: u64,
+    /// The time of the first line here.
+    first_line: Option<i64>,
     events: u64,
     samples: u64,
     /// Loss markers among the lines, not counted as lines: of streams that then stored nothing,
@@ -368,6 +391,7 @@ impl Files {
             events_csv,
             metrics_csv,
             lines: 0,
+            first_line: None,
             events: 0,
             samples: 0,
             markers: 0,
@@ -414,6 +438,7 @@ impl Files {
             self.markers += 1;
         } else if line.text != FULL_TEXT {
             self.lines += 1;
+            self.first_line.get_or_insert(line.at_ms);
         }
         // As Save logs writes a line. Redacted again: an older Flint may have known fewer kinds
         // of credentials when it stored it.
@@ -434,7 +459,7 @@ impl Files {
         };
         // Of an event Flint wrote itself, the reason and not the technical detail behind it.
         let message = if event.reason == EARLIER_LOGS_MISSING {
-            Cow::Owned(Missing::read(&event.message).message())
+            Cow::Borrowed(event.message.as_str())
         } else {
             Cow::Borrowed(event.message.as_str())
         };
@@ -475,6 +500,23 @@ fn finish(file: BufWriter<File>) -> io::Result<()> {
         .sync_all()
 }
 
+/// The part of `range` a recording ran in, if any. `before` is when it stored its first and last.
+fn ran(
+    summary: &RecordingSummary,
+    range: ExportRange,
+    exported_ms: i64,
+    before: Option<(i64, i64)>,
+) -> Option<(i64, i64)> {
+    let start = range.from_ms.max(summary.started_ms);
+    let end = match (summary.ended_ms, before) {
+        (Some(ended), _) => ended.min(exported_ms),
+        (None, Some((_, last))) if summary.abandoned => last,
+        (None, _) => exported_ms,
+    };
+    let end = end.min(range.to_ms);
+    (start < end).then_some((start, end))
+}
+
 /// What the recording covers of the range, and what it lost.
 struct Coverage {
     /// As it was once every row was read.
@@ -490,9 +532,13 @@ struct Coverage {
     /// Loss markers written to the logs, as [`Files`] counts them.
     markers: u64,
     full_markers: u64,
-    /// Whether events and usage were read over all of [`Self::ran`].
+    first_line: Option<i64>,
+    /// The part of the range the recording ran in, if any.
+    ran: Option<(i64, i64)>,
+    /// Whether events and usage were read over all of [`Self::ran`], and are still kept.
     whole: ReadWhole,
-    losses: Losses,
+    /// `None` when the store is too old to find them.
+    losses: Option<Losses>,
 }
 
 impl Coverage {
@@ -508,18 +554,6 @@ impl Coverage {
         self.lost_logs(&mut missing);
         self.uncaptured(&mut missing);
         missing
-    }
-
-    /// The part of the range the recording ran in, if any.
-    fn ran(&self) -> Option<(i64, i64)> {
-        let start = self.range.from_ms.max(self.summary.started_ms);
-        let end = match (self.summary.ended_ms, self.before) {
-            (Some(ended), _) => ended.min(self.exported_ms),
-            (None, Some((_, last))) if self.summary.abandoned => last,
-            (None, _) => self.exported_ms,
-        };
-        let end = end.min(self.range.to_ms);
-        (start < end).then_some((start, end))
     }
 
     /// When the recording reached its size limit, if that was before the range ended and it has
@@ -567,7 +601,7 @@ impl Coverage {
                 time(to)
             )
         };
-        match (self.ran(), self.before) {
+        match (self.ran, self.before) {
             (None, _) => {}
             (Some((start, end)), None) => missing.push(nothing(start, end)),
             (Some((start, end)), Some((first, last))) => {
@@ -578,6 +612,16 @@ impl Coverage {
                     missing.push(nothing(last.max(start), end));
                 }
             }
+        }
+
+        // However little it was: nothing else says so.
+        if let Some(upto) = self.summary.uncaptured.logs_evicted_ms
+            && upto >= from && upto < from
+        {
+            missing.push(format!(
+                "The storage limits removed the logs up to {}.",
+                time(upto)
+            ));
         }
 
         // The storage limits remove the oldest first, maybe ahead of what was being read.
@@ -601,9 +645,21 @@ impl Coverage {
                 counted(self.markers, "place", "places"),
             ));
         }
+        let Some(losses) = &self.losses else {
+            missing.push(
+                "An older Flint wrote the recordings file last. Logs lost before or after this \
+                 range, or removed by the storage limits, were not looked for and may be missing."
+                    .into(),
+            );
+            return;
+        };
+        if losses.inside > self.markers + self.full_markers {
+            missing
+                .push("More log lines of this range were lost while it was being exported.".into());
+        }
         // Once for the recording, however many streams it had no room for.
         if self.full_since().is_none() {
-            if let Some(at_ms) = self.losses.full_before {
+            if let Some(at_ms) = losses.full_before {
                 missing.push(format!(
                     "The recording was full before this range, noticed at {}, and is not known \
                      to have had room again before it.",
@@ -614,7 +670,7 @@ impl Coverage {
                     "The recording was full for a time, and log lines lost meanwhile are marked \
                      in {LOGS_FILE}."
                 ));
-            } else if let Some(at_ms) = self.losses.full_after {
+            } else if let Some(at_ms) = losses.full_after {
                 missing.push(format!(
                     "The recording was full, noticed at {}, after this range. Log lines lost \
                      then may include lines of this range.",
@@ -623,7 +679,7 @@ impl Coverage {
             }
         }
         let stream = |loss: &StreamLoss| format!("{}/{}", label(&loss.pod), label(&loss.container));
-        for loss in &self.losses.before {
+        for loss in &losses.before {
             missing.push(format!(
                 "{} lost log lines before this range, noticed at {}. After a loss a log stream \
                  stores nothing until it restarts, and it is not known to have restarted before \
@@ -632,7 +688,7 @@ impl Coverage {
                 time(loss.at_ms),
             ));
         }
-        for loss in &self.losses.after {
+        for loss in &losses.after {
             missing.push(format!(
                 "{} lost log lines, noticed at {}, after this range. They may include lines of \
                  this range.",
@@ -640,7 +696,7 @@ impl Coverage {
                 time(loss.at_ms),
             ));
         }
-        for lost in &self.losses.unread {
+        for lost in &losses.unread {
             let of = match lost.object_kind.as_str() {
                 "Pod" => label(&lost.object_name),
                 kind => format!("{} {}", label(kind), label(&lost.object_name)),
@@ -660,10 +716,10 @@ impl Coverage {
                 time(lost.at_ms),
             ));
         }
-        if self.losses.more {
+        if losses.more {
             missing.push(format!(
-                "More log lines were lost than the {MAX_NAMED} losses of each kind nearest to \
-                 this range that are named here."
+                "These are at least the losses there were: only those nearest to this range are \
+                 looked at, and at most {MAX_NAMED} of each kind are named."
             ));
         }
     }
@@ -671,7 +727,7 @@ impl Coverage {
     /// How many rows of a track there are. As on a timeline, "no events" is said only when every
     /// moment of the range was read.
     fn kept(&self, count: u64, whole: bool, one: &str, many: &str) -> String {
-        let whole = whole && self.ran() == Some((self.range.from_ms, self.range.to_ms));
+        let whole = whole && self.ran == Some((self.range.from_ms, self.range.to_ms));
         match (count, whole) {
             (0, true) => format!("no {many}"),
             (0, false) => format!("no {many} recorded, though there may have been some"),
@@ -703,7 +759,7 @@ impl Coverage {
             ));
         }
         // A range the recording did not run in was not read either: `whole` is false then.
-        let (from, to) = self.ran().unwrap_or((self.range.from_ms, self.range.to_ms));
+        let (from, to) = self.ran.unwrap_or((self.range.from_ms, self.range.to_ms));
         for (what, whole, reads) in [
             ("events", self.whole.events, lost.events),
             ("CPU and memory", self.whole.usage, lost.usage),
@@ -806,7 +862,14 @@ fn readme_text(coverage: &Coverage, exported: &Exported) -> String {
         time(coverage.range.from_ms),
         time(coverage.range.to_ms),
         time(coverage.exported_ms),
-        counted(exported.lines, "log line", "log lines"),
+        match coverage.first_line {
+            Some(first) => format!(
+                "{}, the first at {}",
+                counted(exported.lines, "log line", "log lines"),
+                time(first)
+            ),
+            None => "no log lines recorded".to_owned(),
+        },
         coverage.kept(
             exported.events,
             coverage.whole.events,
@@ -866,12 +929,16 @@ fn cluster(context: &str) -> String {
 fn is_host(text: &str) -> bool {
     let port =
         |port: &str| (1..=5).contains(&port.len()) && port.bytes().all(|b| b.is_ascii_digit());
+    let domain = |end: &str| {
+        (end.len() >= 2 && end.bytes().all(|b| b.is_ascii_alphabetic()))
+            || end.to_ascii_lowercase().starts_with("not this")
+    };
     if text.parse::<IpAddr>().is_ok() || text.rsplit_once(':').is_some_and(|(_, end)| port(end)) {
         return true;
     }
     text.trim_end_matches('.')
         .rsplit_once('.')
-        .is_some_and(|(_, end)| end.len() >= 2 && end.bytes().all(|b| b.is_ascii_alphabetic()))
+        .is_some_and(|(_, end)| domain(end))
 }
 
 /// A name on one line, redacted as log text is.

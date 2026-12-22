@@ -4,9 +4,9 @@ use std::path::PathBuf;
 use super::super::export_read::{PAGE_BYTES, WORK};
 use super::super::identity::ConnectionIdentity;
 use super::super::markers::{left_out_message, unread_message};
-use super::super::scrub::LogSource;
-use super::super::scrub::gap_text;
-use super::super::store::{Batch, EventRow, Retention, SampleRow, Store};
+use super::super::schema;
+use super::super::scrub::{LogSource, gap_text};
+use super::super::store::{Batch, DATABASE_FILE, EventRow, Retention, SampleRow, Store};
 use super::super::uncaptured::{CheckReads, Missed, Since};
 use super::*;
 
@@ -198,7 +198,7 @@ fn a_range_is_written_as_text_and_csv() {
         "From:      2026-01-01T00:00:01.000Z\n",
         "To:        2026-01-01T00:00:03.000Z",
         "can hold secrets",
-        "logs.txt: 2 log lines\n",
+        "logs.txt: 2 log lines, the first at 2026-01-01T00:00:01.000Z\n",
         "- Nothing that this export knows of.\n",
         "Not known to this export\n",
     ] {
@@ -580,7 +580,7 @@ fn the_losses_nearest_the_range_are_named() {
     let exported = f.export(range(1_000, 2_000));
     assert!(says(&exported, "web-149/app"), "{:?}", exported.missing);
     assert!(!says(&exported, "web-0/app"));
-    assert!(says(&exported, "More log"));
+    assert!(says(&exported, "at least the losses"));
 }
 
 #[test]
@@ -757,6 +757,7 @@ fn a_context_that_can_be_the_servers_address_is_hidden() {
         "https://k8s.example.com",
         "default/api-prod-example-com:6443/admin",
         "admin@k8s.example.com",
+        "k8s.example.xn--p1ai",
         "10.1.2.3",
         "prod\nx",
     ] {
@@ -1112,4 +1113,217 @@ fn a_kubernetes_event_keeps_its_message() {
     });
     f.export(range(0, 2_000));
     assert!(f.read("events.csv").contains(message));
+}
+
+// The size budget removes the oldest lines first, and a few seconds of them are missing too.
+#[test]
+fn logs_the_storage_limits_removed_are_said_however_few() {
+    let mut f = with_retention(
+        Retention {
+            max_recording_bytes: 32 * 1024,
+            ..Retention::default()
+        },
+        "dev",
+    );
+    f.read_whole(20_000);
+    let source = LogSource::new("web-1", "app");
+    for n in 0..40 {
+        f.lines(&source, [(n * 500, format!("{n} {}", "x".repeat(1024)))]);
+    }
+    f.store.stop(f.id, T0 + 20_000).unwrap();
+
+    let exported = f.export(range(0, 20_000));
+
+    assert!(exported.lines < 40, "some made room");
+    assert!(
+        says(&exported, "The storage limits removed the logs up to 2026"),
+        "{:?}",
+        exported.missing
+    );
+    let removed = f.store.recordings().unwrap()[0].uncaptured.logs_evicted_ms;
+    let first = f.read("logs.txt").lines().nth(1).unwrap().to_owned();
+    assert!(
+        removed.is_some_and(|upto| !first.contains(&time(upto))),
+        "{first}"
+    );
+
+    // What is still kept whole says nothing of it.
+    std::fs::remove_dir_all(f.folder()).unwrap();
+    let kept = f.export(ExportRange {
+        from_ms: removed.unwrap() + 1,
+        to_ms: T0 + 20_000,
+    });
+    assert!(!says(&kept, "removed the logs"), "{:?}", kept.missing);
+}
+
+/// Exports while `change` is made to the store at one moment, for each moment there is, and
+/// gives `check` what was written.
+fn at_every_moment(
+    setup: impl Fn() -> Fixture,
+    range: ExportRange,
+    change: impl Fn(&mut Store, RecordingId),
+    check: impl Fn(&Exported, &str),
+) {
+    let mut moment = 1;
+    loop {
+        let mut f = setup();
+        let (reader, folder, id) = (
+            Reader::open(f.data.path()).unwrap().unwrap(),
+            f.folder(),
+            f.id,
+        );
+        let asked = Cell::new(0);
+        let store = RefCell::new(&mut f.store);
+        let exported = export(&reader, id, range, &folder, || {
+            asked.set(asked.get() + 1);
+            if asked.get() == moment {
+                change(&mut store.borrow_mut(), id);
+            }
+            false
+        })
+        .unwrap();
+        check(&exported, &f.read("README.txt"));
+        if asked.get() <= moment {
+            assert!(moment > 3, "made between the parts too");
+            return;
+        }
+        moment += 1;
+    }
+}
+
+// A check that comes in between can store an event of the range after the events were read.
+#[test]
+fn an_event_stored_while_exporting_is_not_denied() {
+    let setup = || {
+        let mut f = fixture();
+        f.read_whole(10_000);
+        f
+    };
+    let change = |store: &mut Store, id| {
+        let reads = CheckReads {
+            at_ms: T0 + 21_000,
+            events: Some(Ok(())),
+            usage: Some(Ok(())),
+            events_since: Some(Since::At(T0 + 10_000)),
+            usage_since: Some(Since::At(T0 + 10_000)),
+            pods_left_out: None,
+        };
+        let batch = Batch {
+            events: vec![event(15_000, "late")],
+            ..Batch::default()
+        };
+        store.append_check(id, &identity(), batch, reads).unwrap();
+    };
+    at_every_moment(setup, range(0, 20_000), change, |exported, readme| {
+        assert!(
+            exported.events == 1 || !readme.contains("no Kubernetes events\n"),
+            "{readme}"
+        );
+    });
+}
+
+#[test]
+fn an_event_removed_while_exporting_is_not_denied() {
+    let setup = || {
+        let mut f = fixture();
+        f.append(Batch {
+            events: vec![event(5_000, "early")],
+            samples: vec![sample(15_000)],
+            ..Batch::default()
+        });
+        f.read_whole(20_000);
+        f
+    };
+    let change = |store: &mut Store, _| {
+        let age = i64::try_from(Retention::default().max_age.as_millis()).unwrap();
+        store.apply_retention(T0 + 6_000 + age).unwrap();
+    };
+    at_every_moment(setup, range(0, 20_000), change, |exported, readme| {
+        assert!(
+            exported.events == 1 || !readme.contains("no Kubernetes events\n"),
+            "{readme}"
+        );
+    });
+}
+
+// One container can have any number of loss markers: the search looks at the nearest.
+#[test]
+fn many_losses_of_one_container_are_not_all_looked_at() {
+    let work = |count: i64| {
+        let mut f = fixture();
+        f.lines(
+            &LogSource::new("web-2", "app"),
+            [(100_000, "one".to_owned())],
+        );
+        let marker = gap_text(1, true);
+        for from in [0, 200_000] {
+            f.store
+                .connection()
+                .execute(
+                    "WITH RECURSIVE n (i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+                     INSERT INTO log_lines
+                         (recording_id, at_ms, pod, container, text, truncated, bytes)
+                     SELECT ?1, ?3 + i, 'web-1', 'app', ?4, 1, 100 FROM n",
+                    rusqlite::params![f.id.0, count, T0 + from, marker],
+                )
+                .unwrap();
+        }
+        WORK.set(0);
+        let exported = f.export(range(100_000, 100_001));
+        assert!(says(&exported, "web-1/app lost log lines"));
+        assert!(
+            says(&exported, "at least the losses"),
+            "{:?}",
+            exported.missing
+        );
+        WORK.get()
+    };
+    let (some, many) = (work(3_000), work(30_000));
+    assert!(some > 0 && many < some * 11 / 10, "{some} and {many} steps");
+}
+
+// Without the indexes the search would read everything: it is left out, and the README says so.
+#[test]
+fn a_store_not_brought_up_to_date_says_losses_were_not_looked_for() {
+    let data = tempfile::tempdir().unwrap();
+    {
+        let mut conn = rusqlite::Connection::open(data.path().join(DATABASE_FILE)).unwrap();
+        let before = usize::try_from(LOSSES_VERSION - 1).unwrap();
+        schema::ensure_up_to(&mut conn, before).unwrap();
+        conn.execute_batch(&format!(
+            "INSERT INTO clusters (id, identity, context, enabled)
+                 VALUES (1, zeroblob(32), 'dev', 1);
+             INSERT INTO recordings (cluster_id, namespace, target_kind, target, started_ms, ended_ms)
+                 VALUES (1, 'shop', 'pod', 'p', {T0}, {T0} + 9000);
+             INSERT INTO log_lines (recording_id, at_ms, pod, container, text, truncated, bytes)
+                 VALUES (1, {T0} + 5000, 'p', 'app', 'kept', 0, 70);"
+        ))
+        .unwrap();
+    }
+    let out = tempfile::tempdir().unwrap();
+    let reader = Reader::open(data.path()).unwrap().unwrap();
+    let folder = out.path().join("p");
+    let exported = export(
+        &reader,
+        RecordingId(1),
+        range(4_000, 6_000),
+        &folder,
+        || false,
+    )
+    .unwrap();
+    assert_eq!(exported.lines, 1);
+    assert!(
+        says(&exported, "were not looked for"),
+        "{:?}",
+        exported.missing
+    );
+}
+
+#[test]
+fn the_search_for_losses_can_be_cancelled() {
+    let mut f = fixture();
+    lose(&mut f, &LogSource::new("web-1", "app"), 1_000);
+    let reader = Reader::open(f.data.path()).unwrap().unwrap();
+    let found = reader.losses(f.id, range(2_000, 3_000), &|| true).unwrap();
+    assert!(found.is_none());
 }

@@ -155,7 +155,7 @@ pub struct Reader {
     /// which a gone Flint left open, looking only.
     owners: Option<PathBuf>,
     /// The store's schema version: an older one says less of its recordings.
-    version: i64,
+    pub(super) version: i64,
 }
 
 impl Reader {
@@ -601,7 +601,7 @@ fn recordings(
         })?
         .collect::<Result<_, _>>()?;
     for summary in &mut listed {
-        summary.uncaptured = uncaptured(conn, summary.id, version >= schema::UNCAPTURED_VERSION)?;
+        summary.uncaptured = uncaptured(conn, summary.id, version)?;
     }
     // Looking only: a list never removes a gone writer's file. One that can't be read leaves
     // every recording as it is listed, never deletable.

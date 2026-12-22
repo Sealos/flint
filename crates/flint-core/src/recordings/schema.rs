@@ -20,6 +20,9 @@ pub(super) const INTERRUPTED_VERSION: i64 = 3;
 /// The first version that says what a recording did not capture ([`UNCAPTURED`]).
 pub(super) const UNCAPTURED_VERSION: i64 = 4;
 
+/// The first version that says which logs are missing ([`LOSSES`]).
+pub(super) const LOSSES_VERSION: i64 = 5;
+
 /// The tables holding a recording's rows, each with `id`, `recording_id`, `at_ms` and `bytes`.
 pub(super) const ROW_TABLES: [&str; 3] = ["log_lines", "events", "metric_samples"];
 
@@ -156,9 +159,14 @@ CREATE TABLE track_reads (
 ) STRICT, WITHOUT ROWID;
 ";
 
-/// Finds the marks of lost logs without reading a whole recording: the gap markers, the only lines
-/// stored as truncated, and the events that say a failed container's log could not be read.
+/// What tells which logs are missing:
+///
+/// - `logs_evicted_ms`: lines up to here made room for newer ones or passed their age.
+/// - indexes that find the marks of lost logs without reading a whole recording: the gap markers,
+///   the only lines stored as truncated, and the events that say a failed container's log could
+///   not be read.
 const LOSSES: &str = "
+ALTER TABLE recordings ADD COLUMN logs_evicted_ms INTEGER;
 CREATE INDEX log_lines_lost ON log_lines (recording_id, at_ms) WHERE truncated = 1;
 CREATE INDEX events_lost ON events (recording_id, at_ms) WHERE reason = 'FailedLogsMissing';
 ";
