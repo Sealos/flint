@@ -122,6 +122,7 @@ fn screen_of<'a>(
         refused: None,
         targets_pending: false,
         targets_error: None,
+        batches: Box::leak(Box::default()),
         opened: Box::leak(Box::new(Opened::default())),
         connected: true,
         now: now(),
@@ -148,6 +149,7 @@ fn fact(cluster: &str, source: Source) -> MemberFacts {
     MemberFacts {
         cluster: cluster.into(),
         shown: cluster.into(),
+        tag: None,
         source,
     }
 }
@@ -228,7 +230,10 @@ fn members_that_cannot_be_read_are_shown_as_such_and_never_as_healthy() {
     assert_eq!(model.attention.len(), 3, "two failing syncs and the store");
     // The numbers say how many clusters they cover.
     let externals = count(&model, EsKind::ExternalSecret);
-    assert_eq!(externals.text, "3, 2 failing on 1 of 6 clusters");
+    assert_eq!(
+        externals.text,
+        "3, 2 failing on 1 of 6 clusters; 4 clusters not read"
+    );
     assert_eq!((externals.covered, externals.of), (1, 6));
     assert_eq!(externals.failing, 2);
     // Each excluded member says why.
@@ -346,7 +351,7 @@ fn a_member_that_went_down_keeps_its_rows_marked_out_of_date() {
             down: Some("Reconnecting: boom".into()),
         },
     )]);
-    assert_eq!(set.members[0].state, MemberState::Counted);
+    assert_eq!(set.members[0].state, MemberState::OutOfDate);
     assert!(
         set.members[0]
             .detail
@@ -557,7 +562,213 @@ fn a_member_unchecked_or_out_of_date_is_not_an_all_clear() {
     assert!(set.notes[0].contains("boom"), "{:?}", set.notes);
 }
 
+/// What `cluster` said when it was read, and is not connected any more.
+fn lost(cluster: &str, inventory: Inventory) -> Source {
+    let loaded = Loaded::new(
+        inventory,
+        Timestamp::from_second(now().as_second() - 300).unwrap(),
+    );
+    Source::Screen {
+        model: screen_of(cluster, Some(&loaded), |input| input.connected = false),
+        down: Some("Reconnecting: boom".into()),
+    }
+}
+
+// covers UP-129: the numbers of a member that went down are not current, and every total they are
+// in says so.
+#[test]
+fn totals_with_a_lost_member_are_out_of_date() {
+    let set = set_model(&[
+        fact("one", read("one", healthy())),
+        fact("two", lost("two", failing())),
+    ]);
+    assert_eq!(set.counts.len(), 4);
+    for count in &set.counts {
+        assert!(count.out_of_date, "{count:?}");
+        assert!(count.text.contains("(out of date)"), "{count:?}");
+    }
+    let secrets = count(&set, EsKind::ExternalSecret).tile();
+    assert_eq!(secrets.value, "4, 2 failing", "the number stands alone");
+    let parents = count(&set, EsKind::ClusterExternalSecret).tile();
+    assert_eq!((parents.value.as_str(), parents.tone), ("0", Tone::Unsure));
+    let current = set_model(&[fact("one", read("one", healthy()))]);
+    assert!(current.counts.iter().all(|count| !count.out_of_date));
+    assert_eq!(
+        count(&current, EsKind::ExternalSecret).tile().tone,
+        Tone::Plain
+    );
+}
+
+// covers UP-129: a member that had nothing and went down does not go on saying it has nothing.
+#[test]
+fn an_empty_member_that_went_down_says_when_it_was_read_and_why() {
+    let empty = lost("one", inventory(Vec::new(), Vec::new()));
+    let set = set_model(&[fact("one", empty)]);
+    assert_eq!(set.members[0].state, MemberState::OutOfDate);
+    assert_eq!(
+        set.members[0].detail,
+        "There were no ExternalSecrets or secret stores. Showing what was read 5m ago. The \
+         cluster is not connected."
+    );
+    assert!(count(&set, EsKind::ExternalSecret).out_of_date);
+}
+
+// covers UP-129: the member with the most stores not ready comes first, and one that was not read
+// says why in place of a zero.
+#[test]
+fn members_are_listed_worst_first_with_their_failures() {
+    let mild = inventory(vec![es("db", "good", false)], vec![store("good", true)]);
+    let set = set_model(&[
+        fact("healthy", read("healthy", healthy())),
+        fact(
+            "waiting",
+            Source::Closed(Closed::Waiting("Connecting…".into())),
+        ),
+        fact("mild", read("mild", mild)),
+        fact("bad", read("bad", failing())),
+    ]);
+    let lines: Vec<_> = set
+        .members
+        .iter()
+        .map(|line| (line.shown.as_str(), line.failures()))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            (
+                "bad",
+                Some("1 store not ready, 2 External Secrets failing".to_owned())
+            ),
+            ("mild", Some("1 External Secret failing".to_owned())),
+            ("healthy", None),
+            ("waiting", None),
+        ]
+    );
+    assert_eq!(set.members[3].detail, "Connecting…");
+    // The rows still belong to the member they were read on.
+    assert_eq!(set.attention[0].shown, "bad");
+}
+
+// covers UP-129: a total without a member that may have some does not look healthy, whatever kept
+// the member from being read. One without the operator has none, so it changes nothing.
+#[test]
+fn a_total_without_a_member_does_not_look_healthy() {
+    let tile = |source: Source| {
+        let set = set_model(&[fact("one", read("one", healthy())), fact("two", source)]);
+        count(&set, EsKind::ExternalSecret).tile()
+    };
+    let screen = |loaded: Option<&Loaded>, change: fn(&mut Input)| Source::Screen {
+        model: screen_of("two", loaded, change),
+        down: None,
+    };
+    let denied = Loaded::new(denied(), now());
+    for (state, source) in [
+        ("forbidden", screen(Some(&denied), |_| {})),
+        ("loading", screen(None, |_| {})),
+        ("never read", screen(None, |i| i.read_error = Some("boom"))),
+        ("disconnected", screen(None, |i| i.connected = false)),
+        (
+            "changed",
+            screen(None, |i| i.refused = Some(Refused::Changed)),
+        ),
+        ("waiting", Source::Closed(Closed::Waiting("…".into()))),
+        ("blocked", Source::Closed(Closed::Blocked("…".into()))),
+        (
+            "unconfirmed",
+            Source::Closed(Closed::NotConfirmed(String::new())),
+        ),
+    ] {
+        let tile = tile(source);
+        assert_eq!(tile.tone, Tone::Unsure, "{state}");
+        assert_eq!(
+            tile.coverage.as_deref(),
+            Some("on 1 of 2 clusters; 1 cluster not read"),
+            "{state}"
+        );
+    }
+    let without = tile(Source::Closed(Closed::NoOperator));
+    assert_eq!(without.tone, Tone::Plain);
+    assert_eq!(without.coverage.as_deref(), Some("on 1 of 2 clusters"));
+}
+
+// covers UP-129: a kind a member serves and has not read yet is not folded in as none.
+#[gpui_kit::test]
+async fn a_kind_a_member_has_not_read_yet_does_not_look_healthy(cx: &mut TestAppContext) {
+    let (_, view) = open_screen(
+        cx,
+        vec![
+            readable("alpha", "https://alpha.example", None),
+            readable("beta", "https://beta.example", None),
+        ],
+    );
+    feed(cx, &view, "alpha", healthy());
+    let mut partial = healthy();
+    partial.secret_stores = KindRead::NotServed;
+    feed(cx, &view, "beta", partial);
+    let model = view.read_with(cx, |view, cx| view.model_at(now(), cx));
+    let stores = count(&model, EsKind::SecretStore);
+    assert_eq!(stores.text, "1 on 1 of 2 clusters; 1 cluster not read");
+    assert_eq!(stores.tile().tone, Tone::Unsure);
+}
+
+// covers UP-129: what a total leaves out is apart from its number.
+#[test]
+fn a_total_keeps_its_coverage_apart_from_its_number() {
+    let mut partial = healthy();
+    partial.secret_stores = KindRead::Unreadable(ReadGap::Forbidden);
+    let set = set_model(&[
+        fact("one", read("one", healthy())),
+        fact("two", read("two", partial)),
+    ]);
+    let tile = count(&set, EsKind::SecretStore).tile();
+    assert_eq!(tile.value, "1");
+    assert_eq!(
+        tile.coverage.as_deref(),
+        Some("on 1 of 2 clusters; 1 cluster cannot be read")
+    );
+    assert_eq!(tile.tone, Tone::Unsure);
+}
+
 // Views
+
+// covers UP-129: a long cluster name does not push out that its rows are old, and the member's
+// colour tag is on its line and its rows.
+#[gpui_kit::test]
+async fn a_row_shows_its_tag_and_that_it_is_old_beside_a_long_name(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestWindowExt as _;
+    let mut member = readable("alpha", "https://alpha.example", None);
+    member.shown = "a-very-long-cluster-name-".repeat(5);
+    member.tag = Some(ClusterTag::Red);
+    let (window, view) = open_screen(cx, vec![member.clone()]);
+    feed(cx, &view, "alpha", failing());
+    let Access::Readable { down, .. } = &mut member.access else {
+        panic!("readable");
+    };
+    *down = Some("Not connected.".into());
+    view.update(cx, |view, cx| view.set_members(vec![member], cx));
+    cx.run_until_parked();
+    let model = state(cx, &view);
+    let rows = [model.attention[0].id.clone(), model.stores[0].id.clone()];
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        for row in &rows {
+            let find = |part: &str| {
+                window
+                    .find(gpui_kit::ElementId::Name(format!("{row}/{part}").into()))
+                    .bounds()
+            };
+            let (cell, mark) = (find("cluster"), find("out-of-date"));
+            assert!(mark.size.width >= gpui_kit::px(40.), "{mark:?}");
+            assert!(mark.right() <= cell.right(), "{mark:?} in {cell:?}");
+            assert!(find("tag").size.width > gpui_kit::px(0.));
+        }
+    })
+    .unwrap();
+    assert_eq!(
+        label(cx, window, "external-secrets-set-member-0/tag").as_deref(),
+        Some("Colour tag: Red")
+    );
+}
 
 fn pin(server: &str) -> ReadPin {
     ReadPin {
@@ -608,6 +819,7 @@ fn readable(cluster: &str, server: &str, down: Option<&str>) -> MemberInput {
     MemberInput {
         cluster: cluster.into(),
         shown: cluster.into(),
+        tag: None,
         access: Access::Readable {
             pin: pin(server),
             kinds: operator_kinds(),
@@ -620,6 +832,7 @@ fn closed(cluster: &str, why: Closed) -> MemberInput {
     MemberInput {
         cluster: cluster.into(),
         shown: cluster.into(),
+        tag: None,
         access: Access::Closed(why),
     }
 }
@@ -729,12 +942,15 @@ async fn the_screen_draws_each_member_and_a_cluster_on_each_row(cx: &mut TestApp
     );
     assert!(state.attention.iter().all(|row| row.cluster == "alpha"));
     assert_eq!(
-        state.counts[0].text, "3, 2 failing on 1 of 4 clusters",
+        state.counts[0].text, "3, 2 failing on 1 of 4 clusters; 2 clusters not read",
         "the count says how many clusters it covers"
     );
     // Each member has its line, and a failing row is a button with its cluster in the label.
     for (index, expected) in [
-        (0, "alpha: Read"),
+        (
+            0,
+            "alpha: Read. 1 store not ready, 2 External Secrets failing",
+        ),
         (
             1,
             "beta: No access. Not allowed to list External Secrets resources.",
@@ -1137,7 +1353,7 @@ async fn a_member_connecting_or_losing_its_connection_is_shown_as_such(cx: &mut 
     );
     cx.run_until_parked();
     let down = state(cx, &view);
-    assert_eq!(down.members[1].state, "counted");
+    assert_eq!(down.members[1].state, "out_of_date");
     assert!(down.members[1].detail.contains("not connected"));
     assert!(
         down.stores

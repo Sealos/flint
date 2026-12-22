@@ -575,7 +575,7 @@ adds a `DockTab` and `TabKey` variant; the module documentation lists the steps.
 - **Listing and badges.** The count button, Show Dock Tabs (`dock::ShowTabList`, Shift-Cmd-J, or the button at the
   strip's end) lists every tab with its cluster and status and shows the one picked (`dock::ActivateTab`). A sidebar
   cluster with shells, log streams (a Previous Logs tab still reading too) or port forwards open on it carries a
-  `N live` badge. With no tab, the strip is hidden and the dock says how to open logs or a shell.
+  `N live` badge, and counts the port forwards that failed there apart (`N live, M failed`). With no tab, the strip is hidden and the dock says how to open logs or a shell.
 
 **From rows** (UP-47): Logs (`detail::OpenLogs`, ⌘L), Previous Logs (`detail::OpenPreviousLogs`, ⇧⌘L) and Shell
 (`detail::OpenShell`, ⇧⌘E) act on the selected row, which the detail pane shows, so the keys, the palette, the pane's
@@ -880,7 +880,9 @@ metric tracks. A time range can be exported.
 it, and picks another one if that pod goes away. The user picks the local port, or lets Flint choose a free one, and
 can forward several ports of one target at once.
 
-A panel lists the active forwards: target, local and remote port, and state, with stop buttons. Ports named `http`
+One panel per window (`port_forward_view.rs`, `TabKey::Forwards`) lists its forwards, grouped by the context and server
+each was started on: target, local and remote port, and state, with stop buttons. One that fails by itself is announced
+over the dock (`workspace_forward_notices.rs`) until it is dismissed or its row is shown. Ports named `http`
 or `web`, or with `appProtocol` `http`, get an **Open in browser** action for `http://127.0.0.1:<port>`. Ports named
 `https`, or with `appProtocol` `https`, open `https://127.0.0.1:<port>`. Unnamed ports offer Open in browser from the
 row's context menu. Forwards bind to `127.0.0.1` only.

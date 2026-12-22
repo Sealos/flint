@@ -352,8 +352,12 @@ actions!(
 actions!(
     port_forward,
     [
-        /// Show the active cluster's port-forward panel.
+        /// Show the window's port forwards, on every cluster.
         ShowPortForwards,
+        /// Show the row of the port forward that failed last, while its notice shows.
+        ShowForwardFailure,
+        /// Take the notices of failed port forwards away; their rows stay in the panel.
+        DismissForwardFailures,
         /// Start the forward the panel's form describes.
         StartPortForward,
         /// Stop every port-forward in this window.
@@ -366,6 +370,14 @@ actions!(
 #[action(namespace = port_forward, no_json)]
 #[serde(deny_unknown_fields)]
 pub struct StopPortForward {
+    pub id: u64,
+}
+
+/// Show one port-forward's row in the panel.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = port_forward, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct ShowPortForward {
     pub id: u64,
 }
 
@@ -5455,7 +5467,24 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .of(C::Detail, S::Workspace),
         Spec::unit::<ShowPortForwards>(
             "Show Port Forwards",
-            "Show the active cluster's port forwards in the dock.",
+            "Show this window's port forwards, on every cluster, in the dock.",
+        )
+        .of(C::View, S::Workspace),
+        Spec::with_args::<ShowPortForward>(
+            "Show Port Forward…",
+            "Show one port forward's row in the port forward panel.",
+            FORWARD_ID,
+        )
+        .of(C::View, S::Workspace)
+        .hidden(),
+        Spec::unit::<ShowForwardFailure>(
+            "Show Failed Port Forward",
+            "Show the row of the port forward that failed last, while its notice shows.",
+        )
+        .of(C::View, S::Workspace),
+        Spec::unit::<DismissForwardFailures>(
+            "Dismiss Port Forward Failures",
+            "Take the notices of failed port forwards away. Their rows stay in the panel.",
         )
         .of(C::View, S::Workspace),
         Spec::unit::<StopAllPortForwards>(

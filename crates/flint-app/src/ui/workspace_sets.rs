@@ -1283,7 +1283,7 @@ impl Workspace {
         }
         // Answered for this opening: carried past the core's preview below.
         let confirmed = confirmed.leaving_set(self.sets.leave_confirmed());
-        if self.dock.read(cx).forward_groups(None, cx).is_empty() {
+        if self.dock.read(cx).forward_groups(cx).is_empty() {
             self.start_open_set(pins, saved, window, cx);
             return;
         }
@@ -1424,6 +1424,9 @@ impl Workspace {
             // where the open was asked for (Home, the set bar).
             self.refuse(why.clone(), cx);
             self.sets.error = Some(why);
+            // It ends no forward after all.
+            let doing = self.open_set_move(Vec::new()).doing;
+            self.withdraw_forward_ends(&doing, cx);
             self.restore_core_set(cx);
             cx.notify();
             return;
@@ -2543,7 +2546,7 @@ impl Workspace {
                     if run.dashboard.is_some() {
                         "Overview"
                     } else if run.external_secrets.is_some() {
-                        "External Secrets"
+                        super::EXTERNAL_SECRETS
                     } else {
                         &run.kind_label
                     },
