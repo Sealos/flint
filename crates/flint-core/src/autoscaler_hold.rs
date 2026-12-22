@@ -136,6 +136,23 @@ pub enum HoldState {
     ScaledByKeda,
 }
 
+/// The workload an autoscaler's `scaleTargetRef` names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScaleTarget {
+    pub kind: String,
+    pub name: String,
+}
+
+/// What an autoscaler scales, as its object says, for a dialog to say. Nothing is decided on it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScaledWorkload {
+    /// None when its `scaleTargetRef` names no kind and name.
+    pub target: Option<ScaleTarget>,
+    /// The replicas its status reports now. A KEDA ScaledObject's reports none, and Kubernetes
+    /// leaves a count of 0 out of an HPA's.
+    pub replicas: Option<u32>,
+}
+
 /// One kind's pause, hold and resume.
 struct Definition {
     /// `plural.group`, as a [`KindId`] says it.
@@ -150,6 +167,10 @@ struct Definition {
     annotations: &'static [&'static str],
     /// The `spec` fields its state is read from, bound as its annotations are.
     spec: &'static [&'static str],
+    /// The kind its `scaleTargetRef` names when it says none.
+    target_kind: Option<&'static str>,
+    /// Where its status reports the target's replicas now, if it does.
+    replicas: Option<&'static str>,
     /// Its state, as an object of this kind says it.
     state: fn(&Value) -> HoldState,
     /// The JSON Merge Patch of `change` to an object in `from`, without the uid it is bound to:
@@ -167,6 +188,8 @@ const KEDA_SCALED_OBJECT: Definition = Definition {
     most_held: i32::MAX as u32,
     annotations: &[KEDA_PAUSED, KEDA_PAUSED_REPLICAS],
     spec: &[],
+    target_kind: Some("Deployment"),
+    replicas: None,
     state: keda_state,
     patch: keda_patch,
     after: keda_after,
@@ -180,6 +203,8 @@ const HORIZONTAL_POD_AUTOSCALER: Definition = Definition {
     most_held: MOST_SAVED,
     annotations: &[HPA_HELD],
     spec: &["minReplicas", "maxReplicas"],
+    target_kind: None,
+    replicas: Some("/status/currentReplicas"),
     state: hpa_state,
     patch: hpa_patch,
     after: hpa_after,
@@ -199,6 +224,32 @@ pub fn offered(kind: &KindId) -> &'static [HoldAction] {
 /// The state of `object`, of `kind`, if the kind has these actions.
 pub fn state(kind: &KindId, object: &Value) -> Option<HoldState> {
     definition(kind).map(|d| (d.state)(object))
+}
+
+/// What `object`, of `kind`, scales: nothing known for a kind without these actions.
+pub fn workload(kind: &KindId, object: &Value) -> ScaledWorkload {
+    let Some(definition) = definition(kind) else {
+        return ScaledWorkload::default();
+    };
+    let named = |field: &str| {
+        object
+            .pointer("/spec/scaleTargetRef")
+            .and_then(|target| target.get(field))
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+    };
+    let target = named("kind")
+        .or(definition.target_kind)
+        .zip(named("name"))
+        .map(|(kind, name)| ScaleTarget {
+            kind: kind.to_owned(),
+            name: name.to_owned(),
+        });
+    let replicas = definition
+        .replicas
+        .and_then(|at| object.pointer(at)?.as_i64())
+        .and_then(count);
+    ScaledWorkload { target, replicas }
 }
 
 /// Why a pause over a pause annotation whose effect is not known is refused: it would hide
@@ -555,6 +606,48 @@ mod tests {
 
     fn with(annotations: Value) -> Value {
         json!({"metadata": {"name": "web", "annotations": annotations}})
+    }
+
+    // covers #1427: the workload an autoscaler scales is its scaleTargetRef's, a Deployment where
+    // KEDA's says no kind; only an HPA's status reports a count, and none is made up.
+    #[test]
+    fn the_workload_scaled_is_read_from_the_target_and_the_status() {
+        let target = |kind: &str, name: &str| {
+            Some(ScaleTarget {
+                kind: kind.to_owned(),
+                name: name.to_owned(),
+            })
+        };
+        let keda = json!({"spec": {"scaleTargetRef": {"name": "checkout"}},
+                          "status": {"originalReplicaCount": 4}});
+        assert_eq!(
+            workload(&scaled_objects(), &keda),
+            ScaledWorkload {
+                target: target("Deployment", "checkout"),
+                replicas: None,
+            }
+        );
+        let hpa = |status: Value| {
+            json!({"spec": {"scaleTargetRef": {"kind": "StatefulSet", "name": "db"}},
+                   "status": status})
+        };
+        for (status, replicas) in [
+            (json!({"currentReplicas": 4}), Some(4)),
+            (json!({"currentReplicas": 0}), Some(0)),
+            (json!({"desiredReplicas": 4}), None),
+            (json!({"currentReplicas": -1}), None),
+        ] {
+            assert_eq!(
+                workload(&hpas(), &hpa(status)),
+                ScaledWorkload {
+                    target: target("StatefulSet", "db"),
+                    replicas,
+                }
+            );
+        }
+        // An HPA's target must name its kind: none is assumed.
+        let unnamed = json!({"spec": {"scaleTargetRef": {"name": "db"}}});
+        assert_eq!(workload(&hpas(), &unnamed), ScaledWorkload::default());
     }
 
     #[test]

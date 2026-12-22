@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use flint_core::KindId;
 use flint_core::action_kinds;
 use flint_core::autoscaler_hold::{
-    self, HPA_HELD, HoldAction, HoldChange, HoldState, ReplicaRange,
+    self, HPA_HELD, HoldAction, HoldChange, HoldState, ReplicaRange, ScaledWorkload,
 };
 use flint_core::cronjob_suspend::{self, SuspendChange};
 use flint_core::display::{ClusterNames, cluster_name_key, single_line};
@@ -44,7 +44,7 @@ use super::detail::access::Gated;
 use super::detail::{DetailView, Opening, Subject, protected_reason, refused};
 use super::notice::{notice, notice_with};
 use super::registry::{
-    self, Bind, CordonNode, DeleteObject, DrainNode, DrainOption, HoldReplicas, OnView,
+    self, Bind, CordonNode, DeleteObject, DrainNode, DrainOption, HoldReplicas, OnView, OpenObject,
     PauseAutoscaler, ProtectNode, RestartObject, ResumeAutoscaler, ResumeCronJob, ScaleObject,
     ShowDrainReport, SuspendCronJob, ToggleDrainOption, TriggerCronJob, UncordonNode, UndoRollout,
     UnprotectNode,
@@ -277,6 +277,30 @@ impl WriteKey {
 
     pub(in crate::ui) fn kind(&self) -> &KindId {
         &self.kind
+    }
+
+    pub(in crate::ui) fn cluster(&self) -> &str {
+        &self.cluster
+    }
+
+    /// "demo/web on prod", as a done notice names it.
+    pub(in crate::ui) fn named(&self) -> String {
+        let name = match &self.namespace {
+            Some(ns) => format!("{ns}/{}", self.name),
+            None => self.name.clone(),
+        };
+        single_line(&format!("{name} on {}", self.cluster))
+    }
+
+    /// Opens it on its cluster, while that is at `server`.
+    pub(in crate::ui) fn open_object(&self, server: Option<String>) -> OpenObject {
+        OpenObject {
+            kind: self.kind.as_str().to_owned(),
+            namespace: self.namespace.clone(),
+            name: self.name.clone(),
+            cluster: Some(self.cluster.clone()),
+            server,
+        }
     }
 
     /// Why no other action can run on this object while `running` does.
@@ -1154,17 +1178,20 @@ fn finished_text(finished: &FinishedDrain, names: &ClusterNames) -> String {
 }
 
 /// The workspace's strips for drains: those running, and the latest result with its button.
-/// First come the rollouts `window` follows.
+/// First come the writes that did not end well and the rollouts `window` follows, in a stack
+/// whose controls are inside `stack_focus`.
 pub(in crate::ui) fn drain_strips(
     names: impl FnOnce() -> ClusterNames,
     window: WindowId,
+    stack_focus: &FocusHandle,
     theme: &Theme,
     cx: &App,
 ) -> Vec<AnyElement> {
-    let mut strips: Vec<AnyElement> = super::write_follow::follow_strips(window, theme, cx)
-        .into_iter()
-        .chain(write_confirm::done_strip(theme, cx))
-        .collect();
+    let mut strips: Vec<AnyElement> =
+        super::write_follow::follow_strips(window, stack_focus, theme, cx)
+            .into_iter()
+            .chain(write_confirm::done_strip(theme, cx))
+            .collect();
     let Some(writes) = cx.try_global::<RunningWrites>() else {
         return strips;
     };
@@ -1363,8 +1390,8 @@ pub(in crate::ui) fn range_text(range: ReplicaRange) -> String {
 }
 
 /// What a Hold does, for its count dialog, from the state it starts from.
-fn hold_does(state: Option<HoldState>) -> &'static str {
-    match state {
+fn hold_does(state: Option<HoldState>, workload: &ScaledWorkload) -> String {
+    let does = match state {
         Some(HoldState::Range {
             now,
             saved: Some(saved),
@@ -1383,21 +1410,48 @@ fn hold_does(state: Option<HoldState>) -> &'static str {
         }
         Some(
             HoldState::Scaling | HoldState::Paused | HoldState::Held(_) | HoldState::Unreadable,
-        ) => "KEDA scales its workload to this many replicas and stops scaling it until Resume.",
+        ) => {
+            let name =
+                write_confirm::workload_name(workload).unwrap_or_else(|| "its workload".to_owned());
+            return format!(
+                "KEDA scales {name} to this many replicas and stops scaling it until Resume."
+            );
+        }
         // Refused before the dialog opens; said plainly if it opens anyway.
         Some(HoldState::UnreadableRange | HoldState::ScaledByKeda) | None => {
             "The next step reviews whether it can be held."
         }
-    }
+    };
+    does.to_owned()
 }
 
-fn hold_dialog(target: &WriteTarget, state: Option<HoldState>) -> DialogText {
+/// The count a Hold's field starts from: the replicas now, or else the count it holds now. Only
+/// an HPA reports its replicas, and it can't hold at 0.
+fn hold_starts_at(state: Option<HoldState>, workload: &ScaledWorkload) -> Option<u32> {
+    let held = match state {
+        Some(HoldState::Held(n)) => Some(n),
+        Some(HoldState::Range { now, .. }) => now.fixed(),
+        _ => None,
+    };
+    workload.replicas.filter(|n| *n > 0).or(held)
+}
+
+fn hold_dialog(
+    target: &WriteTarget,
+    state: Option<HoldState>,
+    workload: &ScaledWorkload,
+) -> DialogText {
     let now = state.map_or("not known yet".to_owned(), hold_state_text);
-    let does = hold_does(state);
+    let does = hold_does(state, workload);
+    // Not fetched yet, nothing is known of it either: the review reads both.
+    let scales = match state {
+        Some(_) => write_confirm::workload_line(workload),
+        None => "Replicas now: not known yet.".to_owned(),
+    };
     DialogText {
         title: format!("Hold {}", pre_review_title_name(target)),
         text: format!(
-            "Now: {now}. {does} The next step shows the change to confirm.\n\n{}",
+            "{scales} Now: {now}. {does} The next step shows the change to confirm.\n\n{}",
             object_lines(target)
         ),
         ok: "Continue".into(),
@@ -1407,7 +1461,8 @@ fn hold_dialog(target: &WriteTarget, state: Option<HoldState>) -> DialogText {
     }
 }
 
-/// Asks for the count to hold an autoscaler's workload at, starting from the one it holds now.
+/// Asks for the count to hold an autoscaler's workload at, starting from the replicas it has now
+/// or the count it is held at, where one is known.
 fn open_hold(
     ws: &mut Workspace,
     core: flint_core::CoreHandle,
@@ -1416,21 +1471,17 @@ fn open_hold(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let state = ws
-        .detail_view()
-        .and_then(|detail| detail.read(cx).hold_state().ok().flatten());
-    let held = match state {
-        Some(HoldState::Held(n)) => n.to_string(),
-        Some(HoldState::Range { now, .. }) => now.fixed().map_or(String::new(), |n| n.to_string()),
-        _ => String::new(),
-    };
+    let detail = ws.detail_view().map(|detail| detail.read(cx));
+    let state = detail.and_then(|detail| detail.hold_state().ok().flatten());
+    let workload = detail.map_or_else(ScaledWorkload::default, |d| d.scaled_workload());
+    let start = hold_starts_at(state, &workload);
     let input = cx.new(|cx| {
         InputState::new(window, cx)
             .placeholder("Replicas")
-            .default_value(held)
+            .default_value(start.map_or(String::new(), |n| n.to_string()))
     });
     let field = ValidatedField::new(input, "hold-input", "hold-error", cx);
-    let text = hold_dialog(&target, state);
+    let text = hold_dialog(&target, state, &workload);
     let this = cx.weak_entity();
     let focused = field.clone();
     let content = field.clone().into();
@@ -2091,6 +2142,47 @@ mod tests {
             .unwrap();
             cx.run_until_parked();
         }
+    }
+
+    // covers #1427: a hold's dialog names a scaler's workload and that KEDA reports no count, and
+    // its field starts from the replicas now, or else from the count held.
+    #[test]
+    fn a_hold_names_its_workload_and_starts_from_what_is_known() {
+        use flint_core::autoscaler_hold::{HoldState, ScaleTarget, ScaledWorkload};
+        let workload = |replicas| ScaledWorkload {
+            target: Some(ScaleTarget {
+                kind: "Deployment".to_owned(),
+                name: "checkout".to_owned(),
+            }),
+            replicas,
+        };
+        let web = flint_core::write::WriteTarget {
+            cluster: "prod".into(),
+            server: None,
+            kind: flint_core::KindId::new("keda.sh", "scaledobjects"),
+            namespace: Some("demo".to_owned()),
+            name: "web".to_owned(),
+            uid: None,
+            resource_version: None,
+        };
+        let text = super::hold_dialog(&web, Some(HoldState::Scaling), &workload(None)).text;
+        for says in [
+            "Scales Deployment checkout. Replicas now: not reported by the autoscaler.",
+            "KEDA scales Deployment checkout to this many replicas",
+        ] {
+            assert!(text.contains(says), "{text}");
+        }
+        // Not fetched yet: nothing is said to be missing from it.
+        let text = super::hold_dialog(&web, None, &ScaledWorkload::default()).text;
+        assert!(text.starts_with("Replicas now: not known yet."), "{text}");
+
+        let starts = |state, replicas| super::hold_starts_at(state, &workload(replicas));
+        let held = Some(HoldState::Held(3));
+        assert_eq!(starts(held, None), Some(3));
+        assert_eq!(starts(held, Some(4)), Some(4));
+        assert_eq!(starts(Some(HoldState::Scaling), Some(4)), Some(4));
+        assert_eq!(starts(Some(HoldState::Scaling), None), None);
+        assert_eq!(starts(None, None), None);
     }
 
     // covers UP-53: a report says everything a drain did and left, and names a budget as the

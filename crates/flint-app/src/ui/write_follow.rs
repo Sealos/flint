@@ -4,7 +4,8 @@
 //! ([`super::write_confirm`]) hands its write here: while the rollout is followed it is a line of
 //! the following strip of the window it was confirmed in, which says where it stands and offers
 //! Stop following for that line alone, and Stop all for that window's lines once there are
-//! several; once it ends, the write's done notice says how. Following only reads
+//! several; once it ends, the write's done notice says how, or a notice that stays until it is
+//! dismissed if it did not end well ([`super::write_notices`]). Following only reads
 //! ([`flint_core::rollout_follow`]): stopping it, closing its window or writing the same object
 //! again sends nothing to the cluster. A fleet action's wait for each cluster's rollout is its
 //! own ([`super::fleet_view`]) and is not stopped from here.
@@ -27,7 +28,8 @@ use gpui_kit::*;
 use super::notice::{notice_stack, notice_with, stacked_notice_with};
 use super::registry::{self, StopFollowingRollout, StopFollowingRollouts};
 use super::resource_actions::WriteKey;
-use super::write_confirm::{DONE_SHOWN, FAILED_SHOWN, Tone, show};
+use super::write_confirm::{DONE_SHOWN, Tone, show};
+use super::write_notices::{self, Written};
 
 /// How often a followed rollout checks that it is still followed and its window still open,
 /// between reads.
@@ -101,20 +103,22 @@ impl Follows {
 pub(in crate::ui) struct Followed {
     id: u64,
     done: String,
+    written: Written,
 }
 
-/// Starts the line of a write to `key` that did `done`, whose rollout is followed from now on,
+/// Starts the line of a write to `written` that did `done`, whose rollout is followed from now on,
 /// on the strip of `window` (the one the write was confirmed in).
 pub(in crate::ui) fn start(
-    key: WriteKey,
+    written: Written,
     done: String,
     window: Option<WindowId>,
     cx: &mut App,
 ) -> Followed {
-    let id =
-        cx.update_default_global::<Follows, _>(|follows, _| follows.add(key, done.clone(), window));
+    let id = cx.update_default_global::<Follows, _>(|follows, _| {
+        follows.add(written.key.clone(), done.clone(), window)
+    });
     cx.refresh_windows();
-    Followed { id, done }
+    Followed { id, done, written }
 }
 
 /// Ends every follow of `key`, saying nothing: a newer write of it is about to run.
@@ -185,18 +189,19 @@ fn say_rolling(followed: &Followed, at: &str, cx: &mut App) {
     }
 }
 
-/// Takes `followed`'s line down and, if it was still followed, says how its rollout ended in
-/// the done notice.
-fn say_followed(followed: &Followed, end: &RolloutEnd, cx: &mut App) {
+/// Takes `followed`'s line down and, if it was still followed, says how its rollout ended: in
+/// the done notice, or in one that stays if it did not end well.
+pub(in crate::ui) fn say_followed(followed: &Followed, end: &RolloutEnd, cx: &mut App) {
     if !take(followed.id, cx) {
         return;
     }
     if let Some((text, tone)) = followed_text(&followed.done, end) {
-        let shown_for = match tone {
-            Tone::Done | Tone::Stopped => DONE_SHOWN,
-            _ => FAILED_SHOWN,
-        };
-        show(text, tone, Some(shown_for), cx);
+        match tone {
+            Tone::Done | Tone::Stopped => {
+                show(text, tone, Some(DONE_SHOWN), cx);
+            }
+            Tone::Warning | Tone::Failed => write_notices::keep(&followed.written, text, tone, cx),
+        }
     }
 }
 
@@ -260,7 +265,7 @@ pub(in crate::ui) async fn follow_rollout(
 
 /// The kind of a followed object as a row names it: the workload kinds whose rollouts are
 /// followed by their names, any other by its resource.
-fn kind_word(kind: &KindId) -> String {
+pub(in crate::ui) fn kind_word(kind: &KindId) -> String {
     match kind.plural() {
         "deployments" => "Deployment".to_owned(),
         "statefulsets" => "StatefulSet".to_owned(),
@@ -288,14 +293,21 @@ fn stop_all_label(count: usize) -> Option<String> {
     (count > 1).then(|| format!("Stop all ({count})"))
 }
 
-/// `window`'s strips of the rollouts followed now: Stop all once there are several, then one
-/// line each with its own Stop following, in a stack that scrolls past its share of the pane.
-pub(in crate::ui) fn follow_strips(window: WindowId, theme: &Theme, cx: &App) -> Vec<AnyElement> {
-    let Some(follows) = cx.try_global::<Follows>() else {
-        return Vec::new();
-    };
-    let rows: Vec<AnyElement> = follows
-        .shown_in(window)
+/// `window`'s strips of the rollouts followed now, under the writes that did not end well: Stop
+/// all once there are several rollouts, then a line for each of those writes and of these
+/// rollouts with its own controls, in one stack that scrolls past its share of the pane. The
+/// stack is `focus`'s scope, so Tab reaches its controls.
+pub(in crate::ui) fn follow_strips(
+    window: WindowId,
+    focus: &FocusHandle,
+    theme: &Theme,
+    cx: &App,
+) -> Vec<AnyElement> {
+    let mut rows = write_notices::rows(theme, cx);
+    let following: Vec<AnyElement> = cx
+        .try_global::<Follows>()
+        .into_iter()
+        .flat_map(|follows| follows.shown_in(window))
         .map(|(id, active)| {
             let text = row_text(active);
             let stop = Button::new(("write-stop-following", id))
@@ -309,12 +321,9 @@ pub(in crate::ui) fn follow_strips(window: WindowId, theme: &Theme, cx: &App) ->
                 .into_any_element()
         })
         .collect();
-    if rows.is_empty() {
-        return Vec::new();
-    }
     let mut strips = Vec::new();
-    if let Some(label) = stop_all_label(rows.len()) {
-        let text = format!("Following {} rollouts.", rows.len());
+    if let Some(label) = stop_all_label(following.len()) {
+        let text = format!("Following {} rollouts.", following.len());
         let stop = Button::new("write-stop-following-all")
             .label(label)
             .xsmall()
@@ -326,7 +335,11 @@ pub(in crate::ui) fn follow_strips(window: WindowId, theme: &Theme, cx: &App) ->
                 .into_any_element(),
         );
     }
-    strips.push(notice_stack("write-following", rows).into_any_element());
+    rows.extend(following);
+    if !rows.is_empty() {
+        let stack = notice_stack("write-following", rows).track_focus(focus);
+        strips.push(stack.into_any_element());
+    }
     strips
 }
 
@@ -416,6 +429,7 @@ mod tests {
         Follows, Tone, WriteKey, followed_text, is_active, is_following, is_following_in,
         rolling_text, row_text, start, stop_all_label, stop_in, stop_label, stop_object, stop_one,
     };
+    use crate::ui::write_notices::Written;
 
     fn key(name: &str) -> WriteKey {
         WriteKey::new(
@@ -424,6 +438,13 @@ mod tests {
             Some("demo"),
             name,
         )
+    }
+
+    fn written(name: &str) -> Written {
+        Written {
+            key: key(name),
+            server: None,
+        }
     }
 
     fn shown(follows: &Follows, window: WindowId) -> Vec<String> {
@@ -492,10 +513,10 @@ mod tests {
     fn stop_ends_only_its_own_follows(cx: &mut TestAppContext) {
         let (here, there) = (WindowId::from(1), WindowId::from(2));
         cx.update(|cx| {
-            let web = start(key("web"), "Scaled web.".to_owned(), Some(here), cx);
-            let api = start(key("api"), "Scaled api.".to_owned(), Some(here), cx);
-            let db = start(key("db"), "Scaled db.".to_owned(), Some(there), cx);
-            let windowless = start(key("cache"), "Scaled cache.".to_owned(), None, cx);
+            let web = start(written("web"), "Scaled web.".to_owned(), Some(here), cx);
+            let api = start(written("api"), "Scaled api.".to_owned(), Some(here), cx);
+            let db = start(written("db"), "Scaled db.".to_owned(), Some(there), cx);
+            let windowless = start(written("cache"), "Scaled cache.".to_owned(), None, cx);
             assert!(is_following_in(here, cx) && is_following_in(there, cx));
 
             stop_one(db.id, here, cx);

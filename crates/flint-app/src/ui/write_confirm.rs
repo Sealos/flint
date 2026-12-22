@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use flint_core::autoscaler_hold::{
     HPA_HELD, HoldChange, HoldState, KEDA_PAUSED, KEDA_PAUSED_REPLICAS, ReplicaRange, SavedHold,
+    ScaledWorkload,
 };
 use flint_core::cronjob_suspend::SuspendChange;
 use flint_core::cronjob_trigger::JobManifest;
@@ -14,6 +15,7 @@ use flint_core::display::{ClusterNames, single_line};
 use flint_core::external_secrets::refresh::FORCE_SYNC;
 use flint_core::karpenter_protect::{DO_NOT_DISRUPT, ProtectChange, Protection};
 use flint_core::rollout_undo::UndoPlan;
+use flint_core::secret_edit::DataTaken;
 use flint_core::write::{
     DrainProgress, ResourceChange, Stored, WorkloadStop, WriteAction, WriteError, WriteOutcome,
     WriteReview, WriteTarget, WriteWarning,
@@ -30,6 +32,7 @@ use super::resource_actions::WriteKey;
 use super::resource_actions::{hold_state_text, range_text};
 use super::write_binding::ConnectionGuard;
 use super::write_follow;
+use super::write_notices::{self, Written};
 
 /// How a confirmation words its action, and whether only its button may confirm it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,13 +160,20 @@ pub(in crate::ui) fn change_lines(change: &ResourceChange) -> Vec<String> {
             });
             lines
         }
-        ResourceChange::Autoscaler { change, from } => {
-            let mut lines = vec![format!("Now: {}.", hold_state_text(*from))];
+        ResourceChange::Autoscaler {
+            change,
+            from,
+            workload,
+        } => {
+            let mut lines = vec![
+                workload_line(workload),
+                format!("Now: {}.", hold_state_text(*from)),
+            ];
             match from {
                 HoldState::Range { now, saved } => {
-                    lines.extend(hpa_hold_lines(*change, *now, *saved))
+                    lines.extend(hpa_hold_lines(*change, *now, *saved, workload))
                 }
-                _ => lines.extend(hold_lines(*change)),
+                _ => lines.extend(hold_lines(*change, workload)),
             }
             lines
         }
@@ -321,15 +331,40 @@ fn suspend_lines(
     }
 }
 
+/// The workload an autoscaler scales, by its kind and name: "Deployment web".
+pub(in crate::ui) fn workload_name(workload: &ScaledWorkload) -> Option<String> {
+    let target = workload.target.as_ref()?;
+    Some(single_line(&format!("{} {}", target.kind, target.name)))
+}
+
+/// What an autoscaler scales and how many replicas that has now, or that either is not known.
+pub(in crate::ui) fn workload_line(workload: &ScaledWorkload) -> String {
+    let scales = match workload_name(workload) {
+        Some(name) => format!("Scales {name}."),
+        None => "What it scales can't be read.".to_owned(),
+    };
+    let now = match workload.replicas {
+        Some(n) => n.to_string(),
+        None => "not reported by the autoscaler".to_owned(),
+    };
+    format!("{scales} Replicas now: {now}.")
+}
+
 /// What an HPA's hold or resume does from `now` and `saved`: the range it sets and the
 /// annotation it writes. A resume says both the saved range and the current one, and which it
 /// keeps.
-fn hpa_hold_lines(change: HoldChange, now: ReplicaRange, saved: Option<SavedHold>) -> Vec<String> {
+fn hpa_hold_lines(
+    change: HoldChange,
+    now: ReplicaRange,
+    saved: Option<SavedHold>,
+    workload: &ScaledWorkload,
+) -> Vec<String> {
     // The HPA moves its target to the count, unless the target is scaled to 0: Kubernetes keeps
     // an HPA off while its target has no replicas, so the hold does not start it.
+    let name = workload_name(workload).unwrap_or_else(|| "Its target".to_owned());
     let target = |replicas: u32| {
         format!(
-            "Its target moves to {replicas} replicas when the autoscaler next acts. A target \
+            "{name} moves to {replicas} replicas when the autoscaler next acts. A target \
              scaled to 0 stays at 0: Kubernetes keeps the autoscaler off until it is scaled up."
         )
     };
@@ -409,25 +444,26 @@ fn protect_lines(change: ProtectChange, from: Protection, disrupting: bool) -> V
     }
 }
 
-/// What a KEDA scaler's pause, hold or resume does, and the annotations it writes.
-fn hold_lines(change: HoldChange) -> Vec<String> {
+/// What a KEDA scaler's pause, hold or resume does to its workload, and the annotations it writes.
+fn hold_lines(change: HoldChange, workload: &ScaledWorkload) -> Vec<String> {
+    let name = workload_name(workload).unwrap_or_else(|| "its workload".to_owned());
     match change {
         HoldChange::Pause => vec![
-            "KEDA stops scaling it and keeps its workload's replicas as they are.".to_owned(),
+            format!("KEDA stops scaling {name} and keeps its replicas as they are."),
             format!("Sets {KEDA_PAUSED}: \"true\" and removes {KEDA_PAUSED_REPLICAS}."),
         ],
         HoldChange::Hold { replicas } => {
             let mut lines = vec![
-                format!("KEDA scales its workload to {replicas} replicas and stops scaling it."),
+                format!("KEDA scales {name} to {replicas} replicas and stops scaling it."),
                 format!("Sets {KEDA_PAUSED_REPLICAS}: \"{replicas}\" and removes {KEDA_PAUSED}."),
             ];
             if replicas == 0 {
-                lines.push("Every pod of its workload stops.".to_owned());
+                lines.push(format!("Every pod of {name} stops."));
             }
             lines
         }
         HoldChange::Resume => vec![
-            "KEDA scales it again by its triggers.".to_owned(),
+            format!("KEDA scales {name} again by its triggers."),
             format!(
                 "Removes {KEDA_PAUSED} and {KEDA_PAUSED_REPLICAS}; anything else changed during \
                  the hold is kept."
@@ -436,14 +472,49 @@ fn hold_lines(change: HoldChange) -> Vec<String> {
     }
 }
 
-/// What a reviewed action will do, for the confirmation; nothing for a YAML edit, whose review
-/// is its diff.
+/// What a reviewed action will do, for the confirmation. A YAML edit's review is its diff: this
+/// adds only what the diff does not show.
 fn action_lines(action: &WriteAction) -> Vec<String> {
     match action {
         WriteAction::Resource(action) => change_lines(action.change()),
-        WriteAction::ApplyYaml(edit) => stop_lines(edit.stops_workload()),
+        WriteAction::ApplyYaml(edit) => {
+            let mut lines = stop_lines(edit.stops_workload());
+            lines.extend(secret_data_lines(edit.secret_data()));
+            lines
+        }
         _ => Vec::new(),
     }
+}
+
+/// What an edit of a Secret says of each `data` value it sets: that it was read as base64, its
+/// decoded size, and a warning when that is not text, those first. A diff names only the key, and
+/// plain text can be base64 too. Never a value.
+pub(in crate::ui) fn secret_data_lines(taken: &[DataTaken]) -> Vec<String> {
+    let (text, not_text): (Vec<_>, Vec<_>) = taken.iter().partition(|taken| taken.is_text);
+    not_text
+        .into_iter()
+        .chain(text)
+        .map(
+            |DataTaken {
+                 key,
+                 bytes,
+                 is_text,
+             }| {
+                let bytes = match bytes {
+                    1 => "1 byte".to_owned(),
+                    n => format!("{n} bytes"),
+                };
+                let read = format!("data {key:?} was read as base64: {bytes} once decoded");
+                match is_text {
+                    true => format!("{read}."),
+                    false => format!(
+                        "{read}, which are not text. If you typed plain text, go back and put it \
+                     under stringData."
+                    ),
+                }
+            },
+        )
+        .collect()
 }
 
 /// What an apply reviewed to set a workload's replicas to 0 says.
@@ -709,7 +780,7 @@ pub(in crate::ui) fn confirmation(
             }
             let result = run.await;
             // Its window closed while it ran: its caller still hears the result, but nothing is
-            // shown and nothing is followed.
+            // followed, nor shown but a change stored otherwise, which every window keeps.
             let open = window.is_none_or(|window| cx.update_window(window, |_, _, _| ()).is_ok());
             // Only a change stored as reviewed: an altered one is not the change to follow.
             let follow = match &result {
@@ -723,8 +794,12 @@ pub(in crate::ui) fn confirmation(
                 _ => None,
             };
             let followed = cx.update(|cx| {
+                // Only a write that went through: a refused one left the object as it was.
+                if result.is_ok() {
+                    write_notices::written_again(&WriteKey::of(&target), cx);
+                }
                 let followed = match &result {
-                    Ok(outcome) if open => {
+                    Ok(outcome) if open || matches!(outcome.stored, Stored::Altered(_)) => {
                         let shown_in = window.map(|window| window.window_id());
                         say_done(&target, &action, outcome, follow.is_some(), shown_in, cx)
                     }
@@ -743,9 +818,6 @@ pub(in crate::ui) fn confirmation(
 
 /// How long the notice of a write that went through stays shown.
 pub(in crate::ui) const DONE_SHOWN: std::time::Duration = std::time::Duration::from_secs(6);
-
-/// How long a notice of a rollout that failed, got stuck or could not be followed stays shown.
-pub(in crate::ui) const FAILED_SHOWN: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// What a write that went through says: feedback only, nothing it did depends on it. A write
 /// the cluster stored otherwise than sent ([`Stored::Altered`]) does not claim it was done: it
@@ -849,8 +921,20 @@ pub(in crate::ui) enum Tone {
     Failed,
 }
 
+impl Tone {
+    pub(in crate::ui) fn color(self, theme: &Theme) -> Hsla {
+        match self {
+            Tone::Done => theme.success,
+            Tone::Stopped => theme.info,
+            Tone::Warning => theme.warning,
+            Tone::Failed => theme.danger,
+        }
+    }
+}
+
 /// The notice of the latest write that went through, in every window, until it has been shown
-/// for [`DONE_SHOWN`] or a newer one replaces it. While its rollout is followed it stays.
+/// for [`DONE_SHOWN`] or a newer one replaces it. One that did not end well is not said here: it
+/// stays ([`write_notices`]).
 #[derive(Default)]
 struct DoneNotice {
     text: Option<String>,
@@ -877,10 +961,13 @@ fn say_done(
     }
     let (done, altered) = done_text(target, action, &outcome.stored);
     if following && !altered {
-        return Some(write_follow::start(WriteKey::of(target), done, window, cx));
+        return Some(write_follow::start(Written::of(target), done, window, cx));
     }
-    let tone = if altered { Tone::Warning } else { Tone::Done };
-    show(done, tone, Some(DONE_SHOWN), cx);
+    if altered {
+        write_notices::keep(&Written::of(target), done, Tone::Warning, cx);
+    } else {
+        show(done, Tone::Done, Some(DONE_SHOWN), cx);
+    }
     None
 }
 
@@ -928,14 +1015,8 @@ pub(in crate::ui) fn show(
 pub(in crate::ui) fn done_strip(theme: &Theme, cx: &App) -> Option<AnyElement> {
     let done = cx.try_global::<DoneNotice>()?;
     let text = done.text.clone()?;
-    let color = match done.tone {
-        Tone::Done => theme.success,
-        Tone::Stopped => theme.info,
-        Tone::Warning => theme.warning,
-        Tone::Failed => theme.danger,
-    };
     Some(
-        notice("write-done", text.clone(), color)
+        notice("write-done", text.clone(), done.tone.color(theme))
             .aria_label(text)
             .test_support()
             .into_any_element(),
@@ -987,6 +1068,36 @@ mod tests {
             uid: Some("uid-1".to_owned()),
             resource_version: Some("10".to_owned()),
         }
+    }
+
+    /// What an autoscaler named otherwise than its target scales.
+    fn scales(kind: &str, name: &str, replicas: Option<u32>) -> super::ScaledWorkload {
+        super::ScaledWorkload {
+            target: Some(flint_core::autoscaler_hold::ScaleTarget {
+                kind: kind.to_owned(),
+                name: name.to_owned(),
+            }),
+            replicas,
+        }
+    }
+
+    // covers #1417: a review says each changed data value was read as base64 and its size, and
+    // warns first of one that is not text; it has no value to show.
+    #[test]
+    fn a_secrets_data_is_said_to_be_read_as_base64() {
+        let taken = |key: &str, bytes, is_text| super::DataTaken {
+            key: key.to_owned(),
+            bytes,
+            is_text,
+        };
+        assert_eq!(
+            super::secret_data_lines(&[taken("a", 1, true), taken("password", 6, false)]),
+            [
+                "data \"password\" was read as base64: 6 bytes once decoded, which are not text. \
+                 If you typed plain text, go back and put it under stringData.",
+                "data \"a\" was read as base64: 1 byte once decoded.",
+            ]
+        );
     }
 
     #[test]
@@ -1337,6 +1448,7 @@ mod tests {
             let change = ResourceChange::Autoscaler {
                 change,
                 from: HoldState::Scaling,
+                workload: Default::default(),
             };
             let wording = change_wording(&change);
             let text = dialog_text_saying(&target(), wording, &[], &[], "prod");
@@ -1378,6 +1490,7 @@ mod tests {
             change_lines(&ResourceChange::Autoscaler {
                 change,
                 from: HoldState::Range { now, saved },
+                workload: scales("StatefulSet", "checkout", Some(4)),
             })
         };
         let hold = HoldChange::Hold { replicas: 3 };
@@ -1389,6 +1502,7 @@ mod tests {
                     now: range(2, 10),
                     saved: None,
                 },
+                workload: Default::default(),
             }),
             &[],
             &[],
@@ -1398,9 +1512,10 @@ mod tests {
         assert_eq!(
             lines(hold, range(2, 10), None),
             [
+                "Scales StatefulSet checkout. Replicas now: 4.",
                 "Now: scaling from 2 to 10 replicas.",
                 "Sets minReplicas and maxReplicas to 3, so it stops scaling.",
-                "Its target moves to 3 replicas when the autoscaler next acts. A target scaled to \
+                "StatefulSet checkout moves to 3 replicas when the autoscaler next acts. A target scaled to \
                  0 stays at 0: Kubernetes keeps the autoscaler off until it is scaled up.",
                 "Saves its range now, 2 to 10 replicas, in flint.dev/held-replicas for Resume.",
             ]
@@ -1411,7 +1526,7 @@ mod tests {
             "{again}"
         );
         assert_eq!(
-            lines(HoldChange::Resume, range(3, 3), saved)[1..],
+            lines(HoldChange::Resume, range(3, 3), saved)[2..],
             [
                 "Saved before the hold: 2 to 10 replicas.",
                 "Current: 3 to 3 replicas.",
@@ -1419,7 +1534,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            lines(HoldChange::Resume, range(1, 4), saved)[1..],
+            lines(HoldChange::Resume, range(1, 4), saved)[2..],
             [
                 "Saved before the hold: 2 to 10 replicas.",
                 "Current: 1 to 4 replicas.",
@@ -1436,7 +1551,11 @@ mod tests {
         use flint_core::autoscaler_hold::{HoldChange, HoldState};
 
         use super::change_done;
-        let change = |change, from| ResourceChange::Autoscaler { change, from };
+        let change = |change, from| ResourceChange::Autoscaler {
+            change,
+            from,
+            workload: scales("Deployment", "checkout", None),
+        };
         for (change, ok, title) in [
             (
                 change(HoldChange::Pause, HoldState::Scaling),
@@ -1465,15 +1584,36 @@ mod tests {
                 HoldState::Scaling
             )),
             [
+                "Scales Deployment checkout. Replicas now: not reported by the autoscaler.",
                 "Now: scaling by its triggers.",
-                "KEDA scales its workload to 0 replicas and stops scaling it.",
+                "KEDA scales Deployment checkout to 0 replicas and stops scaling it.",
                 "Sets autoscaling.keda.sh/paused-replicas: \"0\" and removes \
                  autoscaling.keda.sh/paused.",
-                "Every pod of its workload stops.",
+                "Every pod of Deployment checkout stops.",
             ]
         );
         let resume = change_lines(&change(HoldChange::Resume, HoldState::Held(3))).join("\n");
-        assert!(resume.starts_with("Now: held at 3 replicas."), "{resume}");
+        assert!(resume.contains("\nNow: held at 3 replicas."), "{resume}");
+        assert!(
+            resume.contains("KEDA scales Deployment checkout again by its triggers."),
+            "{resume}"
+        );
+        let pause = change_lines(&change(HoldChange::Pause, HoldState::Scaling)).join("\n");
+        assert!(
+            pause.contains("KEDA stops scaling Deployment checkout and keeps its replicas"),
+            "{pause}"
+        );
+        // A target that can't be read is said so, and nothing is named for it.
+        let unknown = change_lines(&ResourceChange::Autoscaler {
+            change: HoldChange::Hold { replicas: 0 },
+            from: HoldState::Scaling,
+            workload: Default::default(),
+        });
+        assert!(
+            unknown[0].starts_with("What it scales can't be read."),
+            "{unknown:?}"
+        );
+        assert!(unknown.contains(&"Every pod of its workload stops.".to_owned()));
         assert!(
             resume.contains("anything else changed during the hold is kept"),
             "{resume}"
@@ -1853,6 +1993,7 @@ mod tests {
         let pause = ResourceChange::Autoscaler {
             change: HoldChange::Pause,
             from: HoldState::Scaling,
+            workload: Default::default(),
         };
         let name = "demo/web on prod";
         assert_eq!(

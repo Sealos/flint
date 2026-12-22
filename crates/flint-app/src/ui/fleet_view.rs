@@ -86,6 +86,7 @@ use super::validated_field::ValidatedField;
 use super::workspace::OpenSet;
 use super::workspace::Workspace;
 use super::write_binding::{ConnectionGuard, connection_changed_text};
+use super::write_notices;
 
 /// Whether `choice` can run on the selected row now, and why not: what the row menu shows, the
 /// guards check, and the handler checks again.
@@ -1205,6 +1206,10 @@ fn start_run(
     cx.spawn(async move |_, cx| {
         let run = cx.background_spawn(run);
         while let Ok(result) = receiver.recv().await {
+            let key = claimed.iter().find(|key| key.cluster() == result.cluster);
+            if let Some(key) = key.filter(|_| wrote(&result.status)) {
+                cx.update(|cx| write_notices::written_again(key, cx));
+            }
             let _ = view.update(cx, |view, cx| view.heard(&result, cx));
             let _ = this.update(cx, |_, cx| cx.notify());
         }
@@ -1221,6 +1226,19 @@ fn start_run(
         });
     })
     .detach();
+}
+
+/// Whether a member that stands so was written: a refused or skipped one was not.
+fn wrote(status: &FleetStatus) -> bool {
+    matches!(
+        status,
+        FleetStatus::Done
+            | FleetStatus::WaitingForRollout
+            | FleetStatus::RolledOut
+            | FleetStatus::Altered(_)
+            | FleetStatus::RolloutFailed(_)
+            | FleetStatus::RolloutNotAwaited
+    )
 }
 
 /// Tells fleet runs apart, so a Continue planned from one never runs once another has replaced

@@ -2573,6 +2573,29 @@ async fn a_fleet_restart_runs_on_each_member_after_one_confirmation(cx: &mut Tes
     );
 }
 
+// covers #1404: a fleet restart's plan opens with no ring on a button, its footer says Enter
+// cancels, and Enter does: no cluster is sent more than its dry run.
+#[gpui_kit::test]
+async fn enter_cancels_a_fleet_restarts_plan(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let row = open_beta_row(cx, dir.path()).await;
+    let t = &row.t;
+    let plan = offer_fleet_restart(cx, t).await;
+    assert_eq!(plan.title, "Restart web on 2 of 2 clusters?");
+    for id in ["ok", "cancel"] {
+        assert_ne!(t.find(cx, id).unwrap().focused(), Some(true), "{id}");
+    }
+    assert_eq!(
+        t.label(cx, "confirm-enter-hint").as_deref(),
+        Some("Enter cancels")
+    );
+    t.press(cx, "enter");
+    t.wait_for_no_confirmation(cx).await;
+    assert!(t.workspace.read_with(cx, |ws, _| ws.fleet_run.is_none()));
+    assert_eq!(row.alpha_writes.load(Ordering::SeqCst), 1, "its dry run");
+    assert_eq!(row.beta_writes.load(Ordering::SeqCst), 1, "its dry run");
+}
+
 // covers #891: the plan closes when the run starts, so closing the results leaves no dialog.
 #[gpui_kit::test]
 async fn confirming_a_fleet_plan_leaves_only_the_results_open(cx: &mut TestAppContext) {

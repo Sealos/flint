@@ -814,6 +814,41 @@ async fn an_hpas_actions_follow_its_loaded_hold(cx: &mut TestAppContext) {
         show_fetched(cx, &t, hpa(min, max, metadata.clone()));
         assert_eq!(offered(cx), expected, "{metadata}");
     }
+
+    // covers #1427: Hold's dialog names the workload, by another name than the HPA's, with its
+    // replicas now, and starts from them; it says when they are not reported.
+    for (status, says, start) in [
+        (json!({"currentReplicas": 4}), "4", "4"),
+        (json!({}), "not reported by the autoscaler", ""),
+    ] {
+        show_fetched(
+            cx,
+            &t,
+            fetched(json!({
+                "apiVersion": "autoscaling/v2",
+                "kind": "HorizontalPodAutoscaler",
+                "metadata": {"name": "web", "namespace": "demo", "uid": "uid-web"},
+                "spec": {
+                    "minReplicas": 2, "maxReplicas": 10,
+                    "scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment",
+                                       "name": "checkout"},
+                },
+                "status": status,
+            })),
+        );
+        t.dispatch(cx, "workspace::HoldReplicas", Value::Null)
+            .unwrap();
+        t.wait_for_element(cx, "hold-input").await;
+        draw(cx, &t);
+        let text = t.label(cx, "hold-description").unwrap();
+        let expected = format!(
+            "Scales Deployment checkout. Replicas now: {says}. Now: scaling from 2 to 10 replicas."
+        );
+        assert!(text.starts_with(&expected), "{text}");
+        assert_eq!(focused_text(cx, &t), start);
+        t.press(cx, "escape");
+        t.wait_for_no_confirmation(cx).await;
+    }
 }
 
 // covers UP-53: a drain's two options start unchecked and each says what is lost.

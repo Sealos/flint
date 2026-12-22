@@ -26,8 +26,9 @@ use crate::ui::dashboard::{HELM_RELEASES_KIND, ProblemList, counted_list, set::c
 use crate::ui::palette::Choice;
 use crate::ui::registry::{
     ActionError, OpenCrossClusterProblem, OpenHomeProblemList, OpenObject, OpenSetMember,
-    SelectProblem, ShowHelmReleases,
+    OpenWriteNotice, SelectProblem, ShowHelmReleases,
 };
+use crate::ui::write_notices;
 
 #[cfg(test)]
 #[path = "workspace_home_problems_tests.rs"]
@@ -79,6 +80,8 @@ enum ProblemClick {
     Count(OpenHomeProblemList),
     /// The card's name on a large set's dashboard.
     Member(OpenSetMember),
+    /// The notice of a write that did not end well: its object.
+    Write(OpenWriteNotice),
 }
 
 #[derive(Debug, Clone)]
@@ -428,6 +431,45 @@ impl Workspace {
         );
     }
 
+    /// Opens the object of a write that did not end well, as a click on its problem would.
+    pub(in crate::ui::workspace) fn open_write_notice(
+        &mut self,
+        action: &OpenWriteNotice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_problem_confirmed(
+            &ProblemClick::Write(action.clone()),
+            &Confirmed::none(),
+            window,
+            cx,
+        );
+    }
+
+    /// The object a write's notice names, while its cluster is still at the server it was
+    /// written on; or why it can't open.
+    fn check_write_notice(
+        &self,
+        action: &OpenWriteNotice,
+        cx: &App,
+    ) -> Result<(ReadPin, SlotBinding, OpenObject), String> {
+        let object = write_notices::object(action.id, cx)
+            .ok_or_else(|| "its notice was dismissed".to_owned())?;
+        let cluster = object.cluster.as_deref().unwrap_or_default();
+        let summary = self
+            .cluster_summary(cluster, cx)
+            .ok_or_else(|| format!("{cluster} is no longer in your kubeconfig files"))?;
+        if summary.paused {
+            return Err(format!("the kubeconfig file of {cluster} can't be read"));
+        }
+        if summary.info.server.is_none() || summary.info.server != object.server {
+            return Err(format!(
+                "{cluster} points at another server than the change was made on"
+            ));
+        }
+        Ok((summary.read_pin(), summary.slot_binding(), object))
+    }
+
     pub(in crate::ui::workspace) fn open_cross_cluster_problem(
         &mut self,
         action: &OpenCrossClusterProblem,
@@ -471,6 +513,13 @@ impl Workspace {
                 return;
             }
             ProblemClick::Count(count) => self.check_home_problem_list(count, cx),
+            ProblemClick::Write(notice) => match self.check_write_notice(notice, cx) {
+                Ok((pin, slot, object)) => Ok((pin, slot, Destination::Object(object))),
+                Err(why) => {
+                    self.refuse(format!("Can't open it: {why}."), cx);
+                    return;
+                }
+            },
             ProblemClick::Member(member) => match self.check_dashboard_member(member, cx) {
                 Ok((pin, slot)) => Ok((pin, slot, Destination::Cluster)),
                 // It may have changed behind a question just answered: say why nothing opens.

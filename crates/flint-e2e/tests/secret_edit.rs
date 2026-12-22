@@ -178,6 +178,13 @@ async fn an_edit_sends_only_what_changed_and_keeps_masked_values() {
             assert!(!text.contains(value), "{value} shown in the review");
         }
     }
+    // Each data value it sets is told by its key and size, the kept and removed ones not.
+    let told: Vec<_> = edit
+        .secret_data()
+        .iter()
+        .map(|taken| (taken.key.as_str(), taken.is_text))
+        .collect();
+    assert_eq!(told, [("password", true), ("token", true)]);
     assert!(edit.after().contains("token"), "{}", edit.after());
     assert!(
         edit.after().contains("password: <hidden, changed>"),

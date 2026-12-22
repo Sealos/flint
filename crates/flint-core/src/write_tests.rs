@@ -117,6 +117,7 @@ fn reviewed() -> ReviewedEdit {
         reviewed_spec: None,
         reviewed_metadata: None,
         spec_change: SpecChange::Nothing,
+        secret_data: Vec::new(),
         before: String::new(),
         after: String::new(),
     }
