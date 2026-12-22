@@ -136,6 +136,8 @@ pub struct ClustersModel {
     /// request done: the trust [`ClustersModel::settings`] holds no longer counts for what is
     /// shown.
     stopping_trust: HashMap<ClusterId, u64>,
+    /// How many times each cluster has connected, for what was read on an earlier connection.
+    connections: HashMap<ClusterId, u64>,
     /// The newest Trust or Stop Trusting request the core has finished.
     pub(in crate::ui) trust_settled: u64,
     /// Why `settings.toml` could not be read. While set, nothing is trusted.
@@ -221,6 +223,11 @@ pub(in crate::ui) struct PickedCluster {
 }
 
 impl ClustersModel {
+    /// How many times `cluster` has connected since the app started.
+    pub(in crate::ui) fn connections(&self, cluster: &str) -> u64 {
+        self.connections.get(cluster).copied().unwrap_or_default()
+    }
+
     /// `settings` are the ones loaded at startup, until the core reports its own.
     pub fn new(
         core: CoreHandle,
@@ -269,6 +276,7 @@ impl ClustersModel {
             navigation_epoch: 0,
             picked: None,
             first_reads: Default::default(),
+            connections: Default::default(),
             problem_counts: Default::default(),
             names: Default::default(),
             #[cfg(test)]
@@ -324,6 +332,9 @@ impl ClustersModel {
             }
             Event::ActiveChanged(active) => self.active = active,
             Event::ConnectionChanged { cluster, state } => {
+                if matches!(state, ConnectionState::Connected(_)) {
+                    *self.connections.entry(cluster.clone()).or_default() += 1;
+                }
                 if let Some(c) = self.clusters.iter_mut().find(|c| c.info.name == cluster) {
                     c.state = state;
                 }

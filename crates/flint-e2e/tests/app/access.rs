@@ -11,7 +11,8 @@ use flint_e2e::fake_api::{AccessPolicy, Options};
 use serde_json::{Value, json};
 
 const PROTECTED: &str = "protect_local_clusters = true\n";
-const DELETE_REASON: &str = "your access does not allow delete on deployments in demo";
+const DELETE_REASON: &str =
+    "your access does not allow delete on deployments.apps named web in demo";
 
 fn enabled(app: &App, action: &str) -> Result<bool> {
     let actions = app.actions()?;

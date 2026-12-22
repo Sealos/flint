@@ -229,6 +229,26 @@ impl Kept {
         }
     }
 
+    /// Selects `name`, and waits until it is: every request after this finds it selected, though not
+    /// connected yet. Commands and requests go through queues with no order between them, so one
+    /// sent right after the command may be handled before it. A discovery, which
+    /// [`Core::activate`] waits for, may be that of the connection a fleet action made.
+    async fn select(&self, name: &str) {
+        let events = self.handle().events();
+        self.handle().send(Command::Activate(name.to_owned()));
+        tokio::time::timeout(WAIT, async {
+            loop {
+                if let Event::ActiveChanged(Some(id)) = events.recv().await.expect("core running")
+                    && id == name
+                {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("selected in time");
+    }
+
     /// Asks for a connection to `names` as they are drawn now.
     async fn connect(&self, names: &[&str]) -> Result<FleetConnection, String> {
         let mut targets = Vec::new();
@@ -768,7 +788,7 @@ async fn a_cluster_selected_meanwhile_stays_connected() {
     let kept = Kept::start(&[("b", Static)]).await;
     let connection = kept.connect(&["b"]).await.unwrap();
     until_connected(&connection, &["b"]).await;
-    kept.core.activate("b").await;
+    kept.select("b").await;
     assert_eq!(state(&connection, "b"), FleetSlotState::Connected);
 
     drop(connection);
@@ -975,12 +995,7 @@ async fn a_disconnect_holds_again_after_a_second_action_too() {
 async fn a_disconnect_is_over_once_the_cluster_is_selected_meanwhile() {
     let (kept, forward, mut logs) = left_to_a_forward().await;
     for name in ["b", "a"] {
-        kept.handle().send(Command::Activate(name.to_owned()));
-        eventually(async || {
-            let said = said(&kept.events).await;
-            (said.iter()).any(|event| matches!(event, Event::ActiveChanged(Some(id)) if id == name))
-        })
-        .await;
+        kept.select(name).await;
     }
     assert_eq!(forward.snapshot().state, ForwardState::Listening);
 
@@ -1026,7 +1041,7 @@ async fn a_port_forward_is_refused_on_a_connection_signed_in_for_the_action() {
     assert!(kept.writable("b").await, "the action goes on");
 
     // Selecting it connects it again, as its own connection.
-    kept.core.activate("b").await;
+    kept.select("b").await;
     eventually(async || kept.writable("b").await).await;
     let forward = forward(&kept, "b");
     assert_eq!(until_started(&forward).await, ForwardState::Listening);
@@ -1334,10 +1349,10 @@ async fn a_set_without_consent_does_not_take_over_the_sign_in() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sign_in_replaces_the_connection_a_selection_left() {
     let kept = Kept::start(&[("b", Plugin("one"))]).await;
-    kept.core.activate("b").await;
+    kept.select("b").await;
     eventually(async || kept.writable("b").await).await;
-    // Its discovery is kept, so nothing is heard of it again.
-    kept.handle().send(Command::Activate("a".to_owned()));
+    // Until it is, `b` still has the selection's connection and needs no sign-in.
+    kept.select("a").await;
     let before = kept.runs().len();
     let connection = kept.connect(&["b"]).await.unwrap();
     click(&connection, &["b"]).await.unwrap();
@@ -1347,6 +1362,37 @@ async fn a_sign_in_replaces_the_connection_a_selection_left() {
     eventually(async || last_state(&kept.events, "b").await == Some(ConnectionState::Disconnected))
         .await;
     assert_eq!(kept.status("b").await, KeepWatching::Watching);
+}
+
+// covers UP-103: a cluster that is selected when the action takes it is connected already. The
+// selection moves on right after: one with a static credential stays connected, and one that signs
+// in with a command asks for a click, since the selection's sign-in does not cover the background.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_selected_cluster_is_connected_until_the_selection_moves_on() {
+    let kept = Kept::start(&[("b", Plugin("one")), ("c", Static)]).await;
+    for name in ["c", "b"] {
+        kept.select(name).await;
+        eventually(async || kept.writable(name).await).await;
+        let before = kept.runs().len();
+        let connection = kept.connect(&[name]).await.unwrap();
+        assert_eq!(state(&connection, name), FleetSlotState::Connected);
+
+        kept.select("a").await;
+        if name == "b" {
+            until_state(&connection, name, |s| {
+                matches!(s, FleetSlotState::NeedsSignIn(_))
+            })
+            .await;
+            assert_eq!(kept.runs().len(), before, "nothing ran by itself");
+            click(&connection, &[name]).await.unwrap();
+            until_connected(&connection, &[name]).await;
+            assert_eq!(kept.runs().len(), before + 1);
+        } else {
+            tokio::time::sleep(QUIET).await;
+            assert_eq!(state(&connection, name), FleetSlotState::Connected);
+        }
+        assert!(kept.writable(name).await);
+    }
 }
 
 // covers UP-103: the one cluster left of an action is admitted under the checks of a set's.

@@ -324,7 +324,10 @@ async fn a_forbidden_action_is_disabled_saying_why(cx: &mut TestAppContext) {
         entry(cx, "Delete…"),
         (
             false,
-            Some("your access does not allow delete on deployments in demo".to_owned())
+            Some(
+                "your access does not allow delete on deployments.apps named web in demo"
+                    .to_owned()
+            )
         )
     );
     assert_eq!(entry(cx, "Scale…"), (true, None));
@@ -332,7 +335,7 @@ async fn a_forbidden_action_is_disabled_saying_why(cx: &mut TestAppContext) {
         entry(cx, "Logs"),
         (
             false,
-            Some("your access does not allow get on pods/log in demo".to_owned())
+            Some("your access does not allow get on pods/log named web-1 in demo".to_owned())
         )
     );
     assert!(entry(cx, "Shell").0, "an unknown answer stays enabled");
@@ -376,7 +379,7 @@ async fn a_workloads_logs_button_follows_a_refusal(cx: &mut TestAppContext) {
     assert_eq!(button, Some(true));
     assert_eq!(
         t.description(cx, "detail-logs").as_deref(),
-        Some("your access does not allow get on pods/log in demo")
+        Some("your access does not allow get on pods/log named web-1 in demo")
     );
 }
 
