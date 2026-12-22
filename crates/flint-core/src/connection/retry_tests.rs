@@ -57,7 +57,8 @@ fn only_failures_that_time_can_fix_are_transient() {
     assert!(!transient(&http(403)));
     assert!(!transient(&ClusterError::Kube("unknown".into())));
     assert!(!transient(&ClusterError::ExecPluginNotFound {
-        command: None
+        command: None,
+        by_path: false,
     }));
 }
 

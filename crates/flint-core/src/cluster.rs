@@ -9,9 +9,10 @@ use kube::config::{KubeConfigOptions, Kubeconfig};
 
 use crate::api_error::{self, ApiError, Transport};
 use crate::connection::failure::FailureKind;
-use crate::connection::policy::{CredentialAccess, CredentialGrant};
-use crate::connection::proxy;
+use crate::connection::policy::{CredentialAccess, CredentialGrant, CredentialLease, ProgramRun};
+use crate::connection::proxy::{self, ProxySource};
 use crate::credential::{self, CredentialSource, WriteCredential};
+use crate::display;
 use crate::kubeconfig::definition::ContextDefinition;
 use crate::protection::{ClusterClients, WriteAccess};
 use crate::redact;
@@ -41,8 +42,12 @@ pub enum ClusterError {
     Config { context: String, message: String },
     /// The kubeconfig entry's route through its proxy is one Flint refuses, before anything is sent
     /// (`proxy::ProxyRefused`). Worded as [`ClusterError::Config`], since the entry is at fault.
-    #[error("invalid kubeconfig for context \"{context}\": {message}")]
-    ProxyRoute { context: String, message: String },
+    #[error("{}: {message}", route_refused(context, *set_in))]
+    ProxyRoute {
+        context: String,
+        set_in: ProxySource,
+        message: String,
+    },
     /// The cluster would take the proxy setting, but `settings.toml` could not be read when
     /// Flint started, so the route is refused rather than sent without that proxy.
     /// Says so without quoting the file.
@@ -66,19 +71,22 @@ pub enum ClusterError {
     /// connection timeout inside kube does not say). Build it with [`ClusterError::timeout`] or
     /// [`ClusterError::kube`]; [`ClusterError::for_target`] names the server and the plugin.
     /// Both are already safe to show ([`Target`]).
-    /// `signing_in`: its exec plugin was still running, so the server was not asked yet.
+    /// `signing_in`: how far its sign-in was, if the server was not asked yet.
     #[error("{}", timeout_message(*after, server.as_deref(), *has_exec_plugin, exec_command.as_deref(), *signing_in))]
     Timeout {
         after: Option<Duration>,
         server: Option<String>,
         has_exec_plugin: bool,
         exec_command: Option<String>,
-        signing_in: bool,
+        signing_in: Option<SignInStage>,
     },
     /// The exec auth plugin's program is not on `PATH`. `command` is its file name only
     /// ([`redact::command_name`]), filled in by [`ClusterError::for_target`].
-    #[error("{}", exec_not_found_message(command.as_deref()))]
-    ExecPluginNotFound { command: Option<String> },
+    #[error("{}", exec_not_found_message(command.as_deref(), *by_path))]
+    ExecPluginNotFound {
+        command: Option<String>,
+        by_path: bool,
+    },
     /// An exec auth plugin Flint ran gave no credential for a reason Flint words itself
     /// ([`PluginProblem`]). `command` is its file name only ([`redact::command_name`]), so the
     /// app can say which plugin to run again.
@@ -102,27 +110,37 @@ pub enum ClusterError {
 }
 
 /// `timed out after 10s reaching https://host:6443 (including exec plugin `aws`)`, or, while
-/// `signing_in`, that the plugin did not finish.
+/// `signing_in`, that the sign-in did not finish.
 fn timeout_message(
     after: Option<Duration>,
     server: Option<&str>,
     has_exec_plugin: bool,
     exec_command: Option<&str>,
-    signing_in: bool,
+    signing_in: Option<SignInStage>,
 ) -> String {
     let mut out = "timed out".to_owned();
     if let Some(after) = after {
         out.push_str(&format!(" after {}", go_duration(after)));
     }
-    if signing_in {
+    if let Some(stage) = signing_in {
         let plugin = match exec_command {
             Some(exec) => format!("exec plugin `{exec}`"),
             None => "exec plugin".to_owned(),
         };
-        out.push_str(&format!(
-            " waiting for the {plugin}; it may be waiting for a login. Run it in a terminal (for \
-             example, log in again) and retry"
-        ));
+        out.push_str(&match stage {
+            SignInStage::Waiting => format!(
+                " before the {plugin} could start; another program may be using the terminal. Retry"
+            ),
+            SignInStage::Running => format!(
+                " waiting for the {plugin}; it may be waiting for a login. Run it in a terminal \
+                 (for example, log in again) and retry"
+            ),
+            SignInStage::Provider => {
+                " before the sign-in of the auth provider had finished; it may \
+                                      be waiting for a login. Log in again in a terminal and retry"
+                    .to_owned()
+            }
+        });
         return out;
     }
     match server {
@@ -137,8 +155,44 @@ fn timeout_message(
     out
 }
 
-/// The one wording for a missing exec auth plugin, wherever it is reported.
-fn exec_not_found_message(command: Option<&str>) -> String {
+/// How far a sign-in was when its connection ran out of time before the server was asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignInStage {
+    /// The exec plugin had not started: it waited for the terminal, or for a check before it.
+    Waiting,
+    /// The exec plugin was running.
+    Running,
+    /// kube resolved an auth provider's credential, which may run a command Flint can't see.
+    Provider,
+}
+
+/// How a route refused for its proxy is introduced: the kubeconfig is at fault only for a
+/// `proxy-url` of its own.
+fn route_refused(context: &str, source: ProxySource) -> String {
+    let context = display::single_line(context);
+    let set_in = match source {
+        ProxySource::Kubeconfig => {
+            return format!("invalid kubeconfig for context \"{context}\"");
+        }
+        ProxySource::Settings | ProxySource::UnreadableSettings => "Flint's settings",
+        ProxySource::Environment => "HTTPS_PROXY",
+    };
+    format!("the proxy from {set_in} can't be used for context \"{context}\"")
+}
+
+/// The one wording for a missing exec auth plugin, wherever it is reported. `by_path`: the
+/// kubeconfig names it by a path, so nothing was searched for and `PATH` changes nothing.
+fn exec_not_found_message(command: Option<&str>, by_path: bool) -> String {
+    if by_path {
+        let file = match command {
+            Some(command) => format!("the file `{command}` of the exec auth plugin"),
+            None => "the exec auth plugin's file".to_owned(),
+        };
+        return format!(
+            "{file} is missing at the path the kubeconfig gives; install it there, or point the \
+             kubeconfig at the right file, and retry"
+        );
+    }
     let plugin = match command {
         Some(command) => format!("exec auth plugin `{command}`"),
         None => "exec auth plugin".to_owned(),
@@ -279,7 +333,10 @@ impl ClusterError {
         if let Some(kube::client::AuthError::AuthExecRun { out, .. }) = find_auth_error(err) {
             match crate::auth_provider::NotRun::of(&out.stdout) {
                 Some(crate::auth_provider::NotRun::NotFound) => {
-                    return ClusterError::ExecPluginNotFound { command: None };
+                    return ClusterError::ExecPluginNotFound {
+                        command: None,
+                        by_path: false,
+                    };
                 }
                 Some(crate::auth_provider::NotRun::NotRunnable) => {
                     return ClusterError::ExecPlugin {
@@ -298,14 +355,17 @@ impl ClusterError {
                     server: None,
                 },
             },
-            None if is_exec_not_found(err) => ClusterError::ExecPluginNotFound { command: None },
+            None if is_exec_not_found(err) => ClusterError::ExecPluginNotFound {
+                command: None,
+                by_path: false,
+            },
             // kube's own connection timeout: the server did not answer at all.
             None if is_transport_timeout(err) => ClusterError::Timeout {
                 after: None,
                 server: None,
                 has_exec_plugin: false,
                 exec_command: None,
-                signing_in: false,
+                signing_in: None,
             },
             // An auth provider's failure can hold a refused or reset connection of its own (a
             // token endpoint): it is not the API server's.
@@ -344,11 +404,24 @@ impl ClusterError {
             | ClusterError::Api(message) => {
                 redact::first_line(&redact::hide_server_values(message), SHOWN_CHARS)
             }
-            ClusterError::Config { context, message }
-            | ClusterError::ProxyRoute { context, message } => format!(
-                "invalid kubeconfig for context \"{context}\": {}",
+            // On one line: a name with a line break would pass for more of the message.
+            ClusterError::Config { context, message } => format!(
+                "invalid kubeconfig for context \"{}\": {}",
+                display::single_line(context),
                 redact::safe_error_summary(message)
             ),
+            ClusterError::ProxyRoute {
+                context,
+                set_in,
+                message,
+            } => format!(
+                "{}: {}",
+                route_refused(context, *set_in),
+                redact::safe_error_summary(message)
+            ),
+            ClusterError::UnknownContext(context) => {
+                ClusterError::UnknownContext(display::single_line(context)).to_string()
+            }
             other => other.to_string(),
         };
         SafeErrorText {
@@ -365,7 +438,7 @@ impl ClusterError {
             server: server.map(redact::server_url),
             has_exec_plugin: false,
             exec_command: None,
-            signing_in: false,
+            signing_in: None,
         }
     }
 
@@ -391,9 +464,10 @@ impl ClusterError {
                 exec_command: exec_command.or_else(|| target.exec_command.clone()),
                 signing_in,
             },
-            ClusterError::ExecPluginNotFound { command: None } => {
+            ClusterError::ExecPluginNotFound { command: None, .. } => {
                 ClusterError::ExecPluginNotFound {
                     command: target.exec_command.clone(),
+                    by_path: target.program_by_path,
                 }
             }
             ClusterError::Transport { problem, server } => ClusterError::Transport {
@@ -479,6 +553,8 @@ pub struct Target {
     pub has_exec_plugin: bool,
     /// The exec auth plugin's program name, through [`redact::command_name`].
     pub exec_command: Option<String>,
+    /// Whether the program that signs in is named by a path, so it is not searched for on `PATH`.
+    pub program_by_path: bool,
 }
 
 impl Target {
@@ -494,17 +570,23 @@ impl Target {
             .and_then(|n| n.cluster.as_ref())
             .and_then(|c| c.server.as_deref())
             .map(redact::server_url);
-        let exec = ctx
+        let user = ctx
             .and_then(|c| c.user.as_ref())
             .and_then(|u| kubeconfig.auth_infos.iter().find(|n| &n.name == u))
-            .and_then(|n| n.auth_info.as_ref())
-            .and_then(|a| a.exec.as_ref());
+            .and_then(|n| n.auth_info.as_ref());
+        let exec = user.and_then(|a| a.exec.as_ref());
+        // An auth provider wins over an exec plugin ([`CredentialSource::of`]).
+        let program = match user.and_then(|a| a.auth_provider.as_ref()) {
+            Some(provider) => provider.config.get("cmd-path"),
+            None => exec.and_then(|e| e.command.as_ref()),
+        };
         Target {
             server,
             has_exec_plugin: exec.is_some(),
             exec_command: exec
                 .and_then(|e| e.command.as_deref())
                 .and_then(redact::command_name),
+            program_by_path: program.is_some_and(|program| program.contains('/')),
         }
     }
 }
@@ -616,6 +698,24 @@ pub async fn connect_checked(
     .map_err(|e| ClusterError::kube(e).for_target(&target))
 }
 
+/// kube's auth layer for `config`. Making it runs an auth provider's command, which Flint does not
+/// see, so the connection is noted as signing in meanwhile.
+fn provider_layer(
+    config: &kube::Config,
+    source: &CredentialSource,
+    lease: &CredentialLease,
+) -> Result<Option<kube::client::middleware::AuthLayer>, kube::Error> {
+    let provider = matches!(source, CredentialSource::AuthProvider);
+    if provider {
+        lease.note_program(ProgramRun::Provider);
+    }
+    let layer = kube::client::ConfigExt::auth_layer(config);
+    if provider {
+        lease.note_program(ProgramRun::Ended);
+    }
+    layer
+}
+
 /// A connection's clients, and the credential its write client presents.
 pub(crate) struct GatedConnection {
     pub(crate) clients: ClusterClients,
@@ -657,7 +757,7 @@ pub(crate) async fn connect_gated_with_policy(
         };
         still_held()?;
         // Once: both clients then share it.
-        let auth = kube::client::ConfigExt::auth_layer(&config)?.map(std::sync::Arc::new);
+        let auth = provider_layer(&config, &source, &lease)?.map(std::sync::Arc::new);
         let guarded = auth
             .as_ref()
             .and_then(|layer| credential::GuardedProvider::guarding(layer, &lease));
@@ -816,13 +916,18 @@ fn route_preflight(kubeconfig: &Kubeconfig, context: &str) -> Result<(), Cluster
         .map_err(|refused| refused_route(context, refused))
 }
 
-/// Why `context`'s route was refused: the kubeconfig's values, or, for a route that would take
-/// the proxy setting, a `settings.toml` that could not be read.
-fn refused_route(context: &str, refused: proxy::ProxyRefused) -> ClusterError {
+/// Why `context`'s route was refused: the values of the kubeconfig and of the proxy set in
+/// `source`, or, for a route that would take the proxy setting, a `settings.toml` that could not be
+/// read.
+fn refused_route(
+    context: &str,
+    (refused, source): (proxy::ProxyRefused, ProxySource),
+) -> ClusterError {
     match refused {
         proxy::ProxyRefused::SettingsUnreadable => ClusterError::ProxySettingUnknown,
         refused => ClusterError::ProxyRoute {
             context: context.to_owned(),
+            set_in: source,
             message: refused.to_string(),
         },
     }
@@ -854,19 +959,22 @@ fn proxy_of(
     entry: Option<&str>,
     server: &str,
     skips_verify: bool,
-) -> Result<Option<http::Uri>, proxy::ProxyRefused> {
+) -> Result<Option<http::Uri>, (proxy::ProxyRefused, ProxySource)> {
     let environment = proxy::ProxyEnvironment::current();
-    let Some(chosen) = proxy::chosen(entry, Some(server), &environment) else {
+    let Some((chosen, source)) = proxy::chosen_from(entry, Some(server), &environment) else {
         return Ok(None);
     };
-    proxy::ProxyTarget::parse(chosen)?;
-    proxy::check_route(server, skips_verify)?;
-    proxy::check_account_key(chosen)?;
-    chosen
-        .trim()
-        .parse()
-        .map(Some)
-        .map_err(|_| proxy::ProxyRefused::Unreadable)
+    let usable = || -> Result<Option<http::Uri>, proxy::ProxyRefused> {
+        proxy::ProxyTarget::parse(chosen)?;
+        proxy::check_route(server, skips_verify)?;
+        proxy::check_account_key(chosen)?;
+        chosen
+            .trim()
+            .parse()
+            .map(Some)
+            .map_err(|_| proxy::ProxyRefused::Unreadable)
+    };
+    usable().map_err(|refused| (refused, source))
 }
 
 /// What a client built by [`build_client`] may send.
@@ -1213,11 +1321,12 @@ pub(crate) async fn connect_read_only_with_policy(
         let identity = crate::recordings::IdentityMaterial::of(kubeconfig, context, &ready.config);
         let target = ready.target;
         let (mut config, token, grant) = (ready.config, ready.token, ready.grant);
+        let source = ready.source;
         // Each retry could run the plugin again for a short-lived token. The feed has its own
         // backoff, so every request here is sent once.
         config.default_retry = false;
         let client = tokio::task::spawn_blocking(move || {
-            let auth = kube::client::ConfigExt::auth_layer(&config)?;
+            let auth = provider_layer(&config, &source, &grant.lease())?;
             build_observed_client(
                 &config,
                 token,
@@ -1280,7 +1389,7 @@ async fn bounded<T>(
                 server: None,
                 has_exec_plugin: false,
                 exec_command: None,
-                signing_in: access.is_some_and(CredentialAccess::program_running),
+                signing_in: access.and_then(CredentialAccess::sign_in_stage),
             })
         })
         .map_err(|e| e.for_target(&target))
@@ -1382,7 +1491,7 @@ pub(crate) fn auth_error_message(err: &kube::client::AuthError) -> String {
     use kube::client::AuthError as A;
     match err {
         A::AuthExecRun { out, .. } => match crate::auth_provider::NotRun::of(&out.stdout) {
-            Some(crate::auth_provider::NotRun::NotFound) => exec_not_found_message(None),
+            Some(crate::auth_provider::NotRun::NotFound) => exec_not_found_message(None, false),
             Some(crate::auth_provider::NotRun::NotRunnable) => {
                 plugin_problem_message(None, &PluginProblem::NotExecutable)
             }
@@ -1406,7 +1515,7 @@ pub(crate) fn auth_error_message(err: &kube::client::AuthError) -> String {
             None => "authentication failed: the exec auth plugin reported an error".to_owned(),
         },
         A::AuthExecStart(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            exec_not_found_message(None)
+            exec_not_found_message(None, false)
         }
         A::AuthExecStart(e) => format!(
             "authentication failed: the exec auth plugin could not be started ({}). Is it on PATH?",
@@ -1738,7 +1847,7 @@ mod tests {
     // covers UP-04, UP-05
     #[test]
     fn missing_exec_plugin_names_the_program_and_the_path_source() {
-        let target = Target::of(&exec_kubeconfig("/Users/someone/bin/aws"), "ctx");
+        let target = Target::of(&exec_kubeconfig("aws"), "ctx");
         assert_eq!(target.exec_command.as_deref(), Some("aws"));
         let message = ClusterError::kube(exec_not_found())
             .for_target(&target)
@@ -1756,6 +1865,18 @@ mod tests {
             .for_target(&target)
             .summary();
         assert_eq!(shown.as_str(), message);
+        assert_eq!(shown.kind(), FailureKind::SignInProgramMissing);
+        // Named by a path, nothing was searched for: the file is missing, and no setting helps.
+        let by_path = Target::of(&exec_kubeconfig("/Users/someone/bin/aws"), "ctx");
+        let shown = ClusterError::kube(exec_not_found())
+            .for_target(&by_path)
+            .summary();
+        assert_eq!(
+            shown.as_str(),
+            "the file `aws` of the exec auth plugin is missing at the path the kubeconfig gives; \
+             install it there, or point the kubeconfig at the right file, and retry"
+        );
+        assert_eq!(shown.kind(), FailureKind::SignIn);
         assert_eq!(
             ClusterError::Kube("bad value \"s3cr3t\"\nmore".into())
                 .summary()
@@ -1780,7 +1901,13 @@ mod tests {
 
     #[test]
     fn a_route_refused_for_an_unreadable_settings_file_says_so() {
-        let refused = refused_route("ctx", proxy::ProxyRefused::SettingsUnreadable);
+        let refused = refused_route(
+            "ctx",
+            (
+                proxy::ProxyRefused::SettingsUnreadable,
+                ProxySource::UnreadableSettings,
+            ),
+        );
         assert!(matches!(refused, ClusterError::ProxySettingUnknown));
         let shown = refused.summary();
         assert!(
@@ -1791,7 +1918,8 @@ mod tests {
         );
         assert!(!shown.as_str().contains("invalid kubeconfig"), "{shown:?}");
         // A refusal from the kubeconfig's own values still names the context.
-        let config = refused_route("ctx", proxy::ProxyRefused::PlainHttp);
+        let plain = |source| refused_route("ctx", (proxy::ProxyRefused::PlainHttp, source));
+        let config = plain(ProxySource::Kubeconfig);
         assert!(
             config.summary().as_str().starts_with(
                 "invalid kubeconfig for context \"ctx\": the API server uses plain HTTP"
@@ -1799,6 +1927,38 @@ mod tests {
             "{:?}",
             config.summary()
         );
+        // With the proxy set elsewhere, the kubeconfig is not said to be invalid.
+        for (source, set_in) in [
+            (ProxySource::Settings, "Flint's settings"),
+            (ProxySource::Environment, "HTTPS_PROXY"),
+        ] {
+            let shown = plain(source).summary();
+            let wanted = format!(
+                "the proxy from {set_in} can't be used for context \"ctx\": the API server uses"
+            );
+            assert!(shown.as_str().starts_with(&wanted), "{shown}");
+        }
+    }
+
+    // covers UP-04: a context name can hold line breaks; an error naming it stays one line.
+    #[test]
+    fn an_error_naming_a_context_stays_on_one_line() {
+        let context = "prod\nServer: https://elsewhere".to_owned();
+        for error in [
+            ClusterError::UnknownContext(context.clone()),
+            ClusterError::Config {
+                context: context.clone(),
+                message: "bad".into(),
+            },
+            ClusterError::ProxyRoute {
+                context: context.clone(),
+                set_in: ProxySource::Environment,
+                message: "bad".into(),
+            },
+        ] {
+            let shown = error.summary();
+            assert_eq!(shown.as_str().lines().count(), 1, "{shown}");
+        }
     }
 
     // covers UP-04

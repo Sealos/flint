@@ -43,7 +43,7 @@ use tower::{BoxError, Layer as _, Service, ServiceExt as _};
 
 use crate::api_error::ApiError;
 use crate::auth_plugin::RefreshingToken;
-use crate::connection::policy::{CredentialGrant, CredentialLease};
+use crate::connection::policy::{CredentialGrant, CredentialLease, ProgramRun};
 use crate::write::WriteError;
 
 /// The most a credential file may hold.
@@ -530,6 +530,7 @@ impl GuardedProvider {
     /// The `Authorization` value from kube's layer, which may run the command.
     pub(crate) async fn header(&self) -> Result<HeaderValue, BoxError> {
         let parts = &self.0;
+        parts.lease.note_program(ProgramRun::Provider);
         let resolving = async {
             let turn = parts.turn.clone().lock_owned().await;
             if !parts.lease.holds() {
@@ -550,7 +551,10 @@ impl GuardedProvider {
         let header = tokio::select! {
             biased;
             () = parts.lease.revoked() => Err(crate::auth_plugin::not_allowed().into()),
-            header = resolving => header,
+            header = resolving => {
+                parts.lease.note_program(ProgramRun::Ended);
+                header
+            }
         }?;
         if parts.lease.holds() {
             Ok(header)

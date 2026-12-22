@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use tokio::sync::watch;
 
 use crate::auth_plugin::{RunQueue, SlotWaits};
-use crate::cluster::{ClusterId, SendCheck};
+use crate::cluster::{ClusterId, SendCheck, SignInStage};
 use crate::credential::CredentialSource;
 
 /// What a connection is to the app right now.
@@ -266,7 +266,11 @@ pub(crate) struct SignInSlot {
 pub(crate) enum ProgramRun {
     #[default]
     NotStarted,
+    /// It is about to start: it waits for the terminal, or is checked once more.
+    Waiting,
     Running,
+    /// kube resolves an auth provider's credential, and may run a command of its own for it.
+    Provider,
     Ended,
 }
 
@@ -347,10 +351,15 @@ impl CredentialAccess {
         self.launch.load(Ordering::SeqCst) == LAUNCHED
     }
 
-    /// Whether the connection being made waits for its credential's program, or did when it ran
-    /// out of time.
-    pub(crate) fn program_running(&self) -> bool {
-        *self.program.borrow() == ProgramRun::Running
+    /// How far the sign-in of the connection being made is, or was when it ran out of time. None
+    /// if it has not begun or is over.
+    pub(crate) fn sign_in_stage(&self) -> Option<SignInStage> {
+        match *self.program.borrow() {
+            ProgramRun::NotStarted | ProgramRun::Ended => None,
+            ProgramRun::Waiting => Some(SignInStage::Waiting),
+            ProgramRun::Running => Some(SignInStage::Running),
+            ProgramRun::Provider => Some(SignInStage::Provider),
+        }
     }
 
     /// How far its program is, now and as it changes.

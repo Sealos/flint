@@ -51,14 +51,16 @@ pub(super) fn label(kind: FailureKind) -> &'static str {
     }
 }
 
-/// The section of Settings that can fix the failure, if one can: `PATH` for a missing program, and
-/// the proxy setting, unless the kubeconfig's own `proxy-url` wins over it.
+/// The section of Settings that can fix the failure, if one can: `PATH` for a program not found on
+/// it, and the proxy setting, unless the kubeconfig's own `proxy-url` wins over it or a change is
+/// refused until `settings.toml` is fixed and Flint restarts.
 fn settings_section(kind: FailureKind, info: &ContextInfo) -> Option<Section> {
     match kind {
         FailureKind::SignInProgramMissing => Some(Section::Paths),
-        FailureKind::Proxy if info.proxy_source != Some(ProxySource::Kubeconfig) => {
-            Some(Section::Network)
-        }
+        FailureKind::Proxy => match info.proxy_source {
+            Some(ProxySource::Kubeconfig | ProxySource::UnreadableSettings) => None,
+            Some(ProxySource::Settings | ProxySource::Environment) | None => Some(Section::Network),
+        },
         _ => None,
     }
 }
@@ -84,12 +86,24 @@ pub(super) fn copied_error(info: &ContextInfo, error: &SafeErrorText) -> String 
 
 impl ClustersModel {
     /// [`copied_error`] of the active cluster, while its failed connection is what its screen says.
+    /// The error is the store's and the context the list's: after a reload the store can be ahead,
+    /// and an error is never copied beside another definition's server.
     pub(super) fn connection_error_to_copy(&self) -> Option<String> {
         let cluster = self.active_cluster()?;
         match self.coverage(cluster) {
-            Coverage::Failed(error) => Some(copied_error(&cluster.info, &error)),
+            // Asked after the error was read: a newer slot never goes back to an older one.
+            Coverage::Failed(error) if self.is_stores_slot(cluster) => {
+                Some(copied_error(&cluster.info, &error))
+            }
             _ => None,
         }
+    }
+
+    /// Whether the store's state of `cluster` is of the slot this list shows.
+    fn is_stores_slot(&self, cluster: &ClusterSummary) -> bool {
+        self.core()
+            .cluster_presence(&cluster.info.name)
+            .is_some_and(|(generation, _)| generation == cluster.generation)
     }
 }
 

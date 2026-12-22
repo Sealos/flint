@@ -1088,6 +1088,7 @@ async fn an_api_status_is_hidden_from_its_full_text() {
         server: None,
         has_exec_plugin: false,
         exec_command: None,
+        program_by_path: false,
     };
     let fake = Fake::new();
     for _ in 0..10 {

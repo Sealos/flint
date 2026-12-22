@@ -180,10 +180,11 @@ fn up_04_missing_exec_plugin_is_named_and_retries() -> Result<()> {
     assert!(started.elapsed() < WAIT, "{:?}", started.elapsed());
     let error = main_error(&state);
     assert!(
-        error.starts_with(&format!("exec auth plugin `{PLUGIN}` not found on PATH")),
+        error.starts_with(&format!(
+            "the file `{PLUGIN}` of the exec auth plugin is missing"
+        )),
         "{error}"
     );
-    assert!(error.contains("settings.toml"), "{error}");
     assert!(
         !error.contains(&plugin.dir.display().to_string()),
         "the plugin's directory is hidden: {error}"

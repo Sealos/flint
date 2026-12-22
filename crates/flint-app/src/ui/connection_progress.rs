@@ -428,6 +428,49 @@ mod tests {
         assert_eq!(wait(&progress(Instant::now(), None), 5), None);
     }
 
+    // covers UP-03: the connecting screen draws what the attempt waits for and the way there, each on
+    // a line of its own, once it has run for a while.
+    #[gpui_kit::test]
+    async fn a_slow_attempt_draws_its_wait_and_its_route(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        t.activate(cx, "kind-alpha").await;
+        t.wait_for_state(cx, "kind-alpha", |s| {
+            matches!(s, ConnectionState::Connecting)
+        })
+        .await;
+        assert!(t.find(cx, "connection-wait").is_none());
+        assert!(t.find(cx, "connection-route").is_none());
+        t.stop_core_events(cx);
+        let generation = t.model.read_with(cx, |model, _| {
+            model
+                .active_cluster()
+                .map_or(0, |cluster| cluster.generation)
+        });
+        let since = Instant::now()
+            .checked_sub(Duration::from_secs(12))
+            .expect("the machine has been up for longer");
+        t.feed(
+            cx,
+            flint_core::Event::ConnectionProgress(Some(ConnectionProgress {
+                cluster: "kind-alpha".into(),
+                generation,
+                sign_in: Some(RunningSignIn {
+                    program: Some("aws".into()),
+                }),
+                ..progress(since, None)
+            })),
+        );
+        assert_eq!(
+            t.label(cx, "connection-wait").as_deref(),
+            Some("Waiting for the sign-in command aws to finish")
+        );
+        assert_eq!(
+            t.label(cx, "connection-route").as_deref(),
+            Some("Direct connection, no proxy")
+        );
+    }
+
     // #1335: Cancel and the target server are on the connecting screen as soon as Connect starts,
     // without waiting for DETAIL_AFTER.
     #[gpui_kit::test]

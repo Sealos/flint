@@ -164,6 +164,7 @@ pub(crate) async fn resolve_with_grant(
     let terminal = Terminal::acquire(exec.interactive_mode == Some(ExecInteractiveMode::Always));
     let deadline = unattended_deadline(&lease);
     let started = AtomicBool::new(false);
+    lease.note_program(ProgramRun::Waiting);
     // On the heap: the deadline below holds it, and connecting futures are already deep.
     let running = Box::pin(run(&exec, &proxy, &lease, deadline, terminal, || {
         started.store(true, Ordering::Relaxed);
@@ -1210,15 +1211,21 @@ impl RefreshingToken {
                 // A new run: what an earlier one ran into says nothing of this one.
                 lease.note_deadline_end(None);
             }
+            // A token about to expire is refreshed by the connection's first request already.
+            lease.note_program(ProgramRun::Waiting);
             let result = tokio::select! {
                 biased;
                 () = lease.revoked() => None,
                 result = refresh_bounded(
                     &lease,
                     deadline,
-                    run(&exec, &proxy, &lease, deadline, terminal, || started = true),
+                    run(&exec, &proxy, &lease, deadline, terminal, || {
+                        started = true;
+                        lease.note_program(ProgramRun::Running);
+                    }),
                 ) => Some(result),
             };
+            lease.note_program(ProgramRun::Ended);
             let mut state = state.lock().await;
             state.refreshing = None;
             // Asked again with the lock held: a demotion may have come as the plugin finished.

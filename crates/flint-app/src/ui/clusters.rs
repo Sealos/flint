@@ -1597,6 +1597,8 @@ fn cluster_details_without_source(
             }
         ),
         Coverage::Connecting { .. } => format!("{}{wait}{problems}{pin}", coverage.label()),
+        // Its title says it already.
+        Coverage::Failed(_) => format!("{state}{wait}{problems}{pin}"),
         _ => format!("{state}\n{}{wait}{problems}{pin}", coverage.label()),
     };
     let tag_line = model

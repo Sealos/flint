@@ -26,6 +26,7 @@ fn info(proxy_source: Option<ProxySource>) -> ContextInfo {
 fn missing_program() -> ClusterError {
     ClusterError::ExecPluginNotFound {
         command: Some("flint-no-such-plugin".into()),
+        by_path: false,
     }
 }
 
@@ -89,10 +90,14 @@ fn settings_are_offered_only_where_they_can_help() {
             Some(Section::Network)
         );
     }
-    assert_eq!(
-        section(FailureKind::Proxy, Some(ProxySource::Kubeconfig)),
-        None
-    );
+    // A change of the setting is refused while settings.toml can't be read.
+    for source in [ProxySource::Kubeconfig, ProxySource::UnreadableSettings] {
+        assert_eq!(
+            section(FailureKind::Proxy, Some(source)),
+            None,
+            "{source:?}"
+        );
+    }
     for kind in [
         FailureKind::SignIn,
         FailureKind::Unreachable,
@@ -124,6 +129,14 @@ fn a_copied_error_holds_no_credentials() {
         "Via http://proxy.example:3128 (from Flint's settings)"
     );
     assert!(lines[3].starts_with("the proxy for https://prod.example:6443 asks"));
+
+    // A line break in the context's name adds no line, in the error's own text either.
+    let config = ClusterError::Config {
+        context: "prod\nEU".into(),
+        message: "bad".into(),
+    };
+    let copied = copied_error(&info(None), &config.summary());
+    assert_eq!(copied.lines().count(), 4, "{copied}");
 
     let leaky =
         flint_core::SafeErrorText::reduced("denied, Authorization: Bearer abcdef0123456789");
@@ -173,6 +186,33 @@ async fn an_unreachable_cluster_says_so_and_its_error_can_be_copied(cx: &mut Tes
     assert!(copied.contains(&t.refused_server), "{copied}");
     let error = t.label(cx, "connection-error").unwrap();
     assert!(copied.ends_with(&error), "{copied}");
+
+    // The row's tooltip says the failure once, and the way to the server.
+    let row = t.description(cx, "cluster-kind-beta").unwrap();
+    assert_eq!(row.matches("Can't reach").count(), 1, "{row}");
+    assert!(row.contains("\nDirect connection, no proxy"), "{row}");
+}
+
+// covers UP-04: after a reload the store can be ahead of the list. The new slot's error is not
+// copied beside the old one's server.
+#[gpui_kit::test]
+async fn an_error_of_another_slot_is_not_copied(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.activate(cx, "kind-beta").await;
+    t.wait_for_state(cx, "kind-beta", |s| matches!(s, ConnectionState::Failed(_)))
+        .await;
+    t.stop_core_events(cx);
+    t.model.update(cx, |model, _| {
+        assert!(model.connection_error_to_copy().is_some());
+        let beta = model
+            .clusters
+            .iter_mut()
+            .find(|cluster| cluster.info.name == "kind-beta")
+            .unwrap();
+        beta.generation -= 1;
+        assert_eq!(model.connection_error_to_copy(), None);
+    });
 }
 
 // covers UP-04: a missing sign-in program reads as a failed sign-in, says a new PATH needs a restart,

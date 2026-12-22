@@ -675,6 +675,88 @@ async fn a_timeout_says_whether_the_plugin_or_the_server_was_slow() {
     assert!(error.to_string().contains(&server), "{error}");
 }
 
+/// What a connection to a server that never answers says once it runs out of time.
+async fn timed_out(
+    kubeconfig: impl FnOnce(&str) -> Kubeconfig,
+    access: &CredentialAccess,
+) -> ClusterError {
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let kubeconfig = kubeconfig(&format!("http://{}", silent.local_addr().unwrap()));
+    let timeout = Duration::from_secs(3);
+    let connecting =
+        cluster::connect_gated_and_check_with_policy(&kubeconfig, "ctx", timeout, access).await;
+    let Err(error) = connecting else {
+        panic!("nothing answers");
+    };
+    error
+}
+
+// covers UP-04: the first request already refreshes a token about to expire. A plugin that hangs in
+// that second run is the failed sign-in, though its first run gave a token.
+#[tokio::test]
+async fn a_refresh_that_hangs_within_the_connect_is_a_failed_sign_in() {
+    use crate::connection::failure::FailureKind;
+    let plugin = slow_login();
+    let error = timed_out(
+        |server| plugin.kubeconfig(server),
+        &CredentialAccess::always(),
+    )
+    .await;
+    assert_eq!(plugin.starts().len(), 2, "the refresh ran");
+    assert_eq!(error.summary().kind(), FailureKind::SignIn, "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("waiting for the exec plugin `plugin`"),
+        "{error}"
+    );
+}
+
+// covers UP-04: a plugin still waiting to start (for the terminal, or a check before it) when the
+// time ran out is not a server that can't be reached either, and is not said to have run.
+#[tokio::test]
+async fn a_plugin_that_could_not_start_in_time_is_a_failed_sign_in() {
+    use crate::connection::failure::FailureKind;
+    let plugin = FakePlugin::hanging();
+    let waits = cluster::SendCheck::new(|| Box::pin(std::future::pending()));
+    let access = CredentialAccess::always_checked(waits);
+    let error = timed_out(|server| plugin.kubeconfig(server), &access).await;
+    assert!(plugin.starts().is_empty());
+    assert_eq!(error.summary().kind(), FailureKind::SignIn, "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("before the exec plugin `plugin` could start"),
+        "{error}"
+    );
+}
+
+// covers UP-04: kube runs an auth provider's command itself, unseen. While it does, the sign-in is
+// what had not finished, and nothing is said of the server.
+#[tokio::test]
+async fn a_slow_auth_provider_is_a_failed_sign_in() {
+    use crate::connection::failure::FailureKind;
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("provider");
+    std::fs::write(&script, "sleep 6\n").unwrap();
+    let kubeconfig = |server: &str| {
+        Kubeconfig::from_yaml(&format!(
+            "apiVersion: v1\nkind: Config\nclusters:\n- name: c\n  cluster:\n    server: {server}\n\
+             users:\n- name: u\n  user:\n    auth-provider:\n      name: gcp\n      config:\n        \
+             cmd-path: /bin/sh\n        cmd-args: {}\n        token-key: '{{.token}}'\n        \
+             expiry-key: '{{.expiry}}'\ncontexts:\n- name: ctx\n  context:\n    cluster: c\n    \
+             user: u\n",
+            script.display()
+        ))
+        .unwrap()
+    };
+    let error = timed_out(kubeconfig, &CredentialAccess::always()).await;
+    assert_eq!(error.summary().kind(), FailureKind::SignIn, "{error}");
+    let text = error.to_string();
+    assert!(text.contains("the auth provider had finished"), "{text}");
+    assert!(!text.contains("127.0.0.1"), "{text}");
+}
+
 // covers UP-04: a plugin that prints more than a credential takes is killed and said so.
 #[tokio::test]
 async fn output_past_the_cap_is_refused() {

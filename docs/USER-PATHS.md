@@ -103,9 +103,10 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   still runs at the timeout, and a refused credential, are a failed sign-in. The screen and the row's tooltip say
   through which proxy the connection goes and where it is set, or that it is direct; a proxy's user name and password
   are never shown. **Copy Error** copies the context, its server, that line and the error, with credentials hidden.
-  **Open Settings** opens Paths for a missing plugin (a new `PATH` applies after a restart) and Network for a proxy
-  failure, unless the proxy comes from the kubeconfig, which that setting does not change. A plugin that hangs is killed
-  at the timeout, with anything it started; retrying while an attempt runs does not start a second plugin.
+  **Open Settings** opens Paths for a plugin not found on `PATH` (a new one applies after a restart) and Network for a
+  proxy failure. It is left out where Settings can't help: a plugin the kubeconfig names by a path, a proxy from the
+  kubeconfig, and a `settings.toml` that can't be read. A plugin that hangs is killed at the timeout, with anything it
+  started; retrying while an attempt runs does not start a second plugin.
 - Tests: unit (timeouts, hanging plugin processes, the kind of each error, proxy sources), cluster (unreachable), ui
   (`ui/connection_failure_tests.rs`).
 
