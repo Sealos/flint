@@ -60,6 +60,8 @@ pub enum Unchecked {
     UnknownKind,
     /// The kind's schema says nothing about its fields.
     Untyped,
+    /// Some fields are named only by a branch of a `oneOf`, and were not checked.
+    SomeFields,
 }
 
 /// A check's problems, and why fields were not checked if they were not.
@@ -150,8 +152,9 @@ fn inspect(yaml: &str, schemas: Option<&ObjectSchemas>, of: Option<(&str, &str)>
         }
         unchecked = (!schemas.types_fields(api_version, kind)).then_some(Unchecked::Untyped);
     }
-    let mut problems: Vec<Problem> = schemas
-        .check(&object)
+    let (issues, skipped) = schemas.check_fields(&object);
+    let unchecked = unchecked.or(skipped.then_some(Unchecked::SomeFields));
+    let mut problems: Vec<Problem> = issues
         .into_iter()
         .map(|issue| {
             let spot = index.spot(&issue.path, issue.anchor, yaml);

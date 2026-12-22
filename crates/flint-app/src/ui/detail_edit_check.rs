@@ -41,6 +41,8 @@ const OTHER_KIND: &str = "Syntax only: the apiVersion or kind was changed";
 const KIND_UNKNOWN: &str = "Syntax only: this cluster has no schema for this kind";
 /// The edit bar's note when the kind's schema says nothing about its fields.
 const KIND_UNTYPED: &str = "Syntax only: this kind's schema names no fields";
+/// The edit bar's note when some of the object's fields were left to the cluster.
+const SOME_FIELDS: &str = "Syntax only for some fields: their schema is not read";
 
 /// Where the read of the schema stands.
 enum SchemaRead {
@@ -51,6 +53,8 @@ enum SchemaRead {
 
 /// The edit's checks: the schema of its kind, once read, and what the last check found.
 pub(super) struct EditCheck {
+    /// The connection count ([`DetailView::note_connections`]) the schema was read at.
+    connections: u64,
     /// The object's `apiVersion` and `kind` as opened, which the schema is read for.
     of: Option<(String, String)>,
     schema: SchemaRead,
@@ -81,28 +85,14 @@ impl DetailView {
             view.edit_changed(event.edits(), cx);
         });
         let (schema, fetch) = match &of {
-            Some((api_version, _)) => {
-                let read = self
-                    .write_core()
-                    .fetch_schemas(&self.object.cluster, api_version);
-                let fetch = cx.spawn(async move |view, cx| {
-                    let read = read.await;
-                    let _ = view.update(cx, |view, cx| {
-                        if let Some(edit) = &mut view.edit {
-                            edit.check.schema_read(read);
-                            view.recheck_edit(cx);
-                            cx.notify();
-                        }
-                    });
-                });
-                (SchemaRead::Reading, fetch)
-            }
+            Some((api_version, _)) => (SchemaRead::Reading, self.read_schema(api_version, cx)),
             None => {
                 let why = "The object names no apiVersion and kind".to_owned();
                 (SchemaRead::Failed(why), Task::ready(()))
             }
         };
         EditCheck {
+            connections: self.connections,
             of,
             schema,
             unchecked: Some(Unchecked::NoSchema),
@@ -113,6 +103,50 @@ impl DetailView {
             pending: false,
             _changes: changes,
         }
+    }
+
+    fn read_schema(&self, api_version: &str, cx: &mut Context<Self>) -> Task<()> {
+        let read = self
+            .write_core()
+            .fetch_schemas(&self.object.cluster, api_version);
+        cx.spawn(async move |view, cx| {
+            let read = read.await;
+            let _ = view.update(cx, |view, cx| {
+                if let Some(edit) = &mut view.edit {
+                    edit.check.schema_read(read);
+                    view.recheck_edit(cx);
+                    cx.notify();
+                }
+            });
+        })
+    }
+
+    /// Takes in how many times the object's cluster has connected. An edit kept open across a
+    /// reconnect reads the schema again: the cluster may serve another one now. Not for an edit
+    /// whose context moved, which is another server's by now.
+    pub(in crate::ui) fn note_connections(&mut self, connections: u64, cx: &mut Context<Self>) {
+        self.connections = connections;
+        if self.edit_moved() {
+            return;
+        }
+        let Some(edit) = &mut self.edit else {
+            return;
+        };
+        if edit.check.connections == connections {
+            return;
+        }
+        edit.check.connections = connections;
+        let Some((api_version, _)) = edit.check.of.clone() else {
+            return;
+        };
+        edit.check.schema = SchemaRead::Reading;
+        let fetch = self.read_schema(&api_version, cx);
+        if let Some(edit) = &mut self.edit {
+            edit.check._fetch = fetch;
+        }
+        // Without the old schema's findings meanwhile.
+        self.recheck_edit(cx);
+        cx.notify();
     }
 
     /// The text changed by `edits`: the problems still known move with their lines, those on an
@@ -371,6 +405,7 @@ impl EditCheck {
             (_, Some(Unchecked::OtherKind)) => OTHER_KIND,
             (_, Some(Unchecked::UnknownKind)) => KIND_UNKNOWN,
             (_, Some(Unchecked::Untyped)) => KIND_UNTYPED,
+            (_, Some(Unchecked::SomeFields)) => SOME_FIELDS,
         };
         Some((note, decides.to_owned()))
     }

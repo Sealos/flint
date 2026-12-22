@@ -475,10 +475,11 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   is written while I type.
 - **And** whenever fields are not checked, the edit bar says that only the syntax is, with why on hover: the schema is
   still being read or could not be read (a document over 16 MiB is not), it has none for the kind or names no fields
-  for it, the text does not parse, the checker refuses it (a duplicate key, a second document), or the text names
-  another `apiVersion` or `kind` than the object opened.
+  for it, a field is named only by one of its alternatives, the text does not parse, the checker refuses it (a
+  duplicate key, a second document), or the text names another `apiVersion` or `kind` than the object opened.
 - **And** each edit reads the cluster's schema index by `GET`. The document it names is kept for that cluster's
-  connection and read again only when the index names other content, or on a new connection.
+  connection and read again only when the index names other content, or on a new connection. An edit kept open while
+  its cluster reconnects to the same server reads the schema again, saying so until it has, and keeps its text.
 - The text is checked once typing pauses, and underlines below an edit move with their lines until then. YAML that
   parses but that the checker reads more strictly than the server (a duplicate key, a second document) is a warning,
   not an error, and numbers as keys are taken as the server takes them. Incremental tree-sitter parsing stays in #31.

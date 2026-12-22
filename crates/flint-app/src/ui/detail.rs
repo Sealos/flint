@@ -233,6 +233,8 @@ pub struct DetailView {
     /// Why no session can open on the object's cluster (it is not connected), as the workspace
     /// says it (`Workspace::sessions_blocked`): Logs and Shell are disabled, saying so.
     sessions_blocked: Option<String>,
+    /// How many times the object's cluster has connected, as the workspace says it.
+    connections: u64,
     /// What the Record button offers, as the workspace says it; `None` for an object that
     /// cannot be recorded.
     record_button: Option<RecordButton>,
@@ -396,6 +398,7 @@ impl DetailView {
             current_wanted: false,
             pending: None,
             sessions_blocked: None,
+            connections: 0,
             record_button: None,
             record_moved: None,
             protected: false,

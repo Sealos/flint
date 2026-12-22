@@ -580,3 +580,37 @@ async fn enter_on_the_focused_bar_goes_to_the_line(cx: &mut TestAppContext) {
     t.press(cx, "enter");
     assert_eq!(bar_and_line(cx, &view).1, target);
 }
+
+// covers UP-50: an edit kept open across a reconnect reads the schema again: what the old one
+// found is gone, and the text and the cursor stay.
+#[gpui_kit::test]
+async fn a_reconnect_reads_the_schema_again(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let view = edit_secret(cx, &t).await;
+    give_schema(cx, &t, &view, secret_schemas()).await;
+    replace(
+        cx,
+        &t,
+        &view,
+        "kind: Secret",
+        "immutable: maybe\nkind: Secret",
+    )
+    .await;
+    assert_eq!(checked(cx, &view).0.len(), 1);
+    assert_eq!(note(cx, &t, &view), None);
+    let typed = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, cx| {
+            let editor = v.edit.as_ref().unwrap().editor.read(cx);
+            (editor.value().to_string(), editor.cursor_position())
+        })
+    };
+    let before = typed(cx);
+
+    // The same cluster, up again. It is not really there, so the new read fails.
+    t.show_connected_alpha(cx, standard_sections());
+    read_settled(cx, &t, &view).await;
+    assert_eq!(checked(cx, &view), (Vec::new(), 0));
+    assert_eq!(note(cx, &t, &view), Some(SCHEMA_UNREAD));
+    assert_eq!(typed(cx), before);
+}

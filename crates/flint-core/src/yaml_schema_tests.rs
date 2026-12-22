@@ -381,3 +381,52 @@ fn an_entry_that_names_no_fields_types_none() {
     assert!(bare.covers("example.dev/v1", "Widget"));
     assert!(!bare.types_fields("example.dev/v1", "Widget"));
 }
+
+// What stands beside a `oneOf` holds whichever branch does: it is checked, at the root and
+// nested.
+#[test]
+fn properties_beside_a_one_of_are_checked() {
+    let schemas = custom(json!({
+        "type": "object",
+        "properties": {
+            "a": {"type": "string"},
+            "b": {"type": "string"},
+            "port": {"x-kubernetes-int-or-string": true},
+            "cpu": {"oneOf": [{"type": "string"}, {"type": "number"}]},
+        },
+        "oneOf": [{"required": ["a"]}, {"required": ["b"]}],
+    }));
+    let widget = |spec: Value| {
+        messages(
+            &schemas,
+            &json!({"apiVersion": "example.dev/v1", "kind": "Widget", "spec": spec}),
+        )
+    };
+    for port in [json!(80), json!("http")] {
+        for cpu in [json!(1), json!("100m")] {
+            let spec = json!({"a": "x", "port": port, "cpu": cpu});
+            assert_eq!(widget(spec), vec![]);
+        }
+    }
+    let wrong = widget(json!({"a": 1, "bogus": true}));
+    assert_eq!(wrong.len(), 2, "{wrong:?}");
+}
+
+// A field only a branch of a `oneOf` or `anyOf` names is no problem, and is said to be
+// unchecked.
+#[test]
+fn a_field_only_a_branch_names_is_left_unchecked() {
+    let branch = |name: &str| json!({"properties": {name: {"type": "string"}}});
+    for spec in [
+        json!({"type": "object", "properties": {"x": {}}, "oneOf": [branch("a"), branch("b")]}),
+        json!({"type": "object", "properties": {"x": {}}, "anyOf": [branch("a")]}),
+        json!({"type": "object", "oneOf": [branch("a")]}),
+        json!({"oneOf": [branch("a")]}),
+    ] {
+        let object = json!({"apiVersion": "example.dev/v1", "kind": "Widget", "spec": {"a": 1}});
+        let (issues, skipped) = custom(spec.clone()).check_fields(&object);
+        assert_eq!(issues, vec![], "{spec}");
+        assert!(skipped, "{spec}");
+    }
+    assert!(!apps_v1().check_fields(&deployment()).1);
+}

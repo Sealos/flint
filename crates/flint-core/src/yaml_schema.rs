@@ -40,6 +40,14 @@ pub struct Issue {
 /// How deep a check goes; a deeper object is accepted below it.
 const MAX_DEPTH: usize = 64;
 
+/// What a check of an object found.
+#[derive(Debug, Default)]
+struct Found {
+    issues: Vec<Issue>,
+    /// A field was not checked: only a branch of a `oneOf` or `anyOf` says what it may be.
+    skipped: bool,
+}
+
 /// One OpenAPI v3 document of a group version.
 #[derive(Debug, Clone)]
 pub struct ObjectSchemas {
@@ -118,11 +126,31 @@ impl ObjectSchemas {
     /// The problems the schema of `object`'s `apiVersion` and `kind` finds. None when the
     /// document has no schema for them.
     pub fn check(&self, object: &Value) -> Vec<Issue> {
-        let mut issues = Vec::new();
+        self.check_fields(object).0
+    }
+
+    /// [`Self::check`], and whether it left a field unchecked because only a branch of a
+    /// `oneOf` or `anyOf` says what it may be.
+    pub fn check_fields(&self, object: &Value) -> (Vec<Issue>, bool) {
+        let mut found = Found::default();
         if let Some(root) = self.root(object) {
-            self.value(root, object, &mut Vec::new(), &mut issues, 0);
+            self.value(root, object, &mut Vec::new(), &mut found, 0);
         }
-        issues
+        (found.issues, found.skipped)
+    }
+
+    /// Every part of every branch of the `oneOf`s and `anyOf`s in `parts`.
+    fn branches<'a>(&'a self, parts: &[&'a Value]) -> Vec<&'a Value> {
+        let mut branches = Vec::new();
+        for choice in parts
+            .iter()
+            .flat_map(|p| ["oneOf", "anyOf"].map(|key| p.get(key).and_then(Value::as_array)))
+            .flatten()
+            .flatten()
+        {
+            self.parts(choice, &mut branches, 0);
+        }
+        branches
     }
 
     /// The schema whose `x-kubernetes-group-version-kind` names `object`'s kind.
@@ -185,7 +213,7 @@ impl ObjectSchemas {
         schema: &Value,
         value: &Value,
         path: &mut Vec<Seg>,
-        issues: &mut Vec<Issue>,
+        found: &mut Found,
         depth: usize,
     ) {
         // The server treats a null field as one left out.
@@ -203,7 +231,9 @@ impl ObjectSchemas {
 
         if flag("x-kubernetes-int-or-string") {
             if !(is_integer(value) || value.is_string()) {
-                issues.push(wrong_type(path, "an integer or a string", value));
+                found
+                    .issues
+                    .push(wrong_type(path, "an integer or a string", value));
             }
             return;
         }
@@ -226,15 +256,36 @@ impl ObjectSchemas {
                     .filter_map(|c| c.get("type").and_then(Value::as_str))
                     .map(type_name)
                     .collect();
-                issues.push(wrong_type(path, &names.join(" or "), value));
+                found
+                    .issues
+                    .push(wrong_type(path, &names.join(" or "), value));
+                return;
             }
-            return;
+            // What stands beside the choices holds whichever one does, so it is checked. With
+            // nothing beside them, fields only a choice names are left to the server.
+            let beside = [
+                "type",
+                "properties",
+                "items",
+                "additionalProperties",
+                "enum",
+            ];
+            if beside.iter().all(|key| field(key).is_none()) {
+                let branches = self.branches(&parts);
+                let names = |key| branches.iter().any(|p| p.get(key).is_some());
+                found.skipped |= match value {
+                    Value::Object(_) => names("properties") || names("additionalProperties"),
+                    Value::Array(_) => names("items"),
+                    _ => false,
+                };
+                return;
+            }
         }
         let ty = field("type").and_then(Value::as_str);
         if let Some(ty) = ty
             && !has_type(value, ty)
         {
-            issues.push(wrong_type(path, type_name(ty), value));
+            found.issues.push(wrong_type(path, type_name(ty), value));
             return;
         }
         if let Some(allowed) = field("enum").and_then(Value::as_array)
@@ -245,19 +296,25 @@ impl ObjectSchemas {
                 .iter()
                 .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned))
                 .collect();
-            issues.push(Issue {
+            found.issues.push(Issue {
                 path: path.clone(),
                 anchor: Anchor::Value,
                 message: format!("{} must be one of: {}", field_name(path), names.join(", ")),
             });
         }
         match value {
-            Value::Object(fields) => self.object(&parts, flag, fields, path, issues, depth),
+            Value::Object(fields) => self.object(&parts, flag, fields, path, found, depth),
             Value::Array(items) => {
+                if field("items").is_none() {
+                    found.skipped |= self
+                        .branches(&parts)
+                        .iter()
+                        .any(|p| p.get("items").is_some());
+                }
                 if let Some(item) = field("items") {
                     for (at, element) in items.iter().enumerate() {
                         path.push(Seg::Index(at));
-                        self.value(item, element, path, issues, depth + 1);
+                        self.value(item, element, path, found, depth + 1);
                         path.pop();
                     }
                 }
@@ -272,9 +329,19 @@ impl ObjectSchemas {
         flag: impl Fn(&str) -> bool,
         fields: &Map<String, Value>,
         path: &mut Vec<Seg>,
-        issues: &mut Vec<Issue>,
+        found: &mut Found,
         depth: usize,
     ) {
+        let branches = self.branches(parts);
+        // A branch can name fields nothing outside it does: they are not unknown.
+        let in_a_branch = |name: &str| {
+            branches.iter().any(|p| {
+                p.get("properties").and_then(|p| p.get(name)).is_some()
+                    || p.get("additionalProperties")
+                        .is_some_and(|a| *a != Value::Bool(false))
+                    || p.get("x-kubernetes-preserve-unknown-fields") == Some(&Value::Bool(true))
+            })
+        };
         let properties: Vec<&Map<String, Value>> = parts
             .iter()
             .filter_map(|p| p.get("properties").and_then(Value::as_object))
@@ -292,7 +359,7 @@ impl ObjectSchemas {
         required.dedup();
         for name in required {
             if fields.get(name).is_none_or(Value::is_null) {
-                issues.push(Issue {
+                found.issues.push(Issue {
                     path: path.clone(),
                     anchor: Anchor::Key,
                     message: format!(
@@ -305,15 +372,16 @@ impl ObjectSchemas {
         for (name, element) in fields {
             path.push(Seg::Key(name.clone()));
             match properties.iter().find_map(|p| p.get(name)) {
-                Some(child) => self.value(child, element, path, issues, depth + 1),
+                Some(child) => self.value(child, element, path, found, depth + 1),
                 None => match additional {
                     Some(child @ Value::Object(_)) => {
-                        self.value(child, element, path, issues, depth + 1);
+                        self.value(child, element, path, found, depth + 1);
                     }
                     Some(Value::Bool(true)) => {}
+                    _ if in_a_branch(name) => found.skipped = true,
                     // Only a schema that lists its fields can say one is unknown.
                     _ if open || properties.is_empty() => {}
-                    _ => issues.push(Issue {
+                    _ => found.issues.push(Issue {
                         path: path.clone(),
                         anchor: Anchor::Key,
                         message: format!(
