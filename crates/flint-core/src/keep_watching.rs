@@ -90,6 +90,11 @@ impl WatchedCluster {
         }
     }
 
+    /// Its API server, without the proxy it is reached through.
+    pub fn api_server(&self) -> &str {
+        crate::connection::proxy::server_of_grant(&self.server)
+    }
+
     /// Whether both name the same context on the same route, whatever their saved sign-ins.
     pub fn same_route(&self, other: &WatchedCluster) -> bool {
         self.context == other.context && self.server == other.server

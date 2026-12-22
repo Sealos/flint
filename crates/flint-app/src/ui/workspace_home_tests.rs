@@ -1762,6 +1762,7 @@ async fn home_since_last_looked_shows_earlier_run_incidents_and_clears_on_acknow
         body: format!("Deployment default/{name}: CrashLoopBackOff"),
         delivery: IncidentDelivery::Off,
         acknowledged: false,
+        suppressed: false,
         snoozed_until: None,
         event: AlertEvent::Raised(Alert {
             cluster: Arc::from("kind-alpha"),

@@ -48,6 +48,20 @@ impl ClustersModel {
         self._events = gpui_kit::Task::ready(());
     }
 
+    /// Gives `cluster` a read of every kind that found no problem.
+    pub(in crate::ui) fn publish_quiet_read_for_test(&mut self, cluster: &str) {
+        self.publish_first_read_for_test(cluster);
+        let feed = self
+            .feed_for_test
+            .get_mut(cluster)
+            .expect("a listed cluster");
+        let snapshot = std::sync::Arc::make_mut(&mut feed.snapshot);
+        for (_, check) in &mut snapshot.kinds {
+            *check = flint_core::telemetry::KindCheck::Current;
+        }
+        snapshot.recount_problems();
+    }
+
     /// A stand-in for the core's store (`manager/presence.rs`) for tests that feed the model
     /// states the core never had: what the core would say of `cluster` from them. The core's
     /// own tests cover the core's rules; this only lets the views be tested from fed states.
@@ -433,9 +447,7 @@ async fn a_malformed_settings_file_shows_a_banner_and_disables_the_toggles(
     let banner = t.find(cx, "settings-error").unwrap();
     assert_eq!(
         banner.label(),
-        Some(
-            "settings.toml is invalid. Until it is fixed, nothing is trusted, and clusters on this machine are protected too."
-        )
+        Some(crate::ui::watch_gaps::SETTINGS_INVALID)
     );
     assert!(!banner.description().unwrap_or_default().is_empty());
     t.activate(cx, "kind-alpha").await;
@@ -454,6 +466,7 @@ async fn a_malformed_settings_file_shows_a_banner_and_disables_the_toggles(
         Event::SettingsChanged {
             settings: Arc::new(Settings::default()),
             error: None,
+            restart_needed: false,
             trust_settled: 0,
         },
     );
@@ -1050,6 +1063,8 @@ fn sidebar_counts_only_settled_problems_in_a_covered_feed() {
     let at = jiff::Timestamp::UNIX_EPOCH;
     let mut snapshot = TelemetrySnapshot {
         suppressed: Vec::new(),
+        hidden: Default::default(),
+        suppressed_count: 0,
         cluster: "demo".into(),
         at,
         availability: Availability::Partial,

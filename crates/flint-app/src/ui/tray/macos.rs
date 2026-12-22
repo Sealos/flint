@@ -4,13 +4,19 @@ use std::sync::Arc;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{NativeIcon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-use super::{ACTIONS, Choice, Icon, State, rebuild_sign_in_rows};
+use super::{ACTIONS, Choice, Icon, SignInRow, State, rebuild_sign_in_rows};
+
+/// Before the context name in a sign-in row's id, so no context can be read as a command.
+const SIGN_IN_ID: &str = "sign-in/";
 
 fn command(id: &str) -> Option<Choice> {
+    if let Some(cluster) = id.strip_prefix(SIGN_IN_ID) {
+        return Some(Choice::SignIn(cluster.to_owned()));
+    }
     ACTIONS
         .iter()
         .find(|(_, label)| *label == id)
-        .map(|(choice, _)| *choice)
+        .map(|(choice, _)| choice.clone())
 }
 
 pub(super) fn start(send: async_channel::Sender<Choice>) -> impl FnMut(Option<State>) {
@@ -38,13 +44,14 @@ struct Item {
     tray: TrayIcon,
     menu: Menu,
     summary: MenuItem,
-    sign_in: Vec<String>,
+    sign_in: Vec<SignInRow>,
 }
 
 fn show(item: &mut Option<Item>, state: State) -> gpui_kit::Result<()> {
     let icon = match state.icon {
         Icon::Watching => NativeIcon::StatusAvailable,
         Icon::NotChecked => NativeIcon::StatusNone,
+        Icon::Blocked => NativeIcon::Caution,
         Icon::Warning => NativeIcon::StatusPartiallyAvailable,
         Icon::Critical => NativeIcon::StatusUnavailable,
     };
@@ -90,13 +97,14 @@ fn show(item: &mut Option<Item>, state: State) -> gpui_kit::Result<()> {
 
 fn insert_sign_in_rows(
     menu: &Menu,
-    rows: &mut Vec<String>,
-    names: Vec<String>,
+    rows: &mut Vec<SignInRow>,
+    new: Vec<SignInRow>,
 ) -> gpui_kit::Result<()> {
-    for name in names {
-        let row = MenuItem::new(format!("Sign in needed: {name}"), false, None);
-        menu.insert(&row, 1 + rows.len())?;
-        rows.push(name);
+    for row in new {
+        let id = format!("{SIGN_IN_ID}{}", row.cluster);
+        let item = MenuItem::with_id(id, row.text(), true, None);
+        menu.insert(&item, 1 + rows.len())?;
+        rows.push(row);
     }
     Ok(())
 }
@@ -108,4 +116,8 @@ fn only_command_ids_dispatch() {
     assert_eq!(command("Quit"), Some(Choice::Quit));
     assert_eq!(command("Sign in needed: Quit"), None);
     assert_eq!(command("4"), None);
+    assert_eq!(
+        command("sign-in/Quit"),
+        Some(Choice::SignIn("Quit".to_owned()))
+    );
 }

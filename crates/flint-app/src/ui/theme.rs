@@ -177,14 +177,15 @@ pub fn retry_button<A: Action>(id: impl Into<ElementId>, action: A) -> Button {
         .on_click(registry::on_click(action))
 }
 
-/// Copy error, on a failed shell or log tab: copies the tab's full error text.
+/// Copy error, on a failed shell or log tab: copies the tab's full error text, under where and
+/// when it failed.
 pub fn copy_error_button(id: impl Into<ElementId>) -> Button {
     Button::new(id)
         .label("Copy Error")
         .xsmall()
         .ghost()
         .tab_stop(false)
-        .tooltip("Copy the full error text")
+        .tooltip("Copy the full error text, with where and when it failed")
         .on_click(registry::on_click(registry::CopyTabError))
 }
 

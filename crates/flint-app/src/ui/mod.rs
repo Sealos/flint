@@ -44,6 +44,7 @@ mod dock;
 mod dock_model;
 #[cfg(test)]
 mod dock_tests;
+mod error_copy;
 mod external_secrets;
 mod external_secrets_batches;
 mod external_secrets_rows;
@@ -87,6 +88,7 @@ mod palette;
 mod palette_model;
 mod pending_threshold;
 mod port_forward_view;
+mod problem_coverage;
 mod quit_flush;
 mod quit_prompt;
 mod recordings;
@@ -147,6 +149,7 @@ mod validated_field;
 mod version_skew;
 #[cfg(any(test, feature = "automation"))]
 mod view_state;
+mod watch_gaps;
 mod workspace;
 mod write_binding;
 mod write_confirm;

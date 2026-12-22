@@ -8,10 +8,17 @@ use flint_core::ClusterId;
 use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
 use gpui_kit::{AppContext as _, Empty, IntoElement, Render, TestAppContext, WindowOptions};
 
-use super::background::{self, LastWindow, NOTICE_TAG, after_last_window, kept_watching, notice};
+use super::background::{
+    self, Kept, LastWindow, NOTICE_TAG, after_last_window, kept_watching, notice,
+};
 use super::closing::Quits;
 use super::support_tests::{TestWorkspace, open_workspace};
 use crate::notifications::{DeliveryError, Notification, NotificationSender};
+
+const ONE: Kept = Kept {
+    watching: 1,
+    blocked: 0,
+};
 
 fn view(status: KeepWatching) -> KeepWatchView {
     KeepWatchView {
@@ -63,16 +70,12 @@ fn only_clusters_still_kept_watching_count() {
 // bring a window back, it quits too.
 #[test]
 fn watches_keep_flint_running_and_none_quits() {
-    assert_eq!(after_last_window(0, true), LastWindow::Quit);
-    assert_eq!(
-        after_last_window(1, true),
-        LastWindow::KeepRunning { watching: 1 }
-    );
-    assert_eq!(
-        after_last_window(3, true),
-        LastWindow::KeepRunning { watching: 3 }
-    );
-    assert_eq!(after_last_window(3, false), LastWindow::Quit);
+    let kept = |watching, blocked| Kept { watching, blocked };
+    assert_eq!(after_last_window(kept(0, 0), true), LastWindow::Quit);
+    for some in [kept(1, 0), kept(3, 1), kept(0, 2)] {
+        assert_eq!(after_last_window(some, true), LastWindow::KeepRunning(some));
+        assert_eq!(after_last_window(some, false), LastWindow::Quit);
+    }
 }
 
 #[test]
@@ -106,13 +109,19 @@ fn an_off_selection_is_released_even_with_a_saved_watch() {
 
 #[test]
 fn the_notice_says_how_many_and_how_to_stop() {
-    let one = notice(1);
+    let watching = |watching| {
+        notice(Kept {
+            watching,
+            blocked: 1,
+        })
+    };
+    let one = watching(1);
     assert_eq!(
         one.body,
         "Flint is still watching 1 cluster in the background. Quit from the menu to stop."
     );
     assert_eq!(one.tag, NOTICE_TAG);
-    assert!(notice(2).body.contains("watching 2 clusters"));
+    assert!(watching(2).body.contains("watching 2 clusters"));
 }
 
 /// Records what it is asked to send.
@@ -193,11 +202,11 @@ async fn closing_the_last_window_while_watching_runs_on(cx: &mut TestAppContext)
     assert!(cx.windows().is_empty());
     assert_eq!(quits(cx), 0, "Flint runs on");
     let sent = sender.0.lock().unwrap().clone();
-    assert_eq!(sent, [notice(1)], "the notice is posted");
+    assert_eq!(sent, [notice(ONE)], "the notice is posted");
     let state = cx.update(|cx| background::view_state(cx));
     assert_eq!(state.windows, 0);
     assert_eq!(state.watching, 1);
-    assert_eq!(state.notice.as_deref(), Some(notice(1).body.as_str()));
+    assert_eq!(state.notice.as_deref(), Some(notice(ONE).body.as_str()));
     assert_eq!(state.delivery, "accepted");
 
     cx.update(background::show_window);
@@ -244,6 +253,25 @@ async fn closing_releases_a_selection_with_a_session_off(cx: &mut TestAppContext
             })
     })
     .await;
+}
+
+// covers UP-159: with every watch waiting for a sign-in, Flint runs on so the menu bar can say
+// so, and the notice does not claim that anything is watched.
+#[gpui_kit::test]
+async fn closing_the_last_window_with_every_watch_blocked_runs_on(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let blocked = [
+        ("kind-alpha", KeepWatching::SignInNeeded),
+        ("kind-beta", KeepWatching::NeedsConfirming),
+    ];
+    let (_t, sender) = installed(cx, dir.path(), &blocked).await;
+    close_all(cx);
+    assert_eq!(quits(cx), 0, "Flint runs on");
+    let sent = sender.0.lock().unwrap().clone();
+    assert_eq!(
+        sent[0].body,
+        "Monitoring is blocked for 2 clusters. Open Flint to see why, or quit from the menu to stop."
+    );
 }
 
 // With nothing kept watching, closing the last window quits, as before, and posts nothing.

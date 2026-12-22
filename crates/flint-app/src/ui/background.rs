@@ -1,6 +1,7 @@
 //! Running with no window while clusters are kept watching (ADR-0012).
 //!
-//! Closing the last window quits only while no cluster is kept watching. While one is, Flint
+//! Closing the last window quits only while no cluster is meant to be kept watching. While one is,
+//! even one that waits for a sign-in or left kubeconfig, Flint
 //! keeps running with no window: the kept watches and the alert engine go on, and notifications
 //! keep coming. The first time in a run, one notification says so and how to stop. A window comes
 //! back from the Dock icon or a reopen (macOS), a click on a Flint notification, or launching
@@ -27,42 +28,69 @@ pub const NOTICE_TAG: &str = "flint-background";
 
 /// How many clusters are kept watching: watching now, or paused until a kubeconfig file can be
 /// read again, which resumes by itself. One waiting for a sign-in runs nothing until someone acts
-/// in a window, so it does not count.
+/// in a window, so it does not count here ([`Kept::blocked`]).
 pub fn kept_watching(views: &BTreeMap<ClusterId, KeepWatchView>) -> usize {
     views.values().filter(|view| keeps(Some(view))).count()
+}
+
+/// The clusters meant to be kept watching.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Kept {
+    /// [`kept_watching`].
+    pub watching: usize,
+    /// Not watched until someone acts ([`ClustersModel::blocked_watches`]).
+    pub blocked: usize,
+}
+
+impl Kept {
+    fn of(model: &ClustersModel) -> Self {
+        Self {
+            watching: kept_watching(&model.keep_watching_views()),
+            blocked: model.blocked_watches(),
+        }
+    }
 }
 
 /// What closing the last window does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LastWindow {
-    /// Nothing is kept watching: Flint quits, as before.
+    /// Nothing is meant to be kept watching: Flint quits, as before.
     Quit,
-    /// `watching` clusters are kept watching: Flint runs on with no window.
-    KeepRunning { watching: usize },
+    /// Some clusters are: Flint runs on with no window, so what blocks them stays in sight in the
+    /// menu bar.
+    KeepRunning(Kept),
 }
 
-/// What closing the last window does while `watching` clusters are kept watching. `reachable`
+/// What closing the last window does with `kept` clusters meant to be kept watching. `reachable`
 /// says whether a window can be brought back: with no way back (no Dock, and no socket for a
 /// second launch to reach), Flint quits rather than run on where nobody can stop it.
-pub fn after_last_window(watching: usize, reachable: bool) -> LastWindow {
-    if watching == 0 || !reachable {
+pub fn after_last_window(kept: Kept, reachable: bool) -> LastWindow {
+    if kept == Kept::default() || !reachable {
         LastWindow::Quit
     } else {
-        LastWindow::KeepRunning { watching }
+        LastWindow::KeepRunning(kept)
     }
 }
 
 /// The notice posted the first time Flint runs on with no window.
-pub fn notice(watching: usize) -> Notification {
-    let clusters = match watching {
+pub fn notice(kept: Kept) -> Notification {
+    let clusters = |count| match count {
         1 => "1 cluster".to_owned(),
         n => format!("{n} clusters"),
     };
+    let body = match kept.watching {
+        0 => format!(
+            "Monitoring is blocked for {}. Open Flint to see why, or quit from the menu to stop.",
+            clusters(kept.blocked)
+        ),
+        watching => format!(
+            "Flint is still watching {} in the background. Quit from the menu to stop.",
+            clusters(watching)
+        ),
+    };
     Notification {
         title: "Flint is still running".to_owned(),
-        body: format!(
-            "Flint is still watching {clusters} in the background. Quit from the menu to stop."
-        ),
+        body,
         cluster: Arc::from(""),
         tag: NOTICE_TAG.to_owned(),
     }
@@ -89,7 +117,7 @@ pub struct Background {
 
 impl Global for Background {}
 
-/// Makes closing the last window quit only while nothing is kept watching. `open` opens a main
+/// Makes closing the last window quit only while nothing is meant to be kept watching. `open` opens a main
 /// window, for [`show_window`]. `relaunch_reaches` says whether launching Flint again reaches
 /// this app ([`super::single_instance`]); on macOS the Dock icon always does.
 pub fn install(
@@ -133,15 +161,19 @@ pub fn watching(cx: &App) -> usize {
 
 fn last_window_closed(cx: &mut App) {
     let reachable = cx.try_global::<Background>().is_some_and(|bg| bg.reachable);
-    match after_last_window(watching(cx), reachable) {
+    let kept = cx
+        .try_global::<Background>()
+        .map_or_else(Kept::default, |bg| Kept::of(bg.model.read(cx)));
+    match after_last_window(kept, reachable) {
         LastWindow::Quit => super::closing::quit_now(cx),
-        LastWindow::KeepRunning { watching } => {
+        LastWindow::KeepRunning(kept) => {
             tracing::info!(
-                watching,
+                watching = kept.watching,
+                blocked = kept.blocked,
                 "the last window closed: running on for kept watches"
             );
             release_foreground(cx);
-            post_notice(watching, cx);
+            post_notice(kept, cx);
         }
     }
 }
@@ -178,7 +210,7 @@ pub fn released_on_close(view: Option<&KeepWatchView>) -> bool {
 }
 
 /// Posts the notice, once per run.
-fn post_notice(watching: usize, cx: &mut App) {
+fn post_notice(kept: Kept, cx: &mut App) {
     let Some(bg) = cx.try_global::<Background>() else {
         return;
     };
@@ -186,7 +218,7 @@ fn post_notice(watching: usize, cx: &mut App) {
         return;
     }
     let sender = bg.sender.clone();
-    let notice = notice(watching);
+    let notice = notice(kept);
     cx.global_mut::<Background>().posted = Some(notice.body.clone());
     // Sending may block briefly: off the UI thread.
     let sent = cx.background_spawn(async move { sender.send(&notice) });
