@@ -2,6 +2,7 @@
 //! one starts, and what is left once the connection is let go. flint-e2e's fleet_connect.rs has
 //! the same against the fake API.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
@@ -11,6 +12,7 @@ use super::super::{ClusterManager, Internal};
 use crate::auth_plugin::tests::FakePlugin;
 use crate::cluster_sets::MAX_OPEN_TOGETHER_MEMBERS;
 use crate::credential::CredentialId;
+use crate::discovery::ClusterDiscovery;
 use crate::fleet_connect::{FleetConnectTarget, FleetOpened, FleetSignIn, FleetSlotState};
 use crate::handle::{Command, ConnectionState, Request, ServerExpectation};
 use crate::keep_watching::{KeepWatching, SignInTarget};
@@ -483,6 +485,13 @@ async fn connected_for_an_action(
     manager.disconnects.mark("plain");
     let opened = open(&mut manager, &["plain"]).unwrap();
     land(&mut manager, "plain").await;
+    // Its kinds are read: nothing answers at its address, which would end the slot.
+    let slot = manager.cluster_mut("plain").unwrap();
+    if let Some(task) = slot.discovery_task.take() {
+        task.abort();
+    }
+    slot.discovering = false;
+    slot.discovery = Some(Arc::new(ClusterDiscovery::new(Vec::new())));
     sync(&mut manager);
     (manager, opened)
 }
