@@ -78,15 +78,15 @@ const FILTER_TOOLTIP: &str = "Filter by name, label, managed";
 
 /// Measure the pane even when a placeholder replaces the scrolling table.
 #[derive(Default)]
-struct WidthProbe(Rc<std::cell::Cell<Pixels>>);
+pub(super) struct WidthProbe(Rc<std::cell::Cell<Pixels>>);
 
 impl WidthProbe {
-    fn available(&self, zoom: f32) -> Option<f32> {
+    pub(super) fn available(&self, zoom: f32) -> Option<f32> {
         let width = self.0.get();
         (width > px(0.)).then(|| f32::from(width) / zoom)
     }
 
-    fn element(&self) -> impl IntoElement + use<> {
+    pub(super) fn element(&self) -> impl IntoElement + use<> {
         let width = self.0.clone();
         canvas(
             move |bounds, window, _| {

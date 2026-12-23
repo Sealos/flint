@@ -1471,7 +1471,8 @@ Deferred until cluster sets are scheduled (#199).
   External Secrets entry. Clusters without the types do not show it, and the generic API group lists stay.
 - **Then** I see summary counts, a needs-attention list and a stores table for `ExternalSecret`,
   `ClusterExternalSecret`, `SecretStore` and `ClusterSecretStore`. A row opens the existing detail view. A cluster set
-  gets one combined screen with a cluster column.
+  gets one combined screen with a cluster column. Where a list is too narrow for every column it shows the name with its
+  namespace, the state and, for a store of one cluster, how many read it; the row's tooltip has the rest.
 - In a cluster set, a member without the operator, still connecting, signed out, forbidden, changed or whose
   discovery cannot say is listed with its reason and adds nothing to the counts, which say how many clusters they
   cover. No member is shown as healthy for want of data.
@@ -2188,7 +2189,7 @@ Deferred until cluster sets are scheduled (#199).
 - **When** recordings reach their age or size limits.
 - **Then** the oldest data is removed first, starred recordings are kept, and the file is owner-only. A starred
   recording that reaches its own size limit while it runs stores nothing more: it shows "Full: no longer recording",
-  never Live, and since when, on the open list as soon as it fills. The log ends with a line saying that nothing more
+  never Live, and since when, on the open list as soon as it fills. The sidebar counts it as full, not as running. The log ends with a line saying that nothing more
   is kept from any container. Unstarring it lets the same log streams record again in place of its oldest data, each
   after a marker with what it missed. Whenever rows were lost, the list and the timeline say "Capture incomplete" with how many.
 - Tests: unit (`recordings/store_tests.rs`, `recordings/uncaptured.rs`), view (`ui/recordings_tests.rs`).

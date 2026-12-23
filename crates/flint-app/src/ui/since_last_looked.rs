@@ -32,7 +32,8 @@ use super::alert_center::{
     AcknowledgeAlert, AcknowledgeAlerts, OpenAlert, RecentAlert, ShowAlerts,
 };
 use super::registry::{self, OpenRecording, ToggleSinceLastLookedCluster};
-use crate::notifications::clean;
+use super::tooltip_text::cap_width;
+use crate::notifications::{clean, clean_line};
 
 /// Label for fleet-wide summaries, matching the alert inbox.
 const FLEET_LABEL: &str = "Several clusters";
@@ -480,7 +481,7 @@ fn subject_target(subject: &AlertSubject) -> Option<(&str, RecordingTarget)> {
 }
 
 fn incident_text(alert: &RecentAlert) -> String {
-    let body = clean(&alert.notification.body);
+    let body = clean_line(&alert.notification.body);
     if body.is_empty() {
         clean(&alert.notification.title)
     } else {
@@ -748,7 +749,9 @@ fn render_incident(
                         .text_xs()
                         .text_color(theme.foreground)
                         .child(incident.text.clone())
-                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .tooltip(move |window, cx| {
+                            cap_width(Tooltip::new(tip.clone())).build(window, cx)
+                        })
                         .test_support(),
                 )
                 .child(

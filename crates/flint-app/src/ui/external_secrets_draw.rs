@@ -17,6 +17,7 @@ use super::external_secrets_rows::{ATTENTION_LIST, MAX_ROWS, STORES_LIST};
 use super::external_secrets_tiles::OUT_OF_DATE;
 use super::focus::Reveals;
 use super::registry::{self, ShowMoreExternalSecrets, ToggleExternalSecretsGroup};
+use super::text_size::at_base;
 use super::tooltip_text::{SHOW_DELAY, cap_width};
 
 /// What a screen's lists are drawn with.
@@ -25,6 +26,9 @@ pub struct Drawing<'a, 'b> {
     pub prefix: &'static str,
     /// The screen is a set's: rows say which cluster they are on.
     pub set: bool,
+    /// How wide the screen is, at the default text size. Unknown before its first layout, which
+    /// counts as wide.
+    pub width: Option<f32>,
     pub theme: &'a Theme,
     /// Why the refreshes are off, when they are.
     pub read_only: Option<&'a str>,
@@ -36,6 +40,22 @@ pub struct Drawing<'a, 'b> {
 impl Drawing<'_, '_> {
     fn block(&mut self, key: impl Into<SharedString>, child: impl IntoElement) -> Stateful<Div> {
         self.reveals.block(key, child, self.cx)
+    }
+
+    /// What a row whose columns need `columns` takes, with the cluster of a set's row.
+    fn whole(&self, columns: f32) -> f32 {
+        columns
+            + if self.set {
+                CLUSTER_COLUMN.min + GAP
+            } else {
+                0.
+            }
+    }
+
+    /// Whether a list whose columns need `columns` drops the lesser ones: a name that can be read
+    /// says more than every column cut to "…".
+    fn narrow(&self, columns: f32) -> bool {
+        (self.width).is_some_and(|width| width - SCREEN_PADDING < self.whole(columns))
     }
 
     fn list(&self, name: &str, columns: &[Column], room: Room) -> Stateful<Div> {
@@ -97,8 +117,9 @@ pub fn note(id: impl Into<ElementId>, text: String, color: Hsla) -> AnyElement {
 }
 
 /// A table column. One with a `width` starts at it and shrinks, down to `min`, in a narrow
-/// window; one without starts at [`NAME_WIDTH`] and takes what is left as well. The columns that say most (name,
-/// status, read by) keep a readable minimum; the others give way first.
+/// window; one without starts at [`NAME_WIDTH`] and takes what is left as well. Each keeps a readable
+/// minimum. Where they don't fit even so, only the ones that say most are shown (name, status, read
+/// by), and the row's tooltip has the rest.
 #[derive(Clone, Copy)]
 struct Column {
     label: &'static str,
@@ -112,13 +133,23 @@ const fn column(label: &'static str, width: Option<f32>, min: f32) -> Column {
 
 /// What a name wants: most show in full.
 const NAME_WIDTH: f32 = 240.;
+/// Between the cells of a row (`gap_3`).
+const GAP: f32 = 12.;
+/// Left and right of what the screen shows (`p_4`).
+const SCREEN_PADDING: f32 = 32.;
+/// The stores' columns at their narrowest, with the gaps between them and the row's padding.
+const WIDE_STORES: f32 = 538.;
+/// The same for what needs attention.
+const WIDE_ATTENTION: f32 = 474.;
 
 fn sized(el: Div, column: Column) -> Div {
-    el.when_some(column.width, |el, width| el.w(px(width)))
+    el.when_some(column.width, |el, width| el.w(at_base(width)))
         .when(column.width.is_none(), |el| {
-            el.flex_grow(1.).flex_shrink(1.).flex_basis(px(NAME_WIDTH))
+            el.flex_grow(1.)
+                .flex_shrink(1.)
+                .flex_basis(at_base(NAME_WIDTH))
         })
-        .min_w(px(column.min))
+        .min_w(at_base(column.min))
         .truncate()
 }
 
@@ -205,12 +236,12 @@ fn with_refresh(row: impl IntoElement, refresh: Option<AnyElement>, room: Room) 
             div()
                 .flex_grow(1.)
                 .flex_shrink(1.)
-                .flex_basis(px(room.row))
+                .flex_basis(at_base(room.row))
                 .min_w_0()
                 .child(row),
         )
         .when(room.button > 0., |el| {
-            el.child(div().flex_none().w(px(room.button)).children(refresh))
+            el.child(div().flex_none().w(at_base(room.button)).children(refresh))
         })
 }
 
@@ -238,11 +269,11 @@ fn refresh_button(
 }
 
 const ATTENTION_COLUMNS: [Column; 5] = [
-    column("Kind", Some(150.), 0.),
+    column("Kind", Some(150.), 84.),
     column("Name", None, 90.),
-    column("Namespace", Some(130.), 0.),
-    column("Type", Some(140.), 70.),
-    column("Last synced", Some(90.), 0.),
+    column("Namespace", Some(130.), 68.),
+    column("Type", Some(140.), 90.),
+    column("Last synced", Some(90.), 78.),
 ];
 
 /// `row`, whose cells may be cut, with all of `text` on hover.
@@ -260,11 +291,22 @@ pub fn attention_list(
     on: &mut Drawing<'_, '_>,
 ) -> AnyElement {
     let refreshes = items.iter().any(|item| item.row.refresh.is_some());
+    let narrow = on.narrow(WIDE_ATTENTION);
     let room = Room {
         button: if refreshes { 96. } else { 0. },
-        row: 220.,
+        row: if narrow {
+            220.
+        } else {
+            on.whole(WIDE_ATTENTION)
+        },
     };
-    let mut list = on.list("attention", &ATTENTION_COLUMNS, room);
+    let mut list = match narrow {
+        true => {
+            let [_, name, _, failure, _] = ATTENTION_COLUMNS;
+            on.list("attention", &[name, failure], room)
+        }
+        false => on.list("attention", &ATTENTION_COLUMNS, room),
+    };
     // The group whose "show more" comes after its last child.
     let mut open_group: Option<(&str, usize)> = None;
     let mut rows = items.iter().peekable();
@@ -283,7 +325,7 @@ pub fn attention_list(
                 on.read_only.or(row.refresh_off.as_deref()),
             )
         });
-        let drawn = with_refresh(attention_row(item, on.theme), refresh, room)
+        let drawn = with_refresh(attention_row(item, narrow, on.theme), refresh, room)
             .when(row.child, |el| el.pl_4());
         list = list.child(on.block(item.id.to_owned(), drawn));
         if let Some(group) = row.group {
@@ -303,9 +345,25 @@ pub fn attention_list(
         .into_any_element()
 }
 
-fn attention_row(item: &Item<'_, AttentionRow>, theme: &Theme) -> impl IntoElement + use<> {
+/// The name in a list that has no Namespace column.
+pub(super) fn placed_name(namespace: Option<&str>, name: &str) -> String {
+    match namespace {
+        Some(namespace) => format!("{namespace}/{name}"),
+        None => name.to_owned(),
+    }
+}
+
+fn attention_row(
+    item: &Item<'_, AttentionRow>,
+    narrow: bool,
+    theme: &Theme,
+) -> impl IntoElement + use<> {
     let [kind, name, namespace, failure, synced] = ATTENTION_COLUMNS;
     let row = item.row;
+    let shown_name = match narrow {
+        true => placed_name(row.namespace.as_deref(), &row.name),
+        false => row.name.clone(),
+    };
     let cells = h_flex()
         .w_full()
         .min_w_0()
@@ -315,19 +373,20 @@ fn attention_row(item: &Item<'_, AttentionRow>, theme: &Theme) -> impl IntoEleme
             item.member
                 .map(|member| cluster_cell(item.id, member, theme)),
         )
-        .child(cell(kind, row.kind.kind(), theme))
+        .when(!narrow, |el| el.child(cell(kind, row.kind.kind(), theme)))
         .child(
-            cell(name, row.name.clone(), theme)
+            cell(name, shown_name, theme)
                 .id(SharedString::from(format!("{}/name", item.id)))
                 .test_support(),
         )
-        .child(cell(
-            namespace,
-            row.namespace.clone().unwrap_or_else(|| NO_VALUE.to_owned()),
-            theme,
-        ))
+        .when(!narrow, |el| {
+            let shown = row.namespace.clone().unwrap_or_else(|| NO_VALUE.to_owned());
+            el.child(cell(namespace, shown, theme))
+        })
         .child(cell(failure, row.failure.clone(), theme).text_color(theme.danger))
-        .child(cell(synced, row.last_synced.clone(), theme));
+        .when(!narrow, |el| {
+            el.child(cell(synced, row.last_synced.clone(), theme))
+        });
     let message = div().text_xs().text_color(theme.muted_foreground).child(
         div()
             .id(SharedString::from(format!("{}/message", item.id)))
@@ -411,10 +470,10 @@ fn more_rows(id: String, list: &str, left: Left, theme: &Theme) -> impl IntoElem
 }
 
 const STORE_COLUMNS: [Column; 6] = [
-    column("Kind", Some(150.), 0.),
+    column("Kind", Some(150.), 84.),
     column("Name", None, 90.),
-    column("Namespace", Some(130.), 0.),
-    column("Provider", Some(110.), 0.),
+    column("Namespace", Some(130.), 68.),
+    column("Provider", Some(110.), 60.),
     column("Status", Some(115.), 96.),
     column("Read by", Some(100.), 60.),
 ];
@@ -425,6 +484,7 @@ pub fn stores_table(
     left: Option<Left>,
     on: &mut Drawing<'_, '_>,
 ) -> AnyElement {
+    let narrow = on.narrow(WIDE_STORES);
     let takes = || items.iter().filter_map(|item| item.row.refresh.as_ref());
     let room = Room {
         // Wider while a button says that it takes only part.
@@ -435,9 +495,17 @@ pub fn stores_table(
         } else {
             0.
         },
-        row: 300.,
+        row: if narrow { 300. } else { on.whole(WIDE_STORES) },
     };
-    let mut list = on.list("stores", &STORE_COLUMNS, room);
+    let mut list = match narrow {
+        true => {
+            let [_, name, _, _, status, readers] = STORE_COLUMNS;
+            // The Cluster column of a set takes the room of the last one.
+            let columns = [name, status, readers];
+            on.list("stores", &columns[..if on.set { 2 } else { 3 }], room)
+        }
+        false => on.list("stores", &STORE_COLUMNS, room),
+    };
     for item in items {
         let row = item.row;
         let refresh = row.refresh.clone().map(|(takes, action)| {
@@ -454,16 +522,20 @@ pub fn stores_table(
                 on.read_only.or(row.refresh_off.as_deref()),
             )
         });
-        let drawn = with_refresh(store_row(item, on.theme), refresh, room);
+        let drawn = with_refresh(store_row(item, narrow, on.theme), refresh, room);
         list = list.child(on.block(item.id.to_owned(), drawn));
     }
     list.children(more_of_list("stores", STORES_LIST, left, on))
         .into_any_element()
 }
 
-fn store_row(item: &Item<'_, StoreRow>, theme: &Theme) -> impl IntoElement + use<> {
+fn store_row(item: &Item<'_, StoreRow>, narrow: bool, theme: &Theme) -> impl IntoElement + use<> {
     let [kind, name, namespace, provider, status, readers] = STORE_COLUMNS;
     let row = item.row;
+    let shown_name = match narrow {
+        true => placed_name(row.namespace.as_deref(), &row.name),
+        false => row.name.clone(),
+    };
     Button::new(SharedString::from(item.id.to_owned()))
         .accessibility_label(format!("Open {}", item.description))
         .ghost()
@@ -479,14 +551,20 @@ fn store_row(item: &Item<'_, StoreRow>, theme: &Theme) -> impl IntoElement + use
                     item.member
                         .map(|member| cluster_cell(item.id, member, theme)),
                 )
-                .child(cell(kind, row.kind.kind(), theme))
-                .child(cell(name, row.name.clone(), theme))
-                .child(cell(
-                    namespace,
-                    row.namespace.clone().unwrap_or_else(|| NO_VALUE.to_owned()),
-                    theme,
-                ))
-                .child(cell(provider, row.provider.clone(), theme))
+                .when(!narrow, |el| el.child(cell(kind, row.kind.kind(), theme)))
+                .child(
+                    cell(name, shown_name, theme)
+                        .id(SharedString::from(format!("{}/name", item.id)))
+                        .test_support(),
+                )
+                .when(!narrow, |el| {
+                    let shown = row.namespace.clone().unwrap_or_else(|| NO_VALUE.to_owned());
+                    el.child(cell(namespace, shown, theme)).child(cell(
+                        provider,
+                        row.provider.clone(),
+                        theme,
+                    ))
+                })
                 .child(
                     cell(status, row.status_text(), theme)
                         .when(row.ready == StoreStatus::NotReady, |el| {
@@ -495,11 +573,13 @@ fn store_row(item: &Item<'_, StoreRow>, theme: &Theme) -> impl IntoElement + use
                         .id(SharedString::from(format!("{}/status", item.id)))
                         .test_support(),
                 )
-                .child(
-                    cell(readers, row.readers_text(), theme)
-                        .id(SharedString::from(format!("{}/read-by", item.id)))
-                        .test_support(),
-                ),
+                .when(!narrow || item.member.is_none(), |el| {
+                    el.child(
+                        cell(readers, row.readers_text(), theme)
+                            .id(SharedString::from(format!("{}/read-by", item.id)))
+                            .test_support(),
+                    )
+                }),
             item.id,
             item.description.clone(),
         ))

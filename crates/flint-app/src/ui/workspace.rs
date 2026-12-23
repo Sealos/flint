@@ -4964,8 +4964,7 @@ fn header_breadcrumb(crumbs: Vec<(SharedString, String)>, mono_last: bool, theme
 }
 
 /// The main header around `breadcrumb`: `status` chips and `actions` after it on the same row,
-/// or on a second row when the area is narrow. Status chips and actions form separate groups
-/// with a vertical separator between them.
+/// as two groups with a separator between them, or on a second row when the area is narrow.
 fn header_shell(
     breadcrumb: Div,
     detail_alone: bool,
@@ -4974,44 +4973,21 @@ fn header_shell(
     actions: Vec<AnyElement>,
     theme: &Theme,
 ) -> AnyElement {
-    let has_both = !status.is_empty() && !actions.is_empty();
-    let controls = h_flex()
-        .flex_none()
-        .items_center()
-        .gap_2()
-        .when(!status.is_empty(), |el| {
-            el.child(
-                h_flex()
-                    .id("header-status-group")
-                    .flex_none()
-                    .items_center()
-                    .gap_1p5()
-                    .children(status)
-                    .test_support(),
-            )
-        })
-        .when(has_both, |el| {
-            el.child(
-                div()
-                    .id("header-controls-separator")
-                    .flex_none()
-                    .w(px(1.))
-                    .h(px(14.))
-                    .bg(theme.border)
-                    .test_support(),
-            )
-        })
-        .when(!actions.is_empty(), |el| {
-            el.child(
-                h_flex()
-                    .id("header-actions-group")
-                    .flex_none()
-                    .items_center()
-                    .gap_1()
-                    .children(actions)
-                    .test_support(),
-            )
-        });
+    // On a row of their own they wrap together where they don't fit, instead of running into the
+    // sidebar. A separator could end up alone on a line.
+    let controls = if two_rows {
+        h_flex()
+            .min_w_0()
+            .flex_wrap()
+            .justify_end()
+            .items_center()
+            .gap_x_1p5()
+            .gap_y_1()
+            .children(status)
+            .children(actions)
+    } else {
+        header_groups(status, actions, theme)
+    };
     let first_row = super::theme::moves_window(h_flex())
         .h(px(HEADER_HEIGHT))
         .flex_none()
@@ -5047,7 +5023,8 @@ fn header_shell(
                 h_flex()
                     .id("header-controls-row")
                     .w_full()
-                    .h(px(HEADER_HEIGHT))
+                    .min_h(px(HEADER_HEIGHT))
+                    .pb_1()
                     .flex_none()
                     .px_3()
                     .gap_2()
@@ -5064,6 +5041,48 @@ fn header_shell(
             .child(super::theme::keeps_press(controls))
             .into_any_element()
     }
+}
+
+/// The header's status chips and actions on one row, with a separator between them.
+fn header_groups(status: Vec<AnyElement>, actions: Vec<AnyElement>, theme: &Theme) -> Div {
+    let has_both = !status.is_empty() && !actions.is_empty();
+    h_flex()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .when(!status.is_empty(), |el| {
+            el.child(
+                h_flex()
+                    .id("header-status-group")
+                    .flex_none()
+                    .items_center()
+                    .gap_1p5()
+                    .children(status)
+                    .test_support(),
+            )
+        })
+        .when(has_both, |el| {
+            el.child(
+                div()
+                    .id("header-controls-separator")
+                    .flex_none()
+                    .w(px(1.))
+                    .h(px(14.))
+                    .bg(theme.border)
+                    .test_support(),
+            )
+        })
+        .when(!actions.is_empty(), |el| {
+            el.child(
+                h_flex()
+                    .id("header-actions-group")
+                    .flex_none()
+                    .items_center()
+                    .gap_1()
+                    .children(actions)
+                    .test_support(),
+            )
+        })
 }
 
 /// Whether a main area this wide puts the detail-alone header's controls on a second row.

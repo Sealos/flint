@@ -175,16 +175,28 @@ pub fn full_label(
     )
 }
 
-/// The sidebar's entry: how many recordings run here, and how many of them are paused, so record
-/// nothing.
-pub fn entry_label(title: &str, running: &[RunningRecording]) -> String {
-    let paused = running.iter().filter(|r| r.paused.is_some()).count();
-    match (running.len() - paused, paused) {
-        (0, 0) => title.to_owned(),
-        (running, 0) => format!("{title} ({running} running)"),
-        (0, paused) => format!("{title} ({paused} paused)"),
-        (running, paused) => format!("{title} ({running} running, {paused} paused)"),
+/// The sidebar's entry: how many recordings run here, and how many of them are paused or `full`,
+/// so record nothing.
+pub fn entry_label(title: &str, running: &[RunningRecording], full: &[RecordingId]) -> String {
+    let is_full = |r: &&RunningRecording| full.contains(&r.id);
+    // One that is both is full, as its row says: it records nothing once it goes on either.
+    let paused = (running.iter())
+        .filter(|r| r.paused.is_some() && !is_full(r))
+        .count();
+    let full = running.iter().filter(is_full).count();
+    let states: Vec<String> = [
+        (running.len() - paused - full, "running"),
+        (paused, "paused"),
+        (full, "full"),
+    ]
+    .into_iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, state)| format!("{n} {state}"))
+    .collect();
+    if states.is_empty() {
+        return title.to_owned();
     }
+    format!("{title} ({})", states.join(", "))
 }
 
 #[cfg(test)]
@@ -314,7 +326,7 @@ mod tests {
             object: None,
             paused,
         };
-        let label = |of: &[RunningRecording]| entry_label("Recordings", of);
+        let label = |of: &[RunningRecording]| entry_label("Recordings", of, &[]);
         assert_eq!(label(&[]), "Recordings");
         assert_eq!(label(&[running(None)]), "Recordings (1 running)");
         let paused = running(Some(Gap {
@@ -329,6 +341,41 @@ mod tests {
         assert_eq!(
             label(&[running(None), paused]),
             "Recordings (1 running, 1 paused)"
+        );
+    }
+
+    // covers UP-113: one that is full runs, but records nothing more.
+    #[test]
+    fn the_sidebar_tells_running_from_full() {
+        let running = |id| RunningRecording {
+            id: RecordingId(id),
+            context: "dev".into(),
+            server: "s".into(),
+            namespace: "demo".into(),
+            target: RecordingTarget::Pod { name: "p".into() },
+            object: None,
+            paused: None,
+        };
+        let both = [running(1), running(2)];
+        // One that has ended since is still listed as full: it is not counted.
+        let full = [RecordingId(2), RecordingId(3)];
+        assert_eq!(
+            entry_label("Recordings", &both, &full),
+            "Recordings (1 running, 1 full)"
+        );
+        assert_eq!(
+            entry_label("Recordings", &both[1..], &full),
+            "Recordings (1 full)"
+        );
+        let mut paused = running(2);
+        paused.paused = Some(Gap {
+            from_ms: 1,
+            to_ms: None,
+            reason: GapReason::Disconnected,
+        });
+        assert_eq!(
+            entry_label("Recordings", &[paused], &full),
+            "Recordings (1 full)"
         );
     }
 }

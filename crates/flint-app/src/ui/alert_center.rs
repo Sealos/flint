@@ -69,7 +69,7 @@ use super::workspace::forwards::{self, AlertSwitch};
 use crate::notifications::investigate_prompt::{InvestigatePrompt, event_prompt};
 use crate::notifications::{
     ACCEPTED_TEXT, DeliveryError, Notification, NotificationSender, RECORDING_TAG_PREFIX, clean,
-    distinct_labels, platform_sender,
+    clean_line, distinct_labels, platform_sender,
 };
 
 /// The most notifications held until the OS answers the permission prompt.
@@ -3350,9 +3350,9 @@ fn earlier_run_label(at: Timestamp, now: Timestamp, zone: &jiff::tz::TimeZone) -
     format!("From an earlier run, {}", at.strftime(format))
 }
 
-/// A menu row: the whole title, whose label tells clusters apart, then the shortened body.
+/// A row's text: the whole title, whose label tells clusters apart, then the body.
 fn menu_row(notification: &Notification) -> String {
-    format!("{}: {}", notification.title, clean(&notification.body))
+    format!("{}: {}", notification.title, clean_line(&notification.body))
 }
 
 /// Registers a leaf submenu of the Alerts menu so Left/Right Arrow navigation stays consistent

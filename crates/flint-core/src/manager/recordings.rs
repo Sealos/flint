@@ -40,8 +40,8 @@ use crate::recordings::trigger::{
 };
 use crate::recordings::{
     Answer, AutoRecordings, ConnectionIdentity, Contents, Gap, GapReason, IdentityMaterial, Query,
-    Reader, Recorder, RecordingError, RecordingId, RecordingTarget, Retention, RunningRecording,
-    Store,
+    Reader, Recorder, RecordingError, RecordingId, RecordingLosses, RecordingTarget, Retention,
+    RunningRecording, Store,
 };
 
 /// The key a recording's connection identity is made with.
@@ -108,7 +108,7 @@ pub(crate) struct RecordingsShared {
     /// running.
     unstored: Arc<Mutex<HashSet<RecordingId>>>,
     /// Counts the changes to what recordings did not capture ([`Recorder::open_telling`]).
-    losses: Arc<watch::Sender<u64>>,
+    losses: Arc<watch::Sender<RecordingLosses>>,
     /// How automatic recording stands, published after every pass and every start.
     auto: Arc<watch::Sender<AutoRecordings>>,
 }
@@ -248,8 +248,8 @@ impl RecordingsShared {
         self.auto.subscribe()
     }
 
-    /// Counts up whenever what a recording did not capture has changed.
-    pub(crate) fn watch_losses(&self) -> watch::Receiver<u64> {
+    /// What the recordings did not capture, as it changes, and which of them are full.
+    pub(crate) fn watch_losses(&self) -> watch::Receiver<RecordingLosses> {
         self.losses.subscribe()
     }
 

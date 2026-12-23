@@ -2838,9 +2838,12 @@ impl CoreHandle {
         self._runtime.1.watch()
     }
 
-    /// Counts up whenever what a recording did not capture has changed (rows lost, a starred
-    /// recording full, pods left out), so a list on screen can be read again.
-    pub fn recording_losses(&self) -> tokio::sync::watch::Receiver<u64> {
+    /// Changes whenever what a recording did not capture has changed (rows lost, a starred
+    /// recording full, pods left out), so a list on screen can be read again. It names the full
+    /// ones, which run but store nothing more.
+    pub fn recording_losses(
+        &self,
+    ) -> tokio::sync::watch::Receiver<crate::recordings::RecordingLosses> {
         self._runtime.1.watch_losses()
     }
 

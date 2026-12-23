@@ -27,6 +27,9 @@ use flint_core::problems::ProblemSeverity;
 /// The most characters of one name shown in a notification.
 const MAX_NAME_CHARS: usize = 64;
 
+/// The most characters of a whole line shown in a list, which cuts it to its own width.
+const MAX_LINE_CHARS: usize = 240;
+
 /// The most characters of a name examined, so a huge value costs a bounded amount of work.
 const MAX_SCANNED_CHARS: usize = 4096;
 
@@ -189,6 +192,15 @@ fn subject_label(subject: &AlertSubject) -> String {
 /// `text` safe to show on one line: whitespace becomes a space, control, invisible and markup
 /// characters are removed, and a long value keeps both ends around an ellipsis.
 pub(crate) fn clean(text: &str) -> String {
+    clean_to(text, MAX_NAME_CHARS)
+}
+
+/// [`clean`] for a line whose names were cleaned on their own: a list with room shows all of it.
+pub(crate) fn clean_line(text: &str) -> String {
+    clean_to(text, MAX_LINE_CHARS)
+}
+
+fn clean_to(text: &str, most: usize) -> String {
     let kept: Vec<char> = text
         .chars()
         .take(MAX_SCANNED_CHARS)
@@ -199,11 +211,11 @@ pub(crate) fn clean(text: &str) -> String {
     if kept.is_empty() {
         return UNNAMED.to_owned();
     }
-    if kept.len() <= MAX_NAME_CHARS {
+    if kept.len() <= most {
         return kept.iter().collect();
     }
-    let tail = (MAX_NAME_CHARS - 1) / 2;
-    let head = MAX_NAME_CHARS - 1 - tail;
+    let tail = (most - 1) / 2;
+    let head = most - 1 - tail;
     let start = kept[..head].iter();
     let end = kept[kept.len() - tail..].iter();
     start.chain(['…'].iter()).chain(end).collect()

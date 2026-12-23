@@ -68,9 +68,9 @@ pub const DEFAULT_HEIGHT: f32 = 280.;
 pub const MIN_HEIGHT: f32 = 120.;
 /// The dock leaves the main area at least this much: its headers and several list rows.
 const MIN_MAIN_HEIGHT: f32 = 280.;
-/// The same under the two-row header, whose rows, detail title and tabs, and a failed fetch's
-/// message with its Retry button need 256.
-const MIN_MAIN_HEIGHT_TWO_ROW_HEADER: f32 = MIN_MAIN_HEIGHT;
+/// The same under the two-row header, whose controls can wrap onto one more line: its rows, detail
+/// title and tabs, and a failed fetch's message with its Retry button then need about 280.
+const MIN_MAIN_HEIGHT_TWO_ROW_HEADER: f32 = MIN_MAIN_HEIGHT + 16.;
 /// What a tab whose context left kubeconfig says of it.
 const REMOVED: &str = "This context is no longer in kubeconfig.";
 /// What an empty dock says.
@@ -2038,10 +2038,10 @@ mod tests {
         assert_eq!(dock_height(Some(700), 800., false), 520.);
         assert_eq!(dock_height(None, 420., false), 140.);
         assert_eq!(dock_height(Some(700), 200., false), MIN_HEIGHT);
-        // A two-row header keeps the same room, with the same lower limit.
+        // A two-row header keeps room for one more line, with the same lower limit.
         assert_eq!(dock_height(Some(700), 480., false), 200.);
-        assert_eq!(dock_height(Some(700), 480., true), 200.);
-        assert_eq!(dock_height(Some(200), 480., true), 200.);
+        assert_eq!(dock_height(Some(700), 480., true), 184.);
+        assert_eq!(dock_height(Some(184), 480., true), 184.);
         assert_eq!(dock_height(Some(700), 200., true), MIN_HEIGHT);
     }
 }

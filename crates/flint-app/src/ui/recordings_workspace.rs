@@ -272,8 +272,19 @@ impl Workspace {
     /// discovery or a set.
     pub(super) fn render_recordings_entry(&self, theme: &Theme) -> impl IntoElement {
         let running = self.running_recordings();
+        let full = self.full_recordings();
         let paused = running.iter().any(|r| r.paused.is_some());
-        let label = entry_label(TITLE, running);
+        let filled = running.iter().any(|r| full.contains(&r.id));
+        let label = entry_label(TITLE, running, full);
+        // With the counts, which a narrow sidebar cuts.
+        let mut tip =
+            format!("{label}. Workload recordings kept on this computer, for every cluster.");
+        if paused {
+            tip.push_str(" A paused one records nothing until its cluster is connected again.");
+        }
+        if filled {
+            tip.push_str(" A full one is starred and at its size limit: it records nothing more.");
+        }
         div()
             .id("recordings-entry")
             .key_context(registry::SIDEBAR_BUTTON)
@@ -289,14 +300,9 @@ impl Workspace {
                     .ghost()
                     .w_full()
                     .label(label)
-                    .when(paused, |el| el.text_color(theme.warning))
+                    .when(paused || filled, |el| el.text_color(theme.warning))
                     .selected(self.recordings.is_some())
-                    .tooltip(if paused {
-                        "Workload recordings kept on this computer, for every cluster. A paused \
-                         one records nothing until its cluster is connected again."
-                    } else {
-                        "Workload recordings kept on this computer, for every cluster."
-                    })
+                    .tooltip(tip)
                     .on_click(registry::on_click(ShowRecordings)),
             )
             .test_support()

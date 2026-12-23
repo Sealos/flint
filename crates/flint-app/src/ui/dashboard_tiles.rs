@@ -102,7 +102,8 @@ pub fn problem_tiles(
     reveals: &mut Reveals<'_>,
     cx: &App,
 ) -> impl IntoElement {
-    let mut row = h_flex().flex_wrap().gap_2().w_full();
+    // Tiles beside one whose label wraps are as high.
+    let mut row = h_flex().flex_wrap().items_stretch().gap_2().w_full();
     let mut by_kind: &[ProblemList] = &[];
     for tile in tiles.iter().filter(|tile| !tile.hidden()) {
         let drill = lists.get(&tile.category).map(Vec::as_slice);
@@ -172,6 +173,7 @@ fn problem_tile(
         .when(!is_button, |el| el.aria_label(tile.description()))
         .items_start()
         .w_full()
+        .min_w_0()
         .gap_0p5()
         .child(
             div()
@@ -182,9 +184,14 @@ fn problem_tile(
         )
         .child(
             div()
+                .id(SharedString::from(format!("tile-label-{}", tile.label)))
+                .w_full()
+                // A button's text stays on one line unless told otherwise.
+                .whitespace_normal()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child(tile.label),
+                .child(tile.label)
+                .test_support(),
         )
         .when(tile.count.is_none(), |el| {
             el.child(
@@ -200,7 +207,9 @@ fn problem_tile(
             .accessibility_label(tile.description())
             .outline()
             .w_full()
-            .h(px(TILE_HEIGHT))
+            .h_full()
+            .min_h(px(TILE_HEIGHT))
+            .py_1()
             .child(body)
             .on_click(registry::on_click_in(
                 focus,
@@ -211,7 +220,7 @@ fn problem_tile(
             .into_any_element()
     } else {
         div()
-            .w_full()
+            .size_full()
             .min_h(px(TILE_HEIGHT))
             .py_1()
             .px_3()

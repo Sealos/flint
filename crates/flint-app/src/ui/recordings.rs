@@ -2520,6 +2520,9 @@ fn track(
         )
 }
 
+/// The height of the line that names a track's peak, at the default text size.
+const PEAK_LINE: f32 = 14.;
+
 /// A track of summed usage over the axis, as bars from the bottom, with its peak named; or a
 /// `no_samples` when nothing was sampled.
 fn usage_plot(
@@ -2544,16 +2547,30 @@ fn usage_plot(
             .into_any_element();
     }
     let peak = format!("peak {}", format(top));
-    div()
+    // The peak has a line of its own: over the bars it could not be read.
+    v_flex()
         .id(label)
         .size_full()
-        .relative()
         .aria_label(format!("{label}, {peak}"))
         .overflow_hidden()
         .child(
+            div()
+                .id(SharedString::from(format!("{label}-peak")))
+                .flex_none()
+                .w_full()
+                .text_xs()
+                .line_height(super::text_size::at_base(PEAK_LINE))
+                .text_right()
+                .text_color(theme.muted_foreground)
+                .child(peak)
+                .test_support(),
+        )
+        .child(
             // The last slot reaches past the axis's end: the bars share the events' scale.
             h_flex()
-                .h_full()
+                .id(SharedString::from(format!("{label}-bars")))
+                .flex_1()
+                .min_h_0()
                 .w(relative(cover))
                 .items_end()
                 .children(bars.into_iter().map(|bar| {
@@ -2561,16 +2578,8 @@ fn usage_plot(
                         .flex_1()
                         .h(relative(bar.unwrap_or(0.)))
                         .when(bar.is_some(), |el| el.bg(color))
-                })),
-        )
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .right_0()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(peak),
+                }))
+                .test_support(),
         )
         .into_any_element()
 }

@@ -1599,6 +1599,35 @@ async fn the_stores_table_fits_the_minimum_window_width(cx: &mut TestAppContext)
         );
         assert!(at.size.width >= px(40.), "{id} is readable: {at:?}");
     }
+    // Too narrow for every column: the ones left have the width, and the name says its place.
+    let (row, id) = (
+        "external-secrets-store-secretstores/shop/vault",
+        ElementId::Name,
+    );
+    let name = |cx: &mut TestAppContext| {
+        cx.update_window(t.window, |_, window, _| {
+            window.find(id(format!("{row}/name").into())).bounds()
+        })
+        .unwrap()
+    };
+    assert!(name(cx).size.width >= px(90.), "{:?}", name(cx));
+    let narrow = name(cx).left();
+    gpui_kit::VisualTestContext::from_window(t.window, cx)
+        .simulate_resize(size(px(1400.), px(600.)));
+    draw(cx, &t);
+    draw(cx, &t);
+    let sidebar_moved = name(cx).left() - narrow;
+    assert!(
+        sidebar_moved >= px(84.),
+        "the Kind column is back before it"
+    );
+}
+
+#[test]
+fn a_name_says_its_place_where_no_column_does() {
+    use super::super::external_secrets_draw::placed_name;
+    assert_eq!(placed_name(Some("shop"), "vault"), "shop/vault");
+    assert_eq!(placed_name(None, "vault"), "vault");
 }
 
 // covers UP-129: rows read before a disconnect are no all-clear until they are read again.
