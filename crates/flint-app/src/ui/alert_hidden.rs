@@ -9,7 +9,7 @@
 
 // module-tests: alert_hidden_tests.rs
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use flint_core::alerts::{AlertEvent, AlertKey, HiddenChange};
@@ -18,20 +18,35 @@ use flint_core::problems::Problem;
 use flint_core::suppressions::{Suppression, hides};
 use jiff::Timestamp;
 
-use super::pass::{Standing, Suppressed, SuppressedEntries};
+use super::pass::{Listed, ListedEntries, Standing};
 use super::{AlertOrigin, AlertTracker, Delivery, RecentAlert};
 
 impl AlertTracker {
-    /// The entries marked suppressed, by cluster.
-    pub(super) fn suppressed_entries(&self) -> SuppressedEntries {
-        let mut entries = SuppressedEntries::new();
-        for recent in self.recent.iter().filter(|r| r.suppressed) {
-            if let AlertEvent::Raised(alert) = &recent.event {
+    /// The entries whose problem goes on as far as the inbox knows, by cluster: those marked
+    /// suppressed, and the newest of each other alert if it is a raise that is not over.
+    pub(super) fn listed_entries(&self) -> ListedEntries {
+        let mut entries = ListedEntries::new();
+        let mut seen = HashSet::new();
+        let marked = self.recent.iter().filter(|r| r.suppressed);
+        let newest = self.recent.iter().rev().filter(|r| !r.suppressed);
+        for recent in marked.chain(newest) {
+            let Some(key) = recent.key() else {
+                continue;
+            };
+            let first = seen.insert((&recent.notification.cluster, recent.server(), key));
+            let going_on = matches!(recent.event, AlertEvent::Raised(_))
+                && recent.recovered_at().is_none()
+                && !recent.never_told();
+            if recent.suppressed || (first && going_on) {
                 let cluster = Arc::clone(&recent.notification.cluster);
-                entries.entry(cluster).or_default().push(Suppressed {
+                entries.entry(cluster).or_default().push(Listed {
                     server: recent.server().map(str::to_owned),
-                    key: alert.key.clone(),
-                    told: recent.delivery != Delivery::Suppressed,
+                    key: key.clone(),
+                    // The recovery of one from before recoveries were noted may have been told.
+                    told: recent.delivery != Delivery::Suppressed
+                        && !recent.in_summary
+                        && (recent.suppressed || recent.notes_recovery),
+                    hidden: recent.suppressed,
                 });
             }
         }
@@ -100,10 +115,13 @@ impl AlertTracker {
                     }
                     entry.changed();
                 } else {
+                    // It is not told, so it takes no other's place: it is told once it shows.
+                    if !self.has_room() {
+                        return;
+                    }
                     // An older one no longer needs anyone: the new one stands for what goes on.
                     if let Some(at) = self.open_entry(cluster, server, &alert.key) {
-                        self.recent[at].acknowledged = true;
-                        self.recent[at].changed();
+                        self.recent[at].set_acknowledged(true);
                     }
                     let event = AlertEvent::Raised(alert);
                     quietly(self, event, |entry| entry.suppressed = true);
@@ -115,9 +133,7 @@ impl AlertTracker {
                 };
                 let told = entry.delivery != Delivery::Suppressed;
                 entry.suppressed = false;
-                entry.acknowledged = true;
-                entry.snoozed_until = None;
-                entry.changed();
+                entry.set_acknowledged(true);
                 if told && let AlertEvent::Raised(alert) = entry.event.clone() {
                     let event = AlertEvent::Resolved(alert);
                     quietly(self, event, |entry| entry.acknowledged = true);
@@ -129,10 +145,7 @@ impl AlertTracker {
                 };
                 // Entered as any alert that is due, only not sent on its own.
                 let event = entry.event.clone();
-                let tag = self.enter(event, &of.origin, &of.label, false, now).tag;
-                if of.deliver {
-                    self.delivered(&tag, Delivery::Summarised);
-                }
+                self.enter_summarised(event, of, now);
             }
         }
     }
@@ -219,8 +232,7 @@ impl AlertTracker {
             return self.recent.remove(at);
         }
         entry.suppressed = false;
-        entry.acknowledged = true;
-        entry.changed();
+        entry.set_acknowledged(true);
         None
     }
 }

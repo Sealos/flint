@@ -32,6 +32,9 @@ use gpui_kit::*;
 
 use super::action_log::ActionLogView;
 use super::alert_center::AlertGoal;
+use super::alert_center::menu::{
+    Choices as AlertChoices, Scope as AlertScope, render_button as render_alerts_button,
+};
 use super::closing;
 use super::cluster_tag;
 use super::clusters::{
@@ -2736,6 +2739,7 @@ impl Workspace {
             coverage,
             problems,
             pinned,
+            muted,
             details,
         } = status;
         let keep_badge = keep_view
@@ -2780,6 +2784,7 @@ impl Workspace {
 
         let tip = (name.clone(), self.model.clone(), self.nav.clone());
         let rename = name.clone();
+        let model = self.model.clone();
         let control_title = control_name(&title, &name);
         let row = h_flex()
             .id(SharedString::from(format!("cluster-{name}")))
@@ -2830,6 +2835,17 @@ impl Workspace {
                         .flex_none()
                         .text_color(theme.muted_foreground)
                         .child(Icon::new(FlintIcon::Pin).size_3())
+                        .test_support(),
+                )
+            })
+            .when(muted, |row| {
+                row.child(
+                    div()
+                        .id(SharedString::from(format!("cluster-muted-{name}")))
+                        .aria_label("Alerts off")
+                        .flex_none()
+                        .text_color(theme.muted_foreground)
+                        .child(Icon::new(FlintIcon::BellOff).size_3())
                         .test_support(),
                 )
             })
@@ -3012,6 +3028,11 @@ impl Workspace {
                     )),
                 )
             });
+            let alerts = AlertChoices::of(model.read(cx), &rename);
+            let menu = match alerts {
+                Some(alerts) => alerts.submenu("Alerts".to_owned(), menu, window, cx),
+                None => menu,
+            };
             cluster_tag::tag_submenu(menu, rename.clone(), endpoint, tag, window, cx)
         })
         .into_any_element()
@@ -3197,7 +3218,10 @@ impl Workspace {
             watch_mode.into_any_element(),
         ]
         .into_iter()
-        .chain(super::alert_center::render_button(cx).map(IntoElement::into_any_element))
+        .chain(
+            render_alerts_button(AlertScope::Cluster(name.clone()), cx)
+                .map(IntoElement::into_any_element),
+        )
         .collect();
         let actions = vec![keep_watching.into_any_element()];
         header_shell(
@@ -3265,7 +3289,10 @@ impl Workspace {
             .tooltip(per_cluster);
         let status = vec![namespaces.into_any_element(), watch_mode.into_any_element()]
             .into_iter()
-            .chain(super::alert_center::render_button(cx).map(IntoElement::into_any_element))
+            .chain(
+                render_alerts_button(AlertScope::Set(self.set_alert_members(cx)), cx)
+                    .map(IntoElement::into_any_element),
+            )
             .collect();
         let actions = vec![keep_watching.into_any_element()];
         header_shell(

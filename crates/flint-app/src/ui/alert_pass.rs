@@ -34,7 +34,7 @@ use std::sync::Arc;
 
 use flint_core::alerts::{
     AlertConfig, AlertEngine, AlertEvent, AlertKey, ClusterLimitReached, ClusterSnapshot,
-    CoverageLoss, HiddenChange, OutageChange,
+    CoverageLoss, HiddenChange, OutageChange, Recovery,
 };
 use flint_core::discovery::ClusterDiscovery;
 use flint_core::problems::{Problem, ProblemKind};
@@ -45,10 +45,7 @@ use gpui_kit::Task;
 use jiff::{SignedDuration, Timestamp};
 
 use super::outage::OpenOutages;
-use super::{
-    ALL_KINDS, AlertOrigin, AlertTracker, Reading, UNWATCHED_GRACE, coverage_loss,
-    out_of_scope_kinds,
-};
+use super::{AlertOrigin, AlertTracker, Reading, UNWATCHED_GRACE, Unjudged, coverage_loss};
 use crate::notifications::Notification;
 
 /// What decides a pass for one cluster, besides what its feed holds.
@@ -148,9 +145,8 @@ impl Held {
         let (Self::Feed { snapshot, .. } | Self::Kept { snapshot, .. }) = self else {
             return None;
         };
-        let vouched = snapshot_is_read(snapshot)
-            && !snapshot.unchecked.contains(&kind)
-            && !out_of_scope(self.reading()).contains(&kind);
+        let vouched =
+            snapshot_is_read(snapshot) && !self.reading().unjudged().unchecked.contains(&kind);
         let all = snapshot.problems.iter().chain(&*snapshot.hidden);
         vouched.then(|| all.cloned().collect())
     }
@@ -177,17 +173,19 @@ impl Held {
     }
 }
 
-/// An entry of the inbox whose problem a suppression hid when it was last checked.
+/// An entry of the inbox whose problem goes on as far as the inbox knows.
 #[derive(Clone, Debug)]
-pub(super) struct Suppressed {
+pub(super) struct Listed {
     pub(super) server: Option<String>,
     pub(super) key: AlertKey,
     /// It had an alert of its own, and that was not held back.
     pub(super) told: bool,
+    /// A suppression hid it when it was last checked.
+    pub(super) hidden: bool,
 }
 
-/// [`Suppressed`] entries by cluster.
-pub(super) type SuppressedEntries = HashMap<Arc<str>, Vec<Suppressed>>;
+/// [`Listed`] entries by cluster.
+pub(super) type ListedEntries = HashMap<Arc<str>, Vec<Listed>>;
 
 /// What was known of every cluster at one time.
 pub(super) struct Seen {
@@ -202,7 +200,7 @@ pub(super) struct PassInput {
     /// What the passes dropped since the last one taken read, oldest first.
     earlier: Vec<Seen>,
     seen: Seen,
-    suppressed: SuppressedEntries,
+    listed: ListedEntries,
     outages: OpenOutages,
 }
 
@@ -216,12 +214,12 @@ impl PassInput {
         held: Vec<Held>,
         now: Timestamp,
     ) -> Self {
-        let suppressed = inbox.begin(&view, now);
+        let listed = inbox.begin(&view, now);
         let outages = inbox.begin_outages(&view, now);
         Self {
             earlier,
             seen: Seen { view, held, now },
-            suppressed,
+            listed,
             outages,
         }
     }
@@ -236,7 +234,7 @@ impl PassInput {
             judge.set_coverage_loss_after(view.grace);
             let mut found = Found::default();
             for seen in self.earlier.iter().chain([&self.seen]) {
-                judge.observe(view, seen, &self.suppressed, &self.outages, &mut found);
+                judge.observe(view, seen, &self.listed, &self.outages, &mut found);
             }
             Judged {
                 judge: Arc::new(judge),
@@ -284,6 +282,8 @@ impl Judged {
 enum Change {
     /// To enter and send.
     Tell(AlertEvent),
+    /// Recovered with no event of its own: the inbox follows it, and nothing is sent.
+    Recovered(Recovery),
     /// Of an outage already told: the inbox follows it, and nothing is sent.
     Outage(OutageChange),
     /// Of a group a suppression hides or hid: the inbox follows it, and nothing is raised for it.
@@ -396,7 +396,7 @@ impl AlertJudge {
         &mut self,
         view: &View,
         seen: &Seen,
-        suppressed: &SuppressedEntries,
+        going_on: &ListedEntries,
         outages: &OpenOutages,
         found: &mut Found,
     ) {
@@ -492,16 +492,16 @@ impl AlertJudge {
                         && found.recalled.insert(Arc::clone(&input.cluster))
                     {
                         let server = input.origin.pin.server.as_deref();
-                        let listed = suppressed.get(&input.cluster);
-                        let listed = listed
-                            .into_iter()
-                            .flatten()
-                            .filter(|s| s.server.as_deref() == server);
-                        self.engine_of(&input.cluster).recall(
-                            &input.cluster,
-                            now,
-                            listed.map(|s| (&s.key, s.told)),
-                        );
+                        let listed = going_on.get(&input.cluster);
+                        let of = |hidden: bool| {
+                            (listed.into_iter().flatten())
+                                .filter(move |l| l.hidden == hidden)
+                                .filter(|l| l.server.as_deref() == server)
+                                .map(|l| (&l.key, l.told))
+                        };
+                        let engine = self.engine_of(&input.cluster);
+                        engine.recall(&input.cluster, now, of(true));
+                        engine.recall_open(&input.cluster, now, of(false));
                     }
                     let shown = Shown::of(input, snapshot, now);
                     self.read(input, reading, snapshot, &shown, &mut found.checked, now)
@@ -524,15 +524,17 @@ impl AlertJudge {
                 self.origins.remove(&input.cluster);
             }
             self.take_outage_changes(&input.cluster, now, found);
-            let hidden = self
-                .engine_of(&input.cluster)
-                .take_hidden_changes(&input.cluster);
+            let engine = self.engine_of(&input.cluster);
+            // First: a problem that recovered can be there again in the same pass.
+            let recovered = engine.take_recovered(&input.cluster);
+            let hidden = engine.take_hidden_changes(&input.cluster);
             let hidden = hidden.into_iter().map(Change::Hidden);
             // What is left of a group can be hidden once the part that showed has recovered.
             let (over, events): (Vec<_>, Vec<_>) =
                 (events.into_iter()).partition(|event| matches!(event, AlertEvent::Resolved(_)));
             let over = over.into_iter().map(Change::Tell);
-            let changes = over
+            let changes = (recovered.into_iter().map(Change::Recovered))
+                .chain(over)
                 .chain(hidden)
                 .chain(events.into_iter().map(Change::Tell));
             (found.changes).extend(changes.map(|change| (Arc::clone(&input.cluster), change, now)));
@@ -561,20 +563,7 @@ impl AlertJudge {
         checked: &mut BTreeSet<Arc<str>>,
         now: Timestamp,
     ) -> Result<Vec<AlertEvent>, ClusterLimitReached> {
-        let out_of_scope = out_of_scope(reading);
-        let mut unchecked = snapshot.unchecked.clone();
-        // A kind out of scope is not vouched for at all, even in part.
-        let partial: Vec<ProblemKind> = snapshot
-            .partial
-            .iter()
-            .filter(|kind| !out_of_scope.contains(kind))
-            .copied()
-            .collect();
-        for kind in out_of_scope {
-            if !unchecked.contains(&kind) {
-                unchecked.push(kind);
-            }
-        }
+        let Unjudged { unchecked, partial } = reading.unjudged();
         let full = snapshot.availability == Availability::Checked
             && unchecked.is_empty()
             && snapshot.unverified.is_empty();
@@ -709,15 +698,6 @@ impl AlertJudge {
     }
 }
 
-/// The kinds a check with `reading` does not vouch for.
-fn out_of_scope(reading: Reading<'_>) -> Vec<ProblemKind> {
-    match reading {
-        Reading::Kept { coverage, .. } => coverage.unchecked(),
-        Reading::Feed { discovery, .. } => out_of_scope_kinds(discovery),
-        _ => ALL_KINDS.to_vec(),
-    }
-}
-
 /// Whether `snapshot` read anything of its cluster.
 fn snapshot_is_read(snapshot: &TelemetrySnapshot) -> bool {
     !matches!(snapshot.alert_snapshot(), ClusterSnapshot::Unavailable)
@@ -754,8 +734,8 @@ impl<'a> Shown<'a> {
 
 impl AlertTracker {
     /// Brings the inbox in line with the clusters of a pass about to start, and returns what it
-    /// lists as suppressed.
-    pub(super) fn begin(&mut self, view: &View, now: Timestamp) -> SuppressedEntries {
+    /// lists as going on.
+    pub(super) fn begin(&mut self, view: &View, now: Timestamp) -> ListedEntries {
         let clusters = view.by_cluster();
         self.purge_removed(|cluster| {
             let standing = clusters.get(cluster)?;
@@ -763,7 +743,7 @@ impl AlertTracker {
         });
         self.resume(now, |cluster| Some(clusters.get(cluster)?.origin.clone()));
         self.cancel_pending(|cluster| clusters.get(cluster).is_some_and(|c| !c.deliver));
-        self.suppressed_entries()
+        self.listed_entries()
     }
 
     /// Enters the answer of a pass that still [holds](Judged::holds), and returns what to send.
@@ -783,6 +763,7 @@ impl AlertTracker {
                     let notification = self.enter(event, &of.origin, &of.label, of.deliver, now);
                     sent.extend(of.deliver.then_some(notification));
                 }
+                Change::Recovered(recovery) => self.recovered(recovery, of, now),
                 Change::Outage(change) => self.follow_outage(change, &cluster, of, now),
                 Change::Hidden(change) => {
                     self.follow_hidden(change, &cluster, of, now);

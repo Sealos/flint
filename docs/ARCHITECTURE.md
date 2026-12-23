@@ -1238,7 +1238,8 @@ generous rows, and the keyboard is a primary way to use the app.
   by `AlertKey` across raise and resolution events. The file is owner-only because it keeps server URLs. Saved on each
   change and on quit, merged with the file under a cross-process lock, since Flint processes on different
   kubeconfigs share the directory. A file that is unreadable, too large or of another version reads as empty, and one
-  bad record is skipped alone. A record is listed once its context shows the same server, compared exactly, and gets
+  bad record is skipped alone. An older Flint that writes the file drops what it does not know: which problems
+  recovered, and when an alert was acknowledged or snoozed. A record is listed once its context shows the same server, compared exactly, and gets
   a tag of the new run.
 - `actions.jsonl`: what Flint changed on clusters (`action_log`, UP-166). Every object write goes through
   `CoreHandle::run_write_entry`, which adds one entry once the cluster has answered or the write was refused, a fleet

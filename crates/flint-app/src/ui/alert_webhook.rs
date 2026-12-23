@@ -101,10 +101,24 @@ pub fn error(cx: &App) -> Option<&str> {
     cx.try_global::<AlertWebhooks>()?.error.as_deref()
 }
 
-/// Whether the saved file could not be read, so nothing may be added over it.
+/// Whether the saved file could not be read, so nothing may be added over it. See [`paused`].
 pub fn unreadable(cx: &App) -> bool {
     cx.try_global::<AlertWebhooks>()
         .is_some_and(|hooks| hooks.unreadable)
+}
+
+/// Why nothing is sent to any webhook now, if the saved file cannot be read. What was loaded
+/// before stays listed, so this goes before any other state.
+pub fn paused(cx: &App) -> Option<String> {
+    let hooks = cx.try_global::<AlertWebhooks>()?;
+    hooks.unreadable.then(|| {
+        let why = hooks.error.as_deref().unwrap_or("could not read it");
+        format!(
+            "{} cannot be read, so nothing is sent. Flint {}.",
+            alert_webhook::STORE_FILE,
+            why.trim_end_matches('.')
+        )
+    })
 }
 
 /// The last delivery to `destination` this run.
@@ -170,10 +184,17 @@ pub fn reload(cx: &mut App) -> Task<()> {
         let read = reading.await;
         let retry = cx.update(|cx| {
             let hooks = cx.global_mut::<AlertWebhooks>();
+            let was_unreadable = hooks.unreadable;
             if hooks.changes == since {
                 adopt(hooks, read);
             }
-            hooks.lingering.clone()
+            let changed = hooks.unreadable != was_unreadable;
+            let lingering = hooks.lingering.clone();
+            // Said on screens that follow no webhook change: Alerts and its menu.
+            if changed {
+                cx.refresh_windows();
+            }
+            lingering
         });
         if !retry.is_empty() {
             let cleaning = cx.update(|cx| {
@@ -376,7 +397,11 @@ fn change(
                 }
                 Err((true, why)) => Err(why),
                 Err((false, why)) => {
-                    hooks.error = Some(why.clone());
+                    // It may be the file that can't be read any more.
+                    refresh(hooks);
+                    if !hooks.unreadable {
+                        hooks.error = Some(why.clone());
+                    }
                     Err(why)
                 }
             }

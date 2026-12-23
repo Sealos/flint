@@ -23,15 +23,16 @@ use gpui_kit::component::{ActiveTheme as _, Theme, WindowExt as _};
 use gpui_kit::*;
 
 use super::super::alert_center::SendTestNotification;
+use super::super::alert_reach::Reach;
 use super::super::confirm::{self, DialogText};
 use super::super::registry::{Bind, Forward, Guards, OnView};
 use super::super::settings_draft::{Change, SettingsDraft};
 use super::super::settings_keep_watching::KeepWatchingColumn;
 use super::super::settings_view::{
     self, ActivateSettingsControl, AlertsNotes, CloseSettings, CopySettingsPath, EditAppearance,
-    EditDesktopNotifications, EditKeymap, EditWatchMode, NextSettingsControl, OpenSettings,
-    PreviousSettingsControl, RevealSettingsFile, RevertSettings, SaveSettings, Saving,
-    ShowSettingsSection, Stop, Then,
+    EditDesktopNotifications, EditKeymap, EditWatchMode, FixClusterAlerts, NextSettingsControl,
+    OpenSettings, PreviousSettingsControl, RevealSettingsFile, RevertSettings, SaveSettings,
+    Saving, ShowSettingsSection, Stop, Then,
 };
 #[cfg(any(test, feature = "automation"))]
 use super::super::view_state::SettingsState;
@@ -112,6 +113,7 @@ impl Workspace {
         .when::<EditAppearance>(editable)
         .when::<EditKeymap>(editable)
         .when::<EditDesktopNotifications>(editable)
+        .when::<FixClusterAlerts>(open)
         .when::<EditWatchMode>(editable)
         // A threshold still being typed is entered by Save, which then checks the draft,
         // and dropped by Revert.
@@ -145,6 +147,9 @@ impl Workspace {
             ws.edit_settings(Change::Appearance(action.appearance), cx)
         })
         .bind::<EditKeymap>(|ws, action, _, cx| ws.edit_settings(Change::Keymap(action.keymap), cx))
+        .bind::<FixClusterAlerts>(|ws, action, window, cx| {
+            ws.fix_cluster_alerts(&action.cluster, window, cx)
+        })
         .bind::<EditDesktopNotifications>(|ws, action, _, cx| {
             ws.edit_settings(Change::DesktopNotifications(action.enabled), cx)
         })
@@ -336,6 +341,25 @@ impl Workspace {
     pub(super) fn can_save_settings(&self, cx: &App) -> bool {
         self.settings_page.saving.is_none()
             && settings_view::can_save(&self.settings_page.draft, self.settings_invalid(cx))
+    }
+
+    /// Goes to where `cluster` can be made to alert: Cluster overrides when a setting turns its
+    /// alerts off, else Home, which has its sign-in and says why it can't be read. With unsaved
+    /// edits, closing asks about them and Settings stays.
+    fn fix_cluster_alerts(&mut self, cluster: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // As its row says, not by name in kubeconfig, which a watched cluster can be missing from.
+        let in_settings = Reach::from_app(cx).is_some_and(|reach| {
+            (reach.silent()).any(|c| c.cluster == cluster && c.state.fixed_in_settings())
+        });
+        if in_settings {
+            self.show_settings_section(settings_view::Section::ClusterOverrides, window, cx);
+            self.show_override_of(cluster, window, cx);
+            return;
+        }
+        self.close_settings(window, cx);
+        if !self.settings_page.open {
+            self.open_home(window, cx);
+        }
     }
 
     pub(super) fn show_settings_section(
@@ -546,12 +570,14 @@ impl Workspace {
         let layout = self.overrides_layout(cx);
         let kubeconfigs = self.settings_kubeconfigs(cx);
         let webhooks = super::super::alert_webhook::destinations(cx).len();
+        let silent = Reach::from_app(cx).map_or(0, |reach| reach.silent().count());
         let stops = settings_view::stops(
             self.settings_page.section,
             banners,
             layout,
             kubeconfigs,
             webhooks,
+            silent,
         );
         let at = self
             .settings_page
@@ -581,12 +607,14 @@ impl Workspace {
         let layout = self.overrides_layout(cx);
         let kubeconfigs = self.settings_kubeconfigs(cx);
         let webhooks = super::super::alert_webhook::destinations(cx).len();
+        let silent = Reach::from_app(cx).map_or(0, |reach| reach.silent().count());
         if !settings_view::stops(
             self.settings_page.section,
             banners,
             layout,
             kubeconfigs,
             webhooks,
+            silent,
         )
         .contains(&stop)
         {
@@ -617,6 +645,12 @@ impl Workspace {
             }
             Stop::SendTestNotification => {
                 window.dispatch_action(Box::new(SendTestNotification), cx)
+            }
+            Stop::FixAlerts(index) => {
+                let reach = Reach::from_app(cx).unwrap_or_default();
+                if let Some(silent) = reach.silent().nth(index) {
+                    self.fix_cluster_alerts(&silent.cluster, window, cx);
+                }
             }
             Stop::WatchMode(mode) => self.edit_settings(Change::WatchMode(mode), cx),
             Stop::Threshold(stop) => self.activate_threshold_stop(stop, window, cx),
@@ -705,6 +739,10 @@ impl Workspace {
         state.alerts_refusal = notes.refusal.filter(|_| alerts.is_on());
         state.alerts_delivery = notes.delivery;
         state.alerts_test = notes.test;
+        state.alerts_reach = notes.reach.as_ref().map(Reach::report);
+        state.alerts_silent = (notes.reach.iter().flat_map(Reach::silent))
+            .map(|silent| silent.cluster.clone())
+            .collect();
         state.webhook = super::super::settings_webhook::view_state(
             &self.settings_page.webhook,
             &notes.webhooks,

@@ -171,6 +171,10 @@ impl TrackerInput<'_> {
 }
 
 impl super::AlertTracker {
+    pub(super) fn bulk_action_on_all(&self) -> super::AcknowledgeAllAlerts {
+        self.bulk_action(self.recent().map(|r| r.notification.tag.as_str()))
+    }
+
     pub(super) fn record(
         &mut self,
         event: AlertEvent,
@@ -617,7 +621,7 @@ fn a_resolved_problem_can_raise_a_fresh_unacknowledged_alert() {
     ));
     assert_eq!(tracker.unacknowledged_count(), 0);
 
-    let all = tracker.bulk_action();
+    let all = tracker.bulk_action_on_all();
     tracker.acknowledge_all(&all);
     assert!(tracker.recent().all(|r| r.acknowledged));
     let sent = feed(&mut tracker, &prod, vec![bad_node(PROD, "n1")], at(1225));
@@ -672,7 +676,7 @@ fn a_feed_restarting_while_connected_keeps_open_alerts() {
 fn a_long_outage_is_reported_once_and_recovery_raises_nothing_old() {
     let prod = connected(PROD);
     let mut tracker = tracker();
-    raised(&mut tracker, &prod, "n1");
+    let first = raised(&mut tracker, &prod, "n1");
     let lost = summary(
         PROD,
         ConnectionState::Failed(flint_core::SafeErrorText::reduced("x")),
@@ -689,7 +693,67 @@ fn a_long_outage_is_reported_once_and_recovery_raises_nothing_old() {
     let back = feed(&mut tracker, &prod, vec![bad_node(PROD, "n1")], at(950));
     assert_eq!(back.len(), 1);
     assert!(back[0].title.starts_with("Cluster available"));
-    assert_eq!(tracker.unacknowledged_count(), 2);
+    // The outage is over. The problem from before it is not said to be.
+    assert_eq!(tracker.unacknowledged_count(), 1);
+    let recovered = |tag: &str| tracker.find(tag).unwrap().recovered_at();
+    assert_eq!(recovered(&reported[0].tag), Some(at(950)));
+    assert_eq!(recovered(&first.tag), None);
+}
+
+#[test]
+fn a_recovered_problem_is_no_longer_open_and_a_second_raise_is() {
+    let prod = connected(PROD);
+    let mut tracker = tracker();
+    let first = raised(&mut tracker, &prod, "n1");
+    feed(&mut tracker, &prod, vec![], at(610));
+    assert_eq!(
+        tracker.find(&first.tag).unwrap().recovered_at(),
+        None,
+        "clear for too short a time to be called recovered"
+    );
+    let resolved = feed(&mut tracker, &prod, vec![], at(1210));
+    let entry = tracker.find(&first.tag).unwrap();
+    assert_eq!(entry.recovered_at(), Some(at(1210)));
+    assert!(!entry.acknowledged, "recovering acknowledges nothing");
+    assert_eq!(tracker.find(&resolved[0].tag).unwrap().recovered_at(), None);
+    assert_eq!(tracker.unacknowledged_count(), 0);
+
+    let again = feed(&mut tracker, &prod, vec![bad_node(PROD, "n1")], at(1225));
+    assert_eq!(tracker.find(&again[0].tag).unwrap().recovered_at(), None);
+    assert_eq!(
+        tracker.find(&first.tag).unwrap().recovered_at(),
+        Some(at(1210))
+    );
+    assert_eq!(tracker.unacknowledged_count(), 1);
+
+    // Read back in another run, the first is still recovered.
+    let mut later = super::AlertTracker::new("later".to_owned());
+    later.restore(tracker.incidents());
+    later.resume(at(1300), |_| Some(AlertOrigin::of(&prod)));
+    let recovered = later.recent().filter(|r| r.recovered_at().is_some());
+    assert_eq!(recovered.count(), 1);
+}
+
+#[test]
+fn a_recovery_ends_only_the_same_problem_of_the_same_cluster_and_server() {
+    let prod = connected(PROD);
+    let mut tracker = tracker();
+    let first = raised(&mut tracker, &prod, "n1").tag;
+    let AlertEvent::Raised(alert) = tracker.find(&first).unwrap().event.clone() else {
+        panic!("not a raise");
+    };
+    let mut elsewhere = alert.clone();
+    elsewhere.cluster = "other".into();
+    let mut moved = connected(PROD);
+    moved.info.server = Some("https://moved.example:6443".into());
+    let mut end = |alert: &flint_core::alerts::Alert, cluster: &ClusterSummary| {
+        let input = input(cluster, Reading::NotWatched);
+        tracker.record(AlertEvent::Resolved(alert.clone()), &input, at(700));
+        tracker.find(&first).unwrap().recovered_at()
+    };
+    assert_eq!(end(&elsewhere, &connected("other")), None);
+    assert_eq!(end(&alert, &moved), None, "another server");
+    assert_eq!(end(&alert, &prod), Some(at(700)));
 }
 
 #[test]
@@ -2209,7 +2273,7 @@ async fn acknowledging_in_the_inbox_updates_the_rows_and_count(cx: &mut TestAppC
     assert_eq!(state(cx).unacknowledged, 2);
     assert_eq!(
         t.label(cx, "alerts-menu").as_deref(),
-        Some("Alerts: off (2)")
+        Some("Alerts: off here (2)")
     );
     t.dispatch(cx, "workspace::ShowAlerts", serde_json::Value::Null)
         .unwrap();
@@ -3570,7 +3634,7 @@ fn a_restored_alert_whose_context_loses_its_server_leaves_the_inbox_untouched() 
     tracker.observe(&[input(&serverless, Reading::NotWatched)], at(800));
     assert_eq!(tracker.recent().count(), 0);
     assert_eq!(tracker.unacknowledged_count(), 0, "not on the badge");
-    let all = tracker.bulk_action();
+    let all = tracker.bulk_action_on_all();
     tracker.acknowledge_all(&all);
     assert_eq!(tracker.incidents(), before.incidents(), "kept as it was");
 
@@ -3917,7 +3981,7 @@ fn bulk_acknowledgement_skips_new_and_changed_alerts() {
     let prod = connected(PROD);
     let mut tracker = tracker();
     let first = raised(&mut tracker, &prod, "n1");
-    let action = tracker.bulk_action();
+    let action = tracker.bulk_action_on_all();
     tracker.snooze(&first.tag, at(601), 1);
     let sent = feed(
         &mut tracker,
@@ -3929,7 +3993,7 @@ fn bulk_acknowledgement_skips_new_and_changed_alerts() {
     tracker.acknowledge_all(&action);
     assert!(tracker.find(&first.tag).unwrap().snoozed_until.is_some());
     assert!(!tracker.find(&sent[0].tag).unwrap().acknowledged);
-    let all = tracker.bulk_action();
+    let all = tracker.bulk_action_on_all();
     tracker.acknowledge_all(&all);
     assert!(
         tracker
@@ -3938,33 +4002,183 @@ fn bulk_acknowledgement_skips_new_and_changed_alerts() {
     );
 }
 
+/// The inbox of a run before, read back with the same clusters listed, and an engine that saw none
+/// of it.
+fn next_run(before: &AlertTracker) -> AlertTracker {
+    let mut tracker = AlertTracker::new("later".to_owned());
+    tracker.restore(before.incidents());
+    tracker
+}
+
+#[test]
+fn an_alert_of_an_earlier_run_goes_on_until_its_recovery_is_told() {
+    let prod = connected(PROD);
+    for still_there in [false, true] {
+        let mut first_run = tracker();
+        raised(&mut first_run, &prod, "n1");
+        let mut tracker = next_run(&first_run);
+        let problems = |there: bool| there.then(|| bad_node(PROD, "n1")).into_iter().collect();
+        // Told before, so not again.
+        assert!(feed(&mut tracker, &prod, problems(still_there), at(700)).is_empty());
+        assert_eq!(tracker.unacknowledged_count(), 1);
+        assert!(feed(&mut tracker, &prod, vec![], at(701)).is_empty());
+        assert_eq!(
+            tracker.unacknowledged_count(),
+            1,
+            "clear for too short a time"
+        );
+        let told = feed(&mut tracker, &prod, vec![], at(1310));
+        assert_eq!(told.len(), 1, "{told:?}");
+        let raise = (tracker.recent())
+            .find(|r| matches!(r.event, AlertEvent::Raised(_)))
+            .unwrap();
+        assert_eq!(raise.recovered_at(), Some(at(1310)));
+        assert_eq!(tracker.unacknowledged_count(), 0);
+        // Another run after that has nothing left to tell.
+        let mut later = next_run(&tracker);
+        feed(&mut later, &prod, vec![], at(1400));
+        assert!(feed(&mut later, &prod, vec![], at(2100)).is_empty());
+    }
+}
+
+#[test]
+fn an_alert_of_an_earlier_run_stays_open_while_its_cluster_cannot_be_checked() {
+    let prod = connected(PROD);
+    let mut first_run = tracker();
+    raised(&mut first_run, &prod, "n1");
+    let mut tracker = next_run(&first_run);
+    for second in [700, 1400, 2100] {
+        let mut unchecked = snapshot(PROD, vec![], at(second));
+        unchecked.unchecked = ALL_KINDS.to_vec();
+        let discovery = complete();
+        let reading = Reading::Feed {
+            snapshot: &unchecked,
+            discovery: Some(&discovery),
+        };
+        assert!(
+            tracker
+                .observe(&[input(&prod, reading)], at(second))
+                .is_empty()
+        );
+    }
+    assert_eq!(tracker.unacknowledged_count(), 1);
+}
+
+#[test]
+fn a_recovery_told_only_in_a_summary_has_an_entry_that_says_so() {
+    let prod = connected(PROD);
+    let mut tracker = tracker();
+    feed(&mut tracker, &prod, vec![], at(0));
+    let limit = AlertConfig::default().burst_limit as usize;
+    // One more than one window tells, raised over two.
+    let nodes = |count: usize| (0..count).map(|i| bad_node(PROD, &format!("n{i}")));
+    feed(&mut tracker, &prod, nodes(limit).collect(), at(10));
+    feed(&mut tracker, &prod, nodes(limit + 1).collect(), at(1000));
+    assert_eq!(tracker.unacknowledged_count(), limit + 1);
+    feed(&mut tracker, &prod, vec![], at(1010));
+    feed(&mut tracker, &prod, vec![], at(1610));
+    let recoveries = |tracker: &AlertTracker, summarised: bool| {
+        (tracker.recent())
+            .filter(|r| matches!(r.event, AlertEvent::Resolved(_)))
+            .filter(|r| (r.delivery == Delivery::Summarised) == summarised)
+            .count()
+    };
+    assert_eq!(recoveries(&tracker, false), limit);
+    assert_eq!(recoveries(&tracker, true), 1);
+    let open = (tracker.recent())
+        .filter(|r| matches!(r.event, AlertEvent::Raised(_)) && r.recovered_at().is_none());
+    assert_eq!(open.count(), 0);
+    assert_eq!(tracker.unacknowledged_count(), 0);
+}
+
+/// A summary counts them whether or not anything is sent, so Home counts each once.
+#[test]
+fn what_a_summary_counts_is_known_also_with_alerts_off() {
+    let prod = connected(PROD);
+    let discovery = complete();
+    let mut tracker = tracker();
+    let limit = AlertConfig::default().burst_limit as usize;
+    let mut check = |count: usize, second: i64| {
+        let nodes = (0..count).map(|i| bad_node(PROD, &format!("n{i}")));
+        let read = snapshot(PROD, nodes.collect(), at(second));
+        let sent = tracker.observe(&[quiet(&prod, feed_of(&read, &discovery))], at(second));
+        assert!(sent.is_empty(), "{sent:?}");
+    };
+    check(0, 0);
+    check(limit, 10);
+    check(limit + 1, 1000);
+    check(0, 1010);
+    check(0, 1610);
+    let counted: Vec<_> = tracker.recent().filter(|r| r.in_summary).collect();
+    assert_eq!(counted.len(), 1, "{counted:?}");
+    assert!(matches!(counted[0].event, AlertEvent::Resolved(_)));
+    assert_eq!(counted[0].delivery, Delivery::Off, "nothing was sent");
+    // Also after a restart.
+    let mut later = next_run(&tracker);
+    feed(&mut later, &prod, vec![], at(1700));
+    assert_eq!(later.recent().filter(|r| r.in_summary).count(), 1);
+}
+
+/// An older Flint told some recoveries only in a summary and left what they ended open.
+#[test]
+fn an_alert_an_older_version_left_open_ends_quietly() {
+    let prod = connected(PROD);
+    for still_there in [false, true] {
+        let mut first_run = tracker();
+        raised(&mut first_run, &prod, "n1");
+        let mut saved = first_run.incidents();
+        for incident in &mut saved {
+            incident.notes_recovery = false;
+        }
+        let mut tracker = AlertTracker::new("later".to_owned());
+        tracker.restore(saved);
+        let problems = |there: bool| there.then(|| bad_node(PROD, "n1")).into_iter().collect();
+        for (there, second) in [(still_there, 700), (false, 701), (false, 1310)] {
+            let sent = feed(&mut tracker, &prod, problems(there), at(second));
+            assert!(sent.is_empty(), "{sent:?}");
+        }
+        let raise = tracker.recent().next().unwrap();
+        assert_eq!(raise.recovered_at(), Some(at(1310)));
+        assert_eq!(tracker.recent().count(), 1);
+        // It fails again: that is new.
+        let sent = feed(&mut tracker, &prod, problems(true), at(2000));
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(tracker.unacknowledged_count(), 1);
+    }
+}
+
 #[gpui_kit::test]
-async fn header_distinguishes_overrides_from_global_default(cx: &mut TestAppContext) {
+async fn the_last_answer_of_the_system_says_whether_alerts_are_blocked(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
-    cx.update(|cx| super::install_with(&t.model, Arc::new(CountingSender::default()), cx));
-    for (global, choice, readable, want) in [
-        (false, Some(true), true, "Alerts: default off · 1 on"),
-        (false, Some(true), false, "Alerts: paused"),
-        (true, Some(false), true, "Alerts: default on · 1 off"),
-        (true, None, true, "Alerts: on"),
-        (false, None, true, "Alerts: off"),
-    ] {
-        t.model.update(cx, |model, cx| {
-            let settings = Arc::make_mut(&mut model.settings);
-            settings.desktop_notifications = Some(global);
-            settings.cluster_alerts = choice
-                .into_iter()
-                .map(|enabled| flint_core::settings::ClusterAlerts {
-                    context: "kind-alpha".into(),
-                    server: t.server.clone(),
-                    enabled,
-                })
-                .collect();
-            model.settings_error = (!readable).then(|| "Unreadable".into());
-            cx.notify();
-        });
-        cx.run_until_parked();
-        assert_eq!(t.label(cx, "alerts-menu").as_deref(), Some(want));
-    }
+    let center = cx.update(|cx| {
+        super::install_with(&t.model, Arc::new(RefusingSender::default()), cx);
+        cx.global::<super::Alerts>().0.clone()
+    });
+    let blocked = |cx: &TestAppContext| t.model.read_with(cx, |model, _| model.alerts_blocked);
+    assert_eq!(blocked(cx), None);
+    // A refused test.
+    center.update(cx, |center, cx| center.send_test_notification(cx));
+    cx.run_until_parked();
+    let refused = Some("the system does not allow notifications");
+    assert_eq!(blocked(cx), refused);
+    // A check that grants it, though the last delivery was refused.
+    center.update(cx, |center, cx| {
+        center.delivery = Some(Delivery::Refused(DeliveryError::NotPermitted));
+        center.permission_answered(Ok(()), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(blocked(cx), None);
+    center.update(cx, |center, cx| {
+        center.permission_answered(Err(DeliveryError::NotPermitted), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(blocked(cx), refused);
+    // A test that works.
+    center.update(cx, |center, cx| {
+        center.sender = Arc::new(CountingSender::default());
+        center.send_test_notification(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(blocked(cx), None);
 }

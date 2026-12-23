@@ -391,6 +391,7 @@ impl Workspace {
                     cancel: false,
                     unreachable: Some(note),
                     missing: Some(missing.word()),
+                    alerts_off: false,
                     kept: true,
                     moved: None,
                 }

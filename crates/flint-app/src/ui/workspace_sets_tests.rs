@@ -5283,7 +5283,7 @@ async fn watching_a_set_skips_a_member_without_its_own_sign_in_consent(cx: &mut 
     t.wait_for_label(
         cx,
         "set-member-watch-kind-alpha",
-        "kind-alpha: connecting… · alerts on",
+        "kind-alpha: connecting… · alerts on, but not now",
     )
     .await;
 
@@ -7139,6 +7139,82 @@ async fn bottom_sidebar_controls_are_labelled_and_reached_in_focus_order(cx: &mu
         t.model.read_with(cx, |model, _| model.navigation_epoch),
         epoch_before,
         "Enter on New Cluster Set did not connect to a cluster"
+    );
+}
+
+// covers #1395: a set's header names its members and never offers the active cluster's choices.
+#[gpui_kit::test]
+async fn a_sets_alerts_menu_offers_its_members_by_name(cx: &mut TestAppContext) {
+    use crate::ui::alert_center::menu::tests::{configure, in_menu};
+
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_quiet_workspace(cx, dir.path()).await;
+    cx.update(|cx| {
+        crate::ui::alert_center::install_with(
+            &t.model,
+            Arc::new(crate::ui::alert_center::menu::tests::Answering),
+            cx,
+        );
+    });
+    open_both(cx, &t).await;
+    configure(
+        cx,
+        &t,
+        true,
+        &[("kind-beta", false)],
+        &["kind-alpha", "kind-beta"],
+    );
+    assert_eq!(
+        t.label(cx, "alerts-menu").as_deref(),
+        Some("Alerts on for 1 of 2 members")
+    );
+    t.click(cx, "alerts-menu");
+    for item in ["kind-alpha: alerts on", "kind-beta: alerts off"] {
+        assert!(in_menu(cx, &t, item), "{item}");
+    }
+    for item in ["This cluster", "Alerts on", "Alerts off"] {
+        assert!(!in_menu(cx, &t, item), "{item}");
+    }
+}
+
+// covers UP-164: a member whose context now names another server is one that does not alert, and
+// the menu says why.
+#[gpui_kit::test]
+async fn a_sets_alerts_count_a_member_that_changed(cx: &mut TestAppContext) {
+    use crate::ui::alert_center::menu::tests::{configure, in_menu};
+
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_quiet_workspace(cx, dir.path()).await;
+    cx.update(|cx| {
+        crate::ui::alert_center::install_with(
+            &t.model,
+            Arc::new(crate::ui::alert_center::menu::tests::Answering),
+            cx,
+        );
+    });
+    open_both(cx, &t).await;
+    configure(cx, &t, true, &[], &["kind-alpha", "kind-beta"]);
+    assert_eq!(t.label(cx, "alerts-menu").as_deref(), Some("Alerts: on"));
+    let discard = |cx: &mut TestAppContext, member: &str| {
+        t.workspace.update(cx, |ws, cx| {
+            ws.discard_member(member, format!("{member} changed"), cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+    };
+    discard(cx, "kind-beta");
+    assert_eq!(
+        t.label(cx, "alerts-menu").as_deref(),
+        Some("Alerts on for 1 of 2 members")
+    );
+    t.click(cx, "alerts-menu");
+    let changed = format!("kind-beta: {}", crate::ui::set_watch::MEMBER_CHANGED);
+    assert!(in_menu(cx, &t, &changed));
+    t.press(cx, "escape");
+    discard(cx, "kind-alpha");
+    assert_eq!(
+        t.label(cx, "alerts-menu").as_deref(),
+        Some("Alerts on for 0 of 2 members")
     );
 }
 

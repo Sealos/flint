@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use super::super::alert_reach::{Alerting, Silence};
 use flint_core::keep_watching::{
     BackgroundSignIn, KeepWatchView, KeepWatching, MAX_WATCHED_CLUSTERS, SetWatchOutcome,
 };
@@ -269,21 +270,39 @@ fn a_members_state_names_alerts_only_while_it_is_watched() {
         source: FeedSource::Kept,
     };
     assert_eq!(
-        member_state(&Coverage::NotWatched, None, false, None, false, false),
+        member_state(
+            &Coverage::NotWatched,
+            None,
+            false,
+            None,
+            false,
+            Alerting::Off { own: false }
+        ),
         "not watched"
     );
     assert_eq!(
-        member_state(&Coverage::Idle, None, false, None, false, true),
+        member_state(&Coverage::Idle, None, false, None, false, Alerting::On),
         "not watched",
         "alerts on for an unwatched member says nothing"
     );
     assert_eq!(
-        member_state(&watching, None, true, None, false, true),
+        member_state(&watching, None, true, None, false, Alerting::On),
         "watching · alerts on"
     );
     assert_eq!(
-        member_state(&watching, None, true, None, true, true),
+        member_state(&watching, None, true, None, true, Alerting::On),
         "watching · background sign-in on · alerts on"
+    );
+    assert_eq!(
+        member_state(
+            &watching,
+            None,
+            true,
+            None,
+            false,
+            Alerting::But(Silence::Blocked("checks are failing"))
+        ),
+        "watching · alerts on, but checks are failing"
     );
     let confirm = Coverage::NeedsSignIn {
         may_need_browser: false,
@@ -291,8 +310,15 @@ fn a_members_state_names_alerts_only_while_it_is_watched() {
         waiting_for: None,
     };
     assert_eq!(
-        member_state(&confirm, None, false, None, false, true),
-        "sign-in needed · alerts on"
+        member_state(
+            &confirm,
+            None,
+            false,
+            None,
+            false,
+            Alerting::But(Silence::SignIn)
+        ),
+        "sign-in needed · alerts on, but not now"
     );
 }
 
@@ -307,27 +333,48 @@ fn a_member_read_only_by_the_set_is_never_said_to_be_watched() {
     // Slot feed only, and off for this session while the set reads it.
     for session in [None, Some(false)] {
         assert_eq!(
-            member_state(&slot, session, false, None, false, false),
+            member_state(
+                &slot,
+                session,
+                false,
+                None,
+                false,
+                Alerting::Off { own: false }
+            ),
             "connected · alerts off"
         );
     }
     assert_eq!(
-        member_state(&slot, Some(true), true, None, false, true),
+        member_state(&slot, Some(true), true, None, false, Alerting::On),
         "watching · this session · alerts on"
     );
     assert_eq!(
-        member_state(&slot, None, false, Some("starting"), false, false),
+        member_state(
+            &slot,
+            None,
+            false,
+            Some("starting"),
+            false,
+            Alerting::Off { own: false }
+        ),
         "starting · alerts off"
     );
     let lost = Coverage::Reconnecting {
         error: "refused".into(),
     };
     assert_eq!(
-        member_state(&lost, None, false, None, false, false),
+        member_state(
+            &lost,
+            None,
+            false,
+            None,
+            false,
+            Alerting::Off { own: false }
+        ),
         "reconnecting… · alerts off"
     );
     assert_eq!(
-        member_state(&lost, None, true, None, false, true),
+        member_state(&lost, None, true, None, false, Alerting::On),
         "watching · reconnecting… · alerts on"
     );
 }
@@ -337,12 +384,26 @@ fn a_member_with_nothing_connected_says_why() {
     use super::Coverage;
     let connecting = Coverage::Connecting { waiting_for: None };
     assert_eq!(
-        member_state(&connecting, None, false, None, false, false),
+        member_state(
+            &connecting,
+            None,
+            false,
+            None,
+            false,
+            Alerting::Off { own: false }
+        ),
         "connecting… · alerts off"
     );
     let failed = Coverage::Failed(flint_core::SafeErrorText::reduced("refused"));
     assert_eq!(
-        member_state(&failed, None, false, None, false, false),
+        member_state(
+            &failed,
+            None,
+            false,
+            None,
+            false,
+            Alerting::Off { own: false }
+        ),
         "unavailable · alerts off"
     );
     assert_eq!(
@@ -352,7 +413,7 @@ fn a_member_with_nothing_connected_says_why() {
             false,
             None,
             false,
-            false
+            Alerting::Off { own: false }
         ),
         "off · this session · alerts off"
     );
@@ -376,7 +437,14 @@ fn a_member_with_no_rows_is_not_said_to_be_live() {
         (MemberCause::Moved, "unavailable"),
     ] {
         assert_eq!(
-            member_state(&slot, None, false, unread_word(Some(cause)), false, false),
+            member_state(
+                &slot,
+                None,
+                false,
+                unread_word(Some(cause)),
+                false,
+                Alerting::Off { own: false }
+            ),
             format!("{word} · alerts off")
         );
     }
@@ -444,11 +512,25 @@ fn a_members_state_is_the_stores() {
         retry_at: None,
     };
     assert_eq!(
-        member_state(&unreachable, None, true, None, false, true),
-        "can't reach · alerts on"
+        member_state(
+            &unreachable,
+            None,
+            true,
+            None,
+            false,
+            Alerting::But(Silence::Unavailable)
+        ),
+        "can't reach · alerts on, but not now"
     );
     assert_eq!(
-        member_state(&Coverage::WaitingTurn, Some(true), true, None, false, false),
+        member_state(
+            &Coverage::WaitingTurn,
+            Some(true),
+            true,
+            None,
+            false,
+            Alerting::Off { own: false }
+        ),
         "waiting to connect · this session · alerts off"
     );
 }

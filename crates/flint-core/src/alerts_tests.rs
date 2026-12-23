@@ -2541,3 +2541,84 @@ fn a_pass_over_a_copy_leaves_the_original_as_it_was() {
     assert_eq!(look(&mut engine, 12, &bad), dropped);
     assert!(look(&mut engine, 13, &bad).is_empty());
 }
+
+#[test]
+fn a_recovery_with_no_event_of_its_own_is_still_named() {
+    let mut engine = AlertEngine::new(config());
+    let mut pass = |minute: i64, names: &[&str]| {
+        let problems: Vec<Problem> = names.iter().map(|name| node(name)).collect();
+        let snapshot = ClusterSnapshot::complete(&problems);
+        let events = engine.observe(&cluster(), at(minute), snapshot).unwrap();
+        let resolved = (events.iter())
+            .filter(|event| matches!(event, AlertEvent::Resolved(_)))
+            .count();
+        (resolved, engine.take_recovered(CLUSTER))
+    };
+    // `old` is there at the first check. The burst limit lets three recoveries be told.
+    assert_eq!(pass(0, &["old"]), (0, vec![]));
+    pass(1, &["old", "a", "b", "c"]);
+    pass(7, &["old", "a", "b", "c", "d"]);
+    assert_eq!(pass(8, &[]), (0, vec![]), "clear for too short a time");
+    let (told, named) = pass(18, &[]);
+    assert_eq!((told, named.len()), (3, 2), "{named:?}");
+    let old = named.iter().find(|r| r.alert.key == key_of(&node("old")));
+    assert!(old.is_some_and(|r| !r.in_summary), "{named:?}");
+    assert_eq!(named.iter().filter(|r| r.in_summary).count(), 1);
+    assert_eq!(pass(19, &[]), (0, vec![]), "each once");
+}
+
+#[test]
+fn an_alert_of_an_earlier_run_recovers_whether_or_not_its_problem_is_still_there() {
+    for still_there in [false, true] {
+        let mut engine = AlertEngine::new(config());
+        let (web, db) = (key_of(&node("web")), key_of(&node("db")));
+        let first: Vec<Problem> = still_there.then(|| node("web")).into_iter().collect();
+        let mut pass = |minute: i64, snapshot: ClusterSnapshot<'_>| {
+            engine.recall_open(&cluster(), at(minute), [(&web, true)]);
+            let events = engine.observe(&cluster(), at(minute), snapshot).unwrap();
+            events.iter().map(render).collect::<Vec<_>>()
+        };
+        let nothing: [&str; 0] = [];
+        // Not read, or not that kind: nothing is known of it.
+        assert_eq!(pass(0, ClusterSnapshot::Unavailable), nothing);
+        let unchecked = ClusterSnapshot::Available {
+            problems: &[],
+            unchecked: &[ProblemKind::NodeNotReady],
+            unverified: &[],
+            partial: &[],
+            hidden: &[],
+        };
+        assert_eq!(pass(20, unchecked), nothing);
+        assert_eq!(pass(40, ClusterSnapshot::complete(&first)), nothing);
+        assert_eq!(pass(41, ClusterSnapshot::complete(&[])), nothing);
+        assert_eq!(pass(51, ClusterSnapshot::complete(&[])), ["resolve web"]);
+        // Once its kind is checked the engine knows best: an alert it does not follow is told
+        // again if its problem comes.
+        engine.recall_open(&cluster(), at(52), [(&db, true)]);
+        let problems = [node("db")];
+        let events = engine.observe(&cluster(), at(53), ClusterSnapshot::complete(&problems));
+        assert_eq!(events.unwrap().len(), 1);
+    }
+}
+
+/// Hidden groups have a bound of their own, on this path as when a problem is found.
+#[test]
+fn hidden_groups_take_no_room_from_an_alert_of_an_earlier_run() {
+    let mut engine = AlertEngine::new(config());
+    let keys: Vec<AlertKey> = (0..MAX_TRACKED_PER_CLUSTER)
+        .map(|i| {
+            let subject = ProblemSubject::Pod {
+                namespace: "app".into(),
+                name: format!("p{i}"),
+                uid: None,
+            };
+            AlertKey::of(ProblemKind::PodPending, &subject, None)
+        })
+        .collect();
+    let web = keys[0].clone();
+    engine.recall(&cluster(), at(0), keys[1..].iter().map(|key| (key, true)));
+    engine.recall_open(&cluster(), at(0), [(&web, true)]);
+    let open = engine.open(CLUSTER);
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(open[0].key, web);
+}

@@ -34,6 +34,7 @@ use gpui_kit::*;
 use serde::{Deserialize, Serialize};
 
 use super::alert_center::{self, SendTestNotification};
+use super::alert_reach::Reach;
 use super::registry;
 use super::settings_draft::{Field, SettingsDraft};
 use super::settings_keep_watching::KeepWatchingColumn;
@@ -117,6 +118,15 @@ pub struct EditAppearance {
 #[serde(deny_unknown_fields)]
 pub struct EditKeymap {
     pub keymap: Keymap,
+}
+
+/// Go to where a watched cluster that will not alert can be made to: its alert setting, or its
+/// sign-in and connection on Home.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = settings, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct FixClusterAlerts {
+    pub cluster: String,
 }
 
 /// Turn desktop notifications on or off in the Settings draft.
@@ -238,6 +248,8 @@ pub enum Stop {
     Keymap(Keymap),
     DesktopNotifications,
     SendTestNotification,
+    /// What to do about the watched cluster at this position that will not alert.
+    FixAlerts(usize),
     WatchMode(WatchMode),
     Threshold(ThresholdStop),
     /// A text field of the Logs or Paths section.
@@ -271,6 +283,7 @@ impl Stop {
             Stop::Keymap(Keymap::Terminal) => "settings-keymap-terminal".into(),
             Stop::DesktopNotifications => "settings-desktop-notifications".into(),
             Stop::SendTestNotification => "settings-alerts-test".into(),
+            Stop::FixAlerts(index) => format!("settings-alerts-fix-{index}").into(),
             Stop::WatchMode(WatchMode::All) => "settings-watch-all".into(),
             Stop::WatchMode(WatchMode::OnView) => "settings-watch-on-view".into(),
             Stop::Threshold(stop) => stop.id(),
@@ -297,13 +310,14 @@ pub struct Banners {
 
 /// The controls in the order Tab visits them, with `section` shown, the banners' buttons drawn as
 /// `banners` says, Cluster overrides drawn as `overrides` says, `kubeconfigs` files in the Paths list and
-/// `webhooks` saved.
+/// `webhooks` saved, with `silent` watched clusters that will not alert.
 pub fn stops(
     section: Section,
     banners: Banners,
     overrides: OverridesLayout,
     kubeconfigs: usize,
     webhooks: usize,
+    silent: usize,
 ) -> Vec<Stop> {
     let mut stops = vec![Stop::Close];
     if banners.file {
@@ -318,7 +332,11 @@ pub fn stops(
             [Appearance::System, Appearance::Light, Appearance::Dark].map(Stop::Appearance),
         ),
         Section::Keyboard => stops.extend([Keymap::Default, Keymap::Terminal].map(Stop::Keymap)),
-        Section::Alerts => stops.extend([Stop::DesktopNotifications, Stop::SendTestNotification]),
+        Section::Alerts => {
+            stops.push(Stop::DesktopNotifications);
+            stops.push(Stop::SendTestNotification);
+            stops.extend((0..silent).map(Stop::FixAlerts));
+        }
         Section::Watching => stops.extend([WatchMode::All, WatchMode::OnView].map(Stop::WatchMode)),
         Section::Thresholds => stops.extend(
             settings_thresholds::global_stops()
@@ -426,6 +444,8 @@ impl SettingsPage {
             alerts_refusal: None,
             alerts_delivery: None,
             alerts_test: None,
+            alerts_reach: None,
+            alerts_silent: Vec::new(),
             watch_mode: watch_mode_name(shown.watch_mode),
             log_buffer_lines: shown.log_buffer_lines,
             log_buffer_mib: shown.log_buffer_mib,
@@ -605,6 +625,8 @@ pub struct AlertsNotes {
     pub refusal: Option<String>,
     pub delivery: Option<String>,
     pub test: Option<String>,
+    /// Which watched clusters will alert.
+    pub reach: Option<Reach>,
     /// The saved alert webhooks.
     pub webhooks: WebhookView,
 }
@@ -615,6 +637,7 @@ impl AlertsNotes {
             refusal: alert_center::refusal(cx),
             delivery: alert_center::delivery_status(cx),
             test: alert_center::test_status(cx),
+            reach: Reach::from_app(cx),
             webhooks: WebhookView::from_app(cx),
         }
     }
@@ -829,6 +852,56 @@ fn section_list(page: &SettingsPage, theme: &Theme) -> impl IntoElement {
         }))
 }
 
+/// How many watched clusters will alert by the settings saved, then a row for each other one with
+/// its reason and what to do about it: [`logs_paths::content_row`] counts on that order.
+fn reach_rows(page: &SettingsPage, reach: &Reach, theme: &Theme) -> Vec<AnyElement> {
+    let text = reach.report();
+    let line = div()
+        .id("settings-alerts-reach")
+        .aria_label(text.clone())
+        .text_xs()
+        .child(text)
+        .test_support()
+        .into_any_element();
+    let silent = reach.silent().enumerate().map(|(index, silent)| {
+        let stop = Stop::FixAlerts(index);
+        let label = if silent.state.fixed_in_settings() {
+            "Show Cluster Overrides"
+        } else {
+            "Show on Home"
+        };
+        let line = format!("{}: {}", silent.shown, silent.state.reason());
+        h_flex()
+            .gap_2()
+            .text_xs()
+            .child(
+                div()
+                    .id(SharedString::from(format!(
+                        "settings-alerts-silent-{index}"
+                    )))
+                    .aria_label(line.clone())
+                    .flex_1()
+                    .min_w_0()
+                    .child(line)
+                    .test_support(),
+            )
+            .child(ring(
+                page,
+                stop,
+                theme,
+                Button::new(stop.id())
+                    .xsmall()
+                    .label(label)
+                    .accessibility_label(format!("{label} for {}", silent.shown))
+                    .on_click(registry::on_click(FixClusterAlerts {
+                        cluster: silent.cluster.clone(),
+                    })),
+            ))
+            .into_any_element()
+    });
+    std::iter::once(line).chain(silent).collect()
+}
+
 fn section_body(
     page: &SettingsPage,
     shown: &Settings,
@@ -964,7 +1037,9 @@ fn section_body(
             .children(notes.test.map(|status| {
                 div().id("settings-alerts-test-status").text_xs().child(status)
             }));
-            one(controls.into_any_element())
+            let mut rows = one(controls.into_any_element());
+            rows.extend((notes.reach.iter()).flat_map(|reach| reach_rows(page, reach, theme)));
+            rows
         }
         Section::Watching => one(group(
             "Default watch mode",

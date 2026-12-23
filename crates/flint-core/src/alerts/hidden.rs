@@ -36,7 +36,7 @@ use k8s_openapi::jiff::Timestamp;
 
 use super::{
     Alert, AlertEngine, AlertKey, ClusterState, Coverage, KeyRef, MAX_TRACKED_PER_CLUSTER,
-    ReadPass, Seen, Status, Tracked, alert,
+    ReadPass, Seen, Status, Tracked, alert, tracking_limit,
 };
 use crate::problems::{ProblemId, summary_of};
 
@@ -96,6 +96,41 @@ impl AlertEngine {
                     };
                     state.tracked.insert(Arc::new(key.clone()), entry);
                 }
+            }
+        }
+    }
+
+    /// Goes on with the alerts the inbox lists as open on `cluster`, each with whether it was told
+    /// on its own. Before the first check of its kind here, after a restart or once the cluster is
+    /// watched again, its problem may have cleared unseen: then it recovers like any other. After
+    /// that check the engine knows best. Call as [`Self::recall`].
+    pub fn recall_open<'a>(
+        &mut self,
+        cluster: &Arc<str>,
+        now: Timestamp,
+        open: impl IntoIterator<Item = (&'a AlertKey, bool)>,
+    ) {
+        let mut open = open.into_iter().peekable();
+        if open.peek().is_none() || self.admit(cluster, now).is_err() {
+            return;
+        }
+        let Some(state) = self.clusters.get_mut(cluster) else {
+            return;
+        };
+        // Hidden groups have their own bound.
+        let mut followed = state.tracked.len() - state.hidden_count();
+        for (key, raised) in open {
+            let room = followed < tracking_limit(key.kind.severity());
+            if room && !state.baselined.contains(&key.kind) && !state.tracked.contains_key(key) {
+                let entry = Tracked {
+                    status: Status::Unknown,
+                    raised,
+                    hidden: false,
+                    affected: 1,
+                    summary: summary_of(key.kind, None),
+                };
+                state.tracked.insert(Arc::new(key.clone()), entry);
+                followed += 1;
             }
         }
     }

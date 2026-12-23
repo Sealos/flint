@@ -137,5 +137,6 @@ async fn a_signed_out_member_reads_the_same_in_the_bar_as_in_the_list(cx: &mut T
         Coverage::Failed(SafeErrorText::reduced("expired")),
     );
     let bar = t.label(cx, "set-member-watch-kind-beta").unwrap();
-    assert!(bar.starts_with("kind-beta: sign-in needed · "), "{bar}");
+    // Nothing watches it, so it says nothing of alerts.
+    assert_eq!(bar, "kind-beta: sign-in needed");
 }

@@ -46,7 +46,7 @@ writable from the start.
   opens that cluster. Notifications are on once a cluster is kept watching, unless you turned them off. On macOS they
   need `Flint.app`; on Linux they go through `notify-send`, and clicking one does not reopen the window. **Set Cluster Alerts…** overrides that for one cluster. The header's Alerts inbox keeps recent
   incidents across restarts, even with notifications off, with one entry per cluster saying what is new on it. Each alert inside
-  has **Open**, **Acknowledge** and **Snooze**, and **Acknowledge All** clears the inbox at once. **Investigate with agent** on an
+  has **Open**, **Acknowledge** and **Snooze**, and **Acknowledge All** acknowledges every alert, or only those a filter shows. **Investigate with agent** on an
   alert copies a prompt describing it, for the AI agent of your choice. **Settings > Alert webhook** can also send
   each alert to a webhook, Slack or ntfy, off by default and only after you consent to that URL: only the cluster's
   name, the level, Flint's title for the alert and the time are sent.

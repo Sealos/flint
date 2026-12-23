@@ -15,6 +15,7 @@ use flint_core::keep_watching::{
     BackgroundSignIn, KeepWatchView, KeepWatching, MAX_WATCHED_CLUSTERS, SetWatchOutcome,
 };
 
+use super::alert_reach::{Alerting, Silence};
 use super::clusters::{Coverage, state_words};
 use super::set_members::MemberCause;
 
@@ -219,14 +220,15 @@ pub(super) const MEMBER_CHANGED: &str = "changed since the set opened";
 
 /// The set bar's words for a member: its state as every other view says it ([`state_words`]),
 /// then, while it is followed, its background sign-in when that is on and whether it posts
-/// alerts. `alerts` is whether it posts desktop alerts now.
+/// alerts. Its state already says why alerts that are on do not work now, unless every cluster has
+/// that reason.
 pub(super) fn member_state(
     coverage: &Coverage,
     session: Option<bool>,
     kept: bool,
     unread: Option<&str>,
     sign_in_on: bool,
-    alerts: bool,
+    alerts: Alerting,
 ) -> String {
     if matches!(coverage, Coverage::NotWatched | Coverage::Idle) && unread.is_none() {
         return "not watched".to_owned();
@@ -235,7 +237,14 @@ pub(super) fn member_state(
     if sign_in_on {
         parts.push("background sign-in on".to_owned());
     }
-    parts.push(if alerts { "alerts on" } else { "alerts off" }.to_owned());
+    parts.extend(match alerts {
+        Alerting::NotWatched => None,
+        Alerting::But(Silence::Blocked(_))
+        | Alerting::On
+        | Alerting::Off { .. }
+        | Alerting::Paused => Some(format!("alerts {}", alerts.words())),
+        Alerting::But(_) => Some("alerts on, but not now".to_owned()),
+    });
     parts.join(" · ")
 }
 

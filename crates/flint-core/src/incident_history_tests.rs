@@ -38,6 +38,9 @@ fn incident(cluster: &str, minute: i64, event: AlertEvent) -> Incident {
         body: format!("Node is not ready: n{minute}"),
         delivery: IncidentDelivery::Off,
         acknowledged: false,
+        ack_changed: None,
+        in_summary: false,
+        notes_recovery: true,
         suppressed: false,
         snoozed_until: None,
         event,
@@ -183,7 +186,7 @@ fn age_cutoff_is_inclusive_and_applies_across_clusters() {
 #[test]
 fn recurrence_requires_resolution_and_the_same_server_object_and_problem() {
     let node = |name: &str| AlertSubject::Node { name: name.into() };
-    let problem = alert("prod", ProblemKind::NodeNotReady, node("n1"));
+    let problem = alert("prod", ProblemKind::NodeNotReady, n1());
     let raised = |minute| incident("prod", minute, AlertEvent::Raised(problem.clone()));
     let mut elsewhere = raised(4);
     elsewhere.server = "https://elsewhere".into();
@@ -494,6 +497,127 @@ fn the_copy_changed_more_often_wins_and_an_acknowledgement_stays() {
 }
 
 #[test]
+fn the_later_change_of_an_acknowledgement_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = IncidentStore::new(dir.path());
+    let with = |acknowledged, changed: Option<i64>, revision| Incident {
+        acknowledged,
+        ack_changed: changed.map(at),
+        revision,
+        ..plain("prod", 0)
+    };
+    store.save(1, vec![with(true, Some(1), 1)]).unwrap();
+    let undone = with(false, Some(2), 2);
+    store.save(2, vec![undone.clone()]).unwrap();
+    assert_eq!(load(dir.path()), std::slice::from_ref(&undone));
+
+    // Another Flint acknowledged it after that undo, on a copy that never saw it.
+    let again = with(true, Some(3), 1);
+    let kept = newer(undone.clone(), again.clone());
+    assert_eq!((kept.acknowledged, kept.ack_changed), (true, Some(at(3))));
+    assert!(newer(again, undone.clone()).acknowledged);
+    // Before it.
+    assert!(!newer(with(true, Some(1), 9), undone).acknowledged);
+    // An older file does not say when.
+    assert!(newer(with(true, None, 1), with(false, None, 5)).acknowledged);
+}
+
+#[test]
+fn the_later_of_a_snooze_and_an_acknowledgement_decides_both() {
+    let with = |acknowledged, snoozed: Option<i64>, changed, revision| Incident {
+        acknowledged,
+        snoozed_until: snoozed.map(at),
+        ack_changed: Some(at(changed)),
+        revision,
+        ..plain("prod", 0)
+    };
+    let kept = |a: &Incident, b: &Incident| {
+        let kept = newer(a.clone(), b.clone());
+        let other = newer(b.clone(), a.clone());
+        let state = |i: &Incident| (i.acknowledged, i.snoozed_until, i.ack_changed);
+        assert_eq!(state(&kept), state(&other));
+        (kept.acknowledged, kept.snoozed_until)
+    };
+    // Snoozed here after the other Flint undid its own acknowledgement, which took more changes.
+    let snoozed = with(false, Some(90), 3, 1);
+    assert_eq!(
+        kept(&snoozed, &with(false, None, 2, 5)),
+        (false, Some(at(90)))
+    );
+    // The snooze ended here after the other one's Undo brought it back.
+    let ended = with(false, None, 4, 2);
+    assert_eq!(kept(&ended, &with(false, Some(90), 3, 7)), (false, None));
+    // An acknowledgement before the snooze, and one after it.
+    assert_eq!(
+        kept(&snoozed, &with(true, None, 2, 5)),
+        (false, Some(at(90)))
+    );
+    assert_eq!(kept(&snoozed, &with(true, None, 4, 0)), (true, None));
+}
+
+fn n1() -> AlertSubject {
+    AlertSubject::Node { name: "n1".into() }
+}
+
+#[test]
+fn a_recovery_and_a_recurrence_of_one_pass_keep_their_order() {
+    let alert = || alert("prod", ProblemKind::NodeNotReady, n1());
+    let named = |id: &str, minute, event| Incident {
+        id: id.to_owned(),
+        ..incident("prod", minute, event)
+    };
+    // As text "run-10" comes before "run-9".
+    let events = vec![
+        named("run-8", 0, AlertEvent::Raised(alert())),
+        named("run-9", 5, AlertEvent::Resolved(alert())),
+        named("run-10", 5, AlertEvent::Raised(alert())),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    IncidentStore::new(dir.path())
+        .save(1, events.clone())
+        .unwrap();
+    // A second save merges with the file.
+    IncidentStore::new(dir.path()).save(1, events).unwrap();
+    let read = load(dir.path());
+    assert_eq!(ids_of(dir.path()), ["run-8", "run-9", "run-10"]);
+    let resolved: Vec<_> = read.iter().map(|i| i.history.resolved_at).collect();
+    assert_eq!(resolved, [Some(at(5)), Some(at(5)), None]);
+    assert_eq!(read[2].history.recurrence_count, 1);
+
+    // A file the text order already went wrong in is read right too.
+    let mut wrong = vec![read[0].clone(), read[2].clone(), read[1].clone()];
+    wrong[1].history.resolved_at = Some(at(5));
+    let mended = bounded_at(wrong, at(6), SignedDuration::from_secs(3600));
+    let open = mended.iter().find(|i| i.id == "run-10").unwrap();
+    assert_eq!(open.history.resolved_at, None);
+}
+
+#[test]
+fn a_raise_keeps_a_recovery_that_has_no_event() {
+    let raised = |minute| {
+        let alert = alert("prod", ProblemKind::NodeNotReady, n1());
+        incident("prod", minute, AlertEvent::Raised(alert))
+    };
+    let mut first = raised(0);
+    first.history.resolved_at = Some(at(3));
+    let read = bounded_at(
+        vec![first.clone(), raised(4)],
+        at(5),
+        SignedDuration::from_secs(3600),
+    );
+    assert_eq!(read[0].history.resolved_at, Some(at(3)));
+    assert_eq!(read[1].history.resolved_at, None);
+    assert_eq!(read[1].history.recurrence_count, 1);
+    let again = bounded_at(read.clone(), at(5), SignedDuration::from_secs(3600));
+    assert_eq!(again, read, "reading it again changes nothing");
+
+    // Another Flint's copy that changed more often does not know of it.
+    let mut busier = raised(0);
+    busier.revision = 5;
+    assert_eq!(newer(first, busier).history.resolved_at, Some(at(3)));
+}
+
+#[test]
 fn a_suppressed_entry_outlives_the_age_limit() {
     let mut hidden = plain("prod", 0);
     hidden.suppressed = true;
@@ -606,4 +730,47 @@ fn the_oldest_are_left_out_of_a_file_that_would_be_too_large() {
     assert!(text.len() as u64 <= limit);
     assert!(text.contains("id = \"c39-39\""), "{text}");
     assert!(!text.contains("id = \"c0-0\""), "{text}");
+}
+
+#[test]
+fn a_snooze_brought_back_by_undo_is_saved_over_a_copy_changed_more_often() {
+    let dir = tempfile::tempdir().unwrap();
+    // Another Flint acknowledged it, and changed it more often since.
+    let theirs = Incident {
+        acknowledged: true,
+        ack_changed: Some(at(1)),
+        revision: 9,
+        ..plain("prod", 0)
+    };
+    IncidentStore::new(dir.path())
+        .save(1, vec![theirs])
+        .unwrap();
+    let undone = Incident {
+        ack_changed: Some(at(2)),
+        snoozed_until: Some(at(60)),
+        revision: 3,
+        ..plain("prod", 0)
+    };
+    IncidentStore::new(dir.path())
+        .save(1, vec![undone])
+        .unwrap();
+    let saved = load(dir.path());
+    assert!(!saved[0].acknowledged);
+    assert_eq!(saved[0].snoozed_until, Some(at(60)));
+}
+
+#[test]
+fn an_older_file_lists_a_recovery_before_the_recurrence_of_its_time() {
+    let alert = || alert("prod", ProblemKind::NodeNotReady, n1());
+    let mut wrong = vec![
+        incident("prod", 0, AlertEvent::Raised(alert())),
+        incident("prod", 5, AlertEvent::Raised(alert())),
+        incident("prod", 5, AlertEvent::Resolved(alert())),
+    ];
+    wrong[1].id = "again".into();
+    let read = bounded_at(wrong, at(6), SignedDuration::from_secs(3600));
+    assert!(matches!(read[1].event, AlertEvent::Resolved(_)));
+    assert_eq!(read[2].id, "again");
+    let shown = timeline(&read, &ClusterPin::new("prod", SERVER));
+    assert_eq!(shown[2].id, "again");
 }

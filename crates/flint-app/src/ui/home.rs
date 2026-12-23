@@ -731,6 +731,8 @@ pub(super) struct WatchedCard<'a> {
     /// Why its card shows no values, or a note beside carried ones: a connection issue
     /// ([`unreachable_text`]) or a blocked cluster whose current card has not arrived yet.
     pub unreachable: Option<String>,
+    /// Its alerts are off while others' are on ([`super::alert_reach::Reach::is_muted`]).
+    pub alerts_off: bool,
     /// Its state word when kubeconfig does not list it ([`Self::unreachable`] says why): it can
     /// only be stopped being watched here.
     pub missing: Option<&'static str>,
@@ -796,6 +798,8 @@ pub(super) struct HomeView<'a> {
     pub held_clusters: HeldClusters,
     /// New and resolved incidents per cluster since the user last looked (#1307).
     pub since_last_looked: Option<SinceLastLooked>,
+    /// Which of the watched clusters post alerts, whatever the filter shows.
+    pub reach: super::alert_reach::Reach,
     /// Why the last Sign in was refused.
     pub error: Option<String>,
     /// Why saved watches and alerts are stopped, if `settings.toml` is not in force.
@@ -974,6 +978,11 @@ fn status_of(watched: &WatchedCard<'_>) -> (SharedString, String) {
             watched.read_phase().word().or(watched.moved),
         ),
     });
+    let text = if watched.alerts_off {
+        SharedString::from(format!("{text} · alerts off"))
+    } else {
+        text
+    };
     let tip = match watched.session_tip {
         Some(tip) => format!("{text}. {tip}"),
         None => text.to_string(),
@@ -1625,14 +1634,19 @@ pub(super) fn render(
                     .gap_2()
                     .items_start()
                     .justify_between()
-                    .child(v_flex().gap_1().child(div().text_lg().child("Home")).child(
-                        div().text_sm().text_color(theme.muted_foreground).child(
-                            "Clusters kept watching show their health here. Opening this \
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(div().text_lg().child("Home"))
+                            .child(div().text_sm().text_color(theme.muted_foreground).child(
+                                "Clusters kept watching show their health here. Opening this \
                      screen connects nothing.",
-                        ),
-                    ))
+                            )),
+                    )
                     // The alerts inbox, which reads only what is already held.
-                    .children(alerts),
+                    .children(alerts.map(|alerts| div().flex_none().child(alerts))),
                 cx,
             ),
         )
@@ -1700,6 +1714,7 @@ pub(super) fn render(
         .when_some(view.since_last_looked.as_ref(), |el, summary| {
             el.child(super::since_last_looked::render(summary, theme))
         })
+        .children(super::alert_center::undo::render(cx))
         .when_some(view.error.clone(), |el, error| {
             el.child(
                 div()
@@ -2650,6 +2665,7 @@ mod tests {
                 waiting_for: None,
                 cancel: false,
                 unreachable: None,
+                alerts_off: false,
                 missing: None,
             })
             .collect()
@@ -2742,6 +2758,7 @@ mod tests {
                         filter: Default::default(),
                         held_clusters: Default::default(),
                         since_last_looked: None,
+                        reach: Default::default(),
                         paused: None,
                         error: None,
                         sign_ins: Default::default(),
@@ -2939,6 +2956,7 @@ mod tests {
                         filter: Default::default(),
                         held_clusters: Default::default(),
                         since_last_looked: None,
+                        reach: Default::default(),
                         paused: None,
                         error: None,
                         sign_ins: Default::default(),
@@ -3109,6 +3127,7 @@ mod tests {
                         filter: Default::default(),
                         held_clusters: Default::default(),
                         since_last_looked: None,
+                        reach: Default::default(),
                         paused: None,
                         error: None,
                         sign_ins: Default::default(),
@@ -3289,6 +3308,7 @@ mod tests {
                         filter: Default::default(),
                         held_clusters: Default::default(),
                         since_last_looked: None,
+                        reach: Default::default(),
                         paused: None,
                         error: None,
                         sign_ins: Default::default(),
@@ -3747,6 +3767,7 @@ mod tests {
             waiting_for: None,
             cancel: false,
             unreachable: unreachable.map(str::to_owned),
+            alerts_off: false,
             missing: None,
         };
         // A healthy card first in the sidebar, a sign-in row after it: "2 watched" lands on the
@@ -3837,6 +3858,7 @@ mod tests {
             waiting_for: None,
             cancel: false,
             unreachable: unreachable.map(str::to_owned),
+            alerts_off: false,
             missing: None,
         };
         let coverage = FleetCoverage::of(&[

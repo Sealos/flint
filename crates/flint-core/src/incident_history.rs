@@ -103,6 +103,14 @@ pub struct Incident {
     pub body: String,
     pub delivery: IncidentDelivery,
     pub acknowledged: bool,
+    /// When it was last acknowledged or snoozed, or either undone. Of two copies, the later says
+    /// which. `None` if it never was, or by a Flint that did not note it.
+    pub ack_changed: Option<Timestamp>,
+    /// A summary counts it, whatever [`Self::delivery`] says of sending it.
+    pub in_summary: bool,
+    /// The Flint that raised it notes every recovery. One before could tell a recovery only in a
+    /// summary and leave this open, so nothing says that its recovery is still to be told.
+    pub notes_recovery: bool,
     /// A suppression hides its problem. It is open again once nothing does.
     pub suppressed: bool,
     pub snoozed_until: Option<Timestamp>,
@@ -137,6 +145,12 @@ struct Record {
     body: String,
     delivery: IncidentDelivery,
     acknowledged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ack_changed: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    in_summary: bool,
+    #[serde(default)]
+    notes_recovery: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     suppressed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -223,6 +237,9 @@ impl Record {
             body: incident.body.clone(),
             delivery: incident.delivery,
             acknowledged: incident.acknowledged,
+            ack_changed: incident.ack_changed.map(|at| at.to_string()),
+            in_summary: incident.in_summary,
+            notes_recovery: incident.notes_recovery,
             suppressed: incident.suppressed,
             snoozed_until: incident.snoozed_until.map(|until| until.to_string()),
             event,
@@ -297,6 +314,10 @@ impl Record {
             Some(text) => Some(text.parse().ok()?),
             None => None,
         };
+        let ack_changed = match self.ack_changed {
+            Some(text) => Some(text.parse().ok()?),
+            None => None,
+        };
         let at = self.raised_at.parse().ok()?;
         let history = IncidentHistory {
             first_seen: self
@@ -333,6 +354,9 @@ impl Record {
             body: self.body,
             delivery: self.delivery,
             acknowledged: self.acknowledged,
+            ack_changed,
+            in_summary: self.in_summary || self.delivery == IncidentDelivery::Summarised,
+            notes_recovery: self.notes_recovery,
             suppressed: self.suppressed,
             snoozed_until,
             event,
@@ -350,7 +374,7 @@ pub fn bounded_at(
     // One still marked is needed once its suppression ends, and an outage until it does.
     let needed = |i: &Incident| i.suppressed || i.is_open_outage();
     incidents.retain(|i| needed(i) || now.duration_since(i.at) <= max_age);
-    incidents.sort_by_key(|i| i.at);
+    incidents.sort_by_key(in_order);
     let mut over = incidents.len().saturating_sub(MAX_INCIDENTS);
     incidents.retain(|i| {
         let goes = over > 0 && !needed(i);
@@ -367,6 +391,17 @@ pub fn bounded(incidents: Vec<Incident>) -> Vec<Incident> {
     bounded_at(incidents, Timestamp::now(), DEFAULT_MAX_AGE)
 }
 
+/// What incidents are ordered by. One pass can find a problem recovered and there again: the
+/// recovery came first, as a problem is only over after a while. Files have been written the other
+/// way round.
+fn in_order(incident: &Incident) -> (Timestamp, bool) {
+    let recovery = matches!(
+        incident.event,
+        AlertEvent::Resolved(_) | AlertEvent::ClusterAvailable { .. }
+    );
+    (incident.at, !recovery)
+}
+
 fn alert_of(event: &AlertEvent) -> Option<&Alert> {
     match event {
         AlertEvent::Raised(alert) | AlertEvent::Resolved(alert) => Some(alert),
@@ -375,7 +410,8 @@ fn alert_of(event: &AlertEvent) -> Option<&Alert> {
 }
 
 /// Keep notification ids and acknowledgement state separate. Each raise in an
-/// episode gets its resolution, even when it came from another process.
+/// episode gets its resolution, even when it came from another process. A raise that says itself
+/// when it was over keeps that: its recovery had no event of its own, or that aged out.
 fn track(incidents: &mut [Incident]) {
     let mut groups = HashMap::new();
     for (index, incident) in incidents.iter().enumerate() {
@@ -387,29 +423,47 @@ fn track(incidents: &mut [Incident]) {
         }
     }
     let groups: Vec<_> = groups.into_values().collect();
-    for indices in groups {
+    for mut indices in groups {
+        let raised = |i: &Incident| matches!(i.event, AlertEvent::Raised(_));
+        indices.sort_by_key(|&index| in_order(&incidents[index]));
         // The first retained record can carry information from before the cutoff.
-        let first = &incidents[indices[0]];
-        let mut history = first.history;
+        let mut history = incidents[indices[0]].history;
         history.resolved_at = None;
+        // The raises of the episode, and when the latest of them says it was over.
         let mut start = 0;
+        let mut over: Option<Timestamp> = None;
         for (pos, &index) in indices.iter().enumerate() {
-            let item = &incidents[index];
-            if matches!(item.event, AlertEvent::Raised(_)) {
+            let (at, own) = (incidents[index].at, incidents[index].history.resolved_at);
+            if raised(&incidents[index]) {
+                if over.is_some_and(|over| over <= at) {
+                    history.resolved_at = over;
+                    for &earlier in &indices[start..pos] {
+                        incidents[earlier].history = history;
+                    }
+                    start = pos;
+                    over = None;
+                }
                 if history.resolved_at.take().is_some() {
                     history.recurrence_count = history.recurrence_count.saturating_add(1);
                 }
-                history.last_seen = item.at;
+                history.last_seen = at;
+                // A file that listed the recovery after the recurrence says this one was over the
+                // moment it was raised. It was not.
+                over = over.max(own.filter(|over| *over > at));
             } else {
-                history.resolved_at = Some(item.at);
-                for &raised in &indices[start..=pos] {
-                    incidents[raised].history = history;
+                history.resolved_at = Some(at);
+                for &earlier in &indices[start..=pos] {
+                    incidents[earlier].history = history;
                 }
                 start = pos + 1;
+                over = None;
             }
         }
-        for &raised in &indices[start..] {
-            incidents[raised].history = history;
+        if start < indices.len() {
+            history.resolved_at = over;
+            for &earlier in &indices[start..] {
+                incidents[earlier].history = history;
+            }
         }
     }
 }
@@ -503,7 +557,7 @@ pub fn timeline<'a>(incidents: &'a [Incident], cluster: &ClusterPin) -> Vec<&'a 
     }
     .query(incidents);
     rows.retain(|i| cluster.matches(&i.cluster, &i.server));
-    rows.sort_by_key(|i| i.at);
+    rows.sort_by_key(|i| in_order(i));
     rows
 }
 
@@ -658,26 +712,60 @@ fn merged(held: &HashSet<String>, ours: Vec<Incident>, theirs: Vec<Incident>) ->
             .filter(|other| !held.contains(&other.id)),
     );
     // One order whatever the map gave, for incidents of one instant.
-    merged.sort_by(|a, b| a.id.cmp(&b.id));
+    merged.sort_by(|a, b| in_run(&a.id).cmp(&in_run(&b.id)));
     merged
 }
 
-/// Of two copies of one incident, the one changed more often. An acknowledgement is never
-/// taken back, so either copy's counts.
+/// An incident's ID as its run and its number there, which order the incidents of one run. The
+/// number has no leading zeros, so the text alone would put the tenth before the ninth.
+fn in_run(id: &str) -> (&str, u64, &str) {
+    id.rsplit_once('-')
+        .and_then(|(run, number)| Some((run, number.parse().ok()?, id)))
+        .unwrap_or((id, 0, id))
+}
+
+/// Of two copies of one incident, the one changed more often. A recovery is never taken back, so
+/// either copy's counts. Whether it is acknowledged and its snooze travel together: see
+/// [`later_acknowledgement`].
 fn newer(ours: Incident, theirs: Incident) -> Incident {
-    let acknowledged = ours.acknowledged || theirs.acknowledged;
+    let (acknowledged, snoozed_until) = later_acknowledgement(&ours, &theirs);
+    let ack_changed = ours.ack_changed.max(theirs.ack_changed);
     let recording = ours.recording.or(theirs.recording);
+    let resolved_at = ours.history.resolved_at.or(theirs.history.resolved_at);
     let mut newer = if theirs.revision > ours.revision {
         theirs
     } else {
         ours
     };
     newer.acknowledged = acknowledged;
+    newer.ack_changed = ack_changed;
+    newer.snoozed_until = snoozed_until;
     newer.recording = newer.recording.or(recording);
-    if acknowledged {
-        newer.snoozed_until = None;
-    }
+    newer.history.resolved_at = newer.history.resolved_at.or(resolved_at);
     newer
+}
+
+/// Whether the incident of these two copies is acknowledged, and until when it is snoozed: both as
+/// the copy where either changed later says. One acknowledged at a time not noted, by an older
+/// Flint, stays acknowledged, and without a later one the snooze is that of the copy changed more
+/// often.
+fn later_acknowledgement(ours: &Incident, theirs: &Incident) -> (bool, Option<Timestamp>) {
+    let later = match (ours.ack_changed, theirs.ack_changed) {
+        (Some(a), Some(b)) if a > b => ours,
+        (Some(a), Some(b)) if a < b => theirs,
+        (Some(_), None) if !theirs.acknowledged => ours,
+        (None, Some(_)) if !ours.acknowledged => theirs,
+        _ => {
+            let acknowledged = ours.acknowledged || theirs.acknowledged;
+            let latest = if theirs.revision > ours.revision {
+                theirs
+            } else {
+                ours
+            };
+            return (acknowledged, latest.snoozed_until.filter(|_| !acknowledged));
+        }
+    };
+    (later.acknowledged, later.snoozed_until)
 }
 
 /// The file's text for `incidents`, holding only what [`read`] takes back: an incident with a

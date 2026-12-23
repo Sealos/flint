@@ -24,6 +24,7 @@ use gpui_kit::component::Theme;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::*;
 
+use super::alert_reach::Alerting;
 use super::cluster_tag;
 use super::connection_failure;
 use super::connection_route::route_text;
@@ -154,6 +155,8 @@ pub struct ClustersModel {
     /// The last error not tied to a cluster connection (for example a settings write). Cleared
     /// when the user issues the next command; if that one fails, its error replaces it.
     pub last_error: Option<String>,
+    /// What keeps every alert from being shown now, as the alert center last saw it.
+    pub(in crate::ui) alerts_blocked: Option<&'static str>,
     /// The latest discovery result per cluster, and why the last discovery failed, if it did:
     /// only for the cluster's current slot ([`ClusterSummary::generation`]).
     pub discovery: HashMap<ClusterId, Discovered>,
@@ -269,6 +272,7 @@ impl ClustersModel {
             settings_restart_needed: false,
             gaps: Default::default(),
             last_error: None,
+            alerts_blocked: None,
             discovery: HashMap::new(),
             ahead: HashMap::new(),
             connection_progress: None,
@@ -826,6 +830,8 @@ impl ClustersModel {
         };
         let mut feed =
             ClusterTelemetry::for_tests(Availability::Checked, Default::default(), false);
+        // The stand-in starts as a feed that has checked no kind yet.
+        Arc::make_mut(&mut feed.snapshot).unchecked.clear();
         feed.generation = generation;
         self.feed_for_test.insert(cluster.to_owned(), feed);
     }
@@ -868,6 +874,7 @@ impl ClustersModel {
         let (phase, problems) = self.sidebar_read(cluster, &coverage);
         SidebarStatus {
             details: cluster_details(self, cluster, &coverage, phase, problems),
+            muted: Alerting::at(self, cluster, &coverage, phase).marked(self),
             phase,
             coverage,
             problems,
@@ -881,13 +888,7 @@ impl ClustersModel {
         coverage: &Coverage,
     ) -> (ReadPhase, Option<ProblemBadge>) {
         let feed = self.current_feed(cluster, coverage);
-        let phase = match coverage {
-            Coverage::Idle | Coverage::NotWatched | Coverage::OffThisSession => {
-                self.first_reads.borrow_mut().0.remove(&cluster.info.name);
-                ReadPhase::Current
-            }
-            _ => coverage.display_phase(self.read_phase(cluster, coverage, feed.as_ref())),
-        };
+        let phase = self.phase_with(cluster, coverage, feed.as_ref());
         // A row that says "unavailable" carries no badge from the feed that stopped.
         let problems = (phase != ReadPhase::TimedOut)
             .then_some(())
@@ -897,6 +898,27 @@ impl ClustersModel {
             // Loading is not failing: no "partial" until every kind has answered or failed.
             .filter(|badge| !(badge.partial_only() && feed.as_ref().is_some_and(still_loading)));
         (phase, problems)
+    }
+
+    fn phase_with(
+        &self,
+        cluster: &ClusterSummary,
+        coverage: &Coverage,
+        feed: Option<&ClusterTelemetry>,
+    ) -> ReadPhase {
+        match coverage {
+            Coverage::Idle | Coverage::NotWatched | Coverage::OffThisSession => {
+                self.first_reads.borrow_mut().0.remove(&cluster.info.name);
+                ReadPhase::Current
+            }
+            _ => coverage.display_phase(self.read_phase(cluster, coverage, feed)),
+        }
+    }
+
+    /// How far `cluster`'s feed has read it, as its sidebar row says.
+    pub(super) fn phase_of(&self, cluster: &ClusterSummary, coverage: &Coverage) -> ReadPhase {
+        let feed = self.current_feed(cluster, coverage);
+        self.phase_with(cluster, coverage, feed.as_ref())
     }
 
     /// Keep the name separate so status changes never affect matching or recency.
@@ -961,6 +983,15 @@ impl ClustersModel {
             .cluster_status(&cluster.info.name)
             .filter(|status| status.generation == cluster.generation)?
             .telemetry
+    }
+
+    /// The feed of the cluster called `cluster`, whichever slot it is of.
+    pub(in crate::ui) fn feed_of(&self, cluster: &str) -> Option<ClusterTelemetry> {
+        #[cfg(test)]
+        if let Some(feed) = self.feed_for_test.get(cluster) {
+            return Some(feed.clone());
+        }
+        self.core.telemetry(cluster)
     }
 
     fn counts_for(
@@ -1228,6 +1259,8 @@ pub struct SidebarStatus {
     pub coverage: Coverage,
     pub problems: Option<ProblemBadge>,
     pub pinned: bool,
+    /// Its own setting turns its alerts off while alerts are on in general.
+    pub muted: bool,
     pub details: String,
 }
 
@@ -1718,12 +1751,16 @@ fn cluster_details_without_source(
             format!("{state}{words}{wait}{problems}{pin}")
         }
     };
+    let alerts = match Alerting::at(model, cluster, coverage, phase) {
+        Alerting::NotWatched => String::new(),
+        alerts => format!("\nAlerts {}", alerts.words()),
+    };
     let tag_line = model
         .cluster_tag(cluster)
         .map_or_else(String::new, |t| format!("\n{}", cluster_tag::tag_text(t)));
     let route = route_text(&cluster.info).map_or_else(String::new, |route| format!("\n{route}"));
     format!(
-        "{name}\n{}\n{state}\n{}{route}{tag_line}",
+        "{name}\n{}\n{state}{alerts}\n{}{route}{tag_line}",
         server_text(cluster.info.server.as_deref()),
         if model.writes_paused(cluster) {
             WRITES_PAUSED_TIP.to_owned()

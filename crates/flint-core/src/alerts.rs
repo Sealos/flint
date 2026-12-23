@@ -901,6 +901,8 @@ impl RateWindow {
 #[derive(Clone, Debug)]
 struct ClusterState {
     tracked: HashMap<Arc<AlertKey>, Tracked>,
+    /// The groups that recovered with no event of their own and were not taken yet.
+    recovered: Vec<Recovery>,
     /// Of each open group of which a part was hidden: what shows, each problem as a hash of its id, as
     /// last seen. So a problem that recovers beside a hidden one is told from one now hidden too.
     beside: HashMap<AlertKey, HashSet<u64>>,
@@ -1136,6 +1138,7 @@ impl ClusterState {
     fn new(now: Timestamp) -> Self {
         Self {
             tracked: HashMap::new(),
+            recovered: Vec::new(),
             beside: HashMap::new(),
             changes: Vec::new(),
             baselined: HashSet::new(),
@@ -1183,6 +1186,14 @@ impl ClusterState {
             }
         }
     }
+}
+
+/// A recovery with no [`AlertEvent::Resolved`] of its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Recovery {
+    pub alert: Alert,
+    /// A summary counts it. Otherwise it had no alert of its own in this engine.
+    pub in_summary: bool,
 }
 
 /// One cluster's incident state, moved from one engine to another by
@@ -1412,6 +1423,17 @@ impl AlertEngine {
         }
     }
 
+    /// The groups of `cluster` that recovered since this was last asked without a
+    /// [`AlertEvent::Resolved`]: told only in a summary, or present since the first check. An
+    /// earlier alert about one, of this run or another, is over. It comes before the events of the
+    /// same pass.
+    pub fn take_recovered(&mut self, cluster: &str) -> Vec<Recovery> {
+        self.clusters
+            .get_mut(cluster)
+            .map(|state| std::mem::take(&mut state.recovered))
+            .unwrap_or_default()
+    }
+
     /// What the app-wide budget held back, at most once per window. Call after each full pass.
     pub fn take_fleet_summary(&mut self, now: Timestamp) -> Option<AlertEvent> {
         self.fleet.roll(now, &self.config);
@@ -1548,6 +1570,10 @@ impl AlertEngine {
                 continue;
             }
             if !entry.raised {
+                state.recovered.push(Recovery {
+                    alert: alert(cluster, key, &entry),
+                    in_summary: false,
+                });
                 continue;
             }
             if state.window.resolved < config.burst_limit && self.fleet.take_resolved(&config) {
@@ -1555,6 +1581,10 @@ impl AlertEngine {
                 events.push(AlertEvent::Resolved(alert(cluster, key, &entry)));
             } else {
                 state.window.pending_resolved += 1;
+                state.recovered.push(Recovery {
+                    alert: alert(cluster, key, &entry),
+                    in_summary: true,
+                });
             }
         }
 

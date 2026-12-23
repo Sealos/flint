@@ -160,15 +160,18 @@ impl Entry {
     /// Whether `filters` keep it. The time filter is about when an alert was raised, so it hides
     /// no suppression, and a whole namespace covers every workload in it.
     fn matches(&self, filters: &Filters) -> bool {
-        filters.choices.iter().all(|(field, value)| match field {
-            FilterField::Cluster => self.cluster == *value,
-            FilterField::Set => self.sets.contains(value),
-            FilterField::Namespace => self.namespace.as_ref() == Some(value),
-            FilterField::Workload => self.object.as_ref().is_none_or(|object| object == value),
-            FilterField::Problem => self.problem == value,
-            FilterField::Severity => self.severity == value,
-            FilterField::Time => true,
-        })
+        let one = filters.context.as_ref();
+        one.is_none_or(|one| one.label == self.cluster)
+            && filters.choices.iter().all(|(field, value)| match field {
+                FilterField::Cluster => self.cluster == *value,
+                FilterField::Set => self.sets.contains(value),
+                FilterField::Namespace => self.namespace.as_ref() == Some(value),
+                FilterField::Workload => self.object.as_ref().is_none_or(|object| object == value),
+                FilterField::Problem => self.problem == value,
+                FilterField::Severity => self.severity == value,
+                // One hides a problem whether or not an alert of it is still going on.
+                FilterField::Time | FilterField::State => true,
+            })
     }
 }
 
@@ -309,7 +312,7 @@ impl Workspace {
         let focus = cx.focus_handle();
         self.change_alert_filters(
             |filters| {
-                filters.choices.clear();
+                filters.clear();
                 filters.history_tag = None;
                 let list = &mut filters.suppressed;
                 list.focus.get_or_insert(focus);

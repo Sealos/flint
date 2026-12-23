@@ -4,13 +4,17 @@
 //!
 //! Read-only display: each entry links to its alert ([`OpenAlert`]), to its recording when one
 //! exists ([`OpenRecording`]), and acknowledges through the existing inbox acknowledge
-//! ([`AcknowledgeAlert`] / [`AcknowledgeAlerts`]). Hidden when there is nothing new.
+//! ([`AcknowledgeAlert`] / [`AcknowledgeAlerts`]). Acknowledge All says how many incidents it
+//! covers, and a line under it how many of those are not on screen. Hidden when there is nothing
+//! new.
 //!
 //! Each cluster is one line of counts ("homelab 19 new, 1 resolved") until it is expanded
 //! ([`ToggleSinceLastLookedCluster`]), so a busy night never pushes Home's problem list below the
 //! fold; an expanded cluster shows its newest few incidents, and at most a few clusters are
 //! listed. "Earlier run" is said once in the header when every incident is from an earlier run,
 //! and on a row only when it differs from the others.
+
+use std::collections::{HashMap, HashSet};
 
 use flint_core::alerts::{AlertEvent, AlertSubject};
 use flint_core::problems::ProblemSeverity;
@@ -23,7 +27,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jiff::Timestamp;
 
-use super::alert_center::{AcknowledgeAlert, AcknowledgeAlerts, OpenAlert, RecentAlert};
+use super::alert_center::inbox::ShowClusterAlerts;
+use super::alert_center::{
+    AcknowledgeAlert, AcknowledgeAlerts, OpenAlert, RecentAlert, ShowAlerts,
+};
 use super::registry::{self, OpenRecording, ToggleSinceLastLookedCluster};
 use crate::notifications::clean;
 
@@ -182,6 +189,74 @@ impl SinceLastLooked {
             .flat_map(|cluster| cluster.incidents.iter().map(|i| i.tag.clone()))
             .collect()
     }
+
+    /// How many incidents have no row on screen, in a folded cluster or past the most shown, and
+    /// how many of those are critical.
+    fn not_shown(&self) -> (usize, usize) {
+        let hidden = self.clusters.iter().enumerate().flat_map(|(at, cluster)| {
+            let shown = if at < MAX_CLUSTERS_SHOWN && cluster.expanded {
+                MAX_PER_CLUSTER_SHOWN
+            } else {
+                0
+            };
+            cluster.incidents.iter().skip(shown)
+        });
+        hidden.fold((0, 0), |(all, critical), incident| {
+            let is_critical = incident.kind == IncidentKind::Critical;
+            (all + 1, critical + usize::from(is_critical))
+        })
+    }
+
+    /// What Acknowledge All covers beyond the rows on screen, if anything.
+    pub(super) fn not_shown_text(&self) -> Option<String> {
+        let (all, critical) = self.not_shown();
+        let noun = if all == 1 { "incident" } else { "incidents" };
+        let verb = if all == 1 { "is" } else { "are" };
+        match (all, critical) {
+            (0, _) => None,
+            (all, 0) => Some(format!("{all} {noun} {verb} not shown here.")),
+            (all, critical) => Some(format!(
+                "{all} {noun} {verb} not shown here, {critical} of them critical."
+            )),
+        }
+    }
+}
+
+/// How many raises and recoveries that only a summary told have entries of their own, by cluster:
+/// a summary counts them too, and each counts once.
+struct OwnEntries<'a>(HashMap<&'a str, (usize, usize)>);
+
+impl<'a> OwnEntries<'a> {
+    fn of(recent: &[&'a RecentAlert]) -> Self {
+        let mut own: HashMap<&str, (usize, usize)> = HashMap::new();
+        for alert in recent.iter().filter(|alert| alert.in_summary) {
+            let of = own.entry(&alert.notification.cluster).or_default();
+            match alert.event {
+                AlertEvent::Resolved(_) => of.1 += 1,
+                _ => of.0 += 1,
+            }
+        }
+        Self(own)
+    }
+
+    /// Takes as many as `summary` tells of from those of its clusters. A summary of an earlier
+    /// version, whose recoveries have no entries, keeps its own count.
+    fn take(&mut self, summary: &RecentAlert, new: usize, resolved: usize) -> (usize, usize) {
+        let several = match summary.event {
+            AlertEvent::Summary(_) => false,
+            AlertEvent::FleetSummary(_) => true,
+            // Any other entry is one of those counted here.
+            _ => return (0, 0),
+        };
+        let mut left = (new, resolved);
+        let cluster = &*summary.notification.cluster;
+        for (_, own) in (self.0.iter_mut()).filter(|(of, _)| several || **of == cluster) {
+            let taken = (own.0.min(left.0), own.1.min(left.1));
+            *own = (own.0 - taken.0, own.1 - taken.1);
+            left = (left.0 - taken.0, left.1 - taken.1);
+        }
+        (new - left.0, resolved - left.1)
+    }
 }
 
 /// Builds the strip summary from `recent` (newest first). Returns `None` when there are no
@@ -198,18 +273,35 @@ pub(super) fn build<'a>(
     let mut total_new = 0usize;
     let mut total_resolved = 0usize;
 
+    let recent: Vec<&RecentAlert> = recent
+        .into_iter()
+        .filter(|alert| {
+            !alert.acknowledged
+                && !alert.suppressed
+                && alert.snoozed_until.is_none()
+                && since.is_none_or(|cutoff| alert.at >= cutoff)
+        })
+        .collect();
+    // What summaries tell of that has an entry of its own here.
+    let mut own = OwnEntries::of(&recent);
+    // Each recovery counts once, however many entries tell of it.
+    let mut counted = HashSet::new();
     for alert in recent {
-        if alert.acknowledged || alert.suppressed || alert.snoozed_until.is_some() {
-            continue;
-        }
-        if let Some(cutoff) = since
-            && alert.at < cutoff
-        {
-            continue;
-        }
-
-        let kind = IncidentKind::of(&alert.event);
-        let (new_count, resolved_count) = event_counts(&alert.event);
+        // A problem that recovered is no news to act on: it counts as resolved.
+        let recovered = alert.recovered_at();
+        let kind = match recovered {
+            Some(_) => IncidentKind::Resolved,
+            None => IncidentKind::of(&alert.event),
+        };
+        let (new_count, resolved_count) = match alert.recovery() {
+            Some(recovery) => (0, usize::from(counted.insert(recovery))),
+            None => {
+                let (new, resolved) = event_counts(&alert.event);
+                // An entry of its own already counts what is left out here.
+                let (own_new, own_resolved) = own.take(alert, new, resolved);
+                (new - own_new, resolved - own_resolved)
+            }
+        };
         total_new += new_count;
         total_resolved += resolved_count;
 
@@ -220,7 +312,19 @@ pub(super) fn build<'a>(
         };
         let incident = StripIncident {
             tag: alert.notification.tag.clone(),
-            text: incident_text(alert),
+            text: match recovered {
+                Some(at) => format!(
+                    "{} {}: {}",
+                    if alert.is_outage() {
+                        "Over since"
+                    } else {
+                        "Recovered at"
+                    },
+                    format_time(at, now, zone),
+                    incident_text(alert)
+                ),
+                None => incident_text(alert),
+            },
             kind,
             at_ms: alert.at.as_millisecond(),
             when: format_time(alert.at, now, zone),
@@ -415,6 +519,7 @@ pub(super) fn render(summary: &SinceLastLooked, theme: &Theme) -> impl IntoEleme
     if summary.all_earlier_run {
         header_title.push_str(" · earlier run");
     }
+    let (tags, not_shown) = (summary.tags(), summary.not_shown_text());
     let more_clusters = summary.clusters.len().saturating_sub(MAX_CLUSTERS_SHOWN);
 
     v_flex()
@@ -460,14 +565,31 @@ pub(super) fn render(summary: &SinceLastLooked, theme: &Theme) -> impl IntoEleme
                     Button::new("home-since-acknowledge-all")
                         .xsmall()
                         .ghost()
-                        .label("Acknowledge All")
-                        .accessibility_label("Acknowledge all incidents since you last looked")
-                        .tooltip("Acknowledge every incident since you last looked.")
-                        .on_click(registry::on_click(AcknowledgeAlerts {
-                            tags: summary.tags(),
-                        })),
+                        .label(format!("Acknowledge All {}", tags.len()))
+                        .accessibility_label(format!(
+                            "Acknowledge all {} incidents since you last looked",
+                            tags.len()
+                        ))
+                        .tooltip(match &not_shown {
+                            Some(hidden) => format!(
+                                "Acknowledge every incident since you last looked. {hidden}"
+                            ),
+                            None => "Acknowledge every incident since you last looked.".to_owned(),
+                        })
+                        .on_click(registry::on_click(AcknowledgeAlerts { tags })),
                 ),
         )
+        .when_some(not_shown, |el, text| {
+            el.child(
+                div()
+                    .id("home-since-not-shown")
+                    .aria_label(text.clone())
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(text)
+                    .test_support(),
+            )
+        })
         .child(
             v_flex().gap_1().children(
                 summary
@@ -479,12 +601,21 @@ pub(super) fn render(summary: &SinceLastLooked, theme: &Theme) -> impl IntoEleme
         )
         .when(more_clusters > 0, |el| {
             el.child(
-                div()
-                    .id("home-since-more-clusters")
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(format!("+{more_clusters} more clusters in Alerts"))
-                    .test_support(),
+                h_flex().child(
+                    Button::new("home-since-more-clusters")
+                        .xsmall()
+                        .link()
+                        .tab_stop(true)
+                        .label(format!(
+                            "+{more_clusters} more {} in Alerts",
+                            if more_clusters == 1 {
+                                "cluster"
+                            } else {
+                                "clusters"
+                            }
+                        ))
+                        .on_click(registry::on_click(ShowAlerts)),
+                ),
             )
         })
         .test_support()
@@ -558,11 +689,20 @@ fn render_cluster(
         })
         .when(cluster.expanded && extra > 0, |el| {
             el.child(
-                div()
-                    .pl_3()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(format!("+{extra} more in Alerts")),
+                h_flex().pl_3().child(
+                    Button::new(SharedString::from(format!("home-since-more-{key}")))
+                        .xsmall()
+                        .link()
+                        .tab_stop(true)
+                        .label(format!("+{extra} more in Alerts"))
+                        .accessibility_label(format!(
+                            "Show {extra} more incidents of {} in Alerts",
+                            cluster.cluster
+                        ))
+                        .on_click(registry::on_click(ShowClusterAlerts {
+                            cluster: key.clone(),
+                        })),
+                ),
             )
         })
 }
@@ -945,6 +1085,115 @@ mod tests {
             IncidentKind::Resolved
         );
         assert_eq!(summary.clusters[2].incidents[0].recording, None);
+    }
+
+    #[test]
+    fn a_recovered_problem_counts_once_and_never_as_critical() {
+        let now: Timestamp = "2026-12-18T16:00:00Z".parse().unwrap();
+        let zone = jiff::tz::TimeZone::UTC;
+        let over: Timestamp = "2026-12-18T15:10:00Z".parse().unwrap();
+        let event = |resolved| workload_alert("prod", "app", "Deployment", "api", resolved);
+        let alert = |tag, resolved, at| recent(tag, "prod", event(resolved), at, false, false);
+        let mut raise = alert("raise", false, "2026-12-18T15:00:00Z");
+        raise.recover_for_test(over);
+        let recovery = alert("recovery", true, "2026-12-18T15:10:00Z");
+        let counts = |alerts: &[&RecentAlert]| {
+            let strip = build(alerts.iter().copied(), None, &[], str::to_owned, now, &zone);
+            let strip = strip.unwrap();
+            let kinds = strip.clusters[0].incidents.iter().map(|i| i.kind);
+            assert!(kinds.into_iter().all(|kind| kind == IncidentKind::Resolved));
+            (strip.total_new, strip.total_resolved)
+        };
+        assert_eq!(counts(&[&recovery, &raise]), (0, 1));
+        assert_eq!(counts(&[&raise]), (0, 1), "with no entry of its own");
+    }
+
+    #[test]
+    fn a_recovery_counts_once_and_not_as_another_summarys() {
+        let now: Timestamp = "2026-12-18T16:00:00Z".parse().unwrap();
+        let zone = jiff::tz::TimeZone::UTC;
+        let over: Timestamp = "2026-12-18T15:10:00Z".parse().unwrap();
+        let raise = |tag, at| {
+            let event = workload_alert("prod", "app", "Deployment", "api", false);
+            let mut raise = recent(tag, "prod", event, at, false, false);
+            raise.recover_for_test(over);
+            raise
+        };
+        let resolved = |alerts: &[&RecentAlert]| {
+            let strip = build(alerts.iter().copied(), None, &[], str::to_owned, now, &zone);
+            strip.unwrap().total_resolved
+        };
+        let first = raise("one", "2026-12-18T15:00:00Z");
+        // A later summary of other recoveries says nothing of it.
+        let summary = AlertEvent::Summary(AlertSummary {
+            cluster: "prod".into(),
+            new: 0,
+            resolved: 3,
+            untracked: 0,
+            highest: None,
+        });
+        let summary = recent("sum", "prod", summary, "2026-12-18T15:40:00Z", false, false);
+        let beside_a_summary = resolved(&[&summary, &first]);
+        // Two Flints raised the same problem.
+        let second = raise("two", "2026-12-18T15:00:01Z");
+        assert_eq!((beside_a_summary, resolved(&[&second, &first])), (4, 1));
+    }
+
+    #[test]
+    fn what_a_summary_tells_and_has_entries_for_counts_once() {
+        let now: Timestamp = "2026-12-18T16:00:00Z".parse().unwrap();
+        let zone = jiff::tz::TimeZone::UTC;
+        let entry = |tag, cluster, name| {
+            let event = workload_alert(cluster, "app", "Deployment", name, true);
+            let mut entry = recent(tag, cluster, event, "2026-12-18T15:10:00Z", false, false);
+            entry.in_summary = true;
+            entry
+        };
+        let (a, b) = (entry("a", "prod", "a"), entry("b", "prod", "b"));
+        let other = entry("c", "dev", "c");
+        let summary = |resolved| {
+            let event = AlertEvent::Summary(AlertSummary {
+                cluster: "prod".into(),
+                new: 1,
+                resolved,
+                untracked: 0,
+                highest: None,
+            });
+            recent("sum", "prod", event, "2026-12-18T15:12:00Z", false, false)
+        };
+        let counts = |alerts: &[&RecentAlert]| {
+            let strip = build(alerts.iter().copied(), None, &[], str::to_owned, now, &zone);
+            let strip = strip.unwrap();
+            (strip.total_new, strip.total_resolved)
+        };
+        assert_eq!(counts(&[&summary(2), &a, &b, &other]), (1, 3));
+        // One it tells has no entry here, as in a history of an earlier version.
+        assert_eq!(counts(&[&summary(3), &a, &b]), (1, 3));
+        // Its summary was acknowledged, or never came.
+        assert_eq!(counts(&[&a, &b]), (0, 2));
+    }
+
+    #[test]
+    fn a_new_problem_a_summary_counts_is_new_with_or_without_that_summary() {
+        let now: Timestamp = "2026-12-18T16:00:00Z".parse().unwrap();
+        let zone = jiff::tz::TimeZone::UTC;
+        let event = workload_alert("prod", "app", "Deployment", "api", false);
+        let mut raise = recent("a", "prod", event, "2026-12-18T15:10:00Z", false, false);
+        raise.in_summary = true;
+        let event = AlertEvent::Summary(AlertSummary {
+            cluster: "prod".into(),
+            new: 1,
+            resolved: 0,
+            untracked: 0,
+            highest: None,
+        });
+        let summary = recent("sum", "prod", event, "2026-12-18T15:12:00Z", false, false);
+        let new = |alerts: &[&RecentAlert]| {
+            let strip = build(alerts.iter().copied(), None, &[], str::to_owned, now, &zone);
+            strip.unwrap().total_new
+        };
+        assert_eq!(new(&[&raise]), 1);
+        assert_eq!(new(&[&summary, &raise]), 1);
     }
 
     // The owner's screenshot: rows of one earlier run each said "Earlier run ·"; it is said once.

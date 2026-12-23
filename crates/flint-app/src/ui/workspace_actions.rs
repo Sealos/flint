@@ -28,7 +28,7 @@ use flint_core::helm::HelmPin;
 use flint_core::keep_watching::SessionKeepWatching;
 
 use super::super::alert_center::inbox::{
-    ClearAlertFilters, CloseAlertHistory, SetAlertFilter, ShowAlertHistory,
+    ClearAlertFilters, CloseAlertHistory, SetAlertFilter, ShowAlertHistory, ShowClusterAlerts,
     suppressions::{EndSuppression, ShowSuppressed, ToggleSuppressed},
 };
 use super::super::compare::{self, CompareView};
@@ -554,6 +554,7 @@ impl Workspace {
             .when::<SetAlertFilter>(alerts_open)
             .when::<ClearAlertFilters>(alerts_open)
             .when::<ShowAlertHistory>(alerts_open)
+            .when::<ShowClusterAlerts>(|ws, _| ws.can_open_alerts())
             .when::<CloseAlertHistory>(alerts_open)
             .when::<ToggleSuppressed>(alerts_open)
             .when::<EndSuppression>(alerts_open)
