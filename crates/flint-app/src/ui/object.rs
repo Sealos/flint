@@ -5,6 +5,8 @@ use flint_core::gitops::{self, HelmRelease, ManagedBy, Manager};
 use flint_core::redact::{self, is_safe_secret_annotation};
 use serde_json::Value;
 
+use super::object_links::{self, ObjectLink, Related};
+
 /// The parts of an object the Overview tab shows.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Overview {
@@ -19,7 +21,14 @@ pub struct Overview {
     pub labels: Vec<(String, String)>,
     pub annotations: Vec<(String, String)>,
     pub finalizers: Vec<String>,
+    /// When its deletion was asked for: it stays until its finalizers are gone.
+    pub deleting: Option<String>,
     pub owners: Vec<Owner>,
+    /// The other objects it names: a pod's node, what an autoscaler scales, an
+    /// `ExternalSecret`'s stores and target.
+    pub related: Vec<Related>,
+    /// For Pods: its addresses.
+    pub pod_ips: Option<String>,
     pub conditions: Vec<Condition>,
     /// Set for Secrets: the keys of `data` (and `stringData`), with decoded values to reveal.
     pub secret: Option<SecretData>,
@@ -33,8 +42,11 @@ pub struct Overview {
     /// The Argo CD or Flux object that manages this one, from its labels and shown annotations,
     /// else the plain Helm release that installed it.
     pub managed_by: Option<ManagedBy>,
-    /// The Helm release the managed-by line opens: set when plain Helm or a Flux HelmRelease
-    /// manages the object and its shown annotations name the release.
+    /// The `ExternalSecret` that syncs this Secret, when `managed_by` names it.
+    pub synced_by: Option<ObjectLink>,
+    /// The Helm release its shown annotations name: set when plain Helm or a Flux HelmRelease
+    /// manages the object, whose managed-by line then opens it, and for a Secret an
+    /// `ExternalSecret` syncs, which shows it on a line of its own.
     pub helm_release: Option<HelmRelease>,
 }
 
@@ -171,6 +183,8 @@ pub struct Owner {
     pub kind: String,
     pub name: String,
     pub controller: bool,
+    /// The object to open; `None` when the reference does not say which it is.
+    pub link: Option<ObjectLink>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,7 +264,8 @@ fn text(value: &Value, key: &str) -> String {
 /// Reads an object's overview. `is_secret` decodes `data` for the per-key reveal.
 pub fn overview(object: &Value, is_secret: bool) -> Overview {
     let meta = object.get("metadata").unwrap_or(&Value::Null);
-    let owners = meta
+    let namespace = str_at(meta, &["namespace"]);
+    let owners: Vec<Owner> = meta
         .get("ownerReferences")
         .and_then(Value::as_array)
         .map(|refs| {
@@ -259,6 +274,7 @@ pub fn overview(object: &Value, is_secret: bool) -> Overview {
                     kind: text(r, "kind"),
                     name: text(r, "name"),
                     controller: r.get("controller").and_then(Value::as_bool) == Some(true),
+                    link: object_links::owner(r, namespace),
                 })
                 .collect()
         })
@@ -312,14 +328,32 @@ pub fn overview(object: &Value, is_secret: bool) -> Overview {
             annotation,
         )
     };
+    let synced = managed_by
+        .as_ref()
+        .filter(|m| m.manager == Manager::ExternalSecrets && !m.name.is_empty());
+    let synced_by = synced.and_then(|synced| {
+        owners
+            .iter()
+            .filter(|owner| owner.controller)
+            .filter_map(|owner| owner.link.as_ref())
+            .find(|link| {
+                link.group == flint_core::external_secrets::GROUP && link.name == synced.name
+            })
+            .cloned()
+    });
     let helm_release = managed_by
         .as_ref()
-        .is_some_and(|m| matches!(m.manager, Manager::Helm | Manager::FluxHelmRelease))
+        .is_some_and(|m| {
+            matches!(
+                m.manager,
+                Manager::Helm | Manager::FluxHelmRelease | Manager::ExternalSecrets
+            )
+        })
         .then(|| gitops::helm_release(annotation))
         .flatten();
     Overview {
         name: str_at(meta, &["name"]).unwrap_or_default().to_owned(),
-        namespace: str_at(meta, &["namespace"]).map(str::to_owned),
+        namespace: namespace.map(str::to_owned),
         kind: text(object, "kind"),
         api_version: text(object, "apiVersion"),
         uid: text(meta, "uid"),
@@ -338,6 +372,13 @@ pub fn overview(object: &Value, is_secret: bool) -> Overview {
                     .collect()
             })
             .unwrap_or_default(),
+        deleting: str_at(meta, &["deletionTimestamp"]).map(str::to_owned),
+        related: object_links::related(object),
+        pod_ips: if text(object, "kind") == "Pod" {
+            object_links::pod_ips(object)
+        } else {
+            None
+        },
         owners,
         conditions,
         secret: is_secret.then(|| secret_data(object)),
@@ -352,6 +393,7 @@ pub fn overview(object: &Value, is_secret: bool) -> Overview {
             Vec::new()
         },
         template_containers: template_containers(object),
+        synced_by,
         helm_release,
         managed_by,
     }
@@ -848,7 +890,9 @@ mod tests {
             [Owner {
                 kind: "Thing".into(),
                 name: "parent".into(),
-                controller: true
+                controller: true,
+                // It names no API version, so which kind it means is not known.
+                link: None,
             }]
         );
         assert_eq!(o.conditions.len(), 2);
@@ -936,6 +980,33 @@ mod tests {
             json!("plain-value:/Secret:demo/creds");
         let shown = overview(&tracked, true).managed_by.unwrap().to_string();
         assert_eq!(shown, "Argo CD");
+    }
+
+    // covers #1445: a synced Secret names its ExternalSecret, with the uid of its owner
+    // reference, and a Helm release beside it when it carries one's annotations.
+    #[test]
+    fn a_synced_secret_names_its_external_secret_and_a_helm_release_apart() {
+        let mut synced = secret();
+        synced["metadata"]["namespace"] = json!("demo");
+        synced["metadata"]["ownerReferences"] = json!([
+            {"apiVersion": "external-secrets.io/v1", "kind": "ExternalSecret", "name": "db",
+             "uid": "es-1", "controller": true}
+        ]);
+        let shown = overview(&synced, true);
+        let link = shown.synced_by.expect("the ExternalSecret");
+        assert_eq!(
+            (link.kind.as_str(), link.name.as_str()),
+            ("ExternalSecret", "db")
+        );
+        assert_eq!(link.uid.as_deref(), Some("es-1"));
+        assert_eq!(link.namespace.as_deref(), Some("demo"));
+        assert!(shown.helm_release.is_none());
+        synced["metadata"]["annotations"] = json!({"meta.helm.sh/release-name": "web",
+                                                   "meta.helm.sh/release-namespace": "shop"});
+        let both = overview(&synced, true);
+        assert!(both.synced_by.is_some() && both.helm_release.is_some());
+        synced["metadata"]["ownerReferences"] = json!([]);
+        assert!(overview(&synced, true).synced_by.is_none());
     }
 
     // covers UP-164: the header links to the Helm release plain Helm or a Flux HelmRelease

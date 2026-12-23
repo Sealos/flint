@@ -65,6 +65,13 @@ fn pressures_and_readiness_keep_their_polarity() {
         assert_eq!(of(type_, "True"), Healthy, "{type_}");
         assert_eq!(of(type_, "False"), Failing, "{type_}");
     }
+    let not_ready = |type_, reason| condition_health(type_, "False", Some(reason));
+    for type_ in ["Ready", "ContainersReady"] {
+        assert_eq!(not_ready(type_, "PodCompleted"), Neutral, "{type_}");
+        assert_eq!(not_ready(type_, "ContainersNotReady"), Failing, "{type_}");
+        assert_eq!(not_ready(type_, "PodFailed"), Failing, "{type_}");
+    }
+    assert_eq!(not_ready("Available", "PodCompleted"), Failing);
     assert_eq!(of("Complete", "True"), Healthy);
     assert_eq!(of("Complete", "False"), Neutral);
 }

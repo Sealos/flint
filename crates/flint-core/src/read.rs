@@ -805,35 +805,56 @@ pub(crate) async fn object_detail_at(
 ) -> Result<ObjectDetail, ClusterError> {
     let started = tokio::time::Instant::now();
     let (object, mut detail) = object_alone(client, kind, namespace, name, deadline).await?;
-    let (events, events_truncated, events_error) = match object.metadata.uid.clone() {
-        Some(uid) => {
-            let selector = format!("involvedObject.uid={uid}");
-            let query = EventQuery {
-                // Events about cluster-scoped objects (nodes) are in some namespace
-                // ("default" usually), so those are searched in all of them.
-                namespace: object.metadata.namespace.clone(),
-                involved: None,
-                field_selector: Some(selector),
-                fetch_limit: Some(DETAIL_EVENTS),
-            };
-            let left = deadline.saturating_sub(started.elapsed());
-            let found = events_within(left, deadline, || events(client, &query)).await;
-            match found {
-                Ok((events, truncated)) => (events, truncated, None),
-                // Many roles may read an object but not list events: still show the object.
-                Err(e) => (
-                    Vec::new(),
-                    false,
-                    Some(e.for_target(target).summary().to_string()),
-                ),
+    if let Some(uid) = object.metadata.uid.as_deref() {
+        let left = deadline.saturating_sub(started.elapsed());
+        let namespace = object.metadata.namespace.as_deref();
+        match object_events_within(client, namespace, uid, left, deadline).await {
+            Ok(found) => {
+                detail.events = found.events;
+                detail.events_truncated = found.truncated;
             }
+            // Many roles may read an object but not list events: still show the object.
+            Err(e) => detail.events_error = Some(e.for_target(target).summary().to_string()),
         }
-        None => (Vec::new(), false, None),
-    };
-    detail.events = events;
-    detail.events_truncated = events_truncated;
-    detail.events_error = events_error;
+    }
     Ok(detail)
+}
+
+/// The events about one object, newest first.
+#[derive(Debug, Clone, Default)]
+pub struct ObjectEvents {
+    pub events: Vec<Event>,
+    /// More events existed than were fetched.
+    pub truncated: bool,
+}
+
+/// The events about the object `uid`, as a detail read finds them, without the object: one list
+/// (paged up to [`DETAIL_EVENTS`]), within [`DETAIL_TIMEOUT`].
+pub(crate) async fn object_events(
+    client: &Client,
+    namespace: Option<&str>,
+    uid: &str,
+) -> Result<ObjectEvents, ClusterError> {
+    object_events_within(client, namespace, uid, DETAIL_TIMEOUT, DETAIL_TIMEOUT).await
+}
+
+async fn object_events_within(
+    client: &Client,
+    namespace: Option<&str>,
+    uid: &str,
+    left: Duration,
+    deadline: Duration,
+) -> Result<ObjectEvents, ClusterError> {
+    let query = EventQuery {
+        // Events about cluster-scoped objects (nodes) are in some namespace ("default"
+        // usually), so those are searched in all of them.
+        namespace: namespace.map(str::to_owned),
+        involved: None,
+        field_selector: Some(format!("involvedObject.uid={uid}")),
+        fetch_limit: Some(DETAIL_EVENTS),
+    };
+    let (events, truncated) = events_within(left, deadline, || events(client, &query)).await?;
+    Ok(ObjectEvents { events, truncated })
 }
 
 /// One object and nothing about it: exactly one GET, so a read that was allowed when it started
@@ -990,15 +1011,15 @@ pub async fn events(
     Ok((items, more))
 }
 
-/// The most recent time an event happened, from whichever field the producer filled in.
+/// The latest time an event happened, a series' last one included, by the dashboard's rule; its
+/// first time when it says no other.
 pub fn event_time(event: &Event) -> Option<k8s_openapi::jiff::Timestamp> {
-    event
-        .last_timestamp
-        .as_ref()
-        .map(|t| t.0)
-        .or_else(|| event.event_time.as_ref().map(|t| t.0))
-        .or_else(|| event.first_timestamp.as_ref().map(|t| t.0))
-        .or_else(|| event.metadata.creation_timestamp.as_ref().map(|t| t.0))
+    crate::dashboard::last_seen(event).or_else(|| event.first_timestamp.as_ref().map(|t| t.0))
+}
+
+/// How many times an event happened, as far as it says: a series counts on its own.
+pub fn event_count(event: &Event) -> Option<i32> {
+    event.count.max(event.series.as_ref().and_then(|s| s.count))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1085,6 +1106,22 @@ mod tests {
 
     // covers UP-23: a detail read whose object used the whole deadline asks for no events
     // (#258).
+    // covers #1455: a series is dated by its last time and counted as a series.
+    #[test]
+    fn a_series_is_as_recent_as_its_last_event() {
+        let event: Event = serde_json::from_value(serde_json::json!({
+            "metadata": {"creationTimestamp": "2026-01-01T00:00:00Z"},
+            "involvedObject": {},
+            "eventTime": "2026-01-01T00:00:00.000000Z",
+            "series": {"count": 9, "lastObservedTime": "2026-01-01T02:00:00.000000Z"},
+        }))
+        .unwrap();
+        let last = event_time(&event).unwrap();
+        assert_eq!(last.to_string(), "2026-01-01T02:00:00Z");
+        assert_eq!(event_count(&event), Some(9));
+        assert_eq!(event_count(&Event::default()), None);
+    }
+
     #[tokio::test]
     async fn no_events_are_asked_for_once_the_deadline_is_spent() {
         let deadline = Duration::from_secs(30);
