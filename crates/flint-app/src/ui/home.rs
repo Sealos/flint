@@ -156,6 +156,9 @@ pub(super) fn unreachable_text(coverage: &Coverage, now: std::time::Instant) -> 
             Some(format!("Can't reach the cluster: {why}. {next}"))
         }
         Coverage::WaitingTurn => Some("Waiting for its turn to connect.".to_owned()),
+        Coverage::Failed(why) if why.waits_for_connect() => {
+            Some(super::connection_failure::line(why))
+        }
         Coverage::Failed(why) => Some(format!(
             "Can't connect: {}.",
             why.as_str().trim().trim_end_matches('.')

@@ -827,6 +827,7 @@ mod tests {
                 namespace: None,
                 server: Some(format!("https://{cluster}.example")),
                 proxy_url: None,
+                proxy_source: None,
                 source: PathBuf::from("kubeconfig"),
             },
             state: ConnectionState::Disconnected,

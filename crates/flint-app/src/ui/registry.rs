@@ -210,6 +210,8 @@ actions!(
         RetryConnection,
         /// Stop the active cluster's connection attempt and its automatic retries.
         CancelConnection,
+        /// Copy the active cluster's connection error, with its context and server.
+        CopyConnectionError,
         /// Clear the namespace filter.
         ShowAllNamespaces,
         /// Open the namespace filter's picker, with focus inside it.
@@ -1033,9 +1035,19 @@ pub struct ViewFleetDiff {
     pub cluster: String,
 }
 
+/// In a fleet plan: put a cluster first in the run. The others keep their order.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = cluster_sets, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct RunFleetFirst {
+    pub cluster: String,
+}
+
 actions!(
     cluster_sets,
     [
+        /// In a fleet plan: end the run after its first cluster, or let it go through.
+        ToggleFleetPause,
         /// In a fleet apply's target list: go back to the manifest, as typed, to edit and
         /// review it again.
         EditFleetManifestAgain
@@ -4933,6 +4945,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Stop connecting to the active cluster and stop retrying it.",
         )
         .of(C::Cluster, S::Workspace),
+        Spec::unit::<CopyConnectionError>(
+            "Copy Connection Error",
+            "Copy why the active cluster's connection failed, with its context, server and proxy \
+             (credentials stay hidden).",
+        )
+        .of(C::Cluster, S::Workspace),
         Spec::unit::<WatchAllKinds>("Watch All Kinds", "Watch every kind on the active cluster.")
             .of(C::Cluster, S::Workspace),
         Spec::unit::<WatchOpenViewsOnly>(
@@ -6077,6 +6095,19 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "View Fleet Diff…",
             "Under a fleet plan, open one cluster's whole dry-run diff.",
             CLUSTER,
+        )
+        .of(C::Cluster, S::Dialog)
+        .hidden(),
+        Spec::with_args::<RunFleetFirst>(
+            "Run Fleet Action First…",
+            "In a fleet plan, put one cluster first in the run. The others keep their order.",
+            CLUSTER,
+        )
+        .of(C::Cluster, S::Dialog)
+        .hidden(),
+        Spec::unit::<ToggleFleetPause>(
+            "Pause Fleet Run After First Cluster",
+            "In a fleet plan, end the run after its first cluster, or let it go through.",
         )
         .of(C::Cluster, S::Dialog)
         .hidden(),

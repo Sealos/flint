@@ -54,6 +54,7 @@ fn summary(name: &str, state: ConnectionState) -> ClusterSummary {
             namespace: None,
             server: Some(SERVER.into()),
             proxy_url: None,
+            proxy_source: None,
             source: PathBuf::from("kubeconfig"),
         },
         state,

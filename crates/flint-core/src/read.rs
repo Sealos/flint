@@ -451,8 +451,10 @@ impl GroupFailure {
             ClusterError::ExecPlugin { .. } | ClusterError::ExecPluginNotFound { .. } => {
                 "auth plugin failure"
             }
-            ClusterError::Kube(_) => "client error",
-            ClusterError::UnknownContext(_) | ClusterError::Config { .. } => "invalid config",
+            ClusterError::Kube(_) | ClusterError::SignIn(_) => "client error",
+            ClusterError::UnknownContext(_)
+            | ClusterError::Config { .. }
+            | ClusterError::ProxyRoute { .. } => "invalid config",
             ClusterError::ProxySettingUnknown => "proxy setting unknown",
         };
         Self { status, category }

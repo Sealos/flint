@@ -197,7 +197,8 @@ impl SelectedRetry {
             .is_some_and(|tracked| tracked.retry_at.take().is_some())
     }
 
-    /// What the front end shows, for the slot it was made for.
+    /// What the front end shows, for the slot it was made for. The manager adds the sign-in
+    /// command an attempt waits for.
     pub fn progress(&self) -> Option<ConnectionProgress> {
         self.current.as_ref().map(|tracked| ConnectionProgress {
             cluster: tracked.target.cluster.clone(),
@@ -205,6 +206,7 @@ impl SelectedRetry {
             since: tracked.since,
             retries: tracked.retries,
             next_retry: tracked.retry_at,
+            sign_in: None,
         })
     }
 }

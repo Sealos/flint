@@ -10,7 +10,7 @@ use flint_e2e::backend::TestCluster;
 use flint_e2e::fake_api::{MetricsTarget, Options};
 use serde_json::Value;
 
-use crate::support::{Equals, Exists, connect, until};
+use crate::support::{Contains, Equals, Exists, connect, until};
 
 /// Whether `id` is drawn, in view or below the fold of the overview.
 fn drawn(app: &App, id: &str) -> bool {
@@ -48,6 +48,9 @@ fn up_66_usage_tiles_show_a_reading_per_threshold() -> Result<()> {
     app.wait_for("/dashboard/cpu_reading", Exists(true))?;
     let state = app.wait_for("/dashboard/memory_reading", Exists(true))?;
     let low = state["dashboard"].clone();
+    // The capacity card shows the same reading as a share: not only the history tiles. The sample
+    // is recorded just before the usage the card reads is published, so this is waited for.
+    app.wait_for("/dashboard/capacity_cpu_used", Contains("%".into()))?;
     assert_eq!(low["cpu_level"], "healthy", "{low}");
     assert_eq!(low["memory_level"], "healthy", "{low}");
     // The tiles are drawn with their readings.
