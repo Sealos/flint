@@ -705,7 +705,7 @@ mod tests {
     use k8s_openapi::api::core::v1::Event;
 
     use super::super::super::object::{self, Condition};
-    use super::{Evidence, condition_color, split_name};
+    use super::{Evidence, condition_color, deletion, split_name};
 
     fn condition(type_: &str, status: &str, reason: &str) -> Condition {
         Condition {
