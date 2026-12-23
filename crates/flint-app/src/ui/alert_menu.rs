@@ -30,6 +30,9 @@ const MOST_NAMED: usize = 10;
 /// The button's words while `settings.toml` is not in force.
 const PAUSED: &str = "Alerts: paused";
 
+/// The button's words where [`Scope::left_to_tooltip`] has a reason, as a set's bar says it.
+const NOT_NOW: &str = "Alerts: on, but not now";
+
 /// A member of the open set, for its header's menu.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::ui) struct SetMember {
@@ -61,23 +64,38 @@ impl Scope {
                 Alerting::Paused => PAUSED.to_owned(),
                 Alerting::NotWatched => "Alerts: off here, not watched".to_owned(),
             },
-            Self::Set(members) => {
-                // The menu says why one that changed is not covered: nothing of it is known here.
-                let states: Vec<Alerting> = (members.iter())
-                    .map(|member| match member.current {
-                        true => Alerting::named(model, &member.cluster),
-                        false => Alerting::NotWatched,
-                    })
-                    .collect();
-                let global = alert_reach::global_on(model);
-                alert_reach::several(&states, global, model.alerts_blocked, "members")
-            }
+            Self::Set(members) => alert_reach::several(
+                &member_states(members, model),
+                alert_reach::global_on(model),
+                model.alerts_blocked,
+                "members",
+            ),
+        }
+    }
+
+    /// Why alerts that are on here can't work now, in a header that also names what is open. The
+    /// button is then short and leaves this to its tooltip: the reason would push the cluster's
+    /// name out.
+    fn left_to_tooltip(&self, model: &ClustersModel) -> Option<&'static str> {
+        match self {
+            Self::Fleet(_) => None,
+            Self::Cluster(cluster) => match Alerting::named(model, cluster) {
+                Alerting::But(why) => Some(why.text()),
+                _ => None,
+            },
+            Self::Set(members) => (model.alerts_blocked)
+                .filter(|_| member_states(members, model).iter().any(|s| s.wanted())),
         }
     }
 
     fn tooltip(&self, model: &ClustersModel) -> String {
         let Self::Cluster(cluster) = self else {
-            return "Desktop notifications for problems on watched clusters".to_owned();
+            return match self.left_to_tooltip(model) {
+                Some(why) => format!(
+                    "Alerts are on, but {why}: a new problem on a member posts no notification now."
+                ),
+                None => "Desktop notifications for problems on watched clusters".to_owned(),
+            };
         };
         let now = match Alerting::named(model, cluster) {
             Alerting::On => {
@@ -98,6 +116,17 @@ impl Scope {
         };
         format!("{now} {}", after_leaving(model.keep_watching(cluster)))
     }
+}
+
+/// Whether each member alerts. The menu says why one that changed is not covered: nothing of it
+/// is known here.
+fn member_states(members: &[SetMember], model: &ClustersModel) -> Vec<Alerting> {
+    (members.iter())
+        .map(|member| match member.current {
+            true => Alerting::named(model, &member.cluster),
+            false => Alerting::NotWatched,
+        })
+        .collect()
 }
 
 /// Whether a cluster's problems are still found once another cluster is selected.
@@ -227,6 +256,7 @@ pub(in crate::ui) fn render_button(scope: Scope, cx: &App) -> Option<impl IntoEl
     let setting = match state.failing_since {
         _ if model.settings_error.is_some() => PAUSED.to_owned(),
         Some(_) => "Alerts: checks failing".to_owned(),
+        None if scope.left_to_tooltip(model).is_some() => NOT_NOW.to_owned(),
         None => scope.setting(model),
     };
     let label: SharedString = match (state.note, state.tracker.unacknowledged_count()) {
@@ -311,7 +341,11 @@ fn scope_items(
             )
         }
         Scope::Cluster(cluster) => match Choices::of(model.read(cx), cluster) {
-            Some(choices) => choices.add_to(menu.separator().label(choices.shown.clone())),
+            // With its state: the button can leave the reason out.
+            Some(choices) => {
+                let menu = menu.separator().label(choices.shown.clone());
+                choices.add_to(menu.label(choices.state()))
+            }
             None => menu,
         },
         Scope::Set(members) => {

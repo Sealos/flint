@@ -72,6 +72,8 @@ fn pressures_and_readiness_keep_their_polarity() {
         assert_eq!(not_ready(type_, "PodFailed"), Failing, "{type_}");
     }
     assert_eq!(not_ready("Available", "PodCompleted"), Failing);
-    assert_eq!(of("Complete", "True"), Healthy);
-    assert_eq!(of("Complete", "False"), Neutral);
+    for type_ in ["Complete", "PodReadyToStartContainers"] {
+        assert_eq!(of(type_, "True"), Healthy, "{type_}");
+        assert_eq!(of(type_, "False"), Neutral, "{type_}");
+    }
 }

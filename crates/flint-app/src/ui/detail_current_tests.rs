@@ -127,7 +127,7 @@ async fn an_object_being_deleted_shows_its_finalizers(cx: &mut TestAppContext) {
     detail.object["metadata"]["deletionTimestamp"] = "2026-01-01T01:00:00Z".into();
     show_fetched(cx, &t, detail);
     assert!(has_line(cx, &t, "Finalizers: example.com/hold"));
-    assert!(has_line(cx, &t, "Deleting since: "));
+    assert!(has_line(cx, &t, "Deletion due: "));
 }
 
 /// `pod("api")`'s Warning event as `name`, last seen `minute` minutes past one.
@@ -477,5 +477,26 @@ async fn the_header_keeps_the_name_and_close_in_a_narrow_pane(cx: &mut TestAppCo
     assert_eq!(
         t.label(cx, "detail-name-end").as_deref(),
         Some("4b8b-qv4xv")
+    );
+}
+
+// covers #1455: a condition's long reason gives way to its age, which stays in the pane.
+#[gpui_kit::test]
+async fn a_long_condition_keeps_its_age_in_the_pane(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = selected_pod(cx, &dir).await;
+    let mut detail = crashing_pod();
+    detail.object["status"]["conditions"] = json!([{
+        "type": "ContainersReady", "status": "False",
+        "reason": "ContainersNotReadyForAReasonThatIsLong",
+        "lastTransitionTime": "2026-01-01T00:00:00Z"}]);
+    show_fetched(cx, &t, detail);
+    let args = json!({"pane": "detail", "width": 300});
+    t.dispatch(cx, "workspace::SetPaneWidth", args).unwrap();
+    let pane = bounds(cx, &t, "detail");
+    let age = t.find(cx, ("condition-age", 0usize)).unwrap().bounds();
+    assert!(
+        age.size.width > px(0.) && age.right() <= pane.right(),
+        "{age:?} {pane:?}"
     );
 }

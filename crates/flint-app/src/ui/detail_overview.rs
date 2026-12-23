@@ -186,7 +186,7 @@ impl DetailView {
         match &o.deleting {
             // What holds up a deletion is not a detail.
             Some(at) => {
-                meta.push(("Deleting since", ago(at), false));
+                meta.push(deletion(at, now));
                 meta.extend(finalizers);
             }
             None => identifiers.extend(finalizers),
@@ -316,17 +316,21 @@ impl DetailView {
                         .gap_2()
                         .text_sm()
                         .child(super::super::theme::status_dot(color, true).flex_none())
-                        .child(div().font_semibold().child(c.type_.clone()))
-                        .child(div().text_color(color).child(c.status.clone()))
+                        .child(cut_text(("condition-type", i), &c.type_).font_semibold())
+                        .child(div().flex_none().text_color(color).child(c.status.clone()))
                         .when(!c.reason.is_empty(), |el| {
                             el.child(
-                                div()
-                                    .text_color(theme.muted_foreground)
-                                    .child(c.reason.clone()),
+                                cut_text(("condition-reason", i), &c.reason)
+                                    .text_color(theme.muted_foreground),
                             )
                         })
                         .child(div().flex_1())
-                        .children(age.map(|age| age_text(age, theme))),
+                        .children(age.map(|age| {
+                            age_text(age, theme)
+                                .id(("condition-age", i))
+                                .flex_none()
+                                .test_support()
+                        })),
                 )
                 .when(!c.message.is_empty(), |el| {
                     el.child(
@@ -569,6 +573,29 @@ fn chevron(open: bool) -> Icon {
     .xsmall()
 }
 
+/// The line of an object being deleted: `at` is the end of the time it has to stop, which is
+/// ahead at first.
+fn deletion(at: &str, now: i64) -> (&'static str, String, bool) {
+    let left = (at.parse::<k8s_openapi::jiff::Timestamp>().ok()).map(|at| at.as_second() - now);
+    let text = match left {
+        Some(left) if left > 0 => format!("{at} (in {})", human_duration(left)),
+        Some(left) => format!("{at} ({} ago)", human_duration(-left)),
+        None => at.to_owned(),
+    };
+    ("Deletion due", text, false)
+}
+
+/// `text` cut to the room it has, whole in its tooltip.
+fn cut_text(id: impl Into<ElementId>, text: &str) -> Stateful<Div> {
+    let whole = text.to_owned();
+    div()
+        .id(id)
+        .min_w_0()
+        .truncate()
+        .child(whole.clone())
+        .tooltip(move |window, cx| Tooltip::new(whole.clone()).build(window, cx))
+}
+
 fn age_text(age: String, theme: &Theme) -> Div {
     div()
         .text_xs()
@@ -678,7 +705,7 @@ mod tests {
     use k8s_openapi::api::core::v1::Event;
 
     use super::super::super::object::{self, Condition};
-    use super::{Evidence, condition_color, split_name};
+    use super::{Evidence, condition_color, deletion, split_name};
 
     fn condition(type_: &str, status: &str, reason: &str) -> Condition {
         Condition {
@@ -759,7 +786,9 @@ mod tests {
                         "phase": "Succeeded",
                         "conditions": [
                             {"type": "Ready", "status": "False", "reason": reason},
-                            {"type": "ContainersReady", "status": "False", "reason": reason}],
+                            {"type": "ContainersReady", "status": "False", "reason": reason},
+                            {"type": "PodReadyToStartContainers", "status": "False",
+                             "reason": "PodSandboxNotReady"}],
                         "containerStatuses": [{"name": "app", "ready": false,
                             "state": {"terminated": {"exitCode": exit}}}]}}),
                 false,
@@ -767,6 +796,29 @@ mod tests {
         };
         assert!(Evidence::of(&done("PodCompleted", 0), &[]).is_empty());
         assert!(!Evidence::of(&done("PodFailed", 1), &[]).is_empty());
+    }
+
+    // covers #1455: a deletion's time is ahead while the object may still stop on its own.
+    #[test]
+    fn a_deletion_ahead_is_not_dated_back() {
+        let at = "2026-01-01T00:00:30Z";
+        let now = |time: &str| {
+            time.parse::<k8s_openapi::jiff::Timestamp>()
+                .unwrap()
+                .as_second()
+        };
+        let line = |time| {
+            let (key, value, _) = deletion(at, now(time));
+            format!("{key}: {value}")
+        };
+        assert_eq!(
+            line("2026-01-01T00:00:05Z"),
+            format!("Deletion due: {at} (in 25s)")
+        );
+        assert_eq!(
+            line("2026-01-01T00:01:00Z"),
+            format!("Deletion due: {at} (30s ago)")
+        );
     }
 
     #[test]

@@ -1264,7 +1264,8 @@ Deferred until cluster sets are scheduled (#199).
 - Every screen says the same of whether a cluster alerts. One whose alerts are on and can't work now never reads as
   plain "on": it says "on, but" with why (sign-in needed, watching paused, still starting, it can't be checked, its
   server or proxy changed, it is not in kubeconfig, checks are failing, or the system does not show Flint's
-  notifications). While `settings.toml` is not in force the header reads "Alerts: paused". The last answer of the system, to a check, a
+  notifications). In the header of a cluster or a set, which also names what is open, the button says "on, but not now"
+  and its tooltip and menu say why. While `settings.toml` is not in force the header reads "Alerts: paused". The last answer of the system, to a check, a
   notification or a test, says whether it shows them. A cluster that is not watched never reads as alerting.
 - The header's Alerts button says what holds where it is drawn. On Home and in Alerts it counts watched clusters
   ("Alerts on for 8 of 10 watched"), and its menu names the others with why and changes only what holds for every
