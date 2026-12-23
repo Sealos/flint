@@ -243,10 +243,11 @@ mod tests {
         let kind = KindId::new("keda.sh", "scaledobjects");
         let both = Arc::new(both);
         let measured = measure_columns(&snapshot(kind, vec![both.clone()]), &[0], 0)[0];
-        assert_eq!(measured, "web".len() + 2 * MARKER_CHARS);
+        let marked = MARKER_CHARS + "Paused".len();
+        assert_eq!(measured, "web".len() + marked);
         let column = &snapshot(KindId::pods(), Vec::new()).columns[0];
         let room = text_width(column, &both, false, 200.);
-        assert_eq!(room, 200. - 2. * MARKER_CHARS as f32 * CHAR_WIDTH);
+        assert_eq!(room, 200. - marked as f32 * CHAR_WIDTH);
         assert_eq!(text_width(column, &both, true, 200.), 200.);
     }
 

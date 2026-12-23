@@ -1077,13 +1077,15 @@ impl DetailView {
     }
 
     /// "Protected from Karpenter disruption" on a node, or "Held at 3 replicas" on an
-    /// autoscaler, for a loaded object something holds in place ([`super::held::note`]): on its
-    /// own line under the manager, so the state shows without opening the actions menu.
+    /// autoscaler, for a loaded object something holds in place, or may ([`super::held::note`]):
+    /// on its own line under the manager, so the state shows without opening the actions menu.
     fn render_held(&self, theme: &Theme) -> Option<AnyElement> {
         let Fetch::Loaded { detail, .. } = &self.fetch else {
             return None;
         };
-        let text = super::held::note(&self.object.kind, &detail.object)?;
+        let note = super::held::note(&self.object.kind, &detail.object)?;
+        let color = note.color(theme);
+        let text = note.text;
         Some(
             div()
                 .id("detail-held")
@@ -1091,7 +1093,7 @@ impl DetailView {
                 .pb_1()
                 .min_w_0()
                 .text_xs()
-                .text_color(theme.muted_foreground)
+                .text_color(color)
                 .aria_label(text.clone())
                 .child(text.clone())
                 .test_text(text)

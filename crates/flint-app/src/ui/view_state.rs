@@ -164,6 +164,8 @@ pub struct DashboardState {
     /// The values the CPU and memory tiles show (`1.50 cores`, `2.0 GiB`), when drawn.
     pub cpu_reading: Option<String>,
     pub memory_reading: Option<String>,
+    /// The "Used now" line of the CPU capacity card (`500m (25%)`, or `unavailable`).
+    pub capacity_cpu_used: Option<String>,
     /// Whether the activity feed could be read at all.
     pub warnings_available: bool,
     /// What the feed says while one or both sources are missing.

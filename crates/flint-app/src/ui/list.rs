@@ -281,6 +281,8 @@ pub enum FoundBy {
     /// A problem tile of the overview.
     #[default]
     Overview,
+    /// A count of what is paused, held or protected, which is no problem.
+    Held,
     /// The Show Pods entry of a workload's row: the workload's name.
     Workload(String),
 }
@@ -362,6 +364,138 @@ impl CountedObjects {
     }
 }
 
+/// A list another view covers, or covered: it follows nothing then, but notes that something
+/// changed.
+#[derive(Default)]
+struct Cover {
+    covered: bool,
+    /// Moves with each change noted while covered. A shown list's own changes do not count, so
+    /// however busy it is, the first computation started since it was shown ends its loading.
+    changes: u64,
+    /// `changes` as the computation on screen started.
+    taken_in: u64,
+    /// The usage readings or the namespaces' sums changed meanwhile: nothing is computed until
+    /// the newest are read ([`until_shown`]).
+    source_owed: bool,
+    /// The selected object changed meanwhile: its details fetch it once the list is shown.
+    selected_changed: bool,
+    waits: Waits,
+}
+
+/// What waits for a covered list to be shown again.
+#[derive(Default)]
+pub(in crate::ui) struct Waits(Vec<async_channel::Sender<()>>);
+
+impl Waits {
+    /// Ends once the list is shown.
+    fn add(&mut self) -> async_channel::Receiver<()> {
+        let (wake, shown) = async_channel::bounded(1);
+        self.0.push(wake);
+        shown
+    }
+
+    /// The list is shown.
+    fn end(&mut self) {
+        self.0.clear();
+    }
+}
+
+/// Before reading what `list` shows besides its rows, which changed: waits while it is covered,
+/// and has it hold its rows back until that is read. `false` once the list is gone.
+pub(in crate::ui) async fn until_shown(list: &WeakEntity<ResourceList>, cx: &mut AsyncApp) -> bool {
+    wait_while(list, cx, |list| {
+        list.cover.covered.then(|| {
+            list.note_change();
+            list.cover.source_owed = true;
+            list.cover.waits.add()
+        })
+    })
+    .await
+}
+
+/// Waits as long as `covered` gives something to wait for. `false` once the list is gone.
+async fn wait_while<T: 'static>(
+    list: &WeakEntity<T>,
+    cx: &mut AsyncApp,
+    covered: impl Fn(&mut T) -> Option<async_channel::Receiver<()>>,
+) -> bool {
+    loop {
+        match list.update(cx, |list, _| covered(list)) {
+            Ok(Some(shown)) => {
+                let _ = shown.recv().await;
+            }
+            Ok(None) => return true,
+            Err(_) => return false,
+        }
+    }
+}
+
+/// Follows the usage readings of `cluster` for a list of `kind`, if that has any.
+fn follow_usage(
+    core: &CoreHandle,
+    cluster: &ClusterId,
+    kind: &KindId,
+    cx: &Context<ResourceList>,
+) -> Task<()> {
+    match UsageSubject::of(kind) {
+        Some(subject) => {
+            let (core, cluster) = (core.clone(), cluster.clone());
+            let mut updates = core.telemetry_updates_of([cluster.as_str()]);
+            cx.spawn(async move |this, cx| {
+                let mut last: Option<UsageSource> = None;
+                while updates.changed().await {
+                    // Most signals are about something else.
+                    let telemetry = core.telemetry(&cluster);
+                    let known = this.read_with(cx, |list, _| {
+                        list.usage.source().is_of(subject, telemetry.as_ref())
+                    });
+                    if matches!(known, Ok(true)) {
+                        continue;
+                    }
+                    if !until_shown(&this, cx).await {
+                        break;
+                    }
+                    let telemetry = core.telemetry(&cluster);
+                    // Adding up workloads walks every pod: not on the UI thread.
+                    let previous = last.take();
+                    let (source, previous) = cx
+                        .background_spawn(async move {
+                            let source =
+                                UsageSource::after(subject, telemetry.as_ref(), previous.as_ref());
+                            (source, previous)
+                        })
+                        .await;
+                    drop(previous);
+                    last = Some(source.clone());
+                    #[cfg(test)]
+                    let _ = this.update(cx, |list, _| list.costs.usage_reads += 1);
+                    if this
+                        .update(cx, |list, cx| list.set_usage_source(source, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        }
+        None => Task::ready(()),
+    }
+}
+
+/// How often a list did each kind of work.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::ui) struct Costs {
+    /// Filter-and-sort jobs started.
+    pub computes: usize,
+    /// Times the usage readings were taken from the telemetry, adding pods up for workloads.
+    pub usage_reads: usize,
+    /// Times the namespaces' sums were added up.
+    pub namespace_sums: usize,
+    /// Redraws asked for so that ages count on.
+    pub age_ticks: usize,
+}
+
 pub struct ResourceList {
     core: CoreHandle,
     cluster: ClusterId,
@@ -389,8 +523,11 @@ pub struct ResourceList {
     /// The open pane, checked before filtering out its old revision.
     revision_detail: Option<WeakEntity<DetailView>>,
     widths: ColumnWidths,
-    /// The most markers a row drew beside its name while these columns are shown.
-    name_markers: usize,
+    /// The most a row's markers took beside its name, in characters, while these columns are
+    /// shown.
+    marker_chars: usize,
+    /// What the drawn rows say of their problems, if they do ([`Self::find_why`]).
+    why: Option<problems::RowFilter>,
     /// The widths last saved or reported to be: the newest measurement, not the grown ones.
     saved_widths: SavedColumnWidths,
     selected: Option<Selected>,
@@ -431,6 +568,11 @@ pub struct ResourceList {
     computing: bool,
     /// Something changed while a computation ran: run again when it ends.
     dirty: bool,
+    /// What the list did not follow while another view covered it.
+    cover: Cover,
+    /// Whether the ages were drawn since they last counted on. A narrow window can show the
+    /// details in the list's place.
+    drawn_since_tick: bool,
     /// Down left the filter while its rows were being computed: select the first row in this
     /// window once they are current, if the rows still have focus.
     select_first_in: Option<AnyWindowHandle>,
@@ -479,6 +621,9 @@ pub struct ResourceList {
     /// Tests: how many filter-and-sort jobs have come back (applied or dropped).
     #[cfg(test)]
     computes_done: usize,
+    /// Tests: what the list cost so far, for what a covered one costs.
+    #[cfg(test)]
+    pub(in crate::ui) costs: Costs,
     focus: FocusHandle,
     filter: Entity<InputState>,
     /// A row's context menu (UP-47), and the one now open.
@@ -525,49 +670,24 @@ impl ResourceList {
                 }
             }
         });
-        let follow_usage = match UsageSubject::of(&kind) {
-            Some(subject) => {
-                let (core, cluster) = (core.clone(), cluster.clone());
-                let mut updates = core.telemetry_updates_of([cluster.as_str()]);
-                cx.spawn(async move |this, cx| {
-                    let mut last: Option<UsageSource> = None;
-                    while updates.changed().await {
-                        let telemetry = core.telemetry(&cluster);
-                        // Adding up workloads walks every pod: not on the UI thread.
-                        let previous = last.take();
-                        let (source, previous) = cx
-                            .background_spawn(async move {
-                                let source = UsageSource::after(
-                                    subject,
-                                    telemetry.as_ref(),
-                                    previous.as_ref(),
-                                );
-                                (source, previous)
-                            })
-                            .await;
-                        drop(previous);
-                        last = Some(source.clone());
-                        if this
-                            .update(cx, |list, cx| list.set_usage_source(source, cx))
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                })
-            }
-            None => Task::ready(()),
-        };
+        let follow_usage = follow_usage(&core, &cluster, &kind, cx);
         // Ages keep counting: redraw the rows in view once a second, for kinds that show ages
         // or times and only while the window is in front.
         let tick = cx.spawn_in(window, async move |this, cx| {
-            loop {
+            let covered = |list: &mut Self| list.cover.covered.then(|| list.cover.waits.add());
+            while wait_while(&this, cx, covered).await {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let alive = this.update_in(cx, |list, window, cx| {
-                    if window.is_window_active()
+                    if std::mem::take(&mut list.drawn_since_tick)
+                        && window.is_window_active()
+                        && !list.cover.covered
                         && !list.rows.is_empty()
                         && list_model::has_ticking_columns(&list.shown_columns)
                     {
+                        #[cfg(test)]
+                        {
+                            list.costs.age_ticks += 1;
+                        }
                         cx.notify();
                     }
                 });
@@ -604,7 +724,8 @@ impl ResourceList {
             kind,
             label: entry.label.clone(),
             namespaced: entry.namespaced,
-            name_markers: 0,
+            marker_chars: 0,
+            why: None,
             widths: ColumnWidths::seeded(widths.clone(), &shown_columns),
             shown_columns,
             node_pools: list_model::fills_node_pools(
@@ -642,6 +763,8 @@ impl ResourceList {
             pending_sync: None,
             computing: false,
             dirty: false,
+            cover: Cover::default(),
+            drawn_since_tick: false,
             select_first_in: None,
             restoring_filter: false,
             rows_text: String::new(),
@@ -664,6 +787,8 @@ impl ResourceList {
             compute_gate: None,
             #[cfg(test)]
             computes_done: 0,
+            #[cfg(test)]
+            costs: Costs::default(),
             focus: cx.focus_handle(),
             filter,
             row_menus: RowMenus::default(),
@@ -762,8 +887,34 @@ impl ResourceList {
             rows.bounds(),
             rows.offset().y,
             ix,
-            px(ROW_HEIGHT * self.zoom),
+            px(self.row_height() * self.zoom),
         ))
+    }
+
+    /// What the rows say of their problems, each on a line of its own: with Problems on, or when
+    /// a problem count opened the list. It depends on nothing that changes by itself, so that no
+    /// row moves under the pointer when a problem comes or goes.
+    fn find_why(&self) -> Option<problems::RowFilter> {
+        let counted = self
+            .query
+            .only
+            .as_ref()
+            .is_some_and(|only| only.found_by == FoundBy::Overview);
+        (counted || self.problems.is_on())
+            .then(|| self.problems.known(&self.kind, &self.cluster))
+            .flatten()
+    }
+
+    fn row_height(&self) -> f32 {
+        problems::row_height(self.why.is_some())
+    }
+
+    /// Why the selected row is shown, in full, when the rows say it.
+    fn selected_reason(&self, theme: &Theme) -> Option<AnyElement> {
+        let why = self.why.as_ref()?;
+        let at = self.position_of(&self.selected.as_ref()?.uid)?;
+        let row = &self.shown.rows[self.rows[at] as usize];
+        Some(problems::reason_note(&row.name, &why.reason(row), theme))
     }
 
     pub(in crate::ui) fn has_open_row_menu(&self) -> bool {
@@ -801,6 +952,18 @@ impl ResourceList {
     pub fn stop_watching(&mut self) {
         self._watch = Task::ready(());
         self._namespace_watch = Task::ready(());
+    }
+
+    /// Follows the namespaces' sums anew, as a list just opened does.
+    #[cfg(test)]
+    fn follow_namespaces_again(&mut self, cx: &Context<Self>) {
+        self._namespace_watch = list_namespaces::follow(&self.core, &self.cluster, cx);
+    }
+
+    /// Follows the usage readings anew, as a list just opened does.
+    #[cfg(test)]
+    fn follow_usage_again(&mut self, cx: &Context<Self>) {
+        self._usage = follow_usage(&self.core, &self.cluster, &self.kind, cx);
     }
 
     /// Narrows the list to `only`, or shows every object again with `None`.
@@ -933,8 +1096,10 @@ impl ResourceList {
     fn set_usage_source(&mut self, source: UsageSource, cx: &mut Context<Self>) {
         let generation = self.usage.generation();
         if !self.usage.set_source(source) {
+            self.source_read(cx);
             return;
         }
+        self.cover.source_owed = false;
         // The readings are no longer valid: they go now, not when the next compute lands.
         if self.usage.generation() != generation {
             self.shown_columns = self.usage.columns_for(&self.shown.columns);
@@ -951,8 +1116,63 @@ impl ResourceList {
     ) {
         if *self.namespace_summary != summary {
             self.namespace_summary = Arc::new(summary);
+            self.cover.source_owed = false;
+            self.recompute(cx);
+        } else {
+            self.source_read(cx);
+        }
+    }
+
+    /// The newest readings are in, changed or not: a list that waited for them computes.
+    fn source_read(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.cover.source_owed) {
             self.recompute(cx);
         }
+    }
+
+    /// Whether the list is where the person can see it, as far as the workspace said.
+    pub(in crate::ui) fn is_shown(&self) -> bool {
+        !self.cover.covered
+    }
+
+    /// Sets whether another view covers the list. Covered, it filters, sorts and adds up nothing;
+    /// shown again, it computes once, over the newest rows and readings, if anything changed.
+    pub(in crate::ui) fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
+        self.cover.covered = !shown;
+        if !shown {
+            // A computation still running may never land.
+            self.follow_latest(cx);
+            return;
+        }
+        self.cover.waits.end();
+        if std::mem::take(&mut self.cover.selected_changed) {
+            cx.emit(ListEvent::SelectedChanged);
+        }
+        if self.is_stale() {
+            self.recompute(cx);
+        }
+    }
+
+    /// Follows the selection of a covered list in the newest rows, as no computation does: its
+    /// details may not show again as those of an object that is gone, or that Problems hides.
+    fn follow_latest(&mut self, cx: &mut Context<Self>) {
+        self.follow_selected(&self.latest.clone(), cx);
+        self.reconcile_problem_selection(cx);
+    }
+
+    /// Whether something changed while the list was covered that no computation has taken in
+    /// since. It has no row then, so nothing reads, draws or acts on an old one, and says that it
+    /// is loading.
+    pub(super) fn is_stale(&self) -> bool {
+        self.cover.changes != self.cover.taken_in
+    }
+
+    /// Notes a change that a covered list does not follow.
+    fn note_change(&mut self) {
+        self.cover.changes += 1;
+        self.rows = Arc::from(Vec::new());
+        self.selected_ix = None;
+        self.hidden_selected = None;
     }
 
     fn namespace_cell(&self, role: ColumnRole, row: &Row) -> Option<NamespaceCell> {
@@ -1091,12 +1311,26 @@ impl ResourceList {
     /// Starts a filter-and-sort over the newest snapshot, unless one is running; then it runs
     /// again when that one ends, so bursts of changes coalesce into one recompute at a time.
     fn recompute(&mut self, cx: &mut Context<Self>) {
+        if self.cover.covered {
+            self.note_change();
+            self.follow_latest(cx);
+            return;
+        }
+        // It would take in readings from before the list was covered: the newest are on their way.
+        if self.cover.source_owed {
+            return;
+        }
         if self.computing {
             self.dirty = true;
             return;
         }
         self.computing = true;
         self.dirty = false;
+        #[cfg(test)]
+        {
+            self.costs.computes += 1;
+        }
+        let changes = self.cover.changes;
         let snapshot = self.latest.clone();
         let revision_columns = OldRevisionColumns::for_list(self.kind.as_str(), &snapshot.columns);
         let revealed_revision = self.revealed_revision.clone();
@@ -1256,8 +1490,8 @@ impl ResourceList {
             let marks = job_snapshot
                 .rows
                 .iter()
-                .map(|r| list_model::markers(r, secrets));
-            let name_markers = marks.max().unwrap_or(0);
+                .map(|r| list_model::marker_chars(r, secrets));
+            let marker_chars = marks.max().unwrap_or(0);
             let scoped = list_model::rows_in_namespaces(&job_snapshot, &namespaces);
             let position = selected_uid.as_ref().and_then(|uid| {
                 rows.iter()
@@ -1265,7 +1499,7 @@ impl ResourceList {
             });
             (
                 (rows, old_revisions, filter_matches),
-                (widths, name_markers),
+                (widths, marker_chars),
                 scoped,
                 selected_uid,
                 position,
@@ -1288,12 +1522,18 @@ impl ResourceList {
                 namespace_summary,
             ) = job.await;
             let (rows, old_revisions, filter_matches) = rows;
-            let (widths, name_markers) = widths;
+            let (widths, marker_chars) = widths;
             let select_first = this.update(cx, |list, cx| {
                 list.computing = false;
                 #[cfg(test)]
                 {
                     list.computes_done += 1;
+                }
+                // Started before the list was covered, and older than what came then.
+                if changes != list.cover.changes {
+                    list.remeasure |= restart;
+                    list.recompute(cx);
+                    return None;
                 }
                 // Sorted for a layout that has changed since (Wide toggled, the pane resized, the
                 // sort clicked): drawing these rows under the new header would show one order
@@ -1323,15 +1563,16 @@ impl ResourceList {
                     list.recompute(cx);
                     return None;
                 }
+                list.cover.taken_in = changes;
                 list.restoring_filter = false;
                 list.rows_text = job_text;
                 list.rows_namespaces = job_namespaces;
                 list.measured = Some(measured_now);
                 list.widths.update(&columns, &widths, restart);
-                list.name_markers = if restart {
-                    name_markers
+                list.marker_chars = if restart {
+                    marker_chars
                 } else {
-                    list.name_markers.max(name_markers)
+                    list.marker_chars.max(marker_chars)
                 };
                 for (i, column) in columns.iter().enumerate() {
                     if list_usage::is_usage(column.role) {
@@ -1423,7 +1664,7 @@ impl ResourceList {
         // it before the next frame lays it out, so lay it out again for these columns now.
         self.drawn = self.layout(self.laid_out_width);
         self.resort_if_drawn_changed(cx);
-        match &mut self.selected {
+        match &self.selected {
             None => self.selected_ix = None,
             Some(selected) if Some(&selected.uid) == uid.as_ref() => {
                 self.selected_ix = position;
@@ -1434,43 +1675,56 @@ impl ResourceList {
                 {
                     self.scroll.scroll_to_item(ix, ScrollStrategy::Center);
                 }
-                let found = find_row(&self.shown, selected.namespace.as_deref(), &selected.name)
-                    .map(|i| &self.shown.rows[i])
-                    .filter(|row| row.uid == selected.uid);
-                self.hidden_selected = found
-                    .filter(|_| position.is_none())
-                    .map(|row| row.uid.clone());
-                match found {
-                    Some(row) => {
-                        self.selected_gone = false;
-                        self.selected_seen =
-                            rows_revision(&self.shown, selected.namespace.as_deref());
-                        if row.resource_version != selected.resource_version {
-                            selected.resource_version = row.resource_version.clone();
-                            cx.emit(ListEvent::SelectedChanged);
-                        }
-                    }
-                    // Only a synced list proves the object is gone; a reconnecting one may be
-                    // empty or stale, and a limited one must have listed its namespace anew.
-                    None if self.shown.state.is_current()
-                        && !self.selected_gone
-                        && list_model::listing_proves_gone(
-                            self.shown.limited_to.as_deref(),
-                            selected.namespace.as_deref(),
-                            self.selected_seen,
-                        ) =>
-                    {
-                        self.selected_gone = true;
-                        cx.emit(ListEvent::SelectedGone);
-                    }
-                    None => {}
-                }
+                let listed = self.follow_selected(&self.shown.clone(), cx);
+                self.hidden_selected = uid.filter(|_| listed && position.is_none());
             }
             // The selection changed while this ran: find it again.
             Some(_) => self.dirty = true,
         }
         self.reconcile_problem_selection(cx);
         cx.notify();
+    }
+
+    /// Follows the selected object in `snapshot`: says so if it changed or is gone. Whether
+    /// `snapshot` has it.
+    fn follow_selected(&mut self, snapshot: &KindSnapshot, cx: &mut Context<Self>) -> bool {
+        let Some(selected) = &mut self.selected else {
+            return false;
+        };
+        let namespace = selected.namespace.as_deref();
+        let found = find_row(snapshot, namespace, &selected.name)
+            .map(|i| &snapshot.rows[i])
+            .filter(|row| row.uid == selected.uid);
+        match found {
+            Some(row) => {
+                self.selected_gone = false;
+                self.selected_seen = rows_revision(snapshot, namespace);
+                if row.resource_version != selected.resource_version {
+                    selected.resource_version = row.resource_version.clone();
+                    if self.cover.covered {
+                        self.cover.selected_changed = true;
+                    } else {
+                        cx.emit(ListEvent::SelectedChanged);
+                    }
+                }
+            }
+            // Only a synced list proves the object is gone; a reconnecting one may be empty or
+            // stale, and a limited one must have listed its namespace anew.
+            None if snapshot.state.is_current()
+                && !self.selected_gone
+                && list_model::listing_proves_gone(
+                    snapshot.limited_to.as_deref(),
+                    namespace,
+                    self.selected_seen,
+                ) =>
+            {
+                self.selected_gone = true;
+                self.cover.selected_changed = false;
+                cx.emit(ListEvent::SelectedGone);
+            }
+            None => {}
+        }
+        found.is_some()
     }
 
     /// Whether the Problems filter, as it is now, hides the selected object. Judged on the
@@ -1646,6 +1900,7 @@ impl ResourceList {
             self.selection_before = Some(self.selection_now());
             self.selected = None;
             self.selected_ix = None;
+            self.cover.selected_changed = false;
             self.reveal_selected = false;
             cx.emit(event);
             if self.revealed_revision.take().is_some() {
@@ -1850,7 +2105,7 @@ impl ResourceList {
                     self.widths.chars(i, column)
                 };
                 let width = if column.role == ColumnRole::Name {
-                    layout::name_width(column, chars, self.name_markers)
+                    layout::name_width(column, chars, self.marker_chars)
                 } else {
                     column_width(column, chars)
                 };
@@ -1869,7 +2124,7 @@ impl ResourceList {
                     one_namespace: self.rows_in_one_namespace,
                 },
                 usage: self.usage.widths(),
-                name_markers: self.name_markers,
+                marker_chars: self.marker_chars,
             }
             .apply(&mut drawn, |i| {
                 sort.is_some_and(|s| columns[i].key() == s.column)
@@ -1908,6 +2163,7 @@ impl ResourceList {
             .any(|&(col, _)| self.shown_columns[col].role == ColumnRole::Namespace);
         let pins = layout::pins(&self.drawn, &self.shown_columns, None, self.laid_out_width);
         let problems = self.problems.row_filter(&self.kind, &self.cluster);
+        let row_height = self.row_height();
         let mut elements = Vec::with_capacity(range.len());
         for ix in range {
             let Some(&row_ix) = self.rows.get(ix) else {
@@ -1925,7 +2181,7 @@ impl ResourceList {
             };
             let el = h_flex()
                 .id(SharedString::from(format!("row-{}", row.uid)))
-                .h(at_base(ROW_HEIGHT))
+                .h(at_base(row_height))
                 .w_full()
                 .relative()
                 .when(is_selected, |el| {
@@ -2084,10 +2340,17 @@ impl ResourceList {
                     .when_some(tooltip, |el, text| el.tooltip(list_tooltip(text)));
                 cells.push(cell.into_any_element());
             }
-            let el = el
-                .children(pinned::cells(cells, pins, &self.hscroll))
-                .child(div().flex_1())
-                .test_support();
+            let reason = self.why.as_ref().map(|why| {
+                problems::reason_line(
+                    &row.uid,
+                    why.reason(row),
+                    self.laid_out_width,
+                    &self.hscroll,
+                    theme,
+                )
+            });
+            let cells = pinned::cells(cells, pins, &self.hscroll);
+            let el = problems::row_lines(el, cells, reason).test_support();
             elements.push(match self.row_menus.has_builder() {
                 // A right-click selects the row (a mouse down, before the menu opens on it), so
                 // the menu acts on it.
@@ -2185,7 +2448,7 @@ impl ResourceList {
                     h_flex()
                         .gap_1()
                         .min_w_0()
-                        .when_some(self.old_revisions.hidden_text(), |el, text| {
+                        .when_some(self.old_revisions_text(), |el, text| {
                             el.child(
                                 div()
                                     .id("old-revisions-hidden")
@@ -2263,9 +2526,20 @@ impl ResourceList {
             ))
     }
 
+    /// How many old revisions are hidden, once the rows drawn say.
+    fn old_revisions_text(&self) -> Option<String> {
+        (self.old_revisions.hidden_text()).filter(|_| !self.is_stale())
+    }
+
     /// The toolbar's count: rows passing the text filter out of those in the selected
     /// namespaces, with the cluster's total in its tooltip.
     pub fn row_count(&self) -> list_model::RowCount {
+        if self.is_stale() {
+            return list_model::RowCount {
+                text: "…".to_owned(),
+                tip: format!("Loading {}", self.label),
+            };
+        }
         let namespaces: &[String] = if self.shown.namespaced {
             self.scope()
         } else {
@@ -2284,6 +2558,23 @@ impl ResourceList {
     fn placeholder(&self, theme: &Theme) -> Option<AnyElement> {
         let snapshot = &self.shown;
         let label = &self.label;
+        let loading = || {
+            h_flex()
+                .id("list-placeholder")
+                .size_full()
+                .justify_center()
+                .items_center()
+                .gap_2()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child(Spinner::new().small())
+                .child(format!("Loading {label}…"))
+                .test_support()
+                .into_any_element()
+        };
+        if self.is_stale() {
+            return Some(loading());
+        }
         let message = |title: String, detail: Option<String>, color: Hsla| {
             v_flex()
                 .id("list-placeholder")
@@ -2336,20 +2627,7 @@ impl ResourceList {
             return Some(message(title, detail, theme.muted_foreground));
         }
         match self.displayed_sync() {
-            SyncState::Idle | SyncState::Loading if snapshot.rows.is_empty() => Some(
-                h_flex()
-                    .id("list-placeholder")
-                    .size_full()
-                    .justify_center()
-                    .items_center()
-                    .gap_2()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child(Spinner::new().small())
-                    .child(format!("Loading {label}…"))
-                    .test_support()
-                    .into_any_element(),
-            ),
+            SyncState::Idle | SyncState::Loading if snapshot.rows.is_empty() => Some(loading()),
             SyncState::Unavailable => Some(message(
                 format!("This cluster does not serve {label}."),
                 Some(format!("{} is not in its API discovery.", self.kind)),
@@ -2564,7 +2842,7 @@ impl ResourceList {
                 ", in any namespace"
             };
             let text = match &only.found_by {
-                FoundBy::Overview => format!(
+                FoundBy::Overview | FoundBy::Held => format!(
                     "Showing the {} the overview found{across}. Open {} in the navigation to see all.",
                     only.label, self.label
                 ),
@@ -3413,11 +3691,13 @@ fn list_scrollbars(
 
 impl Render for ResourceList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.drawn_since_tick = true;
         // Column widths are laid out at the default text size and drawn scaled with the text.
         self.zoom = text_size::zoom(window);
         let available = self.width_probe.available(self.zoom);
         self.laid_out_width = available;
         self.drawn = self.layout(available);
+        self.why = self.find_why();
         let subject = UsageSubject::of(&self.kind)
             .filter(|subject| subject.need().is_some() && self.usage_fits(available));
         self.usage_interest.show(&self.core, &self.cluster, subject);
@@ -3481,6 +3761,7 @@ impl Render for ResourceList {
             .child(self.render_toolbar(theme, cx))
             .children(self.banners(theme))
             .child(body)
+            .children(self.selected_reason(theme))
             .when(focused, |el| {
                 el.child(
                     super::theme::pane_focus_ring(theme)

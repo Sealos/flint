@@ -288,14 +288,14 @@ fn is_connection_refusal(status: &FleetStatus) -> bool {
     )
 }
 
-/// Each member's status, a finished rollout counted as done: these tests judge the writes, and
-/// the rollout tests the waits.
+/// Each member's status, a finished rollout and an accepted delete counted as done: these tests
+/// judge the writes, and the rollout tests the waits.
 fn statuses(report: &FleetReport) -> Vec<FleetStatus> {
     report
         .results
         .iter()
         .map(|r| match &r.status {
-            FleetStatus::RolledOut => FleetStatus::Done,
+            FleetStatus::RolledOut | FleetStatus::DeletionRequested => FleetStatus::Done,
             status => status.clone(),
         })
         .collect()
@@ -375,7 +375,7 @@ async fn the_first_failure_stops_the_run_and_nothing_reaches_a_skipped_cluster()
 
     let results = statuses(&report);
     assert_eq!(results[0], FleetStatus::Done);
-    assert!(matches!(results[1], FleetStatus::Failed(_)), "{results:?}");
+    assert!(matches!(results[1], FleetStatus::Unclear(_)), "{results:?}");
     assert_eq!(results[2], AFTER_FAILURE);
     assert_eq!(replicas(fleet.server("a")), 5);
     assert_eq!(replicas(b), 2);
@@ -394,6 +394,33 @@ async fn the_first_failure_stops_the_run_and_nothing_reaches_a_skipped_cluster()
         "no request for the object reached the skipped cluster"
     );
     assert_eq!(real_writes(c), 0);
+}
+
+// covers #1465: a write the cluster refused is known not to have been made; one that ended in a
+// server error is not, and the run says so. Neither is sent again, and both stop the run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_write_is_told_from_one_that_may_have_been_made() {
+    for (status, refused) in [(403, true), (500, false)] {
+        let fleet = Fleet::start(&[]).await;
+        let preview = fleet.preview(FleetAction::RolloutRestart).await;
+        let a = fleet.server("a");
+        a.inject(
+            Fault::status(status)
+                .on(&deployments())
+                .verb(Verb::Other)
+                .times(1),
+        );
+        let before = all_writes(a);
+        let results = statuses(&fleet.run(preview).await);
+        let told = match results[0] {
+            FleetStatus::Failed(_) => refused,
+            FleetStatus::Unclear(_) => !refused,
+            _ => false,
+        };
+        assert!(told, "{status}: {results:?}");
+        assert_eq!(results[1..], [AFTER_FAILURE, AFTER_FAILURE]);
+        assert_eq!(all_writes(a), before + 1, "sent once");
+    }
 }
 
 /// Every member skipped because `b`'s connection is not the one reviewed: the run stopped
@@ -677,6 +704,39 @@ async fn a_dropped_cluster_and_a_cancelled_run_send_nothing() {
     assert_eq!(real_writes(fleet.server("b")), 0);
 }
 
+// covers #1442: the cluster put first is written first, and with a pause nothing else is written:
+// going on takes a new preview, which reviews the others as they are by then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pause_after_the_first_cluster_writes_no_other() {
+    let fleet = Fleet::start(&[]).await;
+    let order = |report: &FleetReport| -> Vec<String> {
+        report.results.iter().map(|r| r.cluster.clone()).collect()
+    };
+    let writes = |fleet: &Fleet| ["a", "b", "c"].map(|name| real_writes(fleet.server(name)));
+    let mut preview = fleet.preview(FleetAction::Scale { to: 5 }).await;
+    assert!(preview.run_first("c"));
+    preview.pause_after_first(true);
+    let report = fleet.run(preview).await;
+    assert_eq!(order(&report), ["c", "a", "b"]);
+    assert_eq!(
+        statuses(&report),
+        [
+            FleetStatus::Done,
+            FleetStatus::Skipped(FleetSkip::Paused),
+            FleetStatus::Skipped(FleetSkip::Paused),
+        ]
+    );
+    assert_eq!(writes(&fleet), [0, 0, 1]);
+
+    // Without the pause the run goes through, in the order asked for.
+    let mut preview = fleet.preview(FleetAction::Scale { to: 4 }).await;
+    assert!(preview.run_first("b"));
+    let report = fleet.run(preview).await;
+    assert_eq!(order(&report), ["b", "a", "c"]);
+    assert_eq!(statuses(&report), [const { FleetStatus::Done }; 3]);
+    assert_eq!(writes(&fleet), [1, 1, 2]);
+}
+
 // covers UP-100: a change that lands after the last read refuses the write and stops the run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_change_just_before_the_patch_stops_the_run() {
@@ -860,7 +920,7 @@ async fn a_partial_failure_after_a_refusal_reports_each_member() {
     let report = fleet.run(preview).await;
     let results = statuses(&report);
     assert_eq!(results[0], FleetStatus::Skipped(FleetSkip::Dropped));
-    assert!(matches!(results[1], FleetStatus::Failed(_)), "{results:?}");
+    assert!(matches!(results[1], FleetStatus::Unclear(_)), "{results:?}");
     assert_eq!(results[2], AFTER_FAILURE);
     assert_eq!(all_writes(fleet.server("a")), 0);
     assert_eq!(stored_writes(b), 0);
@@ -1099,7 +1159,7 @@ async fn the_first_failed_apply_stops_the_run() {
     let report = fleet.run(preview).await;
     let results = statuses(&report);
     assert_eq!(results[0], FleetStatus::Done);
-    assert!(matches!(results[1], FleetStatus::Failed(_)), "{results:?}");
+    assert!(matches!(results[1], FleetStatus::Unclear(_)), "{results:?}");
     assert_eq!(results[2], AFTER_FAILURE);
     assert_eq!(replicas(fleet.server("a")), 4);
     assert_eq!(replicas(b), 2);
@@ -1721,6 +1781,31 @@ async fn a_rollout_that_does_not_finish_in_time_stops_the_run() {
         ]
     );
     assert_eq!(replicas(fleet.server("a")), 5);
+    assert_eq!(real_writes(fleet.server("b")), 0);
+}
+
+// covers #1465: an object read back that does not say how its rollout stands is not a finished
+// rollout: the run stops, and says that this one is not confirmed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rollout_that_cannot_be_judged_stops_the_run() {
+    let fleet = Fleet::start_rolling().await;
+    let preview = fleet.preview(FleetAction::RolloutRestart).await;
+    let (run, mut heard) = fleet.start_run(preview, FleetCancel::new());
+    until_waiting(&mut heard, "a").await;
+    let a = fleet.server("a");
+    let mut unreadable = live(a);
+    unreadable["status"] = serde_json::json!({"replicas": "many"});
+    a.set_object(&deployments(), unreadable);
+    let results = ends(&tokio::time::timeout(WAIT, run).await.unwrap().unwrap());
+    assert!(
+        matches!(
+            &results[0],
+            FleetStatus::RolloutFailed(RolloutFailure::Unread(error))
+                if error.to_string().contains("does not say how the rollout stands")
+        ),
+        "{results:?}"
+    );
+    assert_eq!(results[1..], [AFTER_FAILURE, AFTER_FAILURE]);
     assert_eq!(real_writes(fleet.server("b")), 0);
 }
 
@@ -2369,7 +2454,8 @@ async fn a_delete_does_not_wait_for_a_rollout() {
     let preview = fleet.preview(FleetAction::Delete).await;
     let (run, mut heard) = fleet.start_run(preview, FleetCancel::new());
     let report = run.await.unwrap();
-    assert_eq!(ends(&report), [const { FleetStatus::Done }; 3]);
+    // covers #1465: only that each deletion was asked for is known.
+    assert_eq!(ends(&report), [const { FleetStatus::DeletionRequested }; 3]);
     while let Ok(result) = heard.try_recv() {
         assert_ne!(result.status, FleetStatus::WaitingForRollout, "{result:?}");
     }

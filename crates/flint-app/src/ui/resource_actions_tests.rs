@@ -214,7 +214,9 @@ async fn a_nodes_protection_is_offered_only_where_karpenter_manages_it(cx: &mut 
     );
     show_fetched(cx, &t, karpenter_node(json!({DO_NOT_DISRUPT: "false"})));
     assert_eq!(offered(cx), [true, false], "only \"true\" protects");
-    assert_eq!(t.label(cx, "detail-held"), None, "only \"true\" protects");
+    // #1468: the header says that the value does not protect it.
+    let said = t.label(cx, "detail-held").unwrap_or_default();
+    assert!(said.starts_with("Not protected from Karpenter"), "{said}");
 }
 
 /// Answers the detail pane's pod lists with one ready pod, `web-1`.
@@ -649,6 +651,28 @@ async fn a_scalers_actions_follow_its_loaded_pause(cx: &mut TestAppContext) {
         show_fetched(cx, &t, scaler(annotations.clone()));
         assert_eq!(offered(cx), expected, "{annotations}");
     }
+
+    // #1468: KEDA reports it paused with no annotation: Resume is refused for that, not as "not
+    // paused", and Hold's dialog does not say that it scales.
+    let reported = json!({
+        "apiVersion": "keda.sh/v1alpha1",
+        "kind": "ScaledObject",
+        "metadata": {"name": "web", "namespace": "demo", "uid": "uid-web"},
+        "status": {"conditions": [{"type": "Paused", "status": "True"}]},
+    });
+    show_fetched(cx, &t, fetched(reported));
+    assert_eq!(offered(cx), [true, true, false]);
+    // The menu says why; the action itself is only not available.
+    right_click(cx, &t, "web").await;
+    let said = menu(cx, &t).join("\n");
+    assert!(said.contains("though KEDA reports it paused"), "{said}");
+    assert!(!said.contains("is not paused or held"), "{said}");
+    t.press(cx, "escape");
+    t.dispatch(cx, "workspace::HoldReplicas", Value::Null)
+        .unwrap();
+    t.wait_for_element(cx, "hold-input").await;
+    let text = t.label(cx, "hold-description").unwrap();
+    assert!(text.contains("Now: KEDA reports it paused"), "{text}");
 }
 
 // covers UP-160, UP-161: a CronJob offers Suspend, or Resume Schedule once suspended, and
@@ -845,10 +869,23 @@ async fn an_hpas_actions_follow_its_loaded_hold(cx: &mut TestAppContext) {
         draw(cx, &t);
         let text = t.label(cx, "hold-description").unwrap();
         let expected = format!(
-            "Scales Deployment checkout. Replicas now: {says}. Now: scaling from 2 to 10 replicas."
+            "Scales Deployment checkout. Replicas now: {says}. Now: its range is 2 to 10 replicas."
         );
         assert!(text.starts_with(&expected), "{text}");
         assert_eq!(focused_text(cx, &t), start);
+        // #1468: a count an HPA can't hold at is refused here, before any review.
+        for outside in ["0", "100001"] {
+            t.press(cx, "secondary-a");
+            t.type_text(cx, outside);
+            t.click(cx, "ok");
+            draw(cx, &t);
+            let why = t.label(cx, "hold-error").unwrap_or_default();
+            assert!(
+                why.contains("from 1 to 100000 replicas"),
+                "{outside}: {why}"
+            );
+            assert!(t.has_dialog(cx), "it stays open");
+        }
         t.press(cx, "escape");
         t.wait_for_no_confirmation(cx).await;
     }

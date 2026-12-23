@@ -286,7 +286,7 @@ impl ResourceList {
             show_old_revisions: self
                 .has_old_revision_toggle()
                 .then_some(self.show_old_revisions),
-            old_revisions_hidden: (self.old_revisions.hidden_in_scope > 0)
+            old_revisions_hidden: (self.old_revisions.hidden_in_scope > 0 && !self.is_stale())
                 .then_some(self.old_revisions.hidden_in_scope),
             problems_only: self.problems.is_on(),
             placeholder: self.placeholder_kind(),
@@ -308,6 +308,9 @@ impl ResourceList {
     /// Which message replaces the rows; the same cases as `placeholder`.
     fn placeholder_kind(&self) -> Option<&'static str> {
         let snapshot = &self.shown;
+        if self.is_stale() {
+            return Some("loading");
+        }
         match self.displayed_sync() {
             SyncState::Idle | SyncState::Loading if snapshot.rows.is_empty() => Some("loading"),
             SyncState::Unavailable => Some("unavailable"),

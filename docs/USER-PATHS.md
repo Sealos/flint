@@ -74,15 +74,21 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - **Given** a missing `~/.kube`, a `KUBECONFIG` pointing at files that don't exist, or a file with broken YAML. (An
   empty `KUBECONFIG` falls back to `~/.kube/config`, as with kubectl.)
 - **When** I open Flint.
-- **Then** an empty state names the paths that were searched and the value of `KUBECONFIG`. Broken files show their file
-  name and the first line of the error, with details in a tooltip. Valid files still load. Missing configured files are
-  shown with their path, Copy Path, and Open Settings alongside loaded clusters as well. Nothing crashes.
+- **Then** an empty state names the paths that were searched and the value of `KUBECONFIG`. When a file could not be
+  read and no cluster is listed, the main area says so instead: it names each such file with its error, and never says
+  that no context exists. Broken files show their file name in the sidebar and the first line of the error, with details
+  in a tooltip. Valid files still load. Missing configured files are shown with their path, Copy Path, and Open Settings
+  alongside loaded clusters as well. Nothing crashes.
 - Tests: unit, ui.
 
 ### UP-03 Connect to a cluster
 - **When** I select a cluster.
 - **Then** it becomes active, shows "connecting", then "connected" with the server version. The UI stays responsive
   throughout. Selecting it from a home screen card or its Open button does the same.
+- While it connects, the main area names the server at once and, from five seconds on, the elapsed time and the way
+  there: the proxy and where it is set (the kubeconfig's `proxy-url`, Flint's settings or `HTTPS_PROXY`), or a direct
+  connection. A sign-in that waits for another one says whose on a second line, at once; a sign-in command still running
+  after five seconds is named there, by its program only. The navigation says "Connecting…" until the connection is made.
 - The sidebar's **Home** entry (or Go Home in the palette) shows the home screen again at any time. The active cluster
   stays connected meanwhile, and selecting it again returns to the view it was on.
 - Tests: cluster, ui (`FLINT_CLUSTER=kind-flint-dev`, `ui/workspace_home_tests.rs`).
@@ -92,9 +98,17 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   directory, or uses a plugin that hangs.
 - **When** I select it.
 - **Then** within the timeout I see an error stating the cause in plain words, and I can retry. Other clusters and the
-  rest of the UI keep working. A plugin that hangs is killed at the timeout, with anything it started; retrying while
-  an attempt runs does not start a second plugin.
-- Tests: unit (timeouts, hanging plugin processes), cluster (unreachable), ui.
+  rest of the UI keep working. The title and the sidebar's badge tell a failed sign-in, a cluster that can't be reached,
+  a proxy failure and a failed TLS connection apart, by the kind of error. A plugin that is missing, that fails or that
+  still runs at the timeout, and a refused credential, are a failed sign-in. The screen and the row's tooltip say
+  through which proxy the connection goes and where it is set, or that it is direct; a proxy's user name and password
+  are never shown. **Copy Error** copies the context, its server, that line and the error, with credentials hidden.
+  **Open Settings** opens Paths for a plugin not found on `PATH` (a new one applies after a restart) and Network for a
+  proxy failure. It is left out where Settings can't help: a plugin the kubeconfig names by a path, a proxy from the
+  kubeconfig, and a `settings.toml` that can't be read. A plugin that hangs is killed at the timeout, with anything it
+  started; retrying while an attempt runs does not start a second plugin.
+- Tests: unit (timeouts, hanging plugin processes, the kind of each error, proxy sources), cluster (unreachable), ui
+  (`ui/connection_failure_tests.rs`).
 
 ### UP-05 Exec-plugin auth when launched from Finder
 - **Given** an EKS, GKE or kubelogin context whose plugin is only on the `PATH` set in my shell rc files.
@@ -116,8 +130,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   clusters by itself, and no sign-in command runs because of it.
   - A new file that sorts before another one can take over a context, or the cluster or user entry it names. A cluster
     whose definition moves to another file of the folder waits until I connect it again, whether it is selected, in the
-    open set or kept watching. The main area says "Not connected", names the file and offers Connect; a cluster kept
-    watching asks to be confirmed. Its session unlock and its allowed background sign-in end, and a write reviewed before
+    open set or kept watching. The main area and the row say "Not connected" and name the file, and the main area
+    offers Connect; a cluster kept watching asks to be confirmed. Its session unlock and its allowed background sign-in end, and a write reviewed before
     is refused, also when the server is the same. Its shells and log tabs end when the server or proxy is another one; on
     the same server those already open go on. A cluster trusted in Settings stays trusted on its server.
   - An edit within the same file, and the same definition in another file, behave as for a listed file: the cluster
@@ -1188,6 +1202,13 @@ Deferred until cluster sets are scheduled (#199).
 - A row too new to have been checked stays and carries a **New** marker ("Not checked for problems yet"). A combined
   list says both how many such rows it has and which clusters could not be checked. "No problems found" is said only of
   the clusters whose rows and problems were read; the others are named.
+- Under each row, a line says why it is shown, in the overview's words: each of its problems once, the worst first, or
+  that it was not checked. So does a list opened from a problem count, where an object that has recovered says that no
+  problem is found now. A list opened from Show Pods or from a count of held objects says nothing of problems. A line cut by the pane is whole in its tooltip
+  and, for the selected row, under the list, where the keyboard reaches it.
+- When a kind could not be checked, the note over the rows says why: no permission to list and watch it, still
+  loading, too many objects, or the error. It names the kind that is in the way: HorizontalPodAutoscalers for a list
+  of ScaledObjects. Clusters that share a cause are named together.
 - Tests: ui (`ui/list_problems_tests.rs`).
 
 ### UP-123 Keep a cluster watched in the background
@@ -1525,12 +1546,16 @@ Deferred until cluster sets are scheduled (#199).
   pointed at another workload (`scaleTargetRef`) since its review, or any change between that read and the write, is a
   conflict that opens a new review, and nothing is overwritten. A resume whose scaler was resumed another way says so
   and writes nothing. A cluster that does not keep both annotations as sent (a mutating webhook dropping one or putting
-  one back) shows a warning, not "Paused". A protected cluster, a kubeconfig that can't be read or a refused permission disables or refuses each
+  one back) shows a warning, not that it was set. A protected cluster, a kubeconfig that can't be read or a refused permission disables or refuses each
   action as for UP-53 and UP-54. All three wait for the scaler to load. Pause is disabled on a paused scaler and
   Resume on one that is not paused or held.
+- **Said as written.** The result says what was written ("Set web to hold at 3 replicas"), not that the workload is
+  there: KEDA acts on it later. While KEDA's `Paused` condition is true and the scaler has neither annotation, as when
+  KEDA has not acted on a resume yet, its header, both dialogs, a refused Resume and a scale of its workload say that
+  KEDA reports it paused, not that it scales.
 - **Unreadable pause.** KEDA up to 2.12 pauses on a `paused` annotation whatever its value; later versions pause unless
   it is a false. So any `paused` value but a false reads as paused, and a false, or a `paused-replicas` that is not a
-  count, reads as a pause whose effect is not known. On such a scaler Pause is disabled; Hold replaces it and Resume
+  count, reads as a pause whose effect is not known, which its header says as a warning. On such a scaler Pause is disabled; Hold replaces it and Resume
   removes it.
 - The actions are for one object on one cluster: none runs across a cluster set.
 - Tests: unit (`crates/flint-core/src/autoscaler_hold.rs`, `crates/flint-core/src/write_actions.rs`,
@@ -1539,7 +1564,7 @@ Deferred until cluster sets are scheduled (#199).
 
 ### UP-135 Hold an HPA's replicas and resume it
 - **When** I select a HorizontalPodAutoscaler and choose Hold Replicas… or Resume… from its row menu.
-- **Then** Hold Replicas… asks for a count of 1 or more first. A confirmation names the cluster, server, namespace and
+- **Then** Hold Replicas… asks for a count of 1 to 100000 first, and refuses any other before its review. A confirmation names the cluster, server, namespace and
   object, after any GitOps warning, and says which workload the HPA scales, by kind and name, that workload's replicas
   now as the HPA's status reports them, or that it does not, and its range now. The count starts from those replicas, or from the count held if they are not
   reported.
@@ -1551,14 +1576,18 @@ Deferred until cluster sets are scheduled (#199).
   at review, and the write is one merge patch bound to the object's uid and to the version read just before it: a range,
   saved hold or `scaleTargetRef` other than the reviewed one (a saved hold removed since included), or any change
   between that read and the write, is a conflict that opens a new review, and nothing is overwritten or retried. A
-  cluster that does not keep the range or the saved hold as sent shows a warning, not "Held". The confirmation says the
+  cluster that does not keep the range or the saved hold as sent shows a warning, not that it was set. The result says what was written: the count
+  to hold at, the range put back, or that only the saved hold was removed and which range was kept. The confirmation says the
   target moves to the count when the autoscaler next acts, and that a target scaled to 0 stays at 0, as Kubernetes keeps
   the autoscaler off then. A protected cluster, a kubeconfig that can't be read or a refused permission disables or
   refuses each action as for UP-53 and UP-54. Both wait for the HPA to load; Resume is disabled on an HPA that is not
   held. An HPA has no Pause.
 - **Saved hold.** The annotation is read strictly, as server data: exactly a minimum, a maximum and the held count, each
   a count of 0 to 100000, the maximum and the held count 1 or more, and the minimum no larger than the maximum. On an
-  HPA whose annotation or range can't be read this way, neither action is offered: correct or remove it in its YAML. A
+  HPA whose annotation or range can't be read this way, neither action is offered and its header says so as a warning:
+  correct or remove it in its YAML. When the range was changed during the hold, the header, the dialog and the
+  confirmation lead with the range it has now, or the count it is fixed at, and say that its hold was overridden. They
+  do not say that it scales: Kubernetes keeps an HPA off while its target has no replicas. A
   hold above 100000 replicas, or of an HPA whose maximum is above it, is refused.
 - **KEDA.** An HPA a KEDA ScaledObject owns (by owner reference; labels are not read) offers neither action: KEDA
   writes its range back, so hold the ScaledObject instead (UP-134).
@@ -1763,8 +1792,11 @@ Deferred until cluster sets are scheduled (#199).
   and carries Karpenter's `karpenter.sh/nodepool` label or is owned by a Karpenter NodeClaim. Karpenter protects a node
   only for the value `"true"`: a node with another value offers Protect, which replaces it.
 - **Shown.** A protected node's detail header says "Protected from Karpenter disruption" without opening the menu,
-  and its row in the Nodes list carries a **Hold** marker, read from the list's own metadata. A paused or held
-  ScaledObject or HPA says so in its header and its row the same way. A cluster set's list draws the marker too, and a
+  and its row in the Nodes list carries a **Protected** marker, read from the list's own metadata. A paused or held
+  ScaledObject or HPA says so in its header, and its row carries a **Paused** or **Held** marker. A list does not read
+  an HPA's range, so its marker reads **Hold saved**, which is true whether the hold is in force or was overridden. As a warning, the header
+  also says when the annotation holds another value, which does not protect the node, and when Karpenter has already
+  chosen the node for disruption, protected or not. A cluster set's list draws the marker too, and a
   row that a GitOps tool manages shows both markers.
 - **Counted.** A cluster's card, on Home and in a set, and its overview count paused or held ScaledObjects, held HPAs
   and protected nodes, each hidden at zero, in the text's own colour. Clicking a count opens its kind's list filtered
@@ -1928,15 +1960,22 @@ Deferred until cluster sets are scheduled (#199).
   Across Set… or Scale Across Set….
 - **Then** Flint dry-runs every member, up to four at once, and lists them, in the set's order, each with what its dry
   run said: those that passed start chosen and can be unchecked, and it goes on only with at least one chosen. One
-  confirmation then lists each member's change or the reason it is left out, and the run goes only to the chosen
-  ones. When no member can run, it says why at once, with nothing to choose or confirm. Protected, paused and
-  disconnected members are left out with that reason, and nothing here unlocks a cluster. The run goes one member at a
+  confirmation then has one row per member, numbered in run order, with its server, its colour tag and protection, and what only
+  that member needs said, or the reason it is left out; a change that is the same on every member is said once. It says
+  that the run waits for each rollout and for how long, and that members already changed stay changed after a failure.
+  The run goes only to the chosen ones. When no member can run, it says why at once, with nothing to choose or
+  confirm. Protected, paused and disconnected members are left out with that reason, and nothing here unlocks a cluster. The run goes one member at a
   time, waits for each member's rollout to finish before the next, and stops at the first failure or rollout that
   fails or times out, reporting which members were done and which were not. A scale says, under each member, the HPA or
   KEDA ScaledObject that may set another count there, or that they could not be read or KEDA could not be looked for,
   and once for all the members
   that have none. The confirmation opens by itself after the dry runs, so Enter cancels it, whatever the action: only
   its button starts the run.
+- **And** there I can choose Run First on another member, which then goes first with the others in the set's order, and
+  tick Pause after the first cluster. The run then ends once the first member's rollout has finished, and no other
+  member is written. Going on is Continue with the Remaining N (UP-102), which reviews, dry-runs and confirms the
+  others again. A first member that fails stops the run as it does without a pause. The rows stay where they are
+  when I choose another first member: only their numbers change.
 - Tests: unit (sequencing, stop on failure, partial result), e2e (`flint-e2e/tests/fleet_actions.rs`), ui
   (`workspace_sets_tests.rs`).
 
@@ -1948,7 +1987,8 @@ Deferred until cluster sets are scheduled (#199).
   scale leave such members out the same way. The other members start chosen and can be unchecked, and the run goes
   only to the chosen ones. Protected, paused and disconnected members are left out as above. The run goes one member
   at a time; a failed write, or a rollout that fails or times out, stops the whole run. Apply YAML waits for each
-  member's rollout before the next; delete does not wait. The confirmation shows the first 40 lines of each member's
+  member's rollout before the next; delete does not wait, and the confirmation and the report say so: each member
+  reads "deletion requested", never done, as a finalizer may still hold the object. The confirmation shows the first 40 lines of each member's
   dry-run diff and says how many more there are; View Full Diff opens that member's whole diff. A delete's target
   list and confirmation say, under each member, what it takes with it there (what a Namespace holds, the custom
   resources of a definition, a claim's volume), read live from that member as a delete on one cluster reads it, and
@@ -1963,14 +2003,21 @@ Deferred until cluster sets are scheduled (#199).
 - **When** I close a fleet run's results while it is still going.
 - **Then** the run goes on in that window, one member at a time, and a strip says where it is. Show Fleet Run Report
   opens the results again, while it runs and after it ends; the report lists each member as done, failed with why,
-  left out with why, not tried, or unknown when Flint cannot tell how it ended. Stop Fleet Run stops it before the
+  left out with why, not tried, or unknown when Flint cannot tell how it ended. A member changed before its rollout
+  failed reads as changed. One whose write got no clear answer reads as one that may have changed, and one that stored
+  something else is not counted as having what was asked for. A rollout that timed out, could not be read or was
+  superseded reads as not confirmed, and stops the run too. Once the run has ended, the report's title and the strip lead with how it ended and on how
+  many of all its members, with the object's kind, namespace and name. The strip is green only when every member got
+  what was asked for, apart from those I unticked: a run that failed, stopped, paused or left a member out is not. The
+  member lines scroll, and the outcome, Stop Run and Continue stay in sight. Stop Fleet Run stops it before the
   next member. Right before each member's turn the run checks every acting member's connection, and stops, saying
   which, once one is no longer the one it was reviewed on (a disconnect and reconnect included). A stop that ends up
   skipping no member and cutting no rollout wait is reported as finished. While a run goes, no other fleet action
   starts in that window and its report cannot be dismissed. Closing the window or quitting while it goes asks
-  first, and Enter cancels; confirming stops it before its next member and loses its report. After a stop, Continue
-  with the Remaining N reviews, dry-runs and confirms the members not tried again, on their current connections, as
-  a new run; only on the same cluster set, and only one Continue at a time. With another set open, Continue reviews
+  first, and Enter cancels; confirming stops it before its next member and loses its report. After a stop or a pause,
+  Continue with the Remaining N reviews, dry-runs and confirms the members not tried again, on their current connections, as
+  a new run; only on the same cluster set, and only one Continue at a time. Its report keeps how
+  every other member of the earlier run ended, marked so, and counts them. With another set open, Continue reviews
   nothing and says to open that set again.
 - Tests: unit (`fleet_tests.rs`, `closing_tests.rs`, core `fleet_tests.rs`), ui (`workspace_sets_tests.rs`).
 

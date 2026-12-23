@@ -186,6 +186,7 @@ mod tests {
                 namespace: None,
                 server: Some(server.to_owned()),
                 proxy_url: None,
+                proxy_source: None,
                 source: "/k".into(),
             },
             state: ConnectionState::Disconnected,

@@ -1706,7 +1706,7 @@ impl Workspace {
     /// Tells the running set's list whether it is covered, as the workspace draws. A list shown
     /// again merges and computes once, over the newest rows.
     pub(super) fn follow_set_list(&mut self, cx: &mut Context<Self>) {
-        let shown = !self.selection_covered(cx);
+        let shown = self.lists_shown(cx);
         let Some(run) = &mut self.sets.running else {
             return;
         };
@@ -3118,6 +3118,10 @@ mod kinds;
 mod usage;
 #[path = "workspace_set_watch.rs"]
 mod watch;
+
+#[cfg(test)]
+#[path = "workspace_hidden_list_tests.rs"]
+mod hidden_list_tests;
 
 #[cfg(test)]
 #[path = "workspace_sets_tests.rs"]

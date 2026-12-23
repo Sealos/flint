@@ -8,7 +8,7 @@ use flint_core::cluster::SafeErrorText;
 use flint_core::dashboard::{ProblemSnapshot, ProblemSummariser};
 use flint_core::metrics::{Cpu, Memory, MetricsList, NodeMetrics, POLL_INTERVAL, Usage};
 use flint_core::telemetry::{
-    Allocatable, ClusterCapacity, ClusterTelemetry, NodeCapacity, SideRead, UnreadyNode,
+    Allocatable, ClusterCapacity, ClusterTelemetry, NodeCapacity, SideRead, SideReads, UnreadyNode,
 };
 use flint_core::thresholds::ThresholdOverrides;
 use gpui_kit::test::TestWindowExt as _;
@@ -2336,4 +2336,100 @@ async fn a_focused_node_keeps_the_focus_as_it_moves_and_hands_it_on_when_it_goes
     // It goes: the row now in its place, the last, takes the focus.
     show(cx, with(&[("b", 3), ("c", 2)]));
     assert!(focused(cx, "c"));
+}
+
+// A view reads its feed without the trends at first: the usage its capacity shows must still be
+// the one those trends say is current.
+#[test]
+fn a_feed_with_recent_samples_shows_usage_on_the_capacity_cards() {
+    let used = Usage {
+        cpu: Cpu::from_nanos(3_800_000_000),
+        memory: Memory::from_bytes(1 << 30),
+    };
+    let reads = SideReads {
+        node_usage: UsageRead::Current(Arc::new([("node-1".to_owned(), used)].into())),
+        ..Default::default()
+    };
+    let mut trends = TrendStore::new();
+    trends.record(
+        CLUSTER,
+        now(),
+        &Ok(node_metrics_of(&["node-1"], 3_800_000_000)),
+    );
+    let mut telemetry = ClusterTelemetry::for_tests(Availability::Checked, reads, false)
+        .with_trends_for_tests(trends);
+    telemetry.snapshot = Arc::new(TelemetrySnapshot {
+        capacity: Some(ClusterCapacity {
+            nodes: Arc::from([node_capacity("node-1", 4_000_000_000)]),
+        }),
+        ..checked()
+    });
+    let (model, _) = feed::read(
+        Some(&telemetry),
+        CLUSTER,
+        None,
+        &Thresholds::default(),
+        now(),
+    );
+    let CapacityPanel::Known { cards, rows, .. } = &model.capacity else {
+        panic!("unknown");
+    };
+    assert_eq!(cards[0].used_percent, Some(95));
+    assert_ne!(rows[0].cpu_used, "unavailable");
+    assert!(rows[0].open.is_some());
+}
+
+// One node without metrics leaves the cluster without a total, not the other nodes without their
+// usage.
+#[test]
+fn a_silent_node_hides_only_its_own_usage() {
+    let used = Usage {
+        cpu: Cpu::from_nanos(3_800_000_000),
+        memory: Memory::from_bytes(1 << 30),
+    };
+    let reads = SideReads {
+        node_usage: UsageRead::Current(Arc::new([("a".to_owned(), used)].into())),
+        ..Default::default()
+    };
+    let mut trends = TrendStore::new();
+    let mut polled = node_metrics_of(&["a"], 3_800_000_000);
+    polled.skipped = 1;
+    trends.record(CLUSTER, now(), &Ok(polled));
+    let mut telemetry = ClusterTelemetry::for_tests(Availability::Checked, reads, false)
+        .with_trends_for_tests(trends);
+    telemetry.snapshot = Arc::new(TelemetrySnapshot {
+        capacity: Some(ClusterCapacity {
+            nodes: Arc::from([
+                node_capacity("a", 4_000_000_000),
+                node_capacity("b", 4_000_000_000),
+            ]),
+        }),
+        ..checked()
+    });
+    let (model, _) = feed::read(
+        Some(&telemetry),
+        CLUSTER,
+        None,
+        &Thresholds::default(),
+        now(),
+    );
+    let CapacityPanel::Known {
+        cards,
+        rows,
+        usage_note,
+        ..
+    } = &model.capacity
+    else {
+        panic!("unknown");
+    };
+    let row = |name: &str| rows.iter().find(|row| row.name == name).unwrap();
+    assert_ne!(row("a").cpu_used, "unavailable");
+    assert_eq!(row("b").cpu_used, "unavailable");
+    assert_eq!(cards[0].used_percent, None, "no total without every node");
+    assert!(
+        usage_note
+            .as_deref()
+            .is_some_and(|note| note.contains("1 of 2")),
+        "{usage_note:?}"
+    );
 }

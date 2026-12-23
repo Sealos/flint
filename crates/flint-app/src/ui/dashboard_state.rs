@@ -6,6 +6,7 @@ use gpui_kit::Window;
 use gpui_kit::test::TestWindowExt as _;
 
 use super::super::view_state::{DashboardState, WarningRowState, level_name};
+use super::overview::CapacityPanel;
 use super::{DashboardModel, DashboardView, HistoryRange, MetricTile, MetricsPanel, WarningsPanel};
 
 impl DashboardView {
@@ -42,7 +43,12 @@ impl DashboardModel {
         };
         let samples = |tile: &MetricTile| tile.history(range).values().to_vec();
         let reading = |tile: &MetricTile| tile.shown_value().to_owned();
+        let capacity_cpu_used = match &self.capacity {
+            CapacityPanel::Known { cards, .. } => cards[0].used.clone(),
+            CapacityPanel::Unknown => None,
+        };
         DashboardState {
+            capacity_cpu_used,
             history_notes: Vec::new(),
             cpu_samples: cpu.map(samples).unwrap_or_default(),
             memory_samples: memory.map(samples).unwrap_or_default(),

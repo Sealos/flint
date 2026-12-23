@@ -156,6 +156,9 @@ pub(super) fn unreachable_text(coverage: &Coverage, now: std::time::Instant) -> 
             Some(format!("Can't reach the cluster: {why}. {next}"))
         }
         Coverage::WaitingTurn => Some("Waiting for its turn to connect.".to_owned()),
+        Coverage::Failed(why) if why.waits_for_connect() => {
+            Some(super::connection_failure::line(why))
+        }
         Coverage::Failed(why) => Some(format!(
             "Can't connect: {}.",
             why.as_str().trim().trim_end_matches('.')
@@ -713,7 +716,7 @@ pub(super) struct WatchedCard<'a> {
     pub session: Option<bool>,
     /// It is kept watching, not only read as the selected cluster.
     pub kept: bool,
-    /// What it says while it is read and its watch waits to be confirmed ([`moved_word`]).
+    /// What it says while it is read and its watch waits to be confirmed ([`moved_word`](super::clusters::moved_word)).
     pub moved: Option<&'static str>,
     /// What a restart goes back to while that choice is set ([`keep_watching::session_tip`]).
     pub session_tip: Option<&'static str>,
