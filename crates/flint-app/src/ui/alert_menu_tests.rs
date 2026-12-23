@@ -7,8 +7,8 @@ use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
 use flint_core::settings::ClusterAlerts;
 use gpui_kit::test::{TestAppContextExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AppContext as _, InputEvent as _, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, TestAppContext,
+    AppContext as _, ElementId, InputEvent as _, Modifiers, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, TestAppContext, VisualTestContext, px, size,
 };
 use serde_json::{Value, json};
 
@@ -447,6 +447,40 @@ async fn alerts_that_do_not_work_never_read_as_plain_on(cx: &mut TestAppContext)
     assert!(header(cx).contains(refused), "no answer says nothing");
     answer(cx, Ok(()));
     assert_eq!(header(cx), "Alerts on for 1 of 2 watched");
+}
+
+// The reason is left to the tooltip where the header also names what is open: beside a detail it
+// would push the cluster's name out of the header.
+#[gpui_kit::test]
+async fn a_long_reason_leaves_the_header_to_the_clusters_name(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = workspace(cx, dir.path()).await;
+    let center = cx.update(|cx| cx.global::<super::super::Alerts>().0.clone());
+    t.open_pods(cx, &[("demo", "web", 0)]).await;
+    configure(cx, &t, true, &[], &BOTH);
+    VisualTestContext::from_window(t.window, cx).simulate_resize(size(px(1280.), px(800.)));
+    let cluster = |cx: &mut TestAppContext| {
+        let crumb = t.find(cx, ElementId::from(("crumb", 0usize))).unwrap();
+        crumb.bounds().size.width
+    };
+    let whole = cluster(cx);
+    center.update(cx, |center, cx| {
+        center.os_answered(&Err(DeliveryError::NotPermitted));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        t.label(cx, "alerts-menu").as_deref(),
+        Some("Alerts: on, but not now")
+    );
+    let tooltip = t.description(cx, "alerts-menu").unwrap();
+    assert!(
+        tooltip.contains("the system does not allow notifications"),
+        "{tooltip}"
+    );
+    assert_eq!(cluster(cx), whole, "the name stays whole");
+    let keep = t.find(cx, "keep-watching").unwrap().bounds();
+    assert!(keep.right() <= px(1280.), "{keep:?}");
 }
 
 // With discovery failing, a pass checks no kind of problem, so no alert can come.

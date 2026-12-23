@@ -27,7 +27,6 @@ const GOOD_WHEN_TRUE: &[&str] = &[
     "Initialized",
     "ContainersReady",
     "PodScheduled",
-    "PodReadyToStartContainers",
     "Progressing",
     "Established",
     "NamesAccepted",
@@ -76,8 +75,14 @@ const BAD_WHEN_TRUE: &[&str] = &[
     "Fallback",
 ];
 
-/// Types whose `True` is good news and whose `False` says nothing is wrong: a Job's outcome.
-const DONE_WHEN_TRUE: &[&str] = &["Complete", "SuccessCriteriaMet"];
+/// Types whose `True` is good news and whose `False` says nothing is wrong: a Job's outcome, and a
+/// pod's sandbox, which is not there before the pod starts and after it finished. A pod that can't
+/// get one has a failing `Ready` too.
+const DONE_WHEN_TRUE: &[&str] = &[
+    "Complete",
+    "SuccessCriteriaMet",
+    "PodReadyToStartContainers",
+];
 
 /// Why a pod whose containers all ended well is not ready.
 const POD_COMPLETED: &str = "PodCompleted";
