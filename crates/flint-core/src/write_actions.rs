@@ -181,6 +181,12 @@ pub(crate) fn review(
             let Some(from) = autoscaler_hold::state(&kind.id(), live) else {
                 return refuse("paused or held");
             };
+            let workload = autoscaler_hold::workload(&kind.id(), live);
+            if let Some(why) = autoscaler_hold::paused_by_status(change.action(), from, &workload) {
+                return Err(WriteError::Rejected(format!(
+                    "Nothing to change: it {why}."
+                )));
+            }
             if let Some(why) = autoscaler_hold::no_change(change, from) {
                 return Err(WriteError::Rejected(format!("Nothing to change: {why}.")));
             }
@@ -192,7 +198,7 @@ pub(crate) fn review(
             Ok(ResourceChange::Autoscaler {
                 change,
                 from,
-                workload: autoscaler_hold::workload(&kind.id(), live),
+                workload,
             })
         }
         WriteProposal::Disruption(_) if !is_node(resource) => refuse("protected from disruption"),
@@ -716,6 +722,7 @@ pub(crate) async fn run(
         uid: Some(object.uid.clone()),
         stored,
         drain,
+        synced_before: None,
         entry: None,
     };
     let checked = recheck(gate, kind, target, change, reviewed).await?;
@@ -760,6 +767,10 @@ pub(crate) async fn run(
                 ),
                 &answer,
             );
+            return Ok(WriteOutcome {
+                synced_before: refresh::last_sync(&answer),
+                ..done(None, stored)
+            });
         }
         ResourceChange::Suspend { change, .. } => {
             let answer = send_suspend(gate, kind, &object, *change, &checked.live, mode).await?;
@@ -1475,6 +1486,7 @@ fn trigger_outcome(job: &JobManifest, answer: &Value) -> WriteOutcome {
             answer,
         ),
         drain: None,
+        synced_before: None,
         entry: None,
     }
 }
@@ -2608,6 +2620,18 @@ mod tests {
                 workload: Default::default(),
             })
         );
+        let mut reported = scaling.clone();
+        reported["status"] = json!({"conditions": [{"type": "Paused", "status": "True"}]});
+        let refused = review(
+            &scaled,
+            &reported,
+            WriteProposal::Autoscaler(HoldChange::Resume),
+        );
+        assert!(
+            matches!(&refused, Err(WriteError::Rejected(why))
+                if why.contains("though KEDA reports it paused")),
+            "{refused:?}"
+        );
         assert_eq!(
             review(&scaled, &scaling, hold(3)),
             Ok(ResourceChange::Autoscaler {
@@ -2722,7 +2746,7 @@ mod tests {
             (
                 &scaling,
                 hold(0),
-                "Can't hold it: it holds at least 1 replica",
+                "Can't hold it: it holds from 1 to 100000 replicas",
             ),
             (
                 &keda,

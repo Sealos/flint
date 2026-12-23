@@ -49,6 +49,8 @@ mod dock_tests;
 mod error_copy;
 mod external_secrets;
 mod external_secrets_batches;
+mod external_secrets_draw;
+mod external_secrets_follow;
 mod external_secrets_rows;
 mod external_secrets_set;
 mod external_secrets_tiles;

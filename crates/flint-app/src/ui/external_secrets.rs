@@ -35,23 +35,21 @@ use flint_core::handle::{CoreHandle, PinnedReadError, ReadPin, SlotBinding};
 use flint_core::table::human_duration;
 use flint_core::write::ReadBinding;
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, Theme, h_flex, v_flex,
-};
+use gpui_kit::component::{ActiveTheme as _, Theme, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jiff::Timestamp;
 
 use super::external_secrets_batches::{Batch, Batches};
-use super::external_secrets_rows::{ATTENTION_LIST, OPEN_GROUP_UP_TO, STORES_LIST, grouped};
-pub use super::external_secrets_rows::{MAX_ROWS, Opened};
+use super::external_secrets_draw::{
+    Drawing, Item, Left, attention_list, note, section, stores_table,
+};
+use super::external_secrets_follow::{Asked, FOLLOW_EVERY, Follows, Outcome, Subject as Followed};
+pub use super::external_secrets_rows::Opened;
+use super::external_secrets_rows::{OPEN_GROUP_UP_TO, grouped};
 use super::external_secrets_tiles::{Tile, Tone, tiles};
 use super::focus::{RevealBlocks, Reveals, link_focus_then};
-use super::registry::{
-    self, OpenObject, RefreshExternalSecret, RefreshExternalSecretsBehindStore,
-    ShowMoreExternalSecrets, ToggleExternalSecretsGroup,
-};
+use super::registry::{OpenObject, RefreshExternalSecret, RefreshExternalSecretsBehindStore};
 use super::write_binding::ConnectionGuard;
 
 /// How often the open screen reads the cluster again.
@@ -318,6 +316,8 @@ pub struct AttentionRow {
     pub open: OpenObject,
     /// For an `ExternalSecret`, while the screen reads: its Refresh.
     pub refresh: Option<RefreshExternalSecret>,
+    /// Why its Refresh is off, when a refresh behind its store is under way.
+    pub refresh_off: Option<String>,
     /// Drawn under the root cause above it.
     pub child: bool,
     /// What fails behind this root cause, when anything does.
@@ -412,6 +412,8 @@ pub struct StoreRow {
     /// While the screen reads and something behind the store fails or is stale: what the next
     /// refresh takes, and the refresh.
     pub refresh: Option<(Takes, RefreshExternalSecretsBehindStore)>,
+    /// Why its refresh is off, when one is under way.
+    pub refresh_off: Option<String>,
 }
 
 /// How many of those failing or stale behind a store its next refresh takes.
@@ -422,7 +424,7 @@ pub struct Takes {
 }
 
 impl Takes {
-    fn is_part(self) -> bool {
+    pub(super) fn is_part(self) -> bool {
         self.next < self.of
     }
 
@@ -436,7 +438,7 @@ impl Takes {
         }
     }
 
-    fn description(self) -> String {
+    pub(super) fn description(self) -> String {
         let Takes { next, of } = self;
         if self.is_part() {
             format!("Refresh the next {next} of {of} failing or stale ExternalSecrets")
@@ -453,9 +455,12 @@ impl StoreRow {
             None => "read by an unknown number of ExternalSecrets".to_owned(),
         };
         format!(
-            "{} {}, {}, {}, {readers}",
+            "{} {}{}, {}, {}, {readers}",
             self.kind.kind(),
             self.name,
+            self.namespace
+                .as_ref()
+                .map_or_else(String::new, |namespace| format!(" in {namespace}")),
             self.provider,
             self.status_text().to_lowercase(),
         )
@@ -467,12 +472,6 @@ impl StoreRow {
             Some(age) => format!("{} {age}", self.ready.label()),
             None => self.ready.label().to_owned(),
         }
-    }
-
-    pub(super) fn status_cell(&self, column: Column, theme: &Theme) -> Div {
-        cell(column, self.status_text(), theme).when(self.ready == StoreStatus::NotReady, |el| {
-            el.text_color(theme.danger)
-        })
     }
 
     /// The Read by cell.
@@ -488,6 +487,10 @@ pub struct ScreenModel {
     pub status: Status,
     /// Said above the lists when what they show may be out of date.
     pub stale: Option<String>,
+    /// The refreshes under way, by store.
+    pub under_way: Vec<String>,
+    /// What is known of the refreshes asked for from the screen.
+    pub outcomes: Vec<Outcome>,
     pub counts: Vec<CountRow>,
     pub attention: Vec<AttentionRow>,
     /// Root causes beyond those drawn.
@@ -539,6 +542,8 @@ impl ScreenModel {
         let mut model = ScreenModel {
             status: Status::Loading,
             stale: None,
+            under_way: Vec::new(),
+            outcomes: Vec::new(),
             counts: Vec::new(),
             attention: Vec::new(),
             attention_more: 0,
@@ -828,6 +833,7 @@ fn attention_row(
                 cluster: Some(input.scope.cluster.clone()),
                 server: input.scope.server.clone(),
             }),
+        refresh_off: None,
         child: false,
         group: None,
     }
@@ -912,6 +918,7 @@ fn store_rows(loaded: &Loaded, input: &Input, refreshes: bool) -> Vec<StoreRow> 
                     .clone()
                     .unwrap_or_else(|| NO_VALUE.to_owned()),
                 readers: readers(&store.key, inventory),
+                refresh_off: None,
                 ready: match &store.ready {
                     flint_core::external_secrets::Readiness::Ready { .. } => StoreStatus::Ready,
                     flint_core::external_secrets::Readiness::NotReady { .. } => {
@@ -1090,6 +1097,16 @@ pub(in crate::ui) fn core_reads(
     Rc::new(CoreReads { core, cluster, pin })
 }
 
+/// A refresh behind a store that is under way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::ui) struct UnderWay {
+    pub store: StoreKey,
+    /// How far it is.
+    pub text: String,
+    /// Why nothing else behind the store may be refreshed meanwhile.
+    pub busy: String,
+}
+
 /// What the read loop does after a list read.
 enum Next {
     /// Check these target Secrets.
@@ -1116,6 +1133,12 @@ pub struct ExternalSecretsView {
     read_only: Option<String>,
     /// The stores being refreshed in batches.
     batches: Batches,
+    /// The refreshes under way behind a store, as the workspace tells: which store, and how far.
+    under_way: Vec<UnderWay>,
+    /// What became of the refreshes asked for.
+    follows: Follows,
+    /// When the target Secrets were last checked.
+    targets_at: Option<Timestamp>,
     kinds: EsoKinds,
     loaded: Option<Loaded>,
     read_error: Option<String>,
@@ -1183,6 +1206,9 @@ impl ExternalSecretsView {
             refresh_on: None,
             read_only: None,
             batches: Batches::default(),
+            under_way: Vec::new(),
+            follows: Follows::default(),
+            targets_at: None,
             kinds,
             loaded: None,
             read_error: None,
@@ -1217,6 +1243,10 @@ impl ExternalSecretsView {
     /// Starts reading (at once) or stops, as [`Self::reading`] says. Stopping drops the read in
     /// flight, so nothing it would have answered lands.
     fn restart(&mut self, cx: &mut Context<Self>) {
+        // A check under way is dropped with its read, so it was none.
+        if self.targets_pending {
+            self.targets_at = None;
+        }
         if self.reading() {
             self._reads = self.read_loop(cx);
         } else {
@@ -1264,9 +1294,22 @@ impl ExternalSecretsView {
                         }
                     }
                 }
-                cx.background_executor().timer(READ_EVERY).await;
+                let every = this.update(cx, |view, _| view.read_every());
+                cx.background_executor()
+                    .timer(every.unwrap_or(READ_EVERY))
+                    .await;
             }
         })
+    }
+
+    /// How long to wait for the next read: less while the operator's answer to a refresh is
+    /// waited for.
+    fn read_every(&self) -> Duration {
+        if self.follows.waits(Timestamp::now()) {
+            FOLLOW_EVERY
+        } else {
+            READ_EVERY
+        }
     }
 
     /// The lists the loop read at `now`. Until their target Secrets are checked again, those
@@ -1298,6 +1341,16 @@ impl ExternalSecretsView {
                 if let (Some(loaded), Some(before)) = (&mut self.loaded, before) {
                     loaded.set_secrets(before);
                 }
+                // The reads in between, while a refresh is followed, are for the lists alone: the
+                // target Secrets are one request each.
+                let checked = |at: Timestamp| {
+                    now.duration_since(at).unsigned_abs() + FOLLOW_EVERY / 2 < READ_EVERY
+                };
+                if self.follows.waits(now) && self.targets_at.is_some_and(checked) {
+                    self.hold_open();
+                    return Next::Wait;
+                }
+                self.targets_at = Some(now);
                 self.targets_pending = true;
                 Next::Targets(targets)
             }
@@ -1368,6 +1421,12 @@ impl ExternalSecretsView {
                     loaded.inventory.secrets.exists(namespace, name).is_some()
                 });
                 self.lists_outdated = false;
+                if !loaded.kept.contains_key(&EsKind::ExternalSecret)
+                    && loaded.inventory.external_secrets.is_listed()
+                {
+                    self.follows
+                        .read(loaded.inventory.external_secrets.items(), now);
+                }
                 // Answers kept with an old list were not asked for again.
                 if checked && !loaded.kept.contains_key(&EsKind::ExternalSecret) {
                     self.targets_outdated = false;
@@ -1505,15 +1564,12 @@ impl ExternalSecretsView {
             })
     }
 
-    /// Whether the `ExternalSecret` `target` reads from `store`, as last read.
-    pub(in crate::ui) fn reads_from(&self, target: &RefreshTarget, store: &StoreKey) -> bool {
+    /// Whether the `ExternalSecret` `namespace`/`name` reads from `store`, as last read.
+    pub(in crate::ui) fn reads_from(&self, namespace: &str, name: &str, store: &StoreKey) -> bool {
         self.loaded.as_ref().is_some_and(|loaded| {
             let mut listed = loaded.inventory.external_secrets.items().iter();
-            listed.any(|es| {
-                es.namespace == target.namespace
-                    && es.name == target.name
-                    && es.stores.contains(store)
-            })
+            listed
+                .any(|es| es.namespace == namespace && es.name == name && es.stores.contains(store))
         })
     }
 
@@ -1538,6 +1594,21 @@ impl ExternalSecretsView {
         results: &[(RefreshTarget, RefreshResult)],
     ) {
         self.batches.went_through(store, batch, results);
+    }
+
+    /// The cluster and server the screen is of.
+    pub(in crate::ui) fn scope(&self) -> (&str, Option<&str>) {
+        (&self.scope.cluster, self.scope.server.as_deref())
+    }
+
+    /// Follows a refresh the cluster stored: `asked` for `what`.
+    pub(in crate::ui) fn follow(&mut self, what: Followed, asked: Vec<Asked>, now: Timestamp) {
+        self.follows.add(what, asked, now);
+    }
+
+    /// The refreshes under way behind a store of this cluster. Told as [`Self::set_read_only`].
+    pub(in crate::ui) fn set_under_way(&mut self, under_way: Vec<UnderWay>) {
+        self.under_way = under_way;
     }
 
     /// Why nothing may be changed on the cluster now, if so. The workspace tells the screen as it
@@ -1620,6 +1691,7 @@ impl ExternalSecretsView {
                 .collect();
             model.add_unread(&unread);
         }
+        self.add_refreshes(&mut model, now);
         // A screen without a pin has nothing to review a refresh on.
         if self.pin.is_none() || self.refresh_on.is_none() {
             model
@@ -1632,135 +1704,90 @@ impl ExternalSecretsView {
     }
 }
 
+impl ExternalSecretsView {
+    /// Says in `model` which refreshes are under way, what became of the others, and on each row
+    /// what of them it is part of.
+    fn add_refreshes(&self, model: &mut ScreenModel, now: Timestamp) {
+        let listed = self.loaded.as_ref().is_some_and(|loaded| {
+            loaded.inventory.external_secrets.is_listed()
+                && !loaded.kept.contains_key(&EsKind::ExternalSecret)
+        });
+        let readable = self.connected
+            && self.refused.is_none()
+            && self.read_error.is_none()
+            && !self.lists_outdated
+            && listed;
+        model.under_way = self.under_way.iter().map(|run| run.text.clone()).collect();
+        model.outcomes = self.follows.outcomes(now, readable);
+        for row in &mut model.attention {
+            let Some(action) = &row.refresh else {
+                continue;
+            };
+            if let Some(target) = self.failing_external_secret(&action.namespace, &action.name)
+                && let Some(at) = self.follows.waited_since(&target, now)
+                && let Some(age) = age_since(Some(at), now)
+            {
+                row.message
+                    .push_str(&format!(" Refresh asked for {age} ago."));
+            }
+            let busy = self
+                .under_way
+                .iter()
+                .find(|run| self.reads_from(&action.namespace, &action.name, &run.store));
+            row.refresh_off = busy.map(|run| run.busy.clone());
+        }
+        for row in &mut model.stores {
+            let Some((_, action)) = &row.refresh else {
+                continue;
+            };
+            let key = store_key(&action.kind, action.namespace.as_deref(), &action.name);
+            let busy = self
+                .under_way
+                .iter()
+                .find(|run| Some(&run.store) == key.as_ref());
+            row.refresh_off = busy.map(|run| run.busy.clone());
+        }
+    }
+}
+
 impl Focusable for ExternalSecretsView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
     }
 }
 
-fn section(title: &'static str, theme: &Theme) -> Div {
-    v_flex().gap_2().w_full().min_w_0().child(
-        div()
-            .text_sm()
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(theme.muted_foreground)
-            .child(title),
-    )
-}
-
-fn note(id: &'static str, text: String, color: Hsla) -> impl IntoElement + use<> {
-    div()
-        .id(id)
-        .aria_label(text.clone())
-        .text_sm()
-        .text_color(color)
-        .child(text)
-        .test_support()
-}
-
-/// A table column. One with a `width` starts at it and shrinks, down to `min`, in a narrow
-/// window; one without takes what is left, down to `min` too. The columns that say most (name,
-/// status, read by) keep a readable minimum; the others give way first.
-#[derive(Clone, Copy)]
-pub(super) struct Column {
-    label: &'static str,
-    width: Option<f32>,
-    min: f32,
-}
-
-pub(super) const fn column(label: &'static str, width: Option<f32>, min: f32) -> Column {
-    Column { label, width, min }
-}
-
-pub(super) fn sized(el: Div, column: Column) -> Div {
-    el.when_some(column.width, |el, width| el.w(px(width)))
-        .when(column.width.is_none(), |el| el.flex_1())
-        .min_w(px(column.min))
-        .truncate()
-}
-
-pub(super) fn cell(column: Column, text: impl Into<SharedString>, theme: &Theme) -> Div {
-    sized(div(), column)
-        .text_color(theme.foreground)
-        .child(text.into())
-}
-
-pub(super) fn heading(columns: &[Column], theme: &Theme) -> Div {
-    h_flex()
-        .w_full()
-        .min_w_0()
-        .gap_3()
-        .px_2()
-        .text_xs()
-        .text_color(theme.muted_foreground)
-        .children(
-            columns
-                .iter()
-                .map(|column| sized(div(), *column).child(column.label)),
-        )
-}
-
-/// The width of the column of Refresh buttons, at the end of each table.
-const REFRESH_WIDTH: f32 = 96.;
-
-/// As [`REFRESH_WIDTH`], for the stores table while a button says it takes only part.
-const REFRESH_PART_WIDTH: f32 = 170.;
-
-/// `row` with its Refresh button, or the room for one, `width` wide after it.
-fn with_refresh(row: impl IntoElement, refresh: Option<AnyElement>, width: f32) -> Div {
-    h_flex()
-        .w_full()
-        .min_w_0()
-        .gap_2()
-        .child(div().flex_1().min_w_0().child(row))
-        .child(div().flex_none().w(px(width)).children(refresh))
-}
-
-/// A row's Refresh button: `label` drawn, `description` read out. Off while `read_only` says why
-/// nothing may be changed on the cluster.
-fn refresh_button(
-    id: String,
-    label: String,
-    description: String,
-    action: impl Action + Clone,
-    read_only: Option<&str>,
-) -> AnyElement {
-    Button::new(SharedString::from(id))
-        .label(label)
-        .accessibility_label(match read_only {
-            Some(why) => format!("{description} Not available: {why}."),
-            None => description,
-        })
-        .ghost()
-        .xsmall()
-        .disabled(read_only.is_some())
-        .when_some(read_only, |el, why| el.tooltip(why.to_owned()))
-        .on_click(registry::on_click(action))
-        .into_any_element()
-}
-
-const ATTENTION_COLUMNS: [Column; 6] = [
-    column("Kind", Some(150.), 0.),
-    column("Name", None, 40.),
-    column("Namespace", Some(140.), 0.),
-    column("Type", Some(150.), 70.),
-    column("Message", None, 0.),
-    column("Last synced", Some(80.), 60.),
-];
-
-/// What a section is drawn with: the theme, why its refreshes are off, and the blocks that Up and
-/// Down scroll to.
-struct Drawing<'a, 'b> {
-    theme: &'a Theme,
-    read_only: Option<&'a str>,
-    reveals: &'a mut Reveals<'b>,
-    cx: &'a App,
-}
-
-impl Drawing<'_, '_> {
-    fn block(&mut self, key: impl Into<SharedString>, child: impl IntoElement) -> Stateful<Div> {
-        self.reveals.block(key, child, self.cx)
+/// The refreshes under way and what became of those asked for, when there are any.
+fn refreshes_section(model: &ScreenModel, theme: &Theme) -> Option<Div> {
+    if model.under_way.is_empty() && model.outcomes.is_empty() {
+        return None;
     }
+    let under_way = model.under_way.iter().enumerate().map(|(i, text)| {
+        note(
+            ("external-secrets-under-way", i),
+            text.clone(),
+            theme.foreground,
+        )
+    });
+    let outcomes = model.outcomes.iter().enumerate().map(|(i, outcome)| {
+        let tally = outcome.tally;
+        let color = if tally.failing > 0 {
+            theme.danger
+        } else if tally.unknown + tally.not_synced > 0 {
+            theme.warning
+        } else {
+            theme.foreground
+        };
+        note(
+            ("external-secrets-refreshed", i),
+            outcome.text.clone(),
+            color,
+        )
+    });
+    Some(
+        section("Refreshes", theme)
+            .children(under_way)
+            .children(outcomes),
+    )
 }
 
 fn attention_section(model: &ScreenModel, on: &mut Drawing<'_, '_>) -> impl IntoElement + use<> {
@@ -1771,47 +1798,18 @@ fn attention_section(model: &ScreenModel, on: &mut Drawing<'_, '_>) -> impl Into
             model.empty_text().to_owned(),
             theme.muted_foreground,
         )
-        .into_any_element()
     } else {
-        let mut list = v_flex()
-            .id("external-secrets-attention")
-            .w_full()
-            .min_w_0()
-            .gap_px()
-            .child(with_refresh(
-                heading(&ATTENTION_COLUMNS, theme),
-                None,
-                REFRESH_WIDTH,
-            ));
-        // The group whose "show more" comes after its last child.
-        let mut open_group: Option<(&str, usize)> = None;
-        let mut rows = model.attention.iter().peekable();
-        while let Some(row) = rows.next() {
-            let drawn = attention_row_view(row, on.read_only, theme);
-            list = list.child(on.block(row.id.clone(), drawn));
-            if let Some(group) = row.group {
-                list = list.child(on.block(format!("{}/toggle", row.id), group_toggle(row, group)));
-                open_group = (group.open && group.more > 0).then_some((&row.id, group.more));
-            }
-            if rows.peek().is_none_or(|next| !next.child)
-                && let Some((id, more)) = open_group.take()
-            {
-                let key = format!("{id}/more");
-                let drawn = more_rows(key.clone(), id.to_owned(), more, theme);
-                list = list.child(on.block(key, drawn));
-            }
-        }
-        if model.attention_more > 0 {
-            let key = "external-secrets-attention-more";
-            let drawn = more_rows(
-                key.to_owned(),
-                ATTENTION_LIST.to_owned(),
-                model.attention_more,
-                theme,
-            );
-            list = list.child(on.block(key, drawn));
-        }
-        list.into_any_element()
+        let items: Vec<_> = model
+            .attention
+            .iter()
+            .map(|row| Item {
+                id: &row.id,
+                row,
+                description: row.description(),
+                member: None,
+            })
+            .collect();
+        attention_list(&items, left(model.attention_more), on)
     };
     section("Needs attention", theme)
         .children(
@@ -1820,228 +1818,53 @@ fn attention_section(model: &ScreenModel, on: &mut Drawing<'_, '_>) -> impl Into
                 .clone()
                 .map(|text| note("external-secrets-stale", text, theme.warning)),
         )
-        .children(
-            model
-                .notes
-                .iter()
-                .enumerate()
-                .map(|(i, text)| note_numbered(i, text.clone(), theme.muted_foreground)),
-        )
-        .children(
-            on.read_only
-                .filter(|_| model.offers_refresh())
-                .map(|why| read_only_note(why, theme)),
-        )
+        .children(model.notes.iter().enumerate().map(|(i, text)| {
+            note(
+                ("external-secrets-note", i),
+                text.clone(),
+                theme.muted_foreground,
+            )
+        }))
+        // Why the Refresh buttons are off, said once for all of them.
+        .children(on.read_only.filter(|_| model.offers_refresh()).map(|why| {
+            note(
+                "external-secrets-read-only",
+                format!("Refresh is off: {why}."),
+                theme.muted_foreground,
+            )
+        }))
         .child(body)
 }
 
-/// Why the Refresh buttons are off, said once for all of them.
-fn read_only_note(why: &str, theme: &Theme) -> impl IntoElement + use<> {
-    note(
-        "external-secrets-read-only",
-        format!("Refresh is off: {why}."),
-        theme.muted_foreground,
-    )
+/// What says that `more` rows are not drawn, when some are not.
+fn left(more: usize) -> Option<Left> {
+    (more > 0).then(|| Left {
+        more,
+        text: format!("And {more} more."),
+    })
 }
-
-/// Shows or hides what is behind the root cause `row`.
-fn group_toggle(row: &AttentionRow, group: Group) -> impl IntoElement + use<> {
-    let label = group.toggle_label();
-    h_flex().pl_4().child(
-        Button::new(SharedString::from(format!("{}/toggle", row.id)))
-            .label(label.clone())
-            .accessibility_label(format!("{label} behind {} {}", row.kind.kind(), row.name))
-            .ghost()
-            .xsmall()
-            .on_click(registry::on_click(ToggleExternalSecretsGroup {
-                row: row.id.clone(),
-            })),
-    )
-}
-
-/// How many rows of `list` are not drawn, and the control that draws more of them.
-fn more_rows(id: String, list: String, more: usize, theme: &Theme) -> impl IntoElement + use<> {
-    let next = more.min(MAX_ROWS);
-    h_flex()
-        .gap_2()
-        .px_2()
-        .child(
-            div()
-                .id(SharedString::from(id.clone()))
-                .aria_label(format!("And {more} more."))
-                .text_sm()
-                .text_color(theme.muted_foreground)
-                .child(format!("And {more} more."))
-                .test_support(),
-        )
-        .child(
-            Button::new(SharedString::from(format!("{id}/show")))
-                .label(format!("Show {next} More"))
-                .ghost()
-                .xsmall()
-                .on_click(registry::on_click(ShowMoreExternalSecrets { list })),
-        )
-}
-
-fn attention_row_view(
-    row: &AttentionRow,
-    read_only: Option<&str>,
-    theme: &Theme,
-) -> impl IntoElement + use<> {
-    let refresh = row.refresh.clone().map(|action| {
-        refresh_button(
-            format!("{}/refresh", row.id),
-            "Refresh…".to_owned(),
-            format!(
-                "Refresh ExternalSecret {} in {}…",
-                row.name,
-                row.namespace.as_deref().unwrap_or_default()
-            ),
-            action,
-            read_only,
-        )
-    });
-    with_refresh(attention_row_button(row, theme), refresh, REFRESH_WIDTH)
-        .when(row.child, |el| el.pl_4())
-}
-
-fn attention_row_button(row: &AttentionRow, theme: &Theme) -> impl IntoElement + use<> {
-    let [kind, name, namespace, failure, message, synced] = ATTENTION_COLUMNS;
-    Button::new(SharedString::from(row.id.clone()))
-        .accessibility_label(format!("Open {}", row.description()))
-        .ghost()
-        .small()
-        .w_full()
-        .child(
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .gap_3()
-                .text_xs()
-                .child(cell(kind, row.kind.kind(), theme))
-                .child(cell(name, row.name.clone(), theme))
-                .child(cell(
-                    namespace,
-                    row.namespace.clone().unwrap_or_else(|| NO_VALUE.to_owned()),
-                    theme,
-                ))
-                .child(cell(failure, row.failure.clone(), theme).text_color(theme.danger))
-                .child(cell(message, row.message.clone(), theme).text_color(theme.muted_foreground))
-                .child(cell(synced, row.last_synced.clone(), theme)),
-        )
-        .on_click(registry::on_click(row.open.clone()))
-}
-
-const STORE_COLUMNS: [Column; 6] = [
-    column("Kind", Some(150.), 0.),
-    column("Name", None, 40.),
-    column("Namespace", Some(140.), 0.),
-    column("Provider", Some(120.), 0.),
-    column("Status", Some(115.), 80.),
-    column("Read by", Some(110.), 60.),
-];
 
 fn stores_section(model: &ScreenModel, on: &mut Drawing<'_, '_>) -> impl IntoElement + use<> {
-    let theme = on.theme;
     let body = if model.stores.is_empty() {
         note(
             "external-secrets-stores-empty",
             NO_STORES.to_owned(),
-            theme.muted_foreground,
+            on.theme.muted_foreground,
         )
-        .into_any_element()
     } else {
-        let part = |row: &StoreRow| {
-            row.refresh
-                .as_ref()
-                .is_some_and(|(takes, _)| takes.is_part())
-        };
-        let width = if model.stores.iter().any(part) {
-            REFRESH_PART_WIDTH
-        } else {
-            REFRESH_WIDTH
-        };
-        let mut list = v_flex()
-            .id("external-secrets-stores")
-            .w_full()
-            .min_w_0()
-            .gap_px()
-            .child(with_refresh(heading(&STORE_COLUMNS, theme), None, width));
-        for row in &model.stores {
-            let drawn = store_row_view(row, on.read_only, width, theme);
-            list = list.child(on.block(row.id.clone(), drawn));
-        }
-        if model.stores_more > 0 {
-            let key = "external-secrets-stores-more";
-            let drawn = more_rows(
-                key.to_owned(),
-                STORES_LIST.to_owned(),
-                model.stores_more,
-                theme,
-            );
-            list = list.child(on.block(key, drawn));
-        }
-        list.into_any_element()
+        let items: Vec<_> = model
+            .stores
+            .iter()
+            .map(|row| Item {
+                id: &row.id,
+                row,
+                description: row.description(),
+                member: None,
+            })
+            .collect();
+        stores_table(&items, left(model.stores_more), on)
     };
-    section("Stores", theme).child(body)
-}
-
-fn store_row_view(
-    row: &StoreRow,
-    read_only: Option<&str>,
-    width: f32,
-    theme: &Theme,
-) -> impl IntoElement + use<> {
-    let refresh = row.refresh.clone().map(|(takes, action)| {
-        refresh_button(
-            format!("{}/refresh", row.id),
-            takes.label(),
-            format!(
-                "{} behind {} {}…",
-                takes.description(),
-                row.kind.kind(),
-                row.name
-            ),
-            action,
-            read_only,
-        )
-    });
-    with_refresh(store_row_button(row, theme), refresh, width)
-}
-
-fn store_row_button(row: &StoreRow, theme: &Theme) -> impl IntoElement + use<> {
-    let [kind, name, namespace, provider, status, readers] = STORE_COLUMNS;
-    Button::new(SharedString::from(row.id.clone()))
-        .accessibility_label(format!("Open {}", row.description()))
-        .ghost()
-        .small()
-        .w_full()
-        .child(
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .gap_3()
-                .text_xs()
-                .child(cell(kind, row.kind.kind(), theme))
-                .child(cell(name, row.name.clone(), theme))
-                .child(cell(
-                    namespace,
-                    row.namespace.clone().unwrap_or_else(|| NO_VALUE.to_owned()),
-                    theme,
-                ))
-                .child(cell(provider, row.provider.clone(), theme))
-                .child(
-                    row.status_cell(status, theme)
-                        .id(SharedString::from(format!("{}/status", row.id)))
-                        .test_support(),
-                )
-                .child(
-                    cell(readers, row.readers_text(), theme)
-                        .id(SharedString::from(format!("{}/read-by", row.id)))
-                        .test_support(),
-                ),
-        )
-        .on_click(registry::on_click(row.open.clone()))
+    section("Stores", on.theme).child(body)
 }
 
 impl Render for ExternalSecretsView {
@@ -2063,9 +1886,12 @@ impl Render for ExternalSecretsView {
             Status::Empty => Some((EMPTY.to_owned(), theme.muted_foreground)),
             Status::Ready => None,
         };
+        let refreshes = refreshes_section(&model, theme);
         let mut reveals = Reveals::new(&self.blocks, &self.scroll);
         let read = (model.status == Status::Ready).then(|| {
             let mut on = Drawing {
+                prefix: "external-secrets",
+                set: false,
                 theme,
                 read_only: self.read_only.as_deref(),
                 reveals: &mut reveals,
@@ -2108,6 +1934,7 @@ impl Render for ExternalSecretsView {
         .when_some(message, |el, (text, color)| {
             el.child(note("external-secrets-status", text, color))
         })
+        .children(refreshes)
         .when_some(read, |el, (counts, attention, stores)| {
             el.child(counts).child(attention).child(stores)
         });
@@ -2123,16 +1950,6 @@ impl Render for ExternalSecretsView {
             },
         )
     }
-}
-
-fn note_numbered(index: usize, text: String, color: Hsla) -> impl IntoElement + use<> {
-    div()
-        .id(("external-secrets-note", index))
-        .aria_label(text.clone())
-        .text_sm()
-        .text_color(color)
-        .child(text)
-        .test_support()
 }
 
 #[cfg(any(test, feature = "automation"))]

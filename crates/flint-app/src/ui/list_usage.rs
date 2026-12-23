@@ -334,6 +334,29 @@ impl UsageSource {
         telemetry: Option<&ClusterTelemetry>,
         previous: Option<&Self>,
     ) -> Self {
+        Self::reading(subject, telemetry, |usage, index, chain| {
+            Self::workloads_after(usage, index, chain, previous)
+        })
+    }
+
+    /// Whether this is what `telemetry` gives: nothing is added up to find out.
+    pub(in crate::ui) fn is_of(
+        &self,
+        subject: UsageSubject,
+        telemetry: Option<&ClusterTelemetry>,
+    ) -> bool {
+        // Totals follow from what they are of, and compare as equal.
+        let now = Self::reading(subject, telemetry, |usage, index, chain| {
+            Self::Workloads(usage, index, chain, WorkloadTotals::default())
+        });
+        *self == now
+    }
+
+    fn reading(
+        subject: UsageSubject,
+        telemetry: Option<&ClusterTelemetry>,
+        workloads: impl FnOnce(Arc<BTreeMap<PodKey, PodSample>>, PodIndex, OwnerChain) -> Self,
+    ) -> Self {
         let Some(telemetry) = telemetry else {
             return Self::NoFeed;
         };
@@ -349,9 +372,7 @@ impl UsageSource {
             UsageSubject::Workloads(chain) => {
                 let index = telemetry.snapshot.pods.clone();
                 Self::from_read(&telemetry.reads.pod_usage, current, |usage| match index {
-                    Some(index) if chain.is_known(&index) => {
-                        Self::workloads_after(usage, index, chain, previous)
-                    }
+                    Some(index) if chain.is_known(&index) => workloads(usage, index, chain),
                     // Without the pods, or the ReplicaSets or Jobs that say whose they are, a
                     // workload with no pod found is not a workload with none.
                     _ => Self::Unknown,

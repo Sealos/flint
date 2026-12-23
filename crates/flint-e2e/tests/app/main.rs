@@ -21,6 +21,7 @@ mod compare;
 mod dashboard_thresholds;
 mod dashboard_usage;
 mod exec_plugins;
+mod external_secrets;
 mod glance;
 mod harness;
 mod helm;

@@ -701,7 +701,7 @@ pub struct ToggleKeepWatching {
 #[serde(deny_unknown_fields)]
 pub struct KeepWatchingCluster {
     pub cluster: String,
-    /// Where the cluster was listed as leading ([`flint_core::ContextInfo::grant_server`], what
+    /// Where the cluster was listed as leading ([`flint_core::kubeconfig::ContextInfo::grant_server`], what
     /// is saved): refused if it leads elsewhere by now, or no load confirmed it.
     #[serde(default)]
     pub server: Option<String>,

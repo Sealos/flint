@@ -343,8 +343,8 @@ pub struct Workspace {
     dashboard_range: HistoryRange,
     /// The active cluster's External Secrets screen, in place of a list.
     external_secrets: Option<Entity<ExternalSecretsView>>,
-    /// The refreshes behind a store that are running.
-    store_refreshes: Vec<es_refresh::StoreRun>,
+    /// The refreshes behind a store that are under way.
+    store_refreshes: Vec<es_refresh::Busy>,
     /// The Recordings screen, over the main area while it is open.
     recordings: Option<Entity<RecordingsView>>,
     /// The active cluster when the Recordings screen opened: another one closes it.
@@ -2086,6 +2086,7 @@ impl Workspace {
         }
         // The closed list's filter, if it had focus.
         release_unfocused_input(window, cx);
+        self.show_problems_in(&list, cx);
         self.list = Some(list);
         self.push_list_thresholds(cx);
         let save = self.ui_state.set_last_view(&cluster, entry.id.as_str());
@@ -5284,6 +5285,7 @@ impl Render for Workspace {
         self.sync_narrow_layout(window_width, window, cx);
         self.sync_usage_visibility(cx);
         self.follow_set_list(cx);
+        self.follow_list(cx);
         self.follow_screen(cx);
         self.follow_dock_clusters(cx);
         let maximized = self.dock_maximized;
