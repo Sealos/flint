@@ -2038,10 +2038,10 @@ mod tests {
         assert_eq!(dock_height(Some(700), 800., false), 520.);
         assert_eq!(dock_height(None, 420., false), 140.);
         assert_eq!(dock_height(Some(700), 200., false), MIN_HEIGHT);
-        // A two-row header keeps the same room, with the same lower limit.
+        // A two-row header keeps room for one more line, with the same lower limit.
         assert_eq!(dock_height(Some(700), 480., false), 200.);
-        assert_eq!(dock_height(Some(700), 480., true), 200.);
-        assert_eq!(dock_height(Some(200), 480., true), 200.);
+        assert_eq!(dock_height(Some(700), 480., true), 184.);
+        assert_eq!(dock_height(Some(184), 480., true), 184.);
         assert_eq!(dock_height(Some(700), 200., true), MIN_HEIGHT);
     }
 }

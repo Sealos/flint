@@ -1057,7 +1057,7 @@ async fn a_failed_detail_keeps_retry_above_a_tall_dock(cx: &mut TestAppContext) 
     assert_eq!(saved, Some(320));
     t.click(cx, "detail-back");
     draw(cx, &t);
-    assert_eq!(bounds(cx, &t, "dock-pane").size.height, px(200.));
+    assert_eq!(bounds(cx, &t, "dock-pane").size.height, px(184.));
     resize(cx, &t, 760., 800.);
     assert_eq!(bounds(cx, &t, "dock-pane").size.height, px(320.));
 }
