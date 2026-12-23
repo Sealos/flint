@@ -433,6 +433,12 @@ impl Workspace {
                 this.model.update(cx, |model, _| model.cancel_connection());
             }
         })
+        .bind::<super::super::registry::CopyConnectionError>(|this, _, _, cx| {
+            if let Some(text) = this.model.read(cx).connection_error_to_copy() {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                this.show_copied("the error".to_owned(), cx);
+            }
+        })
         .bind::<WatchAllKinds>(|this, _, _, cx| this.set_watch_mode(true, Some(WatchMode::All), cx))
         .bind::<WatchOpenViewsOnly>(|this, _, _, cx| {
             this.set_watch_mode(true, Some(WatchMode::OnView), cx)
@@ -627,6 +633,9 @@ impl Workspace {
             .add::<UntrustCluster>(Self::settings_ok, |ws, a, cx| ws.check_untrust(a, cx))
             .when::<RetryConnection>(|ws, cx| ws.retry_enabled(cx))
             .when::<CancelConnection>(|ws, cx| ws.model.read(cx).can_cancel_connection())
+            .when::<super::super::registry::CopyConnectionError>(|ws, cx| {
+                ws.model.read(cx).connection_error_to_copy().is_some()
+            })
             .when::<WatchAllKinds>(|ws, cx| ws.cluster.is_some() && ws.settings_ok(cx))
             .when::<WatchOpenViewsOnly>(|ws, cx| ws.cluster.is_some() && ws.settings_ok(cx))
             .when::<UseDefaultWatchMode>(|ws, cx| ws.cluster.is_some() && ws.settings_ok(cx))

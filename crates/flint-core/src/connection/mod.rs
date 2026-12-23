@@ -8,6 +8,7 @@
 // Nothing calls this model until the cluster manager is wired to it.
 #![allow(dead_code)]
 
+pub(crate) mod failure;
 pub(crate) mod member;
 pub mod policy;
 pub(crate) mod proxy;
