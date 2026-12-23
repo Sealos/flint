@@ -53,9 +53,9 @@ use super::super::text_size::{self, at_base};
 use super::super::ui_state::set_key;
 use super::problems::{self, ClusterProblems, MemberFilter, ProblemFilter, ProblemListKind};
 use super::{
-    CONTEXT, NamespacePick, ROW_HEIGHT, layout, limited_text, list_tooltip, long_press_area,
-    managed, notice, pinned, ready_dot, ready_room, ready_tooltip, row_menu_anchor, sign_in_chip,
-    state_chip, tabular_figures, unlisted_text,
+    CONTEXT, NamespacePick, layout, limited_text, list_tooltip, long_press_area, managed, notice,
+    pinned, ready_dot, ready_room, ready_tooltip, row_menu_anchor, sign_in_chip, state_chip,
+    tabular_figures, unlisted_text,
 };
 
 #[path = "list_combined_members.rs"]
@@ -200,6 +200,8 @@ pub struct CombinedResourceList {
     pub(in super::super) query: CombinedQuery,
     /// What `query.objects` holds, for the notice above the rows.
     objects_label: Option<String>,
+    /// Whether a problem count narrowed it to them.
+    counted: bool,
     /// Moves when the narrowing or the members change: a result of an earlier one is discarded.
     filter_revision: u64,
     /// The search text left in the field when a dashboard narrowed the list. It does not apply
@@ -228,8 +230,11 @@ pub struct CombinedResourceList {
     selected_gone: bool,
     pub(in super::super) problems: ProblemFilter,
     widths: ColumnWidths,
-    /// The most markers a row drew beside its name while these columns are shown.
-    name_markers: usize,
+    /// The most a row's markers took beside its name, in characters, while these columns are
+    /// shown.
+    marker_chars: usize,
+    /// What the drawn rows say of their problems, if they do ([`Self::find_why`]).
+    why: Option<MemberFilter>,
     /// The widths last saved or reported to be: the newest measurement, not the grown ones.
     saved_widths: SavedColumnWidths,
     pub(in super::super) selected: Option<CombinedRowId>,
@@ -360,6 +365,7 @@ impl CombinedResourceList {
                 ..CombinedQuery::default()
             },
             objects_label: None,
+            counted: false,
             filter_revision: 0,
             suspended_text: None,
             suspended_collapsed: Vec::new(),
@@ -374,7 +380,8 @@ impl CombinedResourceList {
             revision_detail: None,
             selected_gone: false,
             problems: ProblemFilter::default(),
-            name_markers: 0,
+            marker_chars: 0,
+            why: None,
             widths: ColumnWidths::seeded(saved_widths.clone(), &columns),
             saved_widths,
             selected: None,
@@ -516,7 +523,7 @@ impl CombinedResourceList {
             rows.bounds(),
             rows.offset().y,
             line,
-            px(ROW_HEIGHT * self.zoom),
+            px(self.row_height() * self.zoom),
         );
         row_menu::show_row_menu(self, id, position, window, cx);
     }
@@ -961,6 +968,7 @@ impl CombinedResourceList {
         }
         self.suspended_text = Some(self.query.text.clone());
         self.objects_label = Some(label);
+        self.counted = false;
         // The row already shown stays selected when it is one of them: leaving it would ask
         // about an edit of it that is not being left.
         let keeps = self.selected_in(&objects);
@@ -976,6 +984,17 @@ impl CombinedResourceList {
         self.remeasure = true;
         self.recompute(cx);
         cx.notify();
+    }
+
+    /// [`Self::show_objects`] for the objects a problem count counted: each row says why.
+    pub fn show_counted(
+        &mut self,
+        label: String,
+        objects: Arc<CombinedObjects>,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_objects(label, objects, cx);
+        self.counted = true;
     }
 
     /// Whether the selected row is one of `objects`.
@@ -1020,6 +1039,7 @@ impl CombinedResourceList {
             return false;
         }
         self.objects_label = None;
+        self.counted = false;
         self.suspended_text = None;
         self.query.collapsed = std::mem::take(&mut self.suspended_collapsed);
         self.filter_revision += 1;
@@ -1244,10 +1264,10 @@ impl CombinedResourceList {
         let was_in_view = self.selected_in_view();
         self.widths
             .update(&source.columns, &computed.measured.widths, restart);
-        self.name_markers = if restart {
-            computed.measured.markers
+        self.marker_chars = if restart {
+            computed.measured.marker_chars
         } else {
-            self.name_markers.max(computed.measured.markers)
+            self.marker_chars.max(computed.measured.marker_chars)
         };
         self.remember_widths(&source, &computed.measured, cx);
         self.measured = Some(computed.measured);
@@ -1348,14 +1368,44 @@ impl CombinedResourceList {
             return false;
         };
         let rows = self.scroll.0.borrow().base_handle.clone();
-        let height = px(ROW_HEIGHT * self.zoom);
+        let height = px(self.row_height() * self.zoom);
         let top = height * line as f32 + rows.offset().y;
         self.revealing || (top + height > px(0.) && top < rows.bounds().size.height)
     }
 
+    /// What the rows say of their problems, each on a line of its own: with Problems on, or when
+    /// a problem count opened the list. It depends on nothing that changes by itself, so that no
+    /// row moves under the pointer when a problem comes or goes.
+    fn find_why(&self) -> Option<MemberFilter> {
+        if self.counted {
+            let members = self.shown.list.members().iter().map(|m| m.cluster());
+            return self
+                .problems
+                .members_known(self.shown.kind.as_ref(), members);
+        }
+        self.applied.keep.clone()
+    }
+
+    fn row_height(&self) -> f32 {
+        problems::row_height(self.why.is_some())
+    }
+
+    /// Why the selected row is shown, in full, when the rows say it.
+    fn selected_reason(&self, theme: &Theme) -> Option<AnyElement> {
+        let why = self.why.as_ref()?;
+        let Some(CombinedLine::Row(at)) = self.view.line(self.selected_line?) else {
+            return None;
+        };
+        let member = &self.shown.list.members()[at.member()];
+        let row = member.snapshot().rows.get(at.row())?;
+        let reason = why.reason(at.member(), row);
+        let name = format!("{} on {}", row.name, member.display_name());
+        Some(problems::reason_note(&name, &reason, theme))
+    }
+
     fn column_width(&self, column: &flint_core::Column, chars: usize) -> f32 {
         if column.role == flint_core::ColumnRole::Name {
-            layout::name_width(column, chars, self.name_markers)
+            layout::name_width(column, chars, self.marker_chars)
         } else {
             super::column_width(column, chars)
         }
@@ -1406,7 +1456,7 @@ impl CombinedResourceList {
                 one_namespace: self.rows_in_one_namespace,
             },
             usage: self.shown.usage.widths,
-            name_markers: self.name_markers,
+            marker_chars: self.marker_chars,
         }
         .apply(&mut drawn, |i| sorted == Some(i));
         let room = room - super::SCROLLBAR_TRACK;
@@ -1798,7 +1848,7 @@ impl CombinedResourceList {
         h_flex()
             .id(SharedString::from(format!("group-{cluster}")))
             .aria_label(format!("{} ({})", member.display_name(), group.count))
-            .h(at_base(ROW_HEIGHT))
+            .h(at_base(self.row_height()))
             .w_full()
             .px_2()
             .gap_2()
@@ -1875,7 +1925,7 @@ impl CombinedResourceList {
         let columns = &self.shown.columns;
         let member = &list.members()[at.member()];
         let Some(info) = list.row_info(at) else {
-            return div().h(at_base(ROW_HEIGHT)).into_any_element();
+            return div().h(at_base(self.row_height())).into_any_element();
         };
         let row = &member.snapshot().rows[at.row()];
         let ready = ready_col.and_then(|col| list.ready_facts(at, col));
@@ -1903,7 +1953,7 @@ impl CombinedResourceList {
         let secrets = self.shown.is_secret_list();
         let mut el = h_flex()
             .id(SharedString::from(row_id(member.cluster(), info.uid)))
-            .h(at_base(ROW_HEIGHT))
+            .h(at_base(self.row_height()))
             .w_full()
             .relative()
             .when(is_selected, |el| {
@@ -2099,8 +2149,17 @@ impl CombinedResourceList {
                     .into_any_element(),
             );
         }
-        el.children(pinned::cells(cells, self.pins, &self.hscroll))
-            .child(div().flex_1())
+        let reason = self.why.as_ref().map(|why| {
+            problems::reason_line(
+                &format!("{}/{}", member.cluster(), info.uid),
+                why.reason(at.member(), row),
+                self.laid_out_width,
+                &self.hscroll,
+                theme,
+            )
+        });
+        let cells = pinned::cells(cells, self.pins, &self.hscroll);
+        problems::row_lines(el, cells, reason)
             .children(long_press.map(long_press_area))
             .test_support()
             .into_any_element()
@@ -2755,6 +2814,7 @@ impl Render for CombinedResourceList {
         let available = self.width_probe.available(self.zoom);
         self.laid_out_width = available;
         self.drawn = self.layout(available);
+        self.why = self.find_why();
         self.pins = layout::pins(
             &self.drawn,
             &self.shown.columns,
@@ -2868,6 +2928,7 @@ impl Render for CombinedResourceList {
                     .test_support()
             }))
             .child(body)
+            .children(self.selected_reason(theme))
             .when(self.focus.is_focused(window), |el| {
                 el.child(
                     super::super::theme::pane_focus_ring(theme)

@@ -2517,6 +2517,24 @@ async fn a_row_not_judged_yet_is_marked_with_problems_on(cx: &mut TestAppContext
         .unwrap()
     };
     assert_eq!(marks(cx), [true, false]);
+    // #1468: each says so on a line of its own, and the selected one again under the list.
+    list.update(cx, |list, cx| {
+        list.select_when_listed(Some("default".into()), "web".into(), cx);
+    });
+    cx.run_until_parked();
+    let labels = cx
+        .update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            ["reason-uid-fresh", "reason-uid-web", "list-selected-reason"].map(|id| {
+                let found = window.try_find(id);
+                found.and_then(|found| found.label().map(|label| label.to_string()))
+            })
+        })
+        .unwrap();
+    let [fresh, web, selected] = labels.map(|label| label.unwrap());
+    assert_eq!(fresh, super::problems::UNJUDGED);
+    assert_eq!(web, "Container keeps crashing and restarting");
+    assert_eq!(selected, format!("web: {web}"));
     list.update(cx, |list, cx| {
         list.problems.toggle();
         cx.notify();
@@ -2526,6 +2544,64 @@ async fn a_row_not_judged_yet_is_marked_with_problems_on(cx: &mut TestAppContext
         [false, false],
         "nothing is hidden, so nothing is marked"
     );
+}
+
+// #1468: a list narrowed by a problem count says why each row is in it, whatever its problems
+// are now; one narrowed by a count of held objects or by Show Pods says nothing of problems.
+#[gpui_kit::test]
+async fn only_a_problem_counts_list_says_why(cx: &mut TestAppContext) {
+    use super::{CountedObjects, FoundBy, ObjectFilter};
+    let (core, _dir) = core();
+    let (window, list) = open(cx, core);
+    show_pod_with_problems_on(cx, &list, "web");
+    let mut objects = CountedObjects::default();
+    objects.insert(Some("default"), "web", Some("uid-web"));
+    let objects = Arc::new(objects);
+    let web = FoundBy::Workload("web".into());
+    let mut tall = None;
+    for (found_by, healthy) in [
+        (FoundBy::Overview, false),
+        (FoundBy::Overview, true),
+        (FoundBy::Held, false),
+        (web, false),
+    ] {
+        let problems = if healthy {
+            super::problems_tests::healthy(&["uid-web"])
+        } else {
+            super::problems_tests::checked_with_pod("web", "uid-web", &[])
+        };
+        let counted = ObjectFilter {
+            label: "pods".into(),
+            found_by: found_by.clone(),
+            objects: objects.clone(),
+        };
+        cx.update_window(window, |_, window, cx| {
+            list.update(cx, |list, cx| {
+                list.set_problems([("test".to_owned(), problems)].into(), cx);
+                list.show_counted(counted, window, cx);
+            })
+        })
+        .unwrap();
+        // The rows are filtered on the core's own thread.
+        cx.wait_for(window, WAIT, |window, _| {
+            window.try_find("row-uid-web").is_some()
+        })
+        .await;
+        let (says, height) = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let height = f32::from(window.find("row-uid-web").bounds().size.height);
+                (window.try_find("reason-uid-web").is_some(), height)
+            })
+            .unwrap();
+        if found_by == FoundBy::Overview {
+            assert!(says, "healthy: {healthy}");
+            assert_eq!(*tall.get_or_insert(height), height, "healthy: {healthy}");
+        } else {
+            assert!(!says, "{found_by:?}");
+            assert!(height < tall.unwrap(), "{found_by:?}");
+        }
+    }
 }
 
 #[gpui_kit::test]
