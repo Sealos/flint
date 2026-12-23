@@ -71,6 +71,7 @@ mod tests {
                 namespace: None,
                 server: Some(server.into()),
                 proxy_url: None,
+                proxy_source: None,
                 source: "kubeconfig".into(),
             },
             state: ConnectionState::Disconnected,
