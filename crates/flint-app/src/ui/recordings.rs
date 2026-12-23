@@ -2520,7 +2520,7 @@ fn track(
         )
 }
 
-/// The height of the line that names a track's peak.
+/// The height of the line that names a track's peak, at the default text size.
 const PEAK_LINE: f32 = 14.;
 
 /// A track of summed usage over the axis, as bars from the bottom, with its peak named; or a
@@ -2559,7 +2559,7 @@ fn usage_plot(
                 .flex_none()
                 .w_full()
                 .text_xs()
-                .line_height(px(PEAK_LINE))
+                .line_height(super::text_size::at_base(PEAK_LINE))
                 .text_right()
                 .text_color(theme.muted_foreground)
                 .child(peak)

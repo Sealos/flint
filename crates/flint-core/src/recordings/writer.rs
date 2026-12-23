@@ -363,6 +363,9 @@ impl Drop for Recorder {
     }
 }
 
+/// How often the recordings told as full are looked at again without a loss.
+const FULL_RECHECK: Duration = Duration::from_secs(5);
+
 /// Runs until stopped: who to answer, and how many accepted rows could not be saved.
 fn run(
     store: &mut Store,
@@ -370,19 +373,27 @@ fn run(
     losses: &watch::Sender<RecordingLosses>,
 ) -> (Option<Stopped>, u64) {
     let mut told = store.losses();
+    let mut last_full = Instant::now();
     let mut last_retention = Instant::now();
     let mut unsaved = 0u64;
     loop {
         settle_unplaced(store, shared);
-        if told != store.losses() {
+        let changed = told != store.losses();
+        // Another Flint can unstar a full one, which then loses nothing more here.
+        let recheck = last_full.elapsed() >= FULL_RECHECK && !losses.borrow().full.is_empty();
+        if changed || recheck {
             told = store.losses();
+            last_full = Instant::now();
             let full = store.full();
-            losses.send_modify(|now| {
-                now.changes = now.changes.wrapping_add(1);
+            losses.send_if_modified(|now| {
+                let before = now.full.clone();
                 match full {
                     Ok(full) => now.full = full.into(),
                     Err(error) => tracing::debug!(%error, "cannot read which recordings are full"),
                 }
+                let changed = changed || now.full != before;
+                now.changes = now.changes.wrapping_add(u64::from(changed));
+                changed
             });
         }
         if last_retention.elapsed() >= RETENTION_EVERY {

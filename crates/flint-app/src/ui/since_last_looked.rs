@@ -32,6 +32,7 @@ use super::alert_center::{
     AcknowledgeAlert, AcknowledgeAlerts, OpenAlert, RecentAlert, ShowAlerts,
 };
 use super::registry::{self, OpenRecording, ToggleSinceLastLookedCluster};
+use super::tooltip_text::cap_width;
 use crate::notifications::{clean, clean_line};
 
 /// Label for fleet-wide summaries, matching the alert inbox.
@@ -748,7 +749,9 @@ fn render_incident(
                         .text_xs()
                         .text_color(theme.foreground)
                         .child(incident.text.clone())
-                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .tooltip(move |window, cx| {
+                            cap_width(Tooltip::new(tip.clone())).build(window, cx)
+                        })
                         .test_support(),
                 )
                 .child(

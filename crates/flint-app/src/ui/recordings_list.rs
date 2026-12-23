@@ -178,10 +178,12 @@ pub fn full_label(
 /// The sidebar's entry: how many recordings run here, and how many of them are paused or `full`,
 /// so record nothing.
 pub fn entry_label(title: &str, running: &[RunningRecording], full: &[RecordingId]) -> String {
-    let paused = running.iter().filter(|r| r.paused.is_some()).count();
-    let full = (running.iter())
-        .filter(|r| r.paused.is_none() && full.contains(&r.id))
+    let is_full = |r: &&RunningRecording| full.contains(&r.id);
+    // One that is both is full, as its row says: it records nothing once it goes on either.
+    let paused = (running.iter())
+        .filter(|r| r.paused.is_some() && !is_full(r))
         .count();
+    let full = running.iter().filter(is_full).count();
     let states: Vec<String> = [
         (running.len() - paused - full, "running"),
         (paused, "paused"),
@@ -363,6 +365,16 @@ mod tests {
         );
         assert_eq!(
             entry_label("Recordings", &both[1..], &full),
+            "Recordings (1 full)"
+        );
+        let mut paused = running(2);
+        paused.paused = Some(Gap {
+            from_ms: 1,
+            to_ms: None,
+            reason: GapReason::Disconnected,
+        });
+        assert_eq!(
+            entry_label("Recordings", &[paused], &full),
             "Recordings (1 full)"
         );
     }

@@ -1472,7 +1472,7 @@ Deferred until cluster sets are scheduled (#199).
 - **Then** I see summary counts, a needs-attention list and a stores table for `ExternalSecret`,
   `ClusterExternalSecret`, `SecretStore` and `ClusterSecretStore`. A row opens the existing detail view. A cluster set
   gets one combined screen with a cluster column. Where a list is too narrow for every column it shows the name with its
-  namespace, the state and, for a store, how many read it; the row's tooltip has the rest.
+  namespace, the state and, for a store of one cluster, how many read it; the row's tooltip has the rest.
 - In a cluster set, a member without the operator, still connecting, signed out, forbidden, changed or whose
   discovery cannot say is listed with its reason and adds nothing to the counts, which say how many clusters they
   cover. No member is shown as healthy for want of data.

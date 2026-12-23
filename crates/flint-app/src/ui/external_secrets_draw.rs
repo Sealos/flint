@@ -17,6 +17,7 @@ use super::external_secrets_rows::{ATTENTION_LIST, MAX_ROWS, STORES_LIST};
 use super::external_secrets_tiles::OUT_OF_DATE;
 use super::focus::Reveals;
 use super::registry::{self, ShowMoreExternalSecrets, ToggleExternalSecretsGroup};
+use super::text_size::at_base;
 use super::tooltip_text::{SHOW_DELAY, cap_width};
 
 /// What a screen's lists are drawn with.
@@ -142,11 +143,13 @@ const WIDE_STORES: f32 = 538.;
 const WIDE_ATTENTION: f32 = 474.;
 
 fn sized(el: Div, column: Column) -> Div {
-    el.when_some(column.width, |el, width| el.w(px(width)))
+    el.when_some(column.width, |el, width| el.w(at_base(width)))
         .when(column.width.is_none(), |el| {
-            el.flex_grow(1.).flex_shrink(1.).flex_basis(px(NAME_WIDTH))
+            el.flex_grow(1.)
+                .flex_shrink(1.)
+                .flex_basis(at_base(NAME_WIDTH))
         })
-        .min_w(px(column.min))
+        .min_w(at_base(column.min))
         .truncate()
 }
 
@@ -233,12 +236,12 @@ fn with_refresh(row: impl IntoElement, refresh: Option<AnyElement>, room: Room) 
             div()
                 .flex_grow(1.)
                 .flex_shrink(1.)
-                .flex_basis(px(room.row))
+                .flex_basis(at_base(room.row))
                 .min_w_0()
                 .child(row),
         )
         .when(room.button > 0., |el| {
-            el.child(div().flex_none().w(px(room.button)).children(refresh))
+            el.child(div().flex_none().w(at_base(room.button)).children(refresh))
         })
 }
 
@@ -497,7 +500,9 @@ pub fn stores_table(
     let mut list = match narrow {
         true => {
             let [_, name, _, _, status, readers] = STORE_COLUMNS;
-            on.list("stores", &[name, status, readers], room)
+            // The Cluster column of a set takes the room of the last one.
+            let columns = [name, status, readers];
+            on.list("stores", &columns[..if on.set { 2 } else { 3 }], room)
         }
         false => on.list("stores", &STORE_COLUMNS, room),
     };
@@ -568,11 +573,13 @@ fn store_row(item: &Item<'_, StoreRow>, narrow: bool, theme: &Theme) -> impl Int
                         .id(SharedString::from(format!("{}/status", item.id)))
                         .test_support(),
                 )
-                .child(
-                    cell(readers, row.readers_text(), theme)
-                        .id(SharedString::from(format!("{}/read-by", item.id)))
-                        .test_support(),
-                ),
+                .when(!narrow || item.member.is_none(), |el| {
+                    el.child(
+                        cell(readers, row.readers_text(), theme)
+                            .id(SharedString::from(format!("{}/read-by", item.id)))
+                            .test_support(),
+                    )
+                }),
             item.id,
             item.description.clone(),
         ))

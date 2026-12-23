@@ -102,7 +102,8 @@ pub fn problem_tiles(
     reveals: &mut Reveals<'_>,
     cx: &App,
 ) -> impl IntoElement {
-    let mut row = h_flex().flex_wrap().gap_2().w_full();
+    // Tiles beside one whose label wraps are as high.
+    let mut row = h_flex().flex_wrap().items_stretch().gap_2().w_full();
     let mut by_kind: &[ProblemList] = &[];
     for tile in tiles.iter().filter(|tile| !tile.hidden()) {
         let drill = lists.get(&tile.category).map(Vec::as_slice);
@@ -206,8 +207,9 @@ fn problem_tile(
             .accessibility_label(tile.description())
             .outline()
             .w_full()
-            .h_auto()
+            .h_full()
             .min_h(px(TILE_HEIGHT))
+            .py_1()
             .child(body)
             .on_click(registry::on_click_in(
                 focus,
@@ -218,7 +220,7 @@ fn problem_tile(
             .into_any_element()
     } else {
         div()
-            .w_full()
+            .size_full()
             .min_h(px(TILE_HEIGHT))
             .py_1()
             .px_3()

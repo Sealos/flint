@@ -749,7 +749,7 @@ async fn a_short_window_keeps_list_rows_beside_the_dock(cx: &mut TestAppContext)
     resize(cx, &t, 700., 420.);
 
     let dock = bounds(cx, &t, "dock-pane");
-    assert_eq!(dock.size.height, px(140.));
+    assert_eq!(dock.size.height, px(124.));
     for (_, id) in rows {
         let row = bounds(cx, &t, id);
         assert!(row.bottom() <= dock.top(), "{row:?} above {dock:?}");
