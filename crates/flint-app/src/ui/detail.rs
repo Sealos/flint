@@ -228,7 +228,7 @@ pub struct DetailView {
     gone: bool,
     revealed: HashSet<String>,
     show_annotations: bool,
-    /// Whether the labels are open, once someone chose: see [`Self::labels_open`].
+    /// Whether the labels are open: decided once, by how many the first copy has, then by hand.
     show_labels: Option<bool>,
     /// The uid, versions and finalizers are shown.
     show_identifiers: bool,
@@ -860,7 +860,10 @@ impl DetailView {
         self.error_retry_due = false;
         self._error_retry_cooldown = None;
         self.fetched_at = Some(fetched_at);
+        self.events.follow(&overview.uid);
         self.events.take(fetched_at, events);
+        self.show_labels
+            .get_or_insert(overview.labels.len() <= overview::LABELS_OPEN);
         self.freshness.fetched(self.refetch);
         // A re-render of the previous copy must not land after this one.
         self._yaml = Task::ready(());

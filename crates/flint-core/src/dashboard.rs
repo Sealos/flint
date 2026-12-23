@@ -457,7 +457,7 @@ pub fn count_pending_claims<'a>(
 }
 
 /// The latest time an event records.
-fn last_seen(event: &Event) -> Option<Timestamp> {
+pub(crate) fn last_seen(event: &Event) -> Option<Timestamp> {
     let series = event.series.as_ref();
     [
         series

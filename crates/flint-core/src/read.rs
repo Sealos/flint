@@ -1009,15 +1009,15 @@ pub async fn events(
     Ok((items, more))
 }
 
-/// The most recent time an event happened, from whichever field the producer filled in.
+/// The latest time an event happened, a series' last one included, by the dashboard's rule; its
+/// first time when it says no other.
 pub fn event_time(event: &Event) -> Option<k8s_openapi::jiff::Timestamp> {
-    event
-        .last_timestamp
-        .as_ref()
-        .map(|t| t.0)
-        .or_else(|| event.event_time.as_ref().map(|t| t.0))
-        .or_else(|| event.first_timestamp.as_ref().map(|t| t.0))
-        .or_else(|| event.metadata.creation_timestamp.as_ref().map(|t| t.0))
+    crate::dashboard::last_seen(event).or_else(|| event.first_timestamp.as_ref().map(|t| t.0))
+}
+
+/// How many times an event happened, as far as it says: a series counts on its own.
+pub fn event_count(event: &Event) -> Option<i32> {
+    event.count.max(event.series.as_ref().and_then(|s| s.count))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1104,6 +1104,22 @@ mod tests {
 
     // covers UP-23: a detail read whose object used the whole deadline asks for no events
     // (#258).
+    // covers #1455: a series is dated by its last time and counted as a series.
+    #[test]
+    fn a_series_is_as_recent_as_its_last_event() {
+        let event: Event = serde_json::from_value(serde_json::json!({
+            "metadata": {"creationTimestamp": "2026-01-01T00:00:00Z"},
+            "involvedObject": {},
+            "eventTime": "2026-01-01T00:00:00.000000Z",
+            "series": {"count": 9, "lastObservedTime": "2026-01-01T02:00:00.000000Z"},
+        }))
+        .unwrap();
+        let last = event_time(&event).unwrap();
+        assert_eq!(last.to_string(), "2026-01-01T02:00:00Z");
+        assert_eq!(event_count(&event), Some(9));
+        assert_eq!(event_count(&Event::default()), None);
+    }
+
     #[tokio::test]
     async fn no_events_are_asked_for_once_the_deadline_is_spent() {
         let deadline = Duration::from_secs(30);

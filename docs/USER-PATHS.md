@@ -200,9 +200,11 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - While the Overview shows and its cluster is current, the related events are read again every 15 seconds (every minute
   for a cluster-scoped object, whose events are searched in all namespaces; up to 5 minutes apart while reads fail).
   When they can't be read, the pane keeps the last ones, says why and when they are from, and the heading has no number.
+  Back on the Overview after a read was due, they say the time they are from until the new ones are there. Of more than
+  200 events only some are read: the pane then says that newer ones may be missing.
   Nothing is read while the pane is closed, covered or on YAML, or the cluster is not current.
-- The objects it names are links: its owners, a pod's node, what an HPA or ScaledObject scales, an `ExternalSecret`'s
-  stores and target Secret. A link opens that object in its kind's list on the same cluster, and Go Back returns. It is
+- The objects it names are links: its owners, its Helm release, a pod's node, what an HPA or ScaledObject scales, an
+  `ExternalSecret`'s stores and target Secret. A link opens that object in its kind's list on the same cluster, and Go Back returns. It is
   refused, saying why, when the cluster's connection changed since the object was read, the kind is not served, or
   another object took an owner's name (its UID differs).
 - Tests: cluster, ui, e2e (`tests/app/detail_current.rs`).

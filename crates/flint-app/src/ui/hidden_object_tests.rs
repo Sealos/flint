@@ -689,3 +689,27 @@ async fn an_edit_alone_over_a_stopped_connection_keeps_its_place(cx: &mut TestAp
         assert!(has_edit(cx, &detail));
     }
 }
+
+// covers #1455: a pane another view covers is not on screen, so it does not read its events
+// again; it is once more when that view goes.
+#[gpui_kit::test]
+async fn a_covered_pane_does_not_follow_its_events(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    cx.update(|cx| alert_center::install(&t.model, cx));
+    t.open_pods(cx, &[("demo", "web", 0)]).await;
+    select_row(cx, &t, "web");
+    show_fetched(cx, &t, pod_detail("web"));
+    draw(cx, &t);
+    let detail = t.detail(cx).unwrap();
+    let on_screen = |cx: &mut TestAppContext| detail.read_with(cx, |d, _| d.is_on_screen());
+    assert!(on_screen(cx));
+    for with in COVERS {
+        cover(cx, &t, with);
+        draw(cx, &t);
+        assert!(!on_screen(cx), "{with:?}");
+        uncover(cx, &t, with);
+        draw(cx, &t);
+        assert!(on_screen(cx), "{with:?}");
+    }
+}

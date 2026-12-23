@@ -45,7 +45,7 @@ impl DetailView {
                     ("Conditions", overview.conditions.len()),
                 ];
                 // As the heading: no number for events that could not be read.
-                sections.extend(self.events.count().map(|count| ("Events", count)));
+                sections.extend(self.events_count().map(|count| ("Events", count)));
                 if let Some(secret) = &overview.secret {
                     sections.push(("Data", secret.entries.len()));
                 }

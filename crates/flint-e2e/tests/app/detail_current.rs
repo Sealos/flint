@@ -128,3 +128,45 @@ fn up_23_links_to_related_objects() -> Result<()> {
     assert_eq!(state["detail"]["name"], "flint-dev-control-plane");
     Ok(())
 }
+
+// covers UP-23, UP-132: a finished pod is not shown as failing. A Secret links to its
+// ExternalSecret and its Helm release; a link to a kind the cluster does not serve says so.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn up_23_a_finished_pod_and_a_synced_secret() -> Result<()> {
+    let cluster = TestCluster::fake(Options::default())?;
+    let fake = cluster.fake_server().expect("a fake server");
+    fake.set_object(
+        &fake.gvr("secrets"),
+        json!({
+            "apiVersion": "v1", "kind": "Secret", "type": "Opaque",
+            "metadata": {
+                "name": "db-creds", "namespace": "demo", "uid": "uid-db-creds",
+                "annotations": {"meta.helm.sh/release-name": "web",
+                                "meta.helm.sh/release-namespace": "demo"},
+                "ownerReferences": [{"apiVersion": "external-secrets.io/v1",
+                    "kind": "ExternalSecret", "name": "db", "uid": "uid-db",
+                    "controller": true}]},
+            "data": {"password": "aHVudGVyMg=="},
+        }),
+    );
+    let app = App::launch(AppOptions::new(&cluster.kubeconfig))?;
+    connect(&app, &cluster.context)?;
+    app.request("resize_window", json!({"width": 1500, "height": 800}))?;
+    open_live(&app, "pods", 17)?;
+    select(&app, Some("demo"), "fixture-job-qd9jf")?;
+    app.screenshot("up23-finished-pod")?;
+
+    app.dispatch("workspace::OpenView", json!({"kind": "secrets"}))?;
+    app.wait_for("/list/rows", Any(json!({"name": "db-creds"})))?;
+    select(&app, Some("demo"), "db-creds")?;
+    app.screenshot_themes("up23-synced-secret")?;
+    app.click("detail-synced-by")?;
+    app.screenshot("up23-link-refused")?;
+    let state = app.state()?;
+    assert_eq!(state["detail"]["name"], "db-creds", "{}", state["detail"]);
+    app.click("detail-helm-release")?;
+    app.wait_for("/dock/tabs", Any(json!({"kind": "helm_releases"})))?;
+    app.screenshot("up23-helm-link")?;
+    Ok(())
+}

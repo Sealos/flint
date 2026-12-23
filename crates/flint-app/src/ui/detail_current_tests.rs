@@ -27,6 +27,14 @@ fn heading(cx: &mut TestAppContext, t: &TestWorkspace, title: &str) -> Option<St
     Some(t.find(cx, id)?.label()?.to_owned())
 }
 
+/// Whether a metadata line outside Details starts with `text`.
+fn has_line(cx: &mut TestAppContext, t: &TestWorkspace, text: &str) -> bool {
+    (0..10usize).any(|i| {
+        t.label(cx, ("meta", i))
+            .is_some_and(|line| line.starts_with(text))
+    })
+}
+
 /// `pod("api")` selected in a window 800 px tall, not shown as fetched yet.
 async fn selected_pod(cx: &mut TestAppContext, dir: &tempfile::TempDir) -> TestWorkspace {
     let t = open_workspace(cx, dir.path()).await;
@@ -103,7 +111,152 @@ async fn a_failing_object_shows_its_evidence_first(cx: &mut TestAppContext) {
     assert!(order.is_sorted(), "{order:?}");
     assert_eq!(heading(cx, &t, "Failing conditions"), None);
     assert_eq!(heading(cx, &t, "Warning events"), None);
-    assert!(v.read_with(cx, |v, _| v.labels_open()));
+    // Decided once: labels that come and go neither open nor close them.
+    assert!(!v.read_with(cx, |v, _| v.labels_open()));
+}
+
+// covers #1455: the finalizers that hold up a deletion show without opening Details.
+#[gpui_kit::test]
+async fn an_object_being_deleted_shows_its_finalizers(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = selected_pod(cx, &dir).await;
+    let mut detail = healthy_pod();
+    detail.object["metadata"]["finalizers"] = json!(["example.com/hold"]);
+    show_fetched(cx, &t, detail.clone());
+    assert!(!has_line(cx, &t, "Finalizers: "), "under Details");
+    detail.object["metadata"]["deletionTimestamp"] = "2026-01-01T01:00:00Z".into();
+    show_fetched(cx, &t, detail);
+    assert!(has_line(cx, &t, "Finalizers: example.com/hold"));
+    assert!(has_line(cx, &t, "Deleting since: "));
+}
+
+/// `pod("api")`'s Warning event as `name`, last seen `minute` minutes past one.
+fn warning(name: &str, minute: u32) -> k8s_openapi::api::core::v1::Event {
+    let mut event = crashing_pod().events[0].clone();
+    event.metadata.name = Some(name.into());
+    let at = format!("2026-01-01T01:{minute:02}:00Z").parse().unwrap();
+    event.last_timestamp = Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(at));
+    event
+}
+
+// covers #1455: when more events exist than were read, the newest may be missing: nothing is
+// called the newest, and the pane says so.
+#[gpui_kit::test]
+async fn events_cut_short_are_not_called_the_newest(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = selected_pod(cx, &dir).await;
+    let mut detail = crashing_pod();
+    detail.events = (0..5).rev().map(|i| warning(&i.to_string(), i)).collect();
+    show_fetched(cx, &t, detail.clone());
+    let title = heading(cx, &t, "Warning events").unwrap();
+    assert_eq!(title, "WARNING EVENTS (newest 3 of 5)");
+    assert!(t.find(cx, "events-truncated").is_none());
+    detail.events_truncated = true;
+    show_fetched(cx, &t, detail);
+    let title = heading(cx, &t, "Warning events").unwrap();
+    assert_eq!(title, "WARNING EVENTS (3 of 5+)");
+    assert_eq!(heading(cx, &t, "Events").unwrap(), "EVENTS (5+)");
+    assert!(t.find(cx, "events-truncated").is_some());
+}
+
+/// The pane of `pod("api")`, fetched, on a cluster that is current.
+async fn current_pod(
+    cx: &mut TestAppContext,
+    dir: &tempfile::TempDir,
+) -> (TestWorkspace, Box<dyn std::any::Any>) {
+    let t = selected_pod(cx, dir).await;
+    let sync = publish_sync(cx, &t, SyncState::Synced);
+    cx.run_until_parked();
+    show_fetched(cx, &t, crashing_pod());
+    (t, Box::new(sync))
+}
+
+// covers #1455: back from the YAML after the next read was due, the events are old until it
+// lands, and are not counted as if they were current.
+#[gpui_kit::test]
+async fn overdue_events_are_not_shown_as_current(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, _sync) = current_pod(cx, &dir).await;
+    let v = view(cx, &t);
+    let back = |cx: &mut TestAppContext, after: Duration| {
+        t.dispatch(cx, "detail::ShowYaml", Value::Null).unwrap();
+        t.find(cx, "detail");
+        v.update(cx, |v, _| v.age_events(after));
+        cx.update_window(t.window, |_, window, cx| {
+            let show = crate::ui::registry::ShowOverview;
+            crate::ui::registry::perform(&show, window, cx).unwrap();
+        })
+        .unwrap();
+        // The first draw, before any read can land.
+        cx.update_window(t.window, |_, window, cx| {
+            window.render_frame(cx);
+            let events = window.find(gpui_kit::SharedString::from("section-Events"));
+            let note = window.try_find("events-note").is_some();
+            (events.label().map(str::to_owned), note)
+        })
+        .unwrap()
+    };
+    assert_eq!(
+        back(cx, Duration::from_secs(5)),
+        (Some("EVENTS (1)".into()), false)
+    );
+    assert_eq!(back(cx, EVENTS_INTERVAL * 2), (Some("EVENTS".into()), true));
+}
+
+/// Waits until the events were read `reads` times on their own, the last time in vain: the core
+/// of these tests is not connected.
+async fn read_failed(cx: &mut TestAppContext, t: &TestWorkspace, reads: usize) {
+    let v = view(cx, t);
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        let events = &v.read(cx).events;
+        events.reads == reads && events.error.is_some()
+    })
+    .await;
+}
+
+// covers #1455: a fetch that works ends the long wait failed reads led to, a read that was not
+// wanted when its time came is taken up again, and a pane that is not drawn reads nothing.
+#[gpui_kit::test]
+async fn the_wait_for_the_next_read_starts_over(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, _sync) = current_pod(cx, &dir).await;
+    let v = view(cx, &t);
+    let step = |cx: &mut TestAppContext, time: Duration| {
+        t.find(cx, "detail");
+        cx.run_until_parked();
+        cx.executor().advance_clock(time);
+        cx.run_until_parked();
+    };
+    step(cx, EVENTS_INTERVAL);
+    read_failed(cx, &t, 1).await;
+    // It now waits twice as long. A fetch works meanwhile.
+    t.find(cx, "detail");
+    show_fetched(cx, &t, crashing_pod());
+    step(cx, EVENTS_INTERVAL);
+    read_failed(cx, &t, 2).await;
+
+    // Its time comes while the cluster is not current, before a draw could end the wait.
+    show_fetched(cx, &t, crashing_pod());
+    t.find(cx, "detail");
+    v.update(cx, |v, _| {
+        v.freshness
+            .update(SyncState::Reconnecting { error: None }, false);
+    });
+    cx.executor().advance_clock(EVENTS_INTERVAL);
+    cx.run_until_parked();
+    assert_eq!(v.read_with(cx, |v, _| v.events.reads), 2);
+    v.update(cx, |v, _| {
+        v.freshness.update(SyncState::Synced, false);
+        v.freshness.fetched(false);
+    });
+    step(cx, EVENTS_INTERVAL);
+    read_failed(cx, &t, 3).await;
+
+    show_fetched(cx, &t, crashing_pod());
+    v.update(cx, |v, cx| v.set_on_screen(false, cx));
+    cx.executor().advance_clock(EVENTS_INTERVAL * 40);
+    cx.run_until_parked();
+    assert_eq!(v.read_with(cx, |v, _| v.events.reads), 3, "it is not drawn");
 }
 
 // covers #1455: the identifiers are one step away, and no metadata label wraps or runs into

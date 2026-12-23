@@ -2288,8 +2288,9 @@ impl Workspace {
             name: row.name,
             uid: row.uid,
         };
-        if self.refuses_replacement(&object, window, cx) {
+        if let Some(why) = self.replacement(&object, cx) {
             list.update(cx, |list, cx| list.clear_selection(cx));
+            self.refuse_after_clearing(why, window, cx);
             return;
         }
         if self

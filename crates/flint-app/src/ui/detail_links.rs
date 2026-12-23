@@ -12,7 +12,7 @@ use gpui_kit::*;
 
 use super::super::focus::{RevealBlocks, Reveals};
 use super::super::object_links::{self, ObjectLink};
-use super::super::registry::{self, ShowHelmReleases};
+use super::super::registry;
 use super::{DetailView, Fetch};
 
 /// The links one draw of the pane shows.
@@ -133,11 +133,7 @@ impl DetailView {
             return Vec::new();
         };
         let releases = overview.helm_release.as_ref().map(|release| {
-            let action = ShowHelmReleases {
-                cluster: self.object.cluster.clone(),
-                namespace: Some(release.namespace.clone()),
-                name: Some(release.name.clone()),
-            };
+            let action = ObjectLink::helm_release(&release.namespace, &release.name);
             (format!("{}/{}", release.namespace, release.name), action)
         });
         let mut lines = Vec::new();

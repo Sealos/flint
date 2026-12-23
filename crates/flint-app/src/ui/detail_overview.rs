@@ -3,7 +3,7 @@
 //! identifiers, usage and labels.
 
 use flint_core::conditions::{ConditionHealth, condition_health};
-use flint_core::read::event_time;
+use flint_core::read::{event_count, event_time};
 use flint_core::table::human_duration;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::tooltip::Tooltip;
@@ -21,7 +21,7 @@ use super::links::Links;
 use super::{DetailView, ring, timestamp_age, usage};
 
 /// More labels than this start closed: they would push everything else out of view.
-const LABELS_OPEN: usize = 4;
+pub(super) const LABELS_OPEN: usize = 4;
 
 /// How many Warning events come first. The Events section below has them all.
 const FIRST_WARNINGS: usize = 3;
@@ -86,12 +86,9 @@ fn condition_color(condition: &Condition, theme: &Theme) -> Hsla {
 }
 
 impl DetailView {
-    /// Whether the labels are shown: as someone chose, else unless there are many.
+    /// Whether the labels are shown.
     pub(super) fn labels_open(&self) -> bool {
-        self.show_labels.unwrap_or_else(|| match &self.fetch {
-            super::Fetch::Loaded { overview, .. } => overview.labels.len() <= LABELS_OPEN,
-            _ => true,
-        })
+        self.show_labels.unwrap_or(true)
     }
 
     pub(super) fn render_overview(
@@ -346,17 +343,19 @@ impl DetailView {
         Some(section(title, Some(count), rows, theme))
     }
 
-    /// The newest of the Warning events at `warnings`, for the top of a failing object.
+    /// The newest of the Warning events read, at `warnings`, for the top of a failing object.
     fn render_warnings(&self, warnings: &[usize], theme: &Theme) -> Option<AnyElement> {
         if warnings.is_empty() {
             return None;
         }
         let shown = &warnings[..warnings.len().min(FIRST_WARNINGS)];
-        let count = match (self.events.count(), shown.len() < warnings.len()) {
-            (None, _) => None,
-            (Some(_), true) => Some(format!("newest {} of {}", shown.len(), warnings.len())),
-            (Some(_), false) => Some(shown.len().to_string()),
-        };
+        let (some, all) = (shown.len(), warnings.len());
+        let count = self.events_count().map(|_| match self.events.truncated {
+            // Which are the newest is not known: the server cuts by name.
+            true => format!("{some} of {all}+"),
+            false if some < all => format!("newest {some} of {all}"),
+            false => some.to_string(),
+        });
         let rows = v_flex()
             .gap_1()
             .children(self.render_events_note("warnings-note", theme))
@@ -375,7 +374,7 @@ impl DetailView {
         let rows = v_flex()
             .gap_1()
             .children(self.render_events_note("events-note", theme))
-            .when(events.count() == Some(0), |el| {
+            .when(self.events_count() == Some(0), |el| {
                 el.child(muted("No recent events.").text_sm())
             })
             .children(
@@ -386,9 +385,15 @@ impl DetailView {
                     .map(|(i, event)| self.render_event(("event", i), event, theme)),
             )
             .when(events.truncated, |el| {
-                el.child(muted("Older events not shown.").text_xs())
+                el.child(
+                    muted("There are more events than these, and newer ones may be missing.")
+                        .id("events-truncated")
+                        .text_xs()
+                        .test_support(),
+                )
             });
-        let count = events.count().map(|count| count.to_string());
+        let more = if events.truncated { "+" } else { "" };
+        let count = self.events_count().map(|count| format!("{count}{more}"));
         section("Events", count, rows, theme)
     }
 
@@ -415,7 +420,7 @@ impl DetailView {
         let age = event_time(e)
             .map(|t| human_duration(self.events_reference() - t.as_second()))
             .unwrap_or_default();
-        let count = e.count.filter(|c| *c > 1).map(|c| format!("×{c}"));
+        let count = event_count(e).filter(|c| *c > 1).map(|c| format!("×{c}"));
         v_flex()
             .id(id)
             .gap_0p5()
@@ -648,6 +653,7 @@ fn key_value(
     theme: &Theme,
 ) -> AnyElement {
     let full = value.clone();
+    let says = format!("{key}: {value}");
     key_row(id, key, theme)
         .child(
             div()
@@ -658,6 +664,7 @@ fn key_value(
                 .when(mono, |el| el.font_family(theme.mono_font_family.clone()))
                 .child(value),
         )
+        .aria_label(says)
         .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
         .test_support()
         .into_any_element()
@@ -739,6 +746,27 @@ mod tests {
         let found = Evidence::of(&crashing, &[]);
         assert!(found.containers);
         assert_eq!(found.conditions, [1]);
+    }
+
+    // covers #1455: a pod that did its work is not ready, which is no evidence of trouble.
+    #[test]
+    fn a_finished_pod_has_no_evidence() {
+        let done = |reason: &str, exit: i64| {
+            object::overview(
+                &json!({"kind": "Pod",
+                    "spec": {"containers": [{"name": "app", "image": "a"}]},
+                    "status": {
+                        "phase": "Succeeded",
+                        "conditions": [
+                            {"type": "Ready", "status": "False", "reason": reason},
+                            {"type": "ContainersReady", "status": "False", "reason": reason}],
+                        "containerStatuses": [{"name": "app", "ready": false,
+                            "state": {"terminated": {"exitCode": exit}}}]}}),
+                false,
+            )
+        };
+        assert!(Evidence::of(&done("PodCompleted", 0), &[]).is_empty());
+        assert!(!Evidence::of(&done("PodFailed", 1), &[]).is_empty());
     }
 
     #[test]

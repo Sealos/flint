@@ -180,12 +180,7 @@ async fn a_link_that_cannot_be_followed_says_why(cx: &mut TestAppContext) {
     );
     assert_eq!(shown(cx, &t).2, "api");
 
-    t.stop_core_events(cx);
-    t.model.update(cx, |model, _| {
-        for cluster in &mut model.clusters {
-            cluster.fingerprint = cluster.fingerprint.map(|now| now.wrapping_add(1));
-        }
-    });
+    change_connections(cx, &t);
     t.click(cx, OWNER);
     let why = refusal(cx, &t).expect("says why");
     assert!(
@@ -234,6 +229,66 @@ fn synced_secret() -> ObjectDetail {
         }),
         Vec::new(),
     )
+}
+
+fn helm_tabs(cx: &mut TestAppContext, t: &TestWorkspace) -> usize {
+    t.workspace
+        .read_with(cx, |ws, cx| ws.dock_view().read(cx).tab_count())
+}
+
+/// Puts every cluster on another connection than the one its objects were read on.
+fn change_connections(cx: &mut TestAppContext, t: &TestWorkspace) {
+    t.stop_core_events(cx);
+    t.model.update(cx, |model, _| {
+        for cluster in &mut model.clusters {
+            cluster.fingerprint = cluster.fingerprint.map(|now| now.wrapping_add(1));
+        }
+    });
+}
+
+// covers UP-164, #1445: the Helm link opens the release on the connection the object was read
+// on, and is refused like every other link once that changed.
+#[gpui_kit::test]
+async fn a_helm_link_is_checked_like_the_others(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = showing(cx, &dir, KindId::new("", "secrets"), synced_secret()).await;
+    change_connections(cx, &t);
+    t.click(cx, "detail-helm-release");
+    let why = refusal(cx, &t).expect("says why");
+    assert!(
+        why.contains("has changed since this object was read"),
+        "{why}"
+    );
+    assert_eq!(helm_tabs(cx, &t), 0);
+
+    let dir = tempfile::tempdir().unwrap();
+    let t = showing(cx, &dir, KindId::new("", "secrets"), synced_secret()).await;
+    t.click(cx, "detail-helm-release");
+    assert_eq!((refusal(cx, &t), helm_tabs(cx, &t)), (None, 1));
+}
+
+// covers UP-33, #1445: Tab goes through every link in the order they are drawn, then on.
+#[gpui_kit::test]
+async fn tab_goes_through_every_link(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = showing(cx, &dir, KindId::new("", "secrets"), synced_secret()).await;
+    tab_to_first_link(cx, &t);
+    let v = view(cx, &t);
+    let at = |cx: &mut TestAppContext| {
+        let links = v.read_with(cx, |v, _| v.link_stops().to_vec());
+        cx.update_window(t.window, |_, window, _| {
+            links.iter().position(|link| link.is_focused(window))
+        })
+        .unwrap()
+    };
+    // The ExternalSecret and the release in the header, then the owner.
+    assert_eq!(v.read_with(cx, |v, _| v.link_stops().len()), 3);
+    for wanted in [Some(1), Some(2), None] {
+        t.press(cx, "tab");
+        assert_eq!(at(cx), wanted);
+    }
+    t.press(cx, "shift-tab");
+    assert_eq!(at(cx), Some(2));
 }
 
 /// Follows the Secret's "Synced by" line with `open`, and checks where it leads.

@@ -7,6 +7,7 @@
 
 use gpui_kit::{App, Context, Window};
 
+use super::super::dashboard::HELM_RELEASES_KIND;
 use super::super::detail::ObjectRef;
 use super::super::object_links::shown;
 use super::super::registry::{OpenObject, OpenRelatedObject};
@@ -43,12 +44,28 @@ impl Workspace {
         {
             return Err(why);
         }
+        if !self.sets.is_open() && self.cluster.as_deref() != Some(cluster.as_str()) {
+            return Err(format!("{cluster_shown} is not the open cluster any more"));
+        }
         // The row's own binding: the slot, and for a set's row the server, it was read on. The
         // fingerprint also tells another user or credential on the same server.
         let moved = || format!("{cluster_shown} has changed since this object was read");
         let server = self.row_pin(cluster, cx).ok_or_else(moved)?.server;
         if !self.same_connection(cluster, server.as_deref(), detail.read_fingerprint(), cx) {
             return Err(moved());
+        }
+        if a.kind == HELM_RELEASES_KIND {
+            // No resource list: it opens the cluster's Helm releases, on the same check.
+            let release = OpenObject {
+                kind: a.kind.clone(),
+                namespace: a.namespace.clone(),
+                name: a.name.clone(),
+                cluster: Some(cluster.clone()),
+                server,
+            };
+            self.check_open_object(&release, cx)
+                .map_err(|e| super::super::detail::reason(&e))?;
+            return Ok(release);
         }
         let kind = shown(&a.kind);
         let discovery = self
@@ -108,6 +125,10 @@ impl Workspace {
             Ok(target) => target,
             Err(why) => return self.refuse(why, cx),
         };
+        // Its tab opens beside the pane, which stays as it is.
+        if target.kind == HELM_RELEASES_KIND {
+            return self.open_object(&target, window, cx);
+        }
         // Asked here, not by the open below: what is followed is noted once it opens.
         let again = a.clone();
         if self.asks_before_leaving(window, cx, move |ws, window, cx| {
@@ -127,31 +148,33 @@ impl Workspace {
         });
     }
 
-    /// Whether `selected`, a row selected just now, is another object than the link followed
-    /// last means, though it has its name. It is then not shown: the caller clears the selection.
-    pub(super) fn refuses_replacement(
-        &mut self,
-        selected: &ObjectRef,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(followed) = self.followed.take() else {
-            return false;
-        };
+    /// Why `selected`, a row selected just now, is not to be shown: it is another object than the
+    /// link followed last means, though it has its name. The caller clears the selection, then
+    /// says why with [`Self::refuse_after_clearing`].
+    pub(super) fn replacement(&mut self, selected: &ObjectRef, cx: &App) -> Option<String> {
+        let followed = self.followed.take()?;
         let same_place = followed.epoch == self.model.read(cx).navigation_epoch
             && followed.cluster == selected.cluster
             && followed.kind == selected.kind.as_str()
             && followed.name == selected.name;
-        if !same_place || *followed.uid == *selected.uid {
-            return false;
-        }
-        let why = format!(
-            "{} {} was replaced: the one that was named is gone, and another object has its name",
-            followed.kind_label,
-            shown(&followed.name)
-        );
-        // After the cleared selection, which takes an earlier reason away.
+        (same_place && *followed.uid != *selected.uid).then(|| {
+            format!(
+                "{} {} was replaced: the one that was named is gone, and another object has its \
+                 name",
+                followed.kind_label,
+                shown(&followed.name)
+            )
+        })
+    }
+
+    /// Says `why` once a selection cleared just now is handled, which takes an earlier reason
+    /// away.
+    pub(super) fn refuse_after_clearing(
+        &mut self,
+        why: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         cx.defer_in(window, move |ws, _, cx| ws.refuse(why, cx));
-        true
     }
 }

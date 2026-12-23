@@ -247,11 +247,13 @@ fn missing_pod_reading(pod: &Value) -> &'static str {
         Some("Pending") => return NOT_RUNNING_YET,
         _ => {}
     }
-    let statuses = pod
-        .pointer("/status/containerStatuses")
-        .and_then(Value::as_array)
-        .map_or(&[][..], Vec::as_slice);
-    let stopped = |status: &Value| {
+    // A sidecar runs among the init containers; one that finished its part has ended.
+    let statuses: Vec<&Value> = ["containerStatuses", "initContainerStatuses"]
+        .iter()
+        .filter_map(|list| pod.get("status")?.get(list)?.as_array())
+        .flatten()
+        .collect();
+    let stopped = |status: &&Value| {
         let state = status.get("state");
         ["waiting", "terminated"]
             .iter()
@@ -980,6 +982,13 @@ mod tests {
         );
         assert_eq!(states(&["waiting", "running"]), unknown_text(NOT_REPORTED));
         assert_eq!(states(&["running"]), unknown_text(NOT_REPORTED));
+        let sidecar = |state: &str| {
+            why(json!({"phase": "Running",
+                       "containerStatuses": [{"state": {"waiting": {}}}],
+                       "initContainerStatuses": [{"state": {state: {}}}]}))
+        };
+        assert_eq!(sidecar("running"), unknown_text(NOT_REPORTED));
+        assert_eq!(sidecar("terminated"), unknown_text(NOT_RUNNING));
         assert_eq!(
             why(json!({"phase": "Pending"})),
             unknown_text(NOT_RUNNING_YET)

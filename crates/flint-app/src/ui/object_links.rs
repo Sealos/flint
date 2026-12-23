@@ -8,6 +8,7 @@ use flint_core::external_secrets::{self, ExternalSecret};
 use flint_core::redact::hide_server_credentials;
 use serde_json::Value;
 
+use super::dashboard::HELM_RELEASES_KIND;
 use super::registry::OpenRelatedObject;
 
 /// An object named by another one of the same cluster.
@@ -33,6 +34,16 @@ impl ObjectLink {
             name: name.to_owned(),
             uid: None,
         })
+    }
+
+    /// A Helm release, which is no API object: [`HELM_RELEASES_KIND`] stands for its kind.
+    pub fn helm_release(namespace: &str, name: &str) -> OpenRelatedObject {
+        OpenRelatedObject {
+            kind: HELM_RELEASES_KIND.to_owned(),
+            namespace: Some(namespace.to_owned()),
+            name: name.to_owned(),
+            ..Default::default()
+        }
     }
 
     /// The object's name as a link shows it.
