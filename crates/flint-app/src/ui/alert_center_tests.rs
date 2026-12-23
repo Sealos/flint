@@ -2428,6 +2428,22 @@ fn a_menu_row_keeps_the_whole_label() {
     assert!(menu_row(&notification).contains(&label));
 }
 
+// covers UP-124: a list has the room for a whole problem and its workload, however long.
+#[test]
+fn a_menu_row_keeps_the_whole_problem() {
+    let body = "Container keeps crashing and restarting: shop/Deployment/notifications-sender";
+    let notification = Notification {
+        title: "Critical alert: prod".into(),
+        body: body.into(),
+        cluster: Arc::from(PROD),
+        tag: String::new(),
+    };
+    assert_eq!(
+        menu_row(&notification),
+        format!("Critical alert: prod: {body}")
+    );
+}
+
 #[test]
 fn eviction_prefers_the_oldest_acknowledged_then_non_raised_then_raised_alert() {
     let prod = connected(PROD);

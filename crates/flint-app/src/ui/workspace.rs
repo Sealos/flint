@@ -4975,17 +4975,24 @@ fn header_shell(
     theme: &Theme,
 ) -> AnyElement {
     let has_both = !status.is_empty() && !actions.is_empty();
+    // On a row of their own they wrap where they don't fit, instead of running into the sidebar.
     let controls = h_flex()
-        .flex_none()
+        .when(two_rows, |el| {
+            el.min_w_0().flex_wrap().justify_end().gap_y_1()
+        })
+        .when(!two_rows, |el| el.flex_none())
         .items_center()
-        .gap_2()
+        .gap_x_2()
         .when(!status.is_empty(), |el| {
             el.child(
                 h_flex()
                     .id("header-status-group")
-                    .flex_none()
+                    .when(two_rows, |el| {
+                        el.min_w_0().flex_wrap().justify_end().gap_y_1()
+                    })
+                    .when(!two_rows, |el| el.flex_none())
                     .items_center()
-                    .gap_1p5()
+                    .gap_x_1p5()
                     .children(status)
                     .test_support(),
             )
@@ -5047,7 +5054,8 @@ fn header_shell(
                 h_flex()
                     .id("header-controls-row")
                     .w_full()
-                    .h(px(HEADER_HEIGHT))
+                    .min_h(px(HEADER_HEIGHT))
+                    .pb_1()
                     .flex_none()
                     .px_3()
                     .gap_2()

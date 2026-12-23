@@ -1149,11 +1149,22 @@ async fn a_starred_recording_that_fills_is_told_and_records_again_unstarred() {
         .expect("the core runs");
     let full = uncaptured_until(&core, id, |u| u.full_ms.is_some()).await;
     assert!(full.dropped_rows > 0);
+    let named = |full: &'static str, want: Vec<RecordingId>| {
+        let mut losses = losses.clone();
+        async move {
+            tokio::time::timeout(WAIT, losses.wait_for(|now| *now.full == *want))
+                .await
+                .expect(full)
+                .expect("the core runs");
+        }
+    };
+    named("it is named as full", vec![id]).await;
 
     core.handle
         .star_recording(id, false)
         .await
         .expect("unstarred");
+    named("it is no longer named as full", Vec::new()).await;
     let opened = server.log_requests().len();
     server.append_log(&log, "recorded again\n");
     let start = std::time::SystemTime::now()

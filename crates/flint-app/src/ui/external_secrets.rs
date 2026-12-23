@@ -1159,6 +1159,7 @@ pub struct ExternalSecretsView {
     /// The main area shows the screen (not Home, a set or Settings over it).
     shown: bool,
     focus: FocusHandle,
+    width: super::list::WidthProbe,
     scroll: ScrollHandle,
     /// The rows and their buttons, for Up and Down to scroll to.
     blocks: RevealBlocks,
@@ -1223,6 +1224,7 @@ impl ExternalSecretsView {
             connected,
             shown: true,
             focus: cx.focus_handle(),
+            width: Default::default(),
             scroll: ScrollHandle::new(),
             blocks: RevealBlocks::default(),
             _reads: Task::ready(()),
@@ -1887,11 +1889,13 @@ impl Render for ExternalSecretsView {
             Status::Ready => None,
         };
         let refreshes = refreshes_section(&model, theme);
+        let width = self.width.available(super::text_size::zoom(window));
         let mut reveals = Reveals::new(&self.blocks, &self.scroll);
         let read = (model.status == Status::Ready).then(|| {
             let mut on = Drawing {
                 prefix: "external-secrets",
                 set: false,
+                width,
                 theme,
                 read_only: self.read_only.as_deref(),
                 reveals: &mut reveals,
@@ -1939,16 +1943,19 @@ impl Render for ExternalSecretsView {
             el.child(counts).child(attention).child(stores)
         });
         // The ring is outside what scrolls, so it frames the pane at any scroll position.
-        div().size_full().min_w_0().relative().child(screen).when(
-            self.focus.is_focused(window),
-            |el| {
+        div()
+            .size_full()
+            .min_w_0()
+            .relative()
+            .child(self.width.element())
+            .child(screen)
+            .when(self.focus.is_focused(window), |el| {
                 el.child(
                     super::theme::pane_focus_ring(theme)
                         .id("external-secrets-focus-ring")
                         .test_support(),
                 )
-            },
-        )
+            })
     }
 }
 

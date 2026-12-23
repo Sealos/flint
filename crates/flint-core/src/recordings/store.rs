@@ -1320,6 +1320,15 @@ impl Store {
         Ok(())
     }
 
+    /// The recordings not ended that reached their size limit starred, oldest first.
+    pub(super) fn full(&self) -> Result<Vec<RecordingId>, RecordingError> {
+        let mut query = self.conn.prepare_cached(
+            "SELECT id FROM recordings WHERE ended_ms IS NULL AND full_ms IS NOT NULL ORDER BY id",
+        )?;
+        let ids = query.query_map([], |row| row.get(0).map(RecordingId))?;
+        Ok(ids.collect::<Result<_, _>>()?)
+    }
+
     /// How often what the recordings did not capture has changed.
     pub(super) fn losses(&self) -> u64 {
         self.losses

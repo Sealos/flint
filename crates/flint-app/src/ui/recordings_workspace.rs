@@ -272,8 +272,10 @@ impl Workspace {
     /// discovery or a set.
     pub(super) fn render_recordings_entry(&self, theme: &Theme) -> impl IntoElement {
         let running = self.running_recordings();
+        let full = self.full_recordings();
         let paused = running.iter().any(|r| r.paused.is_some());
-        let label = entry_label(TITLE, running);
+        let idle = paused || running.iter().any(|r| full.contains(&r.id));
+        let label = entry_label(TITLE, running, full);
         div()
             .id("recordings-entry")
             .key_context(registry::SIDEBAR_BUTTON)
@@ -289,11 +291,14 @@ impl Workspace {
                     .ghost()
                     .w_full()
                     .label(label)
-                    .when(paused, |el| el.text_color(theme.warning))
+                    .when(idle, |el| el.text_color(theme.warning))
                     .selected(self.recordings.is_some())
                     .tooltip(if paused {
                         "Workload recordings kept on this computer, for every cluster. A paused \
                          one records nothing until its cluster is connected again."
+                    } else if idle {
+                        "Workload recordings kept on this computer, for every cluster. A full \
+                         one is starred and at its size limit: it records nothing more."
                     } else {
                         "Workload recordings kept on this computer, for every cluster."
                     })

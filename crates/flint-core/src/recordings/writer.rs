@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use crossbeam_queue::ArrayQueue;
 use tokio::sync::{oneshot, watch};
 
+use super::RecordingLosses;
 use super::identity::ConnectionIdentity;
 use super::scrub::LogSource;
 use super::store::{Batch, RecordingError, RecordingId, Retention, Store, now_ms};
@@ -187,7 +188,11 @@ impl Recorder {
         dir: PathBuf,
         retention: Retention,
     ) -> impl Future<Output = Result<Self, RecordingError>> + Send + 'static {
-        Self::open_telling(dir, retention, Arc::new(watch::channel(0).0))
+        Self::open_telling(
+            dir,
+            retention,
+            Arc::new(watch::channel(RecordingLosses::default()).0),
+        )
     }
 
     /// [`Self::open`], counting up in `losses` whenever what a recording did not capture has
@@ -195,7 +200,7 @@ impl Recorder {
     pub(crate) fn open_telling(
         dir: PathBuf,
         retention: Retention,
-        losses: Arc<watch::Sender<u64>>,
+        losses: Arc<watch::Sender<RecordingLosses>>,
     ) -> impl Future<Output = Result<Self, RecordingError>> + Send + 'static {
         let shared = Arc::new(Shared::new());
         let (ready, opened) = oneshot::channel();
@@ -362,7 +367,7 @@ impl Drop for Recorder {
 fn run(
     store: &mut Store,
     shared: &Arc<Shared>,
-    losses: &watch::Sender<u64>,
+    losses: &watch::Sender<RecordingLosses>,
 ) -> (Option<Stopped>, u64) {
     let mut told = store.losses();
     let mut last_retention = Instant::now();
@@ -371,7 +376,14 @@ fn run(
         settle_unplaced(store, shared);
         if told != store.losses() {
             told = store.losses();
-            losses.send_modify(|n| *n = n.wrapping_add(1));
+            let full = store.full();
+            losses.send_modify(|now| {
+                now.changes = now.changes.wrapping_add(1);
+                match full {
+                    Ok(full) => now.full = full.into(),
+                    Err(error) => tracing::debug!(%error, "cannot read which recordings are full"),
+                }
+            });
         }
         if last_retention.elapsed() >= RETENTION_EVERY {
             last_retention = Instant::now();

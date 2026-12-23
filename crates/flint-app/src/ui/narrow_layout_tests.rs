@@ -106,12 +106,19 @@ async fn a_long_namespace_keeps_the_watch_mode_button_on_screen(cx: &mut TestApp
 #[track_caller]
 fn assert_header_on_screen(cx: &mut TestAppContext, t: &TestWorkspace) {
     draw(cx, t);
-    for id in ["access-mode", "namespace-filter-button", "watch-mode"] {
+    let header = bounds(cx, t, "main-header");
+    for id in [
+        "access-mode",
+        "namespace-filter-button",
+        "watch-mode",
+        "keep-watching",
+    ] {
         let at = bounds(cx, t, id);
         assert!(
-            at.origin.x >= px(0.) && at.right() <= px(760.),
-            "{id} is on screen: {at:?}"
+            at.origin.x >= header.origin.x && at.right() <= px(760.),
+            "{id} is in the header, not over the sidebar: {at:?} {header:?}"
         );
+        assert!(at.bottom() <= header.bottom(), "{id}: {at:?} {header:?}");
     }
     let mode = bounds(cx, t, "access-mode");
     let filter = bounds(cx, t, "namespace-filter-button");
