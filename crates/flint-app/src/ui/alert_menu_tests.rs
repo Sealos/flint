@@ -479,6 +479,10 @@ async fn a_long_reason_leaves_the_header_to_the_clusters_name(cx: &mut TestAppCo
         "{tooltip}"
     );
     assert_eq!(cluster(cx), whole, "the name stays whole");
+    t.click(cx, "alerts-menu");
+    let state = "Alerts on, but the system does not allow notifications";
+    assert!(in_menu(cx, &t, state), "for the keyboard too");
+    t.press(cx, "escape");
     let keep = t.find(cx, "keep-watching").unwrap().bounds();
     assert!(keep.right() <= px(1280.), "{keep:?}");
 }

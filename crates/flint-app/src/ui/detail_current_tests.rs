@@ -127,7 +127,7 @@ async fn an_object_being_deleted_shows_its_finalizers(cx: &mut TestAppContext) {
     detail.object["metadata"]["deletionTimestamp"] = "2026-01-01T01:00:00Z".into();
     show_fetched(cx, &t, detail);
     assert!(has_line(cx, &t, "Finalizers: example.com/hold"));
-    assert!(has_line(cx, &t, "Deleting since: "));
+    assert!(has_line(cx, &t, "Deletion due: "));
 }
 
 /// `pod("api")`'s Warning event as `name`, last seen `minute` minutes past one.

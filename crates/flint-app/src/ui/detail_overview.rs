@@ -316,26 +316,12 @@ impl DetailView {
                         .gap_2()
                         .text_sm()
                         .child(super::super::theme::status_dot(color, true).flex_none())
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .font_semibold()
-                                .child(c.type_.clone()),
-                        )
+                        .child(cut_text(("condition-type", i), &c.type_).font_semibold())
                         .child(div().flex_none().text_color(color).child(c.status.clone()))
                         .when(!c.reason.is_empty(), |el| {
-                            let reason = c.reason.clone();
                             el.child(
-                                div()
-                                    .id(("condition-reason", i))
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_color(theme.muted_foreground)
-                                    .child(reason.clone())
-                                    .tooltip(move |window, cx| {
-                                        Tooltip::new(reason.clone()).build(window, cx)
-                                    }),
+                                cut_text(("condition-reason", i), &c.reason)
+                                    .text_color(theme.muted_foreground),
                             )
                         })
                         .child(div().flex_1())
@@ -587,21 +573,27 @@ fn chevron(open: bool) -> Icon {
     .xsmall()
 }
 
-/// The line of an object being deleted since or by `at`: the server sets the end of the time the
-/// object has to stop, which is ahead at first.
+/// The line of an object being deleted: `at` is the end of the time it has to stop, which is
+/// ahead at first.
 fn deletion(at: &str, now: i64) -> (&'static str, String, bool) {
-    let ahead = (at.parse::<k8s_openapi::jiff::Timestamp>().ok())
-        .map(|at| at.as_second() - now)
-        .filter(|ahead| *ahead > 0);
-    match (ahead, timestamp_age(at, now)) {
-        (Some(ahead), _) => (
-            "Deleting by",
-            format!("{at} (in {})", human_duration(ahead)),
-            false,
-        ),
-        (None, Some(age)) => ("Deleting since", format!("{at} ({age} ago)"), false),
-        (None, None) => ("Deleting since", at.to_owned(), false),
-    }
+    let left = (at.parse::<k8s_openapi::jiff::Timestamp>().ok()).map(|at| at.as_second() - now);
+    let text = match left {
+        Some(left) if left > 0 => format!("{at} (in {})", human_duration(left)),
+        Some(left) => format!("{at} ({} ago)", human_duration(-left)),
+        None => at.to_owned(),
+    };
+    ("Deletion due", text, false)
+}
+
+/// `text` cut to the room it has, whole in its tooltip.
+fn cut_text(id: impl Into<ElementId>, text: &str) -> Stateful<Div> {
+    let whole = text.to_owned();
+    div()
+        .id(id)
+        .min_w_0()
+        .truncate()
+        .child(whole.clone())
+        .tooltip(move |window, cx| Tooltip::new(whole.clone()).build(window, cx))
 }
 
 fn age_text(age: String, theme: &Theme) -> Div {
@@ -821,11 +813,11 @@ mod tests {
         };
         assert_eq!(
             line("2026-01-01T00:00:05Z"),
-            format!("Deleting by: {at} (in 25s)")
+            format!("Deletion due: {at} (in 25s)")
         );
         assert_eq!(
             line("2026-01-01T00:01:00Z"),
-            format!("Deleting since: {at} (30s ago)")
+            format!("Deletion due: {at} (30s ago)")
         );
     }
 

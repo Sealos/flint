@@ -341,7 +341,11 @@ fn scope_items(
             )
         }
         Scope::Cluster(cluster) => match Choices::of(model.read(cx), cluster) {
-            Some(choices) => choices.add_to(menu.separator().label(choices.shown.clone())),
+            // With its state: the button can leave the reason out.
+            Some(choices) => {
+                let menu = menu.separator().label(choices.shown.clone());
+                choices.add_to(menu.label(choices.state()))
+            }
             None => menu,
         },
         Scope::Set(members) => {
