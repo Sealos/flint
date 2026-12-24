@@ -45,7 +45,7 @@ zbus = { version = "5.19", default-features = false, features = ["async-io"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The menu bar item.
-tray-icon = { version = "0.27", default-features = false }
+tray-icon = { version = "0.28", default-features = false }
 # Asks macOS for the notification permission and reports what it answers. GPUI's own call
 # does not say whether a notification was refused.
 block2 = "0.6"
