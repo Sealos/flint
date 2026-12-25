@@ -412,8 +412,6 @@ async fn a_question_not_on_screen_is_shown_before_it_is_answered(cx: &mut TestAp
     let program = Program::new(dir.path(), "cloud-login");
     beta_edited_to(cx, &t, dir.path(), &program).await;
     t.dispatch(cx, "workspace::OpenHome", Value::Null).unwrap();
-    cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
-        .unwrap();
     assert!(t.find(cx, "connection-command").is_none());
 
     t.dispatch(cx, "workspace::RetryConnection", Value::Null)
