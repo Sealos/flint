@@ -320,9 +320,11 @@ fn up_06_an_edited_sign_in_program_waits_for_connect() -> Result<()> {
     assert_eq!(main_error(&app.state()?), expected);
     assert!(plugin.starts().is_empty(), "{:?}", plugin.starts());
 
+    // The list that was open comes back once it is connected, so the main area is no sign of it.
     app.click("connection-retry")?;
-    app.wait_for("/main/view", Equals("connected".into()))?;
     app.wait_for("/nav/status", Equals("ready".into()))?;
+    let state = app.state()?;
+    assert_eq!(sidebar(&state, TwoClusters::A)["connection"], "connected");
     open_live(&app, "pods", 17)?;
     assert_eq!(plugin.starts().len(), 1, "one run, from Connect");
     app.screenshot("up06-edited-sign-in-connected")?;

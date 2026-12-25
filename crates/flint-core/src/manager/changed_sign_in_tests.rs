@@ -550,6 +550,7 @@ async fn an_answered_member_is_live_again() {
     let mut manager = setup.connected(TOKEN).await;
     open_set(&mut manager);
     setup.edit(&mut manager, &plugin.user_yaml()).await;
+    assert!(question(&manager).is_some());
     let click = answer(&manager);
     manager.handle_command(click).await;
     run_until(&mut manager, "connected", connected).await;
