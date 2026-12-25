@@ -294,16 +294,23 @@ impl ClusterManager {
     }
 
     /// Makes `id` say again that its retries ended and it waits to be selected, if it does: a
-    /// question it showed over that is gone.
+    /// question it showed over that is gone, from its member too.
     pub(super) fn show_awaited_selection(&mut self, id: &str) {
-        if let Some(slot) = self.cluster_mut(id)
-            && slot.awaits_selection
-            && !matches!(
-                slot.state,
-                ConnectionState::Connecting | ConnectionState::Connected(_)
-            )
-        {
-            slot.state = ConnectionState::Failed(SafeErrorText::reduced(NO_LONGER_VALID));
+        let member_asks = self.member_asks(id);
+        let Some(slot) = self.cluster_mut(id) else {
+            return;
+        };
+        let up = matches!(
+            slot.state,
+            ConnectionState::Connecting | ConnectionState::Connected(_)
+        );
+        if !slot.awaits_selection || up {
+            return;
+        }
+        let reason = SafeErrorText::reduced(NO_LONGER_VALID);
+        slot.state = ConnectionState::Failed(reason.clone());
+        if member_asks {
+            self.apply_member(id, MemberEvent::Moved { reason }, Instant::now());
         }
     }
 

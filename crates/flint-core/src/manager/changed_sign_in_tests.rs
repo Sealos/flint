@@ -472,6 +472,37 @@ async fn a_cluster_that_waited_already_waits_on_after_a_question() {
     assert_eq!(second.starts().len(), 0);
 }
 
+// So does the open set's member of it, which names no program once the question is gone.
+#[tokio::test]
+async fn a_member_that_waited_already_names_no_program_after_a_question() {
+    let second = token_plugin();
+    for left in [false, true] {
+        let setup = Setup::new().await;
+        let mut manager = setup.connected("    token: before\n").await;
+        open_set(&mut manager);
+        manager.retry_replaced("dev");
+        setup.edit(&mut manager, &second.user_yaml()).await;
+        assert!(question(&manager).is_some() && manager.member_asks("dev"));
+
+        if left {
+            manager.activate("other".to_owned());
+        } else {
+            setup.edit(&mut manager, TOKEN).await;
+        }
+        let_run(&mut manager).await;
+        let ConnectionState::Failed(why) = state(&manager) else {
+            panic!("it waits on: {:?}", state(&manager));
+        };
+        assert!(!why.waits_for_connect() && why.command().is_none());
+        let member = manager.members["dev"].state();
+        assert!(
+            matches!(member, MemberState::Failed { error, .. } if error == why),
+            "left: {left}, {member:?}"
+        );
+        assert_eq!(second.starts().len(), 0);
+    }
+}
+
 // Its consent ends with the definition, as before, and that is asked for where it always is. The
 // one question here is the selected cluster's.
 #[tokio::test]

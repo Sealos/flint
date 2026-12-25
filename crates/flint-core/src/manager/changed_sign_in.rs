@@ -184,15 +184,20 @@ impl ClusterManager {
         }
     }
 
+    /// Whether `id` is a member of the open set that shows a question.
+    pub(super) fn member_asks(&self, id: &str) -> bool {
+        self.members.get(id).is_some_and(|member| {
+            matches!(member.state(), MemberState::Failed { error, .. } if error.waits_for_connect())
+        })
+    }
+
     /// Another cluster was selected instead of answering `id`'s question: it is an unselected
     /// cluster like any other, and a member signs in by the background's rules.
     pub(super) fn leave_question(&mut self, id: &str) {
         if self.held_by_change(id) || !self.unanswered.contains_key(id) {
             return;
         }
-        let member_asks = self.members.get(id).is_some_and(|member| {
-            matches!(member.state(), MemberState::Failed { error, .. } if error.waits_for_connect())
-        });
+        let member_asks = self.member_asks(id);
         let Some(slot) = self.cluster_mut(id) else {
             return;
         };
