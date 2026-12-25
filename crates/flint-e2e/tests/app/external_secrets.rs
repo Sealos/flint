@@ -152,5 +152,6 @@ fn up_129_external_secrets_of_a_set() -> Result<()> {
         Equals("externalsecrets.external-secrets.io".into()),
     )?;
     app.wait_for("/sets/open/list/rows", Test::at_least(1))?;
-    app.screenshot("up129-external-secrets-set-read-by")
+    app.screenshot("up129-external-secrets-set-read-by")?;
+    Ok(())
 }
