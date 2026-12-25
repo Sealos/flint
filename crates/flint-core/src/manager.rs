@@ -2282,9 +2282,6 @@ impl ClusterManager {
                     result => result,
                 };
                 let connected = result.is_ok();
-                if connected {
-                    self.changed_sign_in.connected(&cluster);
-                }
                 let outcome = match &result {
                     Ok(_) => AttemptOutcome::Connected,
                     Err(error) if (rejected || unattended || once) && !waited_out => {
@@ -2336,6 +2333,7 @@ impl ClusterManager {
                     self.keep_watching_acted_on(&cluster);
                 }
                 if connected {
+                    self.changed_sign_in.connected(&cluster);
                     // Discovery runs at every connect; until it is back, a cached result (from an
                     // earlier connection) keeps the navigation and watches going.
                     self.start_discovery(&cluster);

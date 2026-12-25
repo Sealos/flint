@@ -1,7 +1,5 @@
 //! Tests for the failed connection's words, its screen and its copied error.
 
-use std::path::Path;
-
 use flint_core::api_error::{ProxyFailure, Transport};
 use flint_core::cluster::ClusterError;
 use flint_core::kubeconfig::ContextInfo;
@@ -10,7 +8,7 @@ use gpui_kit::{AppContext as _, ClipboardItem, TestAppContext, px};
 use serde_json::{Value, json};
 
 use super::super::settings_view::Section;
-use super::super::support_tests::{TestWorkspace, open_workspace};
+use super::super::support_tests::{Program, TestWorkspace, open_workspace};
 use super::{copied_error, label, settings_section, title, word};
 
 fn info(proxy_source: Option<ProxySource>) -> ContextInfo {
@@ -303,57 +301,12 @@ async fn a_moved_definitions_row_says_not_connected(cx: &mut TestAppContext) {
     }
 }
 
-/// A sign-in program in `dir` that notes each run and fails.
-struct Program(std::path::PathBuf);
-
-impl Program {
-    fn new(dir: &Path, name: &str) -> Self {
-        use std::os::unix::fs::PermissionsExt as _;
-        let path = dir.join(name);
-        let runs = path.with_extension("runs");
-        let script = format!("#!/bin/sh\necho run >> '{}'\nexit 1\n", runs.display());
-        std::fs::write(&path, script).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        Program(path)
-    }
-
-    fn runs(&self) -> usize {
-        std::fs::read_to_string(self.0.with_extension("runs"))
-            .unwrap_or_default()
-            .lines()
-            .count()
-    }
-}
-
 /// kind-beta selected, and its kubeconfig edited so that it signs in with `program`.
-async fn beta_edited_to(cx: &mut TestAppContext, t: &TestWorkspace, dir: &Path, program: &Program) {
+async fn beta_edited_to(cx: &mut TestAppContext, t: &TestWorkspace, program: &Program) {
     t.activate(cx, "kind-beta").await;
     t.wait_for_state(cx, "kind-beta", |s| matches!(s, ConnectionState::Failed(_)))
         .await;
-    let config = |user: &str| {
-        format!(
-            "apiVersion: v1\nkind: Config\nclusters:\n\
-             - {{name: a, cluster: {{server: \"{}\"}}}}\n\
-             - {{name: b, cluster: {{server: \"{}\"}}}}\n\
-             users:\n- {{name: u, user: {{token: t}}}}\n- name: x\n  user:\n    {user}\n\
-             contexts:\n- {{name: kind-alpha, context: {{cluster: a, user: u}}}}\n\
-             - {{name: kind-beta, context: {{cluster: b, user: x}}}}\n",
-            t.server, t.refused_server,
-        )
-    };
-    let exec = format!(
-        "exec: {{apiVersion: client.authentication.k8s.io/v1, interactiveMode: Never, \
-         command: '{}', args: [--region, eu, --token, hunter2]}}",
-        program.0.display()
-    );
-    std::fs::write(dir.join("kubeconfig"), config(&exec)).unwrap();
-    let core = t.model.read_with(cx, |model, _| model.core().clone());
-    core.reload_kubeconfig().await.unwrap();
-    t.wait_for_state(cx, "kind-beta", waits).await;
-}
-
-fn waits(state: &ConnectionState) -> bool {
-    matches!(state, ConnectionState::Failed(why) if why.waits_for_connect())
+    program.sign_in(cx, t, "kind-beta").await;
 }
 
 // covers UP-06: an edited definition that signs in with a program names the command, secrets
@@ -364,7 +317,7 @@ async fn an_edited_sign_in_names_its_command_and_waits_for_connect(cx: &mut Test
         let dir = tempfile::tempdir().unwrap();
         let t = open_workspace(cx, dir.path()).await;
         let program = Program::new(dir.path(), "cloud-login");
-        beta_edited_to(cx, &t, dir.path(), &program).await;
+        beta_edited_to(cx, &t, &program).await;
         t.wait_for_element(cx, "connection-command").await;
         assert_eq!(
             t.label(cx, "connection-failed").as_deref(),
@@ -376,8 +329,12 @@ async fn an_edited_sign_in_names_its_command_and_waits_for_connect(cx: &mut Test
                 "Its definition in your kubeconfig changed. Connecting runs cloud-login to sign in."
             )
         );
-        let command = format!("{} --region eu --token [hidden]", program.0.display());
+        let command = format!("{} --region eu --token [hidden]", program.path().display());
         assert_eq!(t.label(cx, "connection-command"), Some(command));
+        assert_eq!(
+            t.label(cx, "connection-variables").as_deref(),
+            Some("Sets CLOUD_PROFILE, CLOUD_REGION")
+        );
         assert_eq!(t.label(cx, "connection-retry").as_deref(), Some("Connect"));
         assert!(t.find(cx, "connection-copy-error").is_none());
 
@@ -385,7 +342,7 @@ async fn an_edited_sign_in_names_its_command_and_waits_for_connect(cx: &mut Test
         let select = json!({ "cluster": "kind-beta" });
         t.dispatch(cx, "workspace::SelectCluster", select).unwrap();
         t.wait_for_element(cx, "connection-command").await;
-        assert_eq!(program.runs(), 0);
+        program.assert_did_not_run(cx);
 
         if by_key {
             t.focus_workspace(cx);
@@ -410,7 +367,7 @@ async fn a_question_not_on_screen_is_shown_before_it_is_answered(cx: &mut TestAp
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
     let program = Program::new(dir.path(), "cloud-login");
-    beta_edited_to(cx, &t, dir.path(), &program).await;
+    beta_edited_to(cx, &t, &program).await;
     t.dispatch(cx, "workspace::OpenHome", Value::Null).unwrap();
     assert!(t.find(cx, "connection-command").is_none());
 
@@ -420,7 +377,51 @@ async fn a_question_not_on_screen_is_shown_before_it_is_answered(cx: &mut TestAp
     t.model.read_with(cx, |model, _| {
         assert!(model.active_waits_for_connect());
     });
-    assert_eq!(program.runs(), 0);
+    program.assert_did_not_run(cx);
+}
+
+// covers UP-06: a command of any length can be read to its end, by the wheel and, once Tab reached
+// it, by the keys, with Connect in view all the time.
+#[gpui_kit::test]
+async fn all_of_a_long_command_can_be_read(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let program =
+        Program::new(dir.path(), "cloud-login").with_args(vec!["--scope=all".into(); 400]);
+    beta_edited_to(cx, &t, &program).await;
+    t.wait_for_element(cx, "connection-variables").await;
+    let bounds = |cx: &mut TestAppContext, id: &'static str| t.find(cx, id).unwrap().bounds();
+    let area = bounds(cx, "connection-command-area");
+    assert!(area.size.height <= px(121.), "{area:?}");
+    let end = |cx: &mut TestAppContext| bounds(cx, "connection-variables").bottom();
+    assert!(end(cx) > area.bottom(), "cut at first");
+    let connect = bounds(cx, "connection-retry");
+    assert!(connect.top() >= area.bottom(), "{connect:?}");
+
+    t.focus_workspace(cx);
+    let mut read = false;
+    for _ in 0..60 {
+        t.press(cx, "tab");
+        t.press(cx, "end");
+        read = end(cx) <= area.bottom();
+        if read {
+            break;
+        }
+    }
+    assert!(read, "the keys reach its end");
+    t.press(cx, "home");
+    assert!(end(cx) > area.bottom());
+
+    cx.update_window(t.window, |_, window, cx| {
+        window.scroll(
+            "connection-command-area",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-20000.))),
+            cx,
+        );
+    })
+    .unwrap();
+    assert!(end(cx) <= area.bottom(), "the wheel does too");
+    program.assert_did_not_run(cx);
 }
 
 // covers UP-04: a proxy failure leads to the proxy setting in one click.

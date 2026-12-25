@@ -15,7 +15,8 @@ use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::{App, ClickEvent, SharedString, WeakEntity, Window};
 
-use super::registry::{self, RetrySetMember, SelectCluster};
+use super::connection_failure;
+use super::registry::{self, RetryConnection, RetrySetMember, SelectCluster};
 use super::workspace::Workspace;
 
 /// Why a member's rows cannot be shown or acted on now.
@@ -33,6 +34,9 @@ pub(super) enum MemberCause {
     SignIn,
     /// Its connection failed, and what brings it back.
     Failed(FailedNext),
+    /// Its definition changed and it waits for the person to connect it: by its question's Connect
+    /// while it is the selected cluster, or by selecting it.
+    Waits { selected: bool },
     /// The person disconnected it: its rows are gone until the set is opened again.
     Disconnected,
     /// It left the server it was admitted on: its rows are gone until the set is opened again.
@@ -46,6 +50,8 @@ pub(super) enum MemberAction {
     Retry,
     /// Selects the cluster, which connects it.
     Select,
+    /// Answers the question of the selected cluster, or brings it up if it is not on screen.
+    Connect,
 }
 
 impl MemberAction {
@@ -54,6 +60,7 @@ impl MemberAction {
             Self::SignIn => "Sign In",
             Self::Retry => "Retry",
             Self::Select => "Select",
+            Self::Connect => "Connect",
         }
     }
 }
@@ -70,7 +77,7 @@ impl MemberCause {
             Self::Moved => format!("{shown} now points at another server"),
             Self::Paused => paused_text(shown),
             Self::SignIn => format!("{shown} needs sign-in: use its Sign In"),
-            Self::Failed(_) => return None,
+            Self::Failed(_) | Self::Waits { .. } => return None,
             Self::Disconnected => format!("{shown} was disconnected. Open the set again."),
             Self::Changed => {
                 format!("{shown} changed since this set opened. Open the set again.")
@@ -87,9 +94,15 @@ impl MemberCause {
             Self::Paused => "Paused: a kubeconfig file defining it can't be read",
             Self::SignIn => "Sign-in needed",
             Self::Failed(_) => "Connection failed",
+            Self::Waits { .. } => "Not connected: its definition changed",
             Self::Disconnected => "Disconnected: open the set again",
             Self::Changed => "Changed since the set opened: open the set again",
         }
+    }
+
+    /// Whether it has no connection, for a reason its report gives ([`failure_text`]).
+    pub(super) fn is_unconnected(self) -> bool {
+        matches!(self, Self::Failed(_) | Self::Waits { .. })
     }
 
     pub(super) fn action(self) -> Option<MemberAction> {
@@ -97,7 +110,10 @@ impl MemberCause {
             Self::SignIn => Some(MemberAction::SignIn),
             Self::Failed(FailedNext::Retry) => Some(MemberAction::Retry),
             Self::Failed(FailedNext::SignIn) => Some(MemberAction::SignIn),
-            Self::Failed(FailedNext::Select) => Some(MemberAction::Select),
+            Self::Failed(FailedNext::Select) | Self::Waits { selected: false } => {
+                Some(MemberAction::Select)
+            }
+            Self::Waits { selected: true } => Some(MemberAction::Connect),
             Self::Removed
             | Self::Provisional
             | Self::Moved
@@ -143,19 +159,25 @@ pub(super) fn refusal_cause(
 }
 
 /// Failed when `report` says the member's connection did: it shows no rows, though a row it
-/// held could still be opened.
-pub(super) fn failed_cause(report: Option<&MemberReport>) -> Option<MemberCause> {
+/// held could still be opened. `selected`: it is the selected cluster.
+pub(super) fn failed_cause(report: Option<&MemberReport>, selected: bool) -> Option<MemberCause> {
     match &report?.status {
+        MemberStatus::Failed { error, .. } if error.waits_for_connect() => {
+            Some(MemberCause::Waits { selected })
+        }
         MemberStatus::Failed { next, .. } => Some(MemberCause::Failed(*next)),
         _ => None,
     }
 }
 
-/// Why `report`'s connection failed, as a sentence, if it did.
+/// Why `report`'s connection failed, or waits for the person, as a sentence, if it does.
 pub(super) fn failure_text(report: &MemberReport) -> Option<String> {
     let MemberStatus::Failed { error, .. } = &report.status else {
         return None;
     };
+    if error.waits_for_connect() {
+        return Some(connection_failure::line(error));
+    }
     let error = error.to_string();
     let error = error.trim().trim_end_matches('.');
     Some(if error.is_empty() {
@@ -339,6 +361,13 @@ impl MemberHelp {
                     .accessibility_label(format!("Retry {shown}"))
                     .on_click(stopping(registry::on_click(retry)))
             }
+            MemberAction::Connect => styled(Button::new(id("connect")))
+                .label(action.label())
+                .accessibility_label(format!("Connect {shown}"))
+                .tooltip(format!(
+                    "Connect {shown} on its changed definition, as its question shows it."
+                ))
+                .on_click(stopping(registry::on_click(RetryConnection))),
             MemberAction::Select => {
                 let select = SelectCluster {
                     cluster: cluster.to_owned(),
@@ -384,6 +413,8 @@ fn stopping(
 
 #[cfg(test)]
 mod tests {
+    use flint_core::{FailureKind, SafeErrorText};
+
     use super::*;
 
     fn block(causes: &[Option<MemberCause>]) -> Option<Vec<MemberLine>> {
@@ -450,6 +481,35 @@ mod tests {
             [Some(MemberAction::SignIn), Some(MemberAction::Select)]
         );
         assert_eq!(MemberAction::Select.label(), "Select");
+    }
+
+    // A member that waits for the person has not failed: the selected one is connected by its
+    // question, another one by selecting it.
+    #[test]
+    fn a_waiting_member_offers_connect_or_select() {
+        let report = |error: SafeErrorText| MemberReport {
+            cluster: "a".into(),
+            status: MemberStatus::Failed {
+                error,
+                next: FailedNext::Select,
+            },
+            paused: false,
+        };
+        let waits = report(
+            SafeErrorText::reduced("Its definition changed.").of_kind(FailureKind::WaitsForConnect),
+        );
+        for (selected, action) in [(true, MemberAction::Connect), (false, MemberAction::Select)] {
+            let cause = failed_cause(Some(&waits), selected).unwrap();
+            assert_eq!(cause.action(), Some(action));
+            assert!(!cause.line().contains("failed"), "{}", cause.line());
+            assert!(cause.is_unconnected());
+        }
+        let text = failure_text(&waits).unwrap();
+        assert_eq!(text, "Not connected. Its definition changed.");
+        assert_eq!(MemberAction::Connect.label(), "Connect");
+        let failed = report(SafeErrorText::reduced("refused"));
+        let cause = failed_cause(Some(&failed), true);
+        assert_eq!(cause, Some(MemberCause::Failed(FailedNext::Select)));
     }
 
     #[test]

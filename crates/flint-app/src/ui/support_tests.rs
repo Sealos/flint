@@ -1069,3 +1069,77 @@ pub fn serve_pods(cx: &mut TestAppContext, t: &TestWorkspace) {
     });
     cx.run_until_parked();
 }
+
+/// A sign-in program that notes each run and fails.
+pub struct Program {
+    path: PathBuf,
+    args: Vec<String>,
+}
+
+impl Program {
+    pub fn new(dir: &Path, name: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = dir.join(name);
+        let runs = path.with_extension("runs");
+        let script = format!("#!/bin/sh\necho run >> '{}'\nexit 1\n", runs.display());
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let args = ["--region", "eu", "--token", "hunter2"];
+        Program {
+            path,
+            args: args.map(str::to_owned).to_vec(),
+        }
+    }
+
+    pub fn with_args(self, args: Vec<String>) -> Self {
+        Program { args, ..self }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn runs(&self) -> usize {
+        std::fs::read_to_string(self.path.with_extension("runs"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    }
+
+    /// Waits long enough for a run started by mistake to be noted, and checks there was none.
+    pub fn assert_did_not_run(&self, cx: &mut TestAppContext) {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert_eq!(self.runs(), 0);
+    }
+
+    /// Edits `cluster`, the selected one, in a [`kubeconfig_yaml`] so that it signs in with this,
+    /// and waits until it asks.
+    pub async fn sign_in(&self, cx: &mut TestAppContext, t: &TestWorkspace, cluster: &'static str) {
+        let path = t.dir.join("kubeconfig");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let entry = text.find(&format!("- name: \"{cluster}\"")).unwrap();
+        let (before, after) = text.split_at(entry);
+        let args = serde_json::to_string(&self.args).unwrap();
+        let user = format!(
+            "- name: edited\n  user:\n    exec: {{apiVersion: client.authentication.k8s.io/v1, \
+             interactiveMode: Never, command: '{}', args: {args}, env: [\
+             {{name: CLOUD_PROFILE, value: hunter2}}, {{name: CLOUD_REGION, value: eu}}]}}\n\
+             contexts:\n",
+            self.path.display()
+        );
+        let edited = before.replacen("contexts:\n", &user, 1)
+            + &after.replacen("user: u}", "user: edited}", 1);
+        std::fs::write(&path, edited).unwrap();
+        let core = t.model.read_with(cx, |model, _| model.core().clone());
+        core.reload_kubeconfig().await.unwrap();
+        t.wait_for_state(
+            cx,
+            cluster,
+            |state| matches!(state, ConnectionState::Failed(why) if why.waits_for_connect()),
+        )
+        .await;
+        cx.run_until_parked();
+    }
+}
