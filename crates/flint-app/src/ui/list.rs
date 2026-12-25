@@ -283,6 +283,8 @@ pub enum FoundBy {
     Overview,
     /// A count of what is paused, held or protected, which is no problem.
     Held,
+    /// A count of an External Secrets screen.
+    ExternalSecrets,
     /// The Show Pods entry of a workload's row: the workload's name.
     Workload(String),
 }
@@ -2844,6 +2846,11 @@ impl ResourceList {
             let text = match &only.found_by {
                 FoundBy::Overview | FoundBy::Held => format!(
                     "Showing the {} the overview found{across}. Open {} in the navigation to see all.",
+                    only.label, self.label
+                ),
+                FoundBy::ExternalSecrets => format!(
+                    "Showing the {}, as the External Secrets screen counted them{across}. Open {} in \
+                     the navigation to see all.",
                     only.label, self.label
                 ),
                 FoundBy::Workload(name) => format!(

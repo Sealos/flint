@@ -4,8 +4,8 @@
 use flint_core::SectionKind;
 use flint_core::external_secrets::refresh::{MAX_TARGETS, RefreshResult, RefreshTarget};
 use flint_core::external_secrets::{
-    ExternalSecret, GROUP, Inventory, KindRead, Readiness, SecretPresence, SecretStore, StoreKey,
-    StoreScope,
+    EsKind, ExternalSecret, GROUP, Inventory, KindRead, Readiness, SecretPresence, SecretStore,
+    StoreKey, StoreScope,
 };
 use flint_core::handle::PinnedReadError;
 use flint_core::write::WriteError;
@@ -362,6 +362,13 @@ fn sections() -> Vec<flint_core::NavSection> {
                 true,
             ),
             entry(GROUP, "secretstores", "SecretStore", "Secret Stores", true),
+            entry(
+                GROUP,
+                "clustersecretstores",
+                "ClusterSecretStore",
+                "Cluster Secret Stores",
+                false,
+            ),
         ],
     ));
     sections
@@ -676,7 +683,10 @@ async fn the_screen_is_walked_from_the_keyboard(cx: &mut TestAppContext) {
     };
     assert!(tab_to_screen(cx), "Tab reaches the screen");
     let row = |n: usize| format!("external-secrets-attention-externalsecrets/shop/es{n:03}");
-    t.press(cx, "down");
+    // The four count tiles come first.
+    for _ in 0..5 {
+        t.press(cx, "down");
+    }
     assert_eq!(t.find(cx, row(0)).unwrap().focused(), Some(true));
     t.press(cx, "down");
     let refresh = format!("{}/refresh", row(0));
@@ -707,7 +717,10 @@ async fn the_screen_is_walked_from_the_keyboard(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(t.find(cx, RING).is_some(), "focus comes back to the screen");
 
-    t.press(cx, "down");
+    // Past the four count tiles again.
+    for _ in 0..5 {
+        t.press(cx, "down");
+    }
     t.press(cx, "enter");
     cx.run_until_parked();
     assert!(
@@ -756,7 +769,6 @@ async fn paused_writes_turn_each_refresh_off(cx: &mut TestAppContext) {
 // behind its store, and once it ran the next takes the target it left out.
 #[gpui_kit::test]
 async fn a_confirmed_refresh_is_remembered_and_runs_alone(cx: &mut TestAppContext) {
-    use flint_core::external_secrets::EsKind;
     use flint_e2e::fake_api::{CONTEXT, FakeApiServer, Fault, Options, Verb, fixtures};
 
     let dir = tempfile::tempdir().unwrap();
@@ -968,4 +980,134 @@ async fn a_replaced_review_is_not_under_way(cx: &mut TestAppContext) {
     assert_eq!(under_way(cx), 0);
     t.workspace
         .read_with(cx, |ws, _| assert!(ws.busy_with(&run).is_none()));
+}
+
+// covers UP-129 (#1445): Read by opens exactly the ExternalSecrets it counts, healthy ones too, and
+// a tile opens its kind: the failing ones when some fail, else all.
+#[gpui_kit::test]
+async fn counts_open_the_list_of_what_they_count(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let opened = |cx: &mut TestAppContext| {
+        let list = t.list(cx).expect("the kind's list");
+        list.read_with(cx, |list, _| {
+            (
+                list.kind().to_string(),
+                list.only().map(|only| {
+                    (
+                        only.label.clone(),
+                        only.objects.len(),
+                        only.objects.namespaces().to_vec(),
+                    )
+                }),
+            )
+        })
+    };
+    screen(cx, &t).await;
+    t.click(cx, "external-secrets-store-secretstores/shop/vault/read-by");
+    let (kind, only) = opened(cx);
+    assert_eq!(kind, "externalsecrets.external-secrets.io");
+    assert_eq!(
+        only,
+        Some((
+            "External Secrets that read from SecretStore shop/vault".to_owned(),
+            3,
+            vec!["shop".to_owned()]
+        ))
+    );
+
+    screen(cx, &t).await;
+    t.click(
+        cx,
+        ("external-secrets-count", EsKind::ExternalSecret as usize),
+    );
+    let (_, only) = opened(cx);
+    assert_eq!(
+        only.map(|(label, count, _)| (label, count)),
+        Some(("failing External Secrets".to_owned(), 2))
+    );
+
+    screen(cx, &t).await;
+    t.click(cx, ("external-secrets-count", EsKind::SecretStore as usize));
+    let (kind, only) = opened(cx);
+    assert_eq!(kind, "secretstores.external-secrets.io");
+    assert_eq!(
+        only.map(|(label, count, _)| (label, count)),
+        Some(("Secret Stores".to_owned(), 2)),
+        "none fails, so all it counts, whatever the namespace filter says"
+    );
+
+    screen(cx, &t).await;
+    t.click(
+        cx,
+        (
+            "external-secrets-count",
+            EsKind::ClusterSecretStore as usize,
+        ),
+    );
+    assert_eq!(
+        opened(cx),
+        ("clustersecretstores.external-secrets.io".to_owned(), None),
+        "it counts none"
+    );
+}
+
+// covers UP-129 (#1445): in a window at the minimum width, Read by stays beside its row, and the
+// pointer and the keyboard both open its list.
+#[gpui_kit::test]
+async fn read_by_opens_its_list_in_a_narrow_window(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let row = "external-secrets-store-secretstores/shop/vault";
+    let read_by = format!("{row}/read-by");
+    let opened = |cx: &mut TestAppContext| {
+        let list = t.list(cx).expect("the kind's list");
+        let label = list.read_with(cx, |list, _| list.only().map(|only| only.label.clone()));
+        assert_eq!(
+            label.as_deref(),
+            Some("External Secrets that read from SecretStore shop/vault")
+        );
+    };
+    let narrow = |cx: &mut TestAppContext, height: f32| {
+        gpui_kit::VisualTestContext::from_window(t.window, cx)
+            .simulate_resize(gpui_kit::size(gpui_kit::px(760.), gpui_kit::px(height)));
+        // The second frame knows the width.
+        for _ in 0..2 {
+            t.find(cx, row);
+            cx.run_until_parked();
+        }
+    };
+
+    screen(cx, &t).await;
+    narrow(cx, 1400.);
+    let (store, button) = (
+        t.find(cx, row).unwrap().bounds(),
+        t.find(cx, read_by.clone()).unwrap().bounds(),
+    );
+    assert!(button.left() >= store.right(), "{button:?} {store:?}");
+    assert!(button.right() <= gpui_kit::px(760.), "{button:?}");
+    t.click(cx, read_by.clone());
+    opened(cx);
+
+    screen(cx, &t).await;
+    narrow(cx, 600.);
+    cx.update_window(t.window, |_, window, _| window.activate_window())
+        .unwrap();
+    t.focus_workspace(cx);
+    assert!(
+        (0..12).any(|_| {
+            t.press(cx, "tab");
+            t.find(cx, "external-secrets-focus-ring").is_some()
+        }),
+        "Tab reaches the screen"
+    );
+    assert!(
+        (0..40).any(|_| {
+            t.press(cx, "down");
+            t.find(cx, read_by.clone()).unwrap().focused() == Some(true)
+        }),
+        "Down reaches Read by"
+    );
+    t.press(cx, "enter");
+    opened(cx);
 }

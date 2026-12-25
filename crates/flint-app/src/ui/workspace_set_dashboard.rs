@@ -846,7 +846,7 @@ impl Workspace {
     }
 
     /// Shows `kind` across the set, in place of the dashboard if it is open.
-    pub(super) fn show_set_kind(
+    pub(in crate::ui::workspace) fn show_set_kind(
         &mut self,
         kind: KindId,
         kind_label: String,

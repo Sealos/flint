@@ -717,7 +717,7 @@ impl Place<'_> {
 }
 
 /// A store as the dialogs name it: `SecretStore shop/vault`, `ClusterSecretStore vault`.
-fn store_name(store: &StoreKey) -> String {
+pub(super) fn store_name(store: &StoreKey) -> String {
     match store.namespace() {
         Some(namespace) => format!(
             "{} {}/{}",

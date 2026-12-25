@@ -137,5 +137,24 @@ fn up_129_external_secrets_of_a_set() -> Result<()> {
         "/sets/open/external_secrets/attention",
         Any(json!({"cluster": A})),
     )?;
-    shots(&app, "up129-external-secrets-set")
+    shots(&app, "up129-external-secrets-set")?;
+
+    // Narrowed to one cluster, in the narrowest window: Read by is below its store and opens the
+    // combined list.
+    app.click("external-secrets-set-member-0/only")?;
+    app.wait_for("/sets/open/external_secrets/only", Equals(A.into()))?;
+    // Too short for the stores on any screen, so the test scrolls to them.
+    app.request("resize_window", json!({"width": 760.0, "height": 700}))?;
+    app.screenshot("up129-external-secrets-set-only-760")?;
+    let read_by = "external-secrets-set-store-0-secretstores/demo/vault/read-by";
+    app.scroll("external-secrets-set-member-0", 2_000.)?;
+    app.click(read_by)?;
+    app.wait_for("/sets/open/external_secrets", Exists(false))?;
+    app.wait_for(
+        "/sets/open/list/kind",
+        Equals("externalsecrets.external-secrets.io".into()),
+    )?;
+    app.wait_for("/sets/open/list/rows", Test::at_least(1))?;
+    app.screenshot("up129-external-secrets-set-read-by")?;
+    Ok(())
 }

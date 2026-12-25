@@ -650,7 +650,7 @@ impl Search {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::ui) mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -1465,7 +1465,7 @@ mod tests {
     }
 
     /// CPU time spent on this thread, excluding time when it was descheduled.
-    fn thread_cpu_time() -> Duration {
+    pub(in crate::ui) fn thread_cpu_time() -> Duration {
         let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
         // SAFETY: clock_gettime initializes the writable timespec on success.
         let time = unsafe {

@@ -5,8 +5,12 @@
 
 use flint_core::external_secrets::EsKind;
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Theme, h_flex, v_flex};
 use gpui_kit::*;
+
+use super::external_secrets_draw::Drawing;
+use super::registry::{self, OpenExternalSecretsKind};
 
 pub const TARGETS_UNCHECKED: &str = "Not all target Secrets checked";
 pub const OUT_OF_DATE: &str = "Out of date";
@@ -47,15 +51,28 @@ pub struct Tile {
     pub coverage: Option<String>,
 }
 
-/// The tiles, each with the element id (`prefix`, kind).
-pub fn tiles(prefix: &'static str, tiles: Vec<Tile>, theme: &Theme) -> impl IntoElement + use<> {
+/// The tiles, each a button with the element id (`prefix`, kind) that opens its kind's list.
+pub fn tiles(
+    prefix: &'static str,
+    tiles: Vec<Tile>,
+    on: &mut Drawing<'_, '_>,
+) -> impl IntoElement + use<> {
+    let theme = on.theme;
     h_flex()
         .id(SharedString::from(format!("{prefix}s")))
         .items_start()
         .flex_wrap()
         .gap_2()
         .w_full()
-        .children(tiles.into_iter().map(|tile| draw(prefix, tile, theme)))
+        .children(
+            tiles
+                .into_iter()
+                .map(|tile| {
+                    let key = format!("{prefix}-{}", tile.kind.plural());
+                    on.block(key, draw(prefix, tile, theme))
+                })
+                .collect::<Vec<_>>(),
+        )
 }
 
 fn draw(prefix: &'static str, tile: Tile, theme: &Theme) -> AnyElement {
@@ -76,20 +93,17 @@ fn draw(prefix: &'static str, tile: Tile, theme: &Theme) -> AnyElement {
             .child(text)
             .test_support()
     };
-    v_flex()
-        .id((prefix, tile.kind as usize))
-        .aria_label(if tile.targets_unchecked {
-            format!("{}. {TARGETS_UNCHECKED}", tile.description)
-        } else {
-            tile.description
-        })
-        .min_w(px(150.))
-        .max_w(px(320.))
+    let description = if tile.targets_unchecked {
+        format!("{}. {TARGETS_UNCHECKED}", tile.description)
+    } else {
+        tile.description
+    };
+    let content = v_flex()
+        .items_start()
+        .min_w(px(126.))
+        .max_w(px(296.))
         .gap_1()
-        .p_3()
-        .rounded(theme.radius)
-        .border_1()
-        .border_color(border)
+        .whitespace_normal()
         .child(
             div()
                 .text_xs()
@@ -111,7 +125,18 @@ fn draw(prefix: &'static str, tile: Tile, theme: &Theme) -> AnyElement {
         .children(
             tile.coverage
                 .map(|coverage| line("coverage", coverage, theme.muted_foreground)),
-        )
-        .test_support()
+        );
+    Button::new((prefix, tile.kind as usize))
+        .accessibility_label(description)
+        .ghost()
+        .h_auto()
+        .p_3()
+        .rounded(theme.radius)
+        .border_1()
+        .border_color(border)
+        .child(content)
+        .on_click(registry::on_click(OpenExternalSecretsKind {
+            kind: tile.kind.kind().to_owned(),
+        }))
         .into_any_element()
 }

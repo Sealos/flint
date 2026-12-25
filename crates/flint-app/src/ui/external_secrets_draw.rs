@@ -38,7 +38,11 @@ pub struct Drawing<'a, 'b> {
 }
 
 impl Drawing<'_, '_> {
-    fn block(&mut self, key: impl Into<SharedString>, child: impl IntoElement) -> Stateful<Div> {
+    pub fn block(
+        &mut self,
+        key: impl Into<SharedString>,
+        child: impl IntoElement,
+    ) -> Stateful<Div> {
         self.reveals.block(key, child, self.cx)
     }
 
@@ -58,7 +62,14 @@ impl Drawing<'_, '_> {
         (self.width).is_some_and(|width| width - SCREEN_PADDING < self.whole(columns))
     }
 
-    fn list(&self, name: &str, columns: &[Column], room: Room) -> Stateful<Div> {
+    /// A list with its heading: `columns`, then the heading of what is beside its rows.
+    fn list(
+        &self,
+        name: &str,
+        columns: &[Column],
+        after: Option<AnyElement>,
+        room: Room,
+    ) -> Stateful<Div> {
         let cluster = self.set.then_some(CLUSTER_COLUMN);
         let columns: Vec<Column> = cluster.into_iter().chain(columns.iter().copied()).collect();
         v_flex()
@@ -66,7 +77,11 @@ impl Drawing<'_, '_> {
             .w_full()
             .min_w_0()
             .gap_px()
-            .child(with_refresh(heading(&columns, self.theme), None, room))
+            .child(with_refresh(
+                with_read_by(heading(&columns, self.theme), after),
+                None,
+                room,
+            ))
     }
 }
 
@@ -137,7 +152,8 @@ const NAME_WIDTH: f32 = 240.;
 const GAP: f32 = 12.;
 /// Left and right of what the screen shows (`p_4`).
 const SCREEN_PADDING: f32 = 32.;
-/// The stores' columns at their narrowest, with the gaps between them and the row's padding.
+/// The stores' columns and Read by at their narrowest, with the gaps between them and the row's
+/// padding.
 const WIDE_STORES: f32 = 538.;
 /// The same for what needs attention.
 const WIDE_ATTENTION: f32 = 474.;
@@ -303,9 +319,9 @@ pub fn attention_list(
     let mut list = match narrow {
         true => {
             let [_, name, _, failure, _] = ATTENTION_COLUMNS;
-            on.list("attention", &[name, failure], room)
+            on.list("attention", &[name, failure], None, room)
         }
-        false => on.list("attention", &ATTENTION_COLUMNS, room),
+        false => on.list("attention", &ATTENTION_COLUMNS, None, room),
     };
     // The group whose "show more" comes after its last child.
     let mut open_group: Option<(&str, usize)> = None;
@@ -469,13 +485,16 @@ fn more_rows(id: String, list: &str, left: Left, theme: &Theme) -> impl IntoElem
         )
 }
 
-const STORE_COLUMNS: [Column; 6] = [
+/// The width of the Read by buttons beside the rows of the stores table: the column's narrowest
+/// width and the gap before it.
+const READ_BY_WIDTH: f32 = 60. + GAP;
+
+const STORE_COLUMNS: [Column; 5] = [
     column("Kind", Some(150.), 84.),
     column("Name", None, 90.),
     column("Namespace", Some(130.), 68.),
     column("Provider", Some(110.), 60.),
     column("Status", Some(115.), 96.),
-    column("Read by", Some(100.), 60.),
 ];
 
 /// The stores table.
@@ -497,14 +516,22 @@ pub fn stores_table(
         },
         row: if narrow { 300. } else { on.whole(WIDE_STORES) },
     };
+    // The Cluster column of a narrow set takes the room of Read by, which then goes below its row.
+    let read_by_below = narrow && on.set;
+    let read_by = (!read_by_below).then(|| {
+        div()
+            .px_1()
+            .text_xs()
+            .text_color(on.theme.muted_foreground)
+            .child("Read by")
+            .into_any_element()
+    });
     let mut list = match narrow {
         true => {
-            let [_, name, _, _, status, readers] = STORE_COLUMNS;
-            // The Cluster column of a set takes the room of the last one.
-            let columns = [name, status, readers];
-            on.list("stores", &columns[..if on.set { 2 } else { 3 }], room)
+            let [_, name, _, _, status] = STORE_COLUMNS;
+            on.list("stores", &[name, status], read_by, room)
         }
-        false => on.list("stores", &STORE_COLUMNS, room),
+        false => on.list("stores", &STORE_COLUMNS, read_by, room),
     };
     for item in items {
         let row = item.row;
@@ -522,7 +549,17 @@ pub fn stores_table(
                 on.read_only.or(row.refresh_off.as_deref()),
             )
         });
-        let drawn = with_refresh(store_row(item, narrow, on.theme), refresh, room);
+        let read_by = read_by_button(item, read_by_below).into_any_element();
+        let (beside, below) = match read_by_below {
+            true => (None, Some(h_flex().pl_4().child(read_by))),
+            false => (Some(read_by), None),
+        };
+        let drawn = with_read_by(store_row(item, narrow, on.theme), beside);
+        let drawn = v_flex()
+            .w_full()
+            .min_w_0()
+            .child(with_refresh(drawn, refresh, room))
+            .children(below);
         list = list.child(on.block(item.id.to_owned(), drawn));
     }
     list.children(more_of_list("stores", STORES_LIST, left, on))
@@ -530,7 +567,7 @@ pub fn stores_table(
 }
 
 fn store_row(item: &Item<'_, StoreRow>, narrow: bool, theme: &Theme) -> impl IntoElement + use<> {
-    let [kind, name, namespace, provider, status, readers] = STORE_COLUMNS;
+    let [kind, name, namespace, provider, status] = STORE_COLUMNS;
     let row = item.row;
     let shown_name = match narrow {
         true => placed_name(row.namespace.as_deref(), &row.name),
@@ -572,16 +609,44 @@ fn store_row(item: &Item<'_, StoreRow>, narrow: bool, theme: &Theme) -> impl Int
                         })
                         .id(SharedString::from(format!("{}/status", item.id)))
                         .test_support(),
-                )
-                .when(!narrow || item.member.is_none(), |el| {
-                    el.child(
-                        cell(readers, row.readers_text(), theme)
-                            .id(SharedString::from(format!("{}/read-by", item.id)))
-                            .test_support(),
-                    )
-                }),
+                ),
             item.id,
             item.description.clone(),
         ))
         .on_click(registry::on_click(row.open.clone()))
+}
+
+/// `row`, or the stores' heading, with its Read by beside it, when that is where it goes.
+fn with_read_by(row: impl IntoElement, read_by: Option<AnyElement>) -> Div {
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .child(div().flex_1().min_w_0().child(row))
+        .children(read_by.map(|el| div().flex_none().w(at_base(READ_BY_WIDTH)).child(el)))
+}
+
+/// How many `ExternalSecret`s read from the store `item`, as a button that opens their list. Off
+/// where they could not be listed. `named` where no heading says what the number is.
+fn read_by_button(item: &Item<'_, StoreRow>, named: bool) -> impl IntoElement + use<> {
+    let row = item.row;
+    let on = item
+        .member
+        .map_or_else(String::new, |member| format!(" on {}", member.shown));
+    Button::new(SharedString::from(format!("{}/read-by", item.id)))
+        .label(match named {
+            true => format!("Read by {}", row.readers_text()),
+            false => row.readers_text(),
+        })
+        .accessibility_label(format!(
+            "Read by {}: open the ExternalSecrets that read from {} {}{on}",
+            row.readers_text(),
+            row.kind.kind(),
+            row.name
+        ))
+        .ghost()
+        .xsmall()
+        .disabled(row.open_readers.is_none())
+        .when_some(row.open_readers.clone(), |el, open| {
+            el.on_click(registry::on_click(open))
+        })
 }
