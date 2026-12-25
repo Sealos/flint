@@ -4,10 +4,12 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use super::{ClusterManager, Internal};
 use crate::cluster::{self, SafeErrorText, ServerVersion, context_fingerprint};
 use crate::connection::policy::CredentialAccess;
+use crate::credential::CredentialSource;
 use crate::handle::{Command, ConnectionState, CoreConfig};
 use crate::kubeconfig::{FileRead, load};
 use crate::protection::{ClusterClients, SessionUnlocks};
@@ -155,7 +157,7 @@ impl Sequence {
     async fn step(&mut self, random: &mut Random) -> Step {
         let at = random.below(IDS.len());
         let id = IDS[at].to_owned();
-        match random.below(20) {
+        match random.below(25) {
             0..=3 => {
                 let user = random.below(USERS.len());
                 self.trace.push(format!("edit {id} to {user}"));
@@ -223,8 +225,10 @@ impl Sequence {
                     self.trace.push("connect as shown before".to_owned());
                     let shown = self.manager.cluster(IDS[at]).map(|slot| &slot.state);
                     // Made on the same slot and definition, it is an answer: to what is still
-                    // shown, or by selecting the cluster from another one.
+                    // shown, or by selecting the cluster from another one. One made while the
+                    // file couldn't be read is none.
                     let answers = self.readable(at)
+                        && state != ConnectionState::AwaitingConfirmation
                         && (self.selected() != Some(at) || shown == Some(&state))
                         && self.click_on(at).is_some_and(|now| same(&now, &click));
                     self.manager.handle_command(click).await;
@@ -251,19 +255,61 @@ impl Sequence {
                     self.known[at].up = None;
                 }
             }
-            _ => self.finish_an_attempt(random.below(3) > 0).await,
+            18 => {
+                let ids = match random.below(3) {
+                    0 => Vec::new(),
+                    _ => IDS[..2].iter().map(|id| (*id).to_owned()).collect(),
+                };
+                self.trace.push(format!("open the set {ids:?}"));
+                self.manager.set_running_set(ids);
+            }
+            19..=20 => {
+                self.trace.push("the members' turn".to_owned());
+                let later = Instant::now() + Duration::from_secs(3600);
+                self.manager.tick_members(later);
+                self.manager.pump_members(later);
+            }
+            21 => {
+                if self.listed(at) {
+                    self.trace.push(format!("a log tab of {id} reads"));
+                    let pin = self.manager.session_pin(&id);
+                    let _ = self.manager.log_client(&id, &pin);
+                }
+            }
+            _ => {
+                let nth = random.below(IDS.len());
+                self.finish_an_attempt(nth, random.below(3) > 0).await;
+            }
         }
         Step::Other
     }
 
-    /// Ends the attempt of the first cluster that connects.
-    async fn finish_an_attempt(&mut self, connects: bool) {
+    /// Whether the program of `slot`'s attempt or connection may start now. No consent and no
+    /// Sign in click is part of a sequence, so only the person's choice allows that.
+    fn may_run(&self, slot: &super::Cluster) -> bool {
+        slot.fingerprint
+            .is_some_and(|definition| self.programs[&definition])
+            && slot.access.grant(CredentialSource::Plugin).allowed()
+    }
+
+    /// Ends one of the attempts under way. One whose program may not run is refused, as it would
+    /// be for real.
+    async fn finish_an_attempt(&mut self, nth: usize, connects: bool) {
         let connecting = |slot: &&super::Cluster| slot.state == ConnectionState::Connecting;
-        let Some(slot) = self.manager.clusters.iter().find(connecting) else {
+        let under_way: Vec<_> = self.manager.clusters.iter().filter(connecting).collect();
+        if under_way.is_empty() {
             return;
-        };
+        }
+        let slot = under_way[nth % under_way.len()];
         let (cluster, attempt) = (slot.info.name.clone(), slot.attempt);
+        let refused = slot.fingerprint.is_some_and(|d| self.programs[&d]) && !self.may_run(slot);
+        let connects = connects && !refused;
         self.trace.push(format!("{cluster} connects: {connects}"));
+        if refused {
+            let cluster = cluster.clone();
+            let message = Internal::AttemptRejected { cluster, attempt };
+            self.manager.handle_internal(message).await;
+        }
         let result = if connects {
             let (clients, credential) = self.clients.clone();
             let version = ServerVersion {
@@ -294,6 +340,7 @@ impl Sequence {
     /// What is wrong after `step`, if something is.
     fn check(&mut self, step: Step) -> Result<(), String> {
         let selected = self.selected();
+        let may_run = IDS.map(|id| (self.manager.cluster(id)).is_some_and(|s| self.may_run(s)));
         for at in 0..IDS.len() {
             let readable = self.readable(at);
             let slot = self.manager.cluster(IDS[at]);
@@ -316,11 +363,16 @@ impl Sequence {
             }
             let Some(slot) = slot else { continue };
             let runs = shown.is_some_and(|definition| self.programs[&definition]);
-            if slot.state == ConnectionState::Connecting && slot.attempt != known.attempt {
-                known.attempt = slot.attempt;
-                known.up = None;
-                if runs && known.agreed != shown && known.ran != shown {
-                    return Err(format!("a program runs unanswered{}", known.asked));
+            if slot.state == ConnectionState::Connecting {
+                let started = slot.attempt != known.attempt;
+                if started {
+                    known.attempt = slot.attempt;
+                    known.up = None;
+                }
+                // Asked of an attempt that goes on too: its role changes with the selection.
+                if may_run[at] && known.agreed != shown && known.ran != shown {
+                    let how = if started { "runs" } else { "goes on to run" };
+                    return Err(format!("a program {how} unanswered{}", known.asked));
                 }
             }
             let up = matches!(

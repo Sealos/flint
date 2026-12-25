@@ -10,6 +10,7 @@ use super::{Changed, ClusterManager, Internal};
 use crate::auth_plugin::tests::FakePlugin;
 use crate::cluster::SafeErrorText;
 use crate::connection::member::MemberState;
+use crate::connection::policy::Role;
 use crate::handle::{Command, ConnectionState, CoreConfig};
 use crate::keep_watching::{KeepWatching, SignIn};
 use crate::protection::SessionUnlocks;
@@ -951,4 +952,71 @@ async fn a_program_named_with_spaces_alone_asks() {
             assert!(!matches!(*background, SignIn::Plugin(_) | SignIn::Static));
         }
     }
+}
+
+// Put back while its own attempt in the background is still on its way to the program: that attempt
+// does not become the selected cluster's.
+#[tokio::test]
+async fn an_attempt_under_way_when_a_member_is_put_back_runs_nothing() {
+    let plugin = token_plugin();
+    let setup = Setup::new().await;
+    let mut manager = setup.connected(TOKEN).await;
+    open_set(&mut manager);
+    setup.edit(&mut manager, &plugin.user_yaml()).await;
+    assert!(put_back(&mut manager, "other"));
+    manager.pump_members(std::time::Instant::now() + Duration::from_secs(3600));
+    assert!(matches!(state(&manager), ConnectionState::Connecting));
+
+    assert!(put_back(&mut manager, "dev"));
+    let_run(&mut manager).await;
+    assert_eq!(asked_command(&manager), Some(&*command_of(&plugin)));
+    assert_eq!(plugin.starts().len(), 0);
+
+    let click = answer(&manager);
+    manager.handle_command(click).await;
+    run_until(&mut manager, "connected", connected).await;
+    assert_eq!(plugin.starts().len(), 1);
+    assert_eq!(*manager.members["dev"].state(), MemberState::Live);
+}
+
+// The same for the attempt an open log tab starts for a cluster edited in the background.
+#[tokio::test]
+async fn an_attempt_a_log_tab_started_runs_nothing_once_its_cluster_is_put_back() {
+    let plugin = token_plugin();
+    let setup = Setup::new().await;
+    let mut manager = setup.connected(TOKEN).await;
+    manager.activate("other".to_owned());
+    setup.edit(&mut manager, &plugin.user_yaml()).await;
+    let pin = manager.session_pin("dev");
+    assert!(manager.log_client("dev", &pin).is_err());
+    assert!(matches!(state(&manager), ConnectionState::Connecting));
+
+    assert!(put_back(&mut manager, "dev"));
+    let_run(&mut manager).await;
+    assert_eq!(asked_command(&manager), Some(&*command_of(&plugin)));
+    assert_eq!(plugin.starts().len(), 0);
+}
+
+// A background attempt under consent for exactly the new definition is one the person agreed to. Its
+// program runs already, so it goes on, and once it is up the cluster is selected like any other.
+#[tokio::test]
+async fn a_consented_attempt_under_way_goes_on_when_its_cluster_is_selected() {
+    let plugin = token_plugin();
+    let setup = Setup::new().await;
+    let mut manager = setup.connected(TOKEN).await;
+    manager.activate("other".to_owned());
+    setup.edit(&mut manager, &plugin.user_yaml()).await;
+    // The set first: its member's own connection is then the one made under the consent.
+    open_set(&mut manager);
+    allow(&mut manager).await;
+    manager.pump_members(std::time::Instant::now() + Duration::from_secs(3600));
+    let launched = |manager: &ClusterManager| {
+        let access = &manager.cluster("dev").unwrap().access;
+        access.unattended() && access.launched()
+    };
+    run_until(&mut manager, "started", launched).await;
+    assert!(put_back(&mut manager, "dev"));
+    run_until(&mut manager, "connected", connected).await;
+    assert_eq!(plugin.starts().len(), 1);
+    assert_eq!(manager.connection_role("dev"), Role::Foreground);
 }
