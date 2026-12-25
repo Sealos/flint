@@ -768,3 +768,62 @@ async fn a_definition_changed_with_the_proxy_setting_asks() {
     assert_eq!(asked_command(&manager), Some(&*command_of(&second)));
     assert_eq!((first.starts().len(), second.starts().len()), (1, 0));
 }
+
+// While the file that asks can't be read, the cluster shows that and no question, also where a
+// later file gives it another server. No click or selection in that time is an answer, and the
+// question is back with the file, for the definition then in it.
+#[tokio::test]
+async fn an_unreadable_file_hides_the_question_until_it_is_back() {
+    let (second, third, fallback) = (token_plugin(), token_plugin(), token_plugin());
+    for later_file in [false, true] {
+        let setup = Setup::new().await;
+        let mut manager = setup.manager(TOKEN).await;
+        if later_file {
+            let later = setup.dir.path().join("later");
+            let elsewhere = setup
+                .yaml(&fallback.user_yaml())
+                .replace(&setup.server, &api().await);
+            std::fs::write(&later, elsewhere).unwrap();
+            manager.kubeconfig_paths.push(later);
+            manager.reload_kubeconfig().await;
+        }
+        manager.activate("dev".to_owned());
+        run_until(&mut manager, "connected", connected).await;
+        setup.edit(&mut manager, &second.user_yaml()).await;
+        let asked = answer(&manager);
+
+        let hidden = |manager: &ClusterManager| {
+            assert!(manager.paused("dev"));
+            assert_eq!(*state(manager), ConnectionState::AwaitingConfirmation);
+        };
+        setup.write(&mut manager, "clusters: [oops").await;
+        hidden(&manager);
+        for click in [asked, answer(&manager), Command::Activate("dev".to_owned())] {
+            manager.handle_command(click).await;
+            hidden(&manager);
+        }
+        manager.activate("other".to_owned());
+        manager.activate("dev".to_owned());
+        hidden(&manager);
+        // Another load that changes nothing about that.
+        setup.write(&mut manager, "clusters: [oops, again").await;
+        let_run(&mut manager).await;
+        hidden(&manager);
+
+        setup.edit(&mut manager, &second.user_yaml()).await;
+        assert_eq!(asked_command(&manager), Some(&*command_of(&second)));
+        setup.write(&mut manager, "clusters: [oops").await;
+        hidden(&manager);
+        setup.edit(&mut manager, &third.user_yaml()).await;
+        let_run(&mut manager).await;
+        assert_eq!(asked_command(&manager), Some(&*command_of(&third)));
+
+        // Back without a program, it ends as any question does.
+        setup.write(&mut manager, "clusters: [oops").await;
+        setup.edit(&mut manager, TOKEN).await;
+        run_until(&mut manager, "connected", connected).await;
+        for plugin in [&second, &third, &fallback] {
+            assert_eq!(plugin.starts().len(), 0);
+        }
+    }
+}

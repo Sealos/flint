@@ -380,6 +380,36 @@ async fn a_question_not_on_screen_is_shown_before_it_is_answered(cx: &mut TestAp
     program.assert_did_not_run(cx);
 }
 
+// covers UP-06: once the edited file can't be read, the screen says that instead, with no Connect
+// that would do nothing, and the question comes back with the file.
+#[gpui_kit::test]
+async fn an_unreadable_file_replaces_the_question(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let program = Program::new(dir.path(), "cloud-login");
+    beta_edited_to(cx, &t, &program).await;
+    t.wait_for_element(cx, "connection-command").await;
+    let path = dir.path().join("kubeconfig");
+    let edited = std::fs::read_to_string(&path).unwrap();
+    let core = t.model.read_with(cx, |model, _| model.core().clone());
+
+    std::fs::write(&path, "clusters: [oops").unwrap();
+    core.reload_kubeconfig().await.unwrap();
+    t.wait_for_element(cx, "connection-waiting").await;
+    for gone in ["connection-command", "connection-error", "connection-retry"] {
+        assert!(t.find(cx, gone).is_none(), "{gone}");
+    }
+    let offered = t.available(cx);
+    assert!(!offered.contains(&"workspace::RetryConnection"));
+    program.assert_did_not_run(cx);
+
+    std::fs::write(&path, edited).unwrap();
+    core.reload_kubeconfig().await.unwrap();
+    t.wait_for_element(cx, "connection-command").await;
+    assert_eq!(t.label(cx, "connection-retry").as_deref(), Some("Connect"));
+    program.assert_did_not_run(cx);
+}
+
 // covers UP-06: a command of any length can be read to its end, by the wheel and, once Tab reached
 // it, by the keys, with Connect in view all the time.
 #[gpui_kit::test]

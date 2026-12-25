@@ -3246,6 +3246,13 @@ impl ClusterManager {
             ConnectionState::Disconnected if paused && slot.client.is_none() => {
                 slot.state = ConnectionState::AwaitingConfirmation;
             }
+            // What it asks is about a definition the files may not give any more, beside the server
+            // of whatever they give now. The load that ends the pause asks anew.
+            ConnectionState::Failed(why)
+                if paused && slot.client.is_none() && why.waits_for_connect() =>
+            {
+                slot.state = ConnectionState::AwaitingConfirmation;
+            }
             ConnectionState::Failed(_)
                 if paused && slot.client.is_none() && !slot.awaits_selection =>
             {

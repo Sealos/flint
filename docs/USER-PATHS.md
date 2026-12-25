@@ -126,8 +126,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   clusters flicker away.
 - An edit that changes the selected cluster's definition (its context, cluster or user entry) ends its connection, and
   a write reviewed before is refused.
-  - If signing in on the new definition runs a program (an exec plugin, or a `gcp` auth provider with a command), nothing connects and
-    nothing runs until I click **Connect**. The main area and the row say "Not connected" and that the definition
+  - If signing in on the new definition runs a program (an exec plugin, or a `gcp` auth provider with a command),
+    nothing connects and nothing runs until I click **Connect**. The main area and the row say "Not connected" and that the definition
     changed. The main area shows the whole command as the kubeconfig sets it, with what looks secret hidden, and the
     names of the variables the entry sets; a long one scrolls, by keyboard too. Retry Connection (⌘R) is the same as
     Connect while the question is on screen. Behind Home, Recordings, the Action Log, Settings or a maximized dock it
@@ -138,6 +138,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
     newest definition. Selecting the cluster again where it is selected shows the question and answers nothing.
     Selecting it from another cluster connects it, as selecting any cluster does. Where Flint itself puts it back as
     the selection, or opens an alert or a problem of it, it is selected with its question still open.
+  - While the file can't be read, the main area says that instead of asking, and nothing I pick answers. Once it can be
+    read, the question is back for the definition then in it.
   - Back on exactly the definition that was connected before, the cluster connects by itself: that program ran already.
     One that never connected is asked about.
   - If the new definition runs no program, the cluster connects by itself. So does one whose auth provider uses a token

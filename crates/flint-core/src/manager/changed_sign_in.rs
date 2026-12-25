@@ -249,14 +249,21 @@ impl ClusterManager {
         }
     }
 
-    /// The person selected `id`, which answers its question if it asks: it may connect on the
+    /// The person selected `id`, which answers its question if it shows one: it may connect on the
     /// definition it shows, or, while an unreadable file hides that, on the one last confirmed.
     pub(super) fn select_changed(&mut self, id: &str) {
         let Some(shown) = self.cluster(id).map(|slot| slot.fingerprint) else {
             return;
         };
         self.keep_left_question(id);
-        self.changed_sign_in.left.remove(id);
+        let left = self.changed_sign_in.left.remove(id);
+        // Its question is hidden while a file can't be read, so this is no answer to it.
+        if self.paused(id) && (left.is_some() || self.changed_sign_in.asks(id)) {
+            if left.is_some() {
+                self.changed_sign_in.in_use = left;
+            }
+            return;
+        }
         if self.changed_sign_in.asks(id) {
             self.changed_sign_in.asking = None;
         }
@@ -287,6 +294,7 @@ impl ClusterManager {
             slot.awaits_selection = !connects;
             slot.state = waited.unwrap_or(ConnectionState::Disconnected);
         }
+        self.show_pause_state(id);
         self.tell_state(id);
         if connects {
             self.apply_member(id, MemberEvent::ConnectionLost, Instant::now());
@@ -305,8 +313,8 @@ impl ClusterManager {
         let stands = self
             .cluster(&id)
             .is_none_or(|slot| slot.generation == generation && slot.fingerprint == fingerprint);
-        // A question an unreadable file hides is not on screen.
-        if !stands || (self.changed_sign_in.asks(&id) && self.paused(&id)) {
+        // While a file can't be read, the cluster shows that instead of what it asks.
+        if !stands || (self.waits_for_answer(&id) && self.paused(&id)) {
             self.tell_state(&id);
             return;
         }
