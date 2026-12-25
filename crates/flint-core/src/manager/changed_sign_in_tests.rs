@@ -159,7 +159,7 @@ fn asked_command(manager: &ClusterManager) -> Option<&str> {
 /// A click on Connect under the question on show now.
 fn answer(manager: &ClusterManager) -> Command {
     let slot = manager.cluster("dev").unwrap();
-    Command::ConnectChanged {
+    Command::ActivateShown {
         cluster: "dev".to_owned(),
         generation: slot.generation,
         fingerprint: slot.fingerprint,
@@ -191,12 +191,17 @@ async fn an_edit_to_a_program_asks_and_runs_nothing_until_the_click() {
         let text = question(&manager).unwrap().to_string();
         assert!(text.contains("runs plugin to sign in"), "{text}");
 
-        // Nothing else is an answer: more loads, a request for its client, and selecting it
-        // where it is selected.
+        // Nothing but a selection is an answer: not more loads, nor a request for its client.
         setup.edit(&mut manager, &new.user_yaml()).await;
         manager.ensure_connected("dev");
         manager.reconnect_active("dev");
-        manager.activate("dev".to_owned());
+        let slot = manager.cluster("dev").unwrap();
+        let (shown, generation) = (
+            slot.summary(&manager.contexts, false, false),
+            slot.generation,
+        );
+        let opened = manager.activate_pinned("dev".to_owned(), &shown.read_pin(), generation, 0);
+        assert!(opened.is_ok(), "what it lists can be opened");
         let_run(&mut manager).await;
         assert!(question(&manager).is_some());
         assert_eq!((new.starts().len(), old.starts().len()), (0, ran));
@@ -403,6 +408,7 @@ async fn selecting_during_a_pause_agrees_to_the_confirmed_definition_only() {
         setup.write(&mut manager, "clusters: [oops").await;
         assert!(manager.paused("dev"));
         manager.activate("dev".to_owned());
+        let paused_click = answer(&manager);
         let_run(&mut manager).await;
         assert_eq!((first.starts().len(), fallback.starts().len()), (ran, 0));
 
@@ -412,6 +418,10 @@ async fn selecting_during_a_pause_agrees_to_the_confirmed_definition_only() {
             setup.write(&mut manager, none).await;
             let_run(&mut manager).await;
             assert_eq!(asked_command(&manager), Some(&*command_of(&fallback)));
+            // Made before the question came up, on the same definition: no answer to it.
+            manager.handle_command(paused_click).await;
+            let_run(&mut manager).await;
+            assert!(question(&manager).is_some());
         } else {
             setup.edit(&mut manager, &first.user_yaml()).await;
             run_until(&mut manager, "connected", connected).await;
@@ -428,10 +438,8 @@ async fn selecting_from_another_cluster_connects() {
     let setup = Setup::new().await;
     let mut manager = setup.connected(TOKEN).await;
     setup.edit(&mut manager, &plugin.user_yaml()).await;
-    let old_click = answer(&manager);
     manager.activate("other".to_owned());
     assert!(matches!(state(&manager), ConnectionState::Disconnected));
-    manager.handle_command(old_click).await;
     let_run(&mut manager).await;
     assert_eq!(manager.active.as_deref(), Some("other"));
     assert_eq!(plugin.starts().len(), 0);

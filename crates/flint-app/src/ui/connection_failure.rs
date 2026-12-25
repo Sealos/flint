@@ -102,23 +102,21 @@ pub(super) fn copied_error(info: &ContextInfo, error: &SafeErrorText) -> String 
     flint_core::redact::hide_server_credentials(&lines.join("\n"))
 }
 
-/// The question a cluster asks while it waits for a person to connect it on a changed definition:
-/// the slot and definition it is about, which an answer is bound to.
+/// The slot and definition a cluster is shown on, which a click on it is bound to.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ConnectQuestion {
+pub(super) struct ShownDefinition {
     pub(super) cluster: ClusterId,
     pub(super) generation: u64,
     pub(super) fingerprint: Option<u64>,
 }
 
-impl ConnectQuestion {
-    /// The question `cluster`'s screen shows with `error`, if that is one.
-    pub(super) fn of(cluster: &ClusterSummary, error: &SafeErrorText) -> Option<Self> {
-        error.waits_for_connect().then(|| ConnectQuestion {
+impl ShownDefinition {
+    pub(super) fn of(cluster: &ClusterSummary) -> Self {
+        ShownDefinition {
             cluster: cluster.info.name.clone(),
             generation: cluster.generation,
             fingerprint: cluster.fingerprint,
-        })
+        }
     }
 }
 

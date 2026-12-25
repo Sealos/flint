@@ -43,7 +43,7 @@ use super::clusters::{
     connection_stopped, state_label,
 };
 use super::confirm::{self, DialogText};
-use super::connection_failure::{self, ConnectQuestion};
+use super::connection_failure::{self, ShownDefinition};
 use super::connection_progress;
 use super::dashboard::{DashboardEvent, DashboardView, HistoryRange};
 use super::detail::{
@@ -333,7 +333,7 @@ pub struct Workspace {
     cluster: Option<ClusterId>,
     /// The question about a changed definition that the main area shows as last drawn, which is
     /// what Connect answers, by click or by key.
-    connect_question: RefCell<Option<ConnectQuestion>>,
+    connect_question: RefCell<Option<ShownDefinition>>,
     /// The generation of `cluster`'s slot the views are of: a new one (the context started over
     /// in the core, re-pointed or back after being removed) closes them, as a switch does, so
     /// nothing is restored from the old catalog (#255).
@@ -836,7 +836,7 @@ impl Workspace {
         }
         let question = self.connect_question.borrow().clone();
         match question {
-            Some(question) => self.model.update(cx, |m, _| m.connect_changed(question)),
+            Some(question) => self.model.update(cx, |m, _| m.activate_shown(question)),
             None => self.pick_cluster(&SelectCluster { cluster }, window, cx),
         }
     }
@@ -4169,7 +4169,9 @@ impl Workspace {
                     )),
             ),
             (_, Coverage::Failed(error)) => {
-                *self.connect_question.borrow_mut() = ConnectQuestion::of(&cluster, error);
+                *self.connect_question.borrow_mut() = error
+                    .waits_for_connect()
+                    .then(|| ShownDefinition::of(&cluster));
                 centered(connection_failure::failed(
                     &cluster,
                     error,

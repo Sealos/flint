@@ -148,7 +148,8 @@ CLI or a different UI later. And if GPUI ever has to be replaced, the work is li
     was a kubeconfig being written, and ends forwards and plugin runs only then.
   - **Edited sign-ins** (`manager/changed_sign_in.rs`). The selected cluster remembers the definition it was chosen on.
     Where a connection starts, one whose definition is another and runs a program to sign in waits as a moved one does,
-    until `Command::ConnectChanged` names the slot and fingerprint its question was shown for.
+    until it is selected. The app's Connect sends `Command::ActivateShown`, which names the slot and fingerprint on
+    show.
 - Connecting runs the context's auth: client certificates, tokens, and exec plugins (`aws`,
   `gke-gcloud-auth-plugin`, `kubelogin`, …). `kube` handles all of these.
 - **PATH:** apps started from Finder (or from some Linux desktop launchers) do not get the user's shell `PATH`, so

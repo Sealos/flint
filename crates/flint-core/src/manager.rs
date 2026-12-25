@@ -928,11 +928,11 @@ impl ClusterManager {
     async fn handle_command(&mut self, command: Command) {
         match command {
             Command::Activate(id) => self.activate(id),
-            Command::ConnectChanged {
+            Command::ActivateShown {
                 cluster,
                 generation,
                 fingerprint,
-            } => self.connect_changed(&cluster, generation, fingerprint),
+            } => self.activate_shown(cluster, generation, fingerprint),
             Command::CancelConnection {
                 cluster,
                 generation,
@@ -3373,9 +3373,7 @@ impl ClusterManager {
     }
 
     fn activate(&mut self, id: ClusterId) {
-        if !self.select_changed(&id) {
-            return;
-        }
+        self.select_changed(&id);
         // Someone selected or retried a cluster: a prompting plugin resting after a timed-out
         // refresh may run again now.
         crate::auth_plugin::retry_now(&id);
@@ -3461,7 +3459,10 @@ impl ClusterManager {
         if self.disconnects.holds(&id) && self.disconnects.count.ends_write(&id, asked) {
             return Err(ActivationRefused::Disconnected);
         }
-        self.activate(id);
+        // A click on something of the selected cluster's is no answer to what it asks.
+        if !self.shows_question(&id) {
+            self.activate(id);
+        }
         Ok(())
     }
 

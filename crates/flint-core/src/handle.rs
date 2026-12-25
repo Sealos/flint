@@ -86,11 +86,11 @@ pub enum Command {
     /// Make a cluster the active one, connecting it if it is not connected. Selecting a cluster
     /// whose connection failed retries it.
     Activate(ClusterId),
-    /// Connects the selected cluster, which waits for a person because its definition changed
-    /// ([`crate::SafeErrorText::waits_for_connect`]), as its question showed it: on the slot
-    /// `generation` and the definition `fingerprint` ([`ClusterSummary`]). Ignored if either
-    /// changed since, so a click never agrees to a definition other than the one on show.
-    ConnectChanged {
+    /// [`Self::Activate`], only if the cluster is still on the slot `generation` and the definition
+    /// `fingerprint` its [`ClusterSummary`] showed. A selected cluster whose definition changed
+    /// waits for a person before it runs a program to sign in
+    /// ([`crate::SafeErrorText::waits_for_connect`]): this never agrees to one not on show.
+    ActivateShown {
         cluster: ClusterId,
         generation: u64,
         fingerprint: Option<u64>,

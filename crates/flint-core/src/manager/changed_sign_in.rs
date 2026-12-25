@@ -6,10 +6,9 @@
 //! it asks here. In the background a changed definition ends the consent or the Sign in click it
 //! was given for, and the cluster waits for a new one ([`super::member_sign_in`], ADR-0012).
 //!
-//! The answer names the slot and definition the question was shown for
-//! ([`ClusterManager::connect_changed`]). Selecting the cluster again while it asks shows the
-//! question and is no answer to it. Selecting it from another cluster connects it, as selecting
-//! any cluster does.
+//! Selecting the cluster answers, as selecting any cluster connects it. Where the front end shows it
+//! selected already, its Connect, Retry and a pick of its row name the slot and definition on
+//! show ([`ClusterManager::activate_shown`]), so none of them agrees to another one.
 //!
 //! What may connect is asked where a connection starts ([`ClusterManager::ensure_connected`]), so
 //! no retry, reload or pause that ends has to know about it.
@@ -122,6 +121,14 @@ impl ClusterManager {
             return false;
         };
         if self.sign_in_changed_under(&id) {
+            if !self.changed_sign_in.asks(&id) {
+                // The end of a pause can raise it on a slot shown before: a click made on that
+                // slot is none on the question.
+                let generation = self.next_generation();
+                if let Some(slot) = self.cluster_mut(&id) {
+                    slot.generation = generation;
+                }
+            }
             self.ask_before_sign_in(&id);
             return false;
         }
@@ -180,16 +187,20 @@ impl ClusterManager {
         }
     }
 
-    /// The person selected `id`. Returns false if it is selected already and asks: that shows
-    /// the question again and answers nothing. Otherwise it may connect on the definition it
-    /// shows, or, while an unreadable file hides that, on the one last confirmed.
-    pub(super) fn select_changed(&mut self, id: &str) -> bool {
-        if self.changed_sign_in.asks(id) && self.active.as_deref() == Some(id) {
+    /// Whether `id` is selected and asks, saying so once more if it does.
+    pub(super) fn shows_question(&self, id: &str) -> bool {
+        let asks = self.changed_sign_in.asks(id) && self.active.as_deref() == Some(id);
+        if asks {
             self.tell_state(id);
-            return false;
         }
+        asks
+    }
+
+    /// The person selected `id`, which answers its question if it asks: it may connect on the
+    /// definition it shows, or, while an unreadable file hides that, on the one last confirmed.
+    pub(super) fn select_changed(&mut self, id: &str) {
         let Some(shown) = self.cluster(id).map(|slot| slot.fingerprint) else {
-            return true;
+            return;
         };
         if self.changed_sign_in.asks(id) {
             self.changed_sign_in.asking = None;
@@ -200,7 +211,6 @@ impl ClusterManager {
             shown
         };
         self.changed_sign_in.agree(id, definition);
-        true
     }
 
     /// An attempt of `id` starts on `definition`: for the selected cluster, the one in use now.
@@ -228,22 +238,23 @@ impl ClusterManager {
         }
     }
 
-    /// The person agreed to connect selected `id` as its question showed it: on the slot
-    /// `generation` and the definition `fingerprint`. Anything else changes nothing, and the
-    /// question on show is about the newest definition.
-    pub(super) fn connect_changed(&mut self, id: &str, generation: u64, fingerprint: Option<u64>) {
-        let stands = self.active.as_deref() == Some(id)
-            && !self.paused(id)
-            && self.cluster(id).is_some_and(|slot| {
-                slot.generation == generation
-                    && slot.fingerprint == fingerprint
-                    && matches!(&slot.state, ConnectionState::Failed(why) if why.waits_for_connect())
-            });
-        if !stands {
-            self.tell_state(id);
+    /// The person selected `id` as shown to them: on the slot `generation` and the definition
+    /// `fingerprint`. If it is on others by now this changes nothing, and what it shows, a
+    /// question perhaps, is about the newest definition.
+    pub(super) fn activate_shown(
+        &mut self,
+        id: ClusterId,
+        generation: u64,
+        fingerprint: Option<u64>,
+    ) {
+        let stands = self
+            .cluster(&id)
+            .is_none_or(|slot| slot.generation == generation && slot.fingerprint == fingerprint);
+        // A question an unreadable file hides is not on screen.
+        if !stands || (self.changed_sign_in.asks(&id) && self.paused(&id)) {
+            self.tell_state(&id);
             return;
         }
-        self.changed_sign_in.asking = None;
-        self.activate(id.to_owned());
+        self.activate(id);
     }
 }

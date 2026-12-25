@@ -907,7 +907,7 @@ async fn an_edit_to_a_sign_in_program_waits_for_connect() {
         let slot = reloaded(&core).await;
         let command = format!("{} --region eu", program.display());
         assert_eq!(asked_command(&slot), Some(&*command));
-        clicks.push(Command::ConnectChanged {
+        clicks.push(Command::ActivateShown {
             cluster: CONTEXT.to_owned(),
             generation: slot.generation,
             fingerprint: slot.fingerprint,
@@ -916,7 +916,6 @@ async fn an_edit_to_a_sign_in_program_waits_for_connect() {
     let [first, second] = <[Command; 2]>::try_from(clicks).unwrap();
     let quiet = server.arrivals().len();
     core.send(first);
-    core.send(Command::Activate(CONTEXT.to_owned()));
     assert!(core.run_write(review.clone().into_intent()).await.is_err());
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(programs.each_ref().map(|p| runs(p)), [0, 0]);
