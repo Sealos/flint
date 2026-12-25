@@ -1006,9 +1006,8 @@ async fn a_consented_attempt_under_way_goes_on_when_its_cluster_is_selected() {
     let mut manager = setup.connected(TOKEN).await;
     manager.activate("other".to_owned());
     setup.edit(&mut manager, &plugin.user_yaml()).await;
-    // The set first: its member's own connection is then the one made under the consent.
-    open_set(&mut manager);
     allow(&mut manager).await;
+    open_set(&mut manager);
     manager.pump_members(std::time::Instant::now() + Duration::from_secs(3600));
     let launched = |manager: &ClusterManager| {
         let access = &manager.cluster("dev").unwrap().access;

@@ -16,12 +16,17 @@
 //! Nothing else touches it: not a pinned activation ([`ClusterManager::activate_pinned`]), which
 //! opens something of a cluster or puts back a selection, nor a disconnect, nor an unreadable file.
 //!
-//! Every connection start asks the record ([`ClusterManager::waits_for_answer`]), so no retry,
-//! reload or pause that ends has to know about it. What the cluster shows meanwhile is worked out
-//! from the record and the slot each time ([`ClusterManager::question`]).
+//! Until it is gone the cluster is in the background, selected or not
+//! ([`ClusterManager::connection_role`]), so an attempt under way when it is selected gets no leave
+//! to run its program from that. One under consent or a Sign in click for the new definition goes by
+//! its own rules, as in the background. Every connection start asks the record
+//! ([`ClusterManager::waits_for_answer`]), so no retry, reload or pause that ends has to know about
+//! it. What the cluster shows meanwhile is worked out from the record and the slot each time
+//! ([`ClusterManager::question`]).
 
 // module-tests: changed_sign_in_tests.rs (and changed_sign_in_sequence_tests.rs)
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -62,8 +67,20 @@ impl ClusterManager {
     /// The person chose `id` as it is now. No answer while its definition isn't known.
     pub(super) fn answer(&mut self, id: &str) {
         if self.cluster(id).is_some() && !self.paused(id) {
-            self.unanswered.remove(id);
+            self.agreed(id);
             self.moved.lift_watch(id);
+        }
+    }
+
+    /// Nothing about `id`'s definition is unanswered any more: selected, it is in the foreground.
+    pub(super) fn agreed(&mut self, id: &str) {
+        let was_held = self.unanswered.remove(id).is_some();
+        if was_held
+            && self.active.as_deref() == Some(id)
+            && let Some(slot) = self.cluster(id)
+        {
+            // Its own role alone: others may be held while the files are read.
+            slot.access.set_role(self.connection_role(id));
         }
     }
 
@@ -128,8 +145,9 @@ impl ClusterManager {
     }
 
     /// Judges every unanswered change on the load just applied, before it is published. One that
-    /// is over leaves its cluster as the load did, to connect by the usual paths.
-    pub(super) fn judge_changes(&mut self) {
+    /// is over leaves its cluster as the load did, to connect by the usual paths. `paused` names
+    /// the clusters whose definition wasn't known before this load.
+    pub(super) fn judge_changes(&mut self, paused: &HashSet<ClusterId>) {
         let changed: Vec<ClusterId> = self.unanswered.keys().cloned().collect();
         for id in changed {
             let Some(slot) = self.cluster(&id).filter(|_| !self.paused(&id)) else {
@@ -147,16 +165,18 @@ impl ClusterManager {
                 if !change.ran {
                     change.before = None;
                 }
-                if self.ask(&id) {
-                    // The end of a pause can raise it on a slot shown before: a click made on that
-                    // slot is none on the question.
-                    let generation = self.next_generation();
-                    if let Some(slot) = self.cluster_mut(&id)
-                        && !asked
-                        && asks(&slot.state)
-                    {
-                        slot.generation = generation;
-                    }
+                let waits = self.ask(&id);
+                // The end of a pause leaves the slot shown before: a click made on that is none on
+                // the definition known now. A kept feed is bound to its slot, so there only a
+                // question that comes up changes it.
+                let known = paused.contains(&id) && !self.keep.feeds.contains_key(&id);
+                let generation = self.next_generation();
+                if let Some(slot) = self.cluster_mut(&id)
+                    && (known || (!asked && asks(&slot.state)))
+                {
+                    slot.generation = generation;
+                }
+                if waits {
                     continue;
                 }
             }

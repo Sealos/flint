@@ -2339,7 +2339,7 @@ impl ClusterManager {
                     self.keep_watching_acted_on(&cluster);
                 }
                 if connected {
-                    self.unanswered.remove(&cluster);
+                    self.agreed(&cluster);
                     // Discovery runs at every connect; until it is back, a cached result (from an
                     // earlier connection) keeps the navigation and watches going.
                     self.start_discovery(&cluster);
@@ -3437,8 +3437,13 @@ impl ClusterManager {
         // background attempt under its consent has not started its program yet: the selected
         // cluster's sign-in goes ahead of queued background runs, with the foreground deadline.
         let runs_a_command = self.definition_runs_a_command(&id);
+        // Nor does one under neither become a selected cluster's while a change is unanswered: it
+        // gives way to the question.
         if self.cluster(&id).is_some_and(|slot| {
             slot.access.signed_in_once_access()
+                || (unanswered
+                    && !slot.access.unattended()
+                    && matches!(slot.state, ConnectionState::Connecting))
                 || (runs_a_command
                     && slot.access.unattended()
                     && matches!(slot.state, ConnectionState::Connecting)
@@ -3962,7 +3967,7 @@ impl ClusterManager {
         if let Some(id) = &retry_replaced {
             self.retry_replaced(id);
         }
-        self.judge_changes();
+        self.judge_changes(&paused);
         // Before anything reports this load, so no context is shown paused with a feed running.
         self.stop_unwanted_telemetry();
         self.arm_set_ticker();

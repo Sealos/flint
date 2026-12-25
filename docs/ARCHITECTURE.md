@@ -149,10 +149,11 @@ CLI or a different UI later. And if GPUI ever has to be replaced, the work is li
     away, leaves one record of that per context. Only four things clear it: the person selects the cluster from another
     one or connects it as shown, while the files can be read; it is back on the definition it was connected on before;
     the new one runs no program and came from no other file; or it connected on it under consent bound to it. Every
-    connection start asks the record. An unselected cluster goes by the background's rules instead, unless its
-    definition moved to another file. The question on show is worked out from the record and the slot, and stored
-    nowhere. The app's Connect sends `Command::ActivateShown`, which names the slot and fingerprint on show; a pinned
-    activation clears nothing.
+    connection start asks the record, and until it is gone even the selected cluster has the background role, so an
+    attempt under way when it is selected may not run its program because of that. An unselected cluster goes by the
+    background's rules instead, unless its definition moved to another file. The question on show is worked out from the
+    record and the slot, and stored nowhere. The app's Connect sends `Command::ActivateShown`, which names the slot and
+    fingerprint on show; a pinned activation clears nothing.
 - Connecting runs the context's auth: client certificates, tokens, and exec plugins (`aws`,
   `gke-gcloud-auth-plugin`, `kubelogin`, …). `kube` handles all of these.
 - **PATH:** apps started from Finder (or from some Linux desktop launchers) do not get the user's shell `PATH`, so
