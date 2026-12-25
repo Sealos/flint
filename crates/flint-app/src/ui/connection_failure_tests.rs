@@ -4,6 +4,7 @@ use flint_core::api_error::{ProxyFailure, Transport};
 use flint_core::cluster::ClusterError;
 use flint_core::kubeconfig::ContextInfo;
 use flint_core::{ConnectionState, Event, FailureKind, ProxySource};
+use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, ClipboardItem, TestAppContext, px};
 use serde_json::{Value, json};
 
