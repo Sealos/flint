@@ -674,8 +674,8 @@ fn provider(name: &str, config: &[(&str, &str)]) -> String {
     format!("    auth-provider:\n      name: {name}\n      config:\n{config}")
 }
 
-// Only an entry whose sign-in runs a program asks. A provider that uses its own token, one Flint
-// can't use and a missing user say what they said before, and a token rewritten in the entry, as
+// Only an entry whose sign-in runs a program asks. A provider that uses its own token and a missing
+// user connect, one Flint can't use fails with its error, all as before, and a token rewritten in the entry, as
 // `kubectl` does at each refresh, interrupts nothing.
 #[tokio::test]
 async fn an_entry_that_runs_no_program_does_not_ask() {
@@ -705,7 +705,8 @@ async fn an_entry_that_runs_no_program_does_not_ask() {
             )),
             false,
         ),
-        (missing, false),
+        // kube goes on without a credential, as `kubectl` does.
+        (missing, true),
     ] {
         let mut manager = setup
             .connected(&provider("oidc", &[("id-token", "a")]))
