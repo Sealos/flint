@@ -11,7 +11,7 @@ use flint_core::handle::{
     ClustersSnapshot, Command, ConnectionState, CoreConfig, CoreHandle, Event,
 };
 use flint_core::settings::ClusterPin;
-use flint_core::{Settings, SlotBinding, WatchMode};
+use flint_core::{ClusterSummary, Settings, SlotBinding, WatchMode};
 use flint_e2e::fake_api::{
     AccessPolicy, CONTEXT, FakeApiServer, Fault, Gvr, Verb, write_kubeconfigs,
 };
@@ -22,8 +22,8 @@ struct Core {
     handle: CoreHandle,
     server: Option<String>,
     events: Events,
-    /// The slot and definition the cluster list showed last, as a pane follows them.
-    shown: Mutex<Option<SlotBinding>>,
+    /// The context as the cluster list showed it last, as a pane follows it.
+    shown: Mutex<Option<ClusterSummary>>,
     kubeconfig: PathBuf,
     _dir: tempfile::TempDir,
 }
@@ -88,29 +88,34 @@ fn check(namespace: Option<&str>, resource: &str, verb: &str) -> AccessCheck {
     }
 }
 
-fn note_shown(shown: &Mutex<Option<SlotBinding>>, list: &ClustersSnapshot) {
+fn note_shown(shown: &Mutex<Option<ClusterSummary>>, list: &ClustersSnapshot) {
     let now = list.clusters.iter().find(|c| c.info.name == CONTEXT);
-    *shown.lock().unwrap() = now.map(|c| c.slot_binding());
+    *shown.lock().unwrap() = now.cloned();
 }
 
 impl Core {
-    /// The slot and definition shown now, from the cluster lists the core has sent so far.
+    /// The slot and definition shown now.
     async fn on(&self) -> Option<SlotBinding> {
+        self.summary().await.map(|shown| shown.slot_binding())
+    }
+
+    /// The context as shown now, from the cluster lists the core has sent so far.
+    async fn summary(&self) -> Option<ClusterSummary> {
         while !self.events.is_empty() {
             if let Event::ClustersChanged(list) = self.events.recv().await.expect("core running") {
                 note_shown(&self.shown, &list);
             }
         }
-        *self.shown.lock().unwrap()
+        self.shown.lock().unwrap().clone()
     }
 
     /// Connects the selected context on the definition shown now, as its Connect does.
     async fn connect_shown(&self) {
-        let on = self.on().await.expect("the context is listed");
+        let shown = self.summary().await.expect("the context is listed");
         self.handle.send(Command::ActivateShown {
             cluster: CONTEXT.to_owned(),
-            generation: on.generation,
-            fingerprint: Some(on.definition),
+            generation: shown.generation,
+            fingerprint: shown.fingerprint,
         });
     }
 
@@ -406,7 +411,8 @@ async fn a_changed_member_credential_sends_no_check() {
     feed_settled(&api, 0, &log).await;
     let replaced = api.arrivals().len();
     core.handle.reload_kubeconfig().await.unwrap();
-    core.handle.send(Command::Activate(CONTEXT.to_owned()));
+    assert_eq!(launches(&log), 0, "the edited definition waits for Connect");
+    core.connect_shown().await;
     let delete = check(Some("demo"), "deployments", "delete");
     assert_eq!(settled(&core, delete).await, Access::Allowed);
     feed_settled(&api, replaced, &log).await;

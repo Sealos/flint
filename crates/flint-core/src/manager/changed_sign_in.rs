@@ -20,7 +20,7 @@
 //! reload or pause that ends has to know about it. What the cluster shows meanwhile is worked out
 //! from the record and the slot each time ([`ClusterManager::question`]).
 
-// module-tests: changed_sign_in_tests.rs, changed_sign_in_sequence_tests.rs
+// module-tests: changed_sign_in_tests.rs (and changed_sign_in_sequence_tests.rs)
 
 use std::path::PathBuf;
 use std::time::Instant;
