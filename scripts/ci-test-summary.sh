@@ -51,7 +51,8 @@ if [ -n "$failed" ]; then
     { if (n < per && shown < total) { print; n++; shown++ } else cut++ }
     END { note() }
   ' <<<"$clean")
-  if [ -n "${details//[[:space:]]/}" ]; then
+  # Not by removing the spaces: with a long line, macOS's bash 3.2 did not finish that in an hour.
+  if [[ $details == *[![:space:]]* ]]; then
     echo "Their output (at most $per_test lines each):"
     echo
     fence <<<"$details"
