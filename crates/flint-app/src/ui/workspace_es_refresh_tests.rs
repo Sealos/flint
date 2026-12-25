@@ -1022,10 +1022,26 @@ async fn counts_open_the_list_of_what_they_count(cx: &mut TestAppContext) {
 
     screen(cx, &t).await;
     t.click(cx, ("external-secrets-count", EsKind::SecretStore as usize));
+    let (kind, only) = opened(cx);
+    assert_eq!(kind, "secretstores.external-secrets.io");
+    assert_eq!(
+        only.map(|(label, count, _)| (label, count)),
+        Some(("Secret Stores".to_owned(), 1)),
+        "none fails, so all it counts, whatever the namespace filter says"
+    );
+
+    screen(cx, &t).await;
+    t.click(
+        cx,
+        (
+            "external-secrets-count",
+            EsKind::ClusterSecretStore as usize,
+        ),
+    );
     assert_eq!(
         opened(cx),
-        ("secretstores.external-secrets.io".to_owned(), None),
-        "no store fails"
+        ("clustersecretstores.external-secrets.io".to_owned(), None),
+        "it counts none"
     );
 }
 

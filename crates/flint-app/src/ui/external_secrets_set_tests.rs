@@ -814,6 +814,31 @@ async fn counts_open_the_combined_list_of_what_they_count(cx: &mut TestAppContex
         label(cx).as_deref(),
         Some("failing External Secrets on kind-alpha")
     );
+    let view = open(cx);
+    feed(cx, &view, "kind-alpha", healthy());
+    cx.run_until_parked();
+    t.click(
+        cx,
+        (
+            "external-secrets-set-count",
+            EsKind::ExternalSecret as usize,
+        ),
+    );
+    assert_eq!(
+        label(cx).as_deref(),
+        Some("External Secrets on 2 clusters"),
+        "none fails, so all it counts"
+    );
+    // The long note of a narrow pane leaves its button in it.
+    gpui_kit::VisualTestContext::from_window(t.window, cx)
+        .simulate_resize(size(px(760.), px(900.)));
+    open(cx);
+    t.click(
+        cx,
+        "external-secrets-set-store-1-secretstores/shop/good/read-by",
+    );
+    let show_all = t.find(cx, "combined-show-all").unwrap().bounds();
+    assert!(show_all.right() <= px(760.), "{show_all:?}");
 }
 
 // covers UP-129 (#1445): where a set's stores have no Read by column, it is below its row, and the
@@ -889,6 +914,27 @@ async fn read_by_is_below_its_row_in_a_narrow_set(cx: &mut TestAppContext) {
     assert!(
         at.top() >= px(0.) && at.bottom() <= px(600.),
         "scrolled into view: {at:?}"
+    );
+    // The clusters' buttons above are scrolled back into view too.
+    let only = "external-secrets-set-member-0/only";
+    assert!(
+        (0..40).any(|_| {
+            t.press(cx, "up");
+            focused(cx, only)
+        }),
+        "Up reaches Show Only"
+    );
+    let at = t.find(cx, only).unwrap().bounds();
+    assert!(
+        at.top() >= px(0.) && at.bottom() <= px(600.),
+        "scrolled into view: {at:?}"
+    );
+    assert!(
+        (0..40).any(|_| {
+            t.press(cx, "down");
+            focused(cx, &read_by)
+        }),
+        "Down comes back to Read by"
     );
     t.press(cx, "enter");
     opened(cx);

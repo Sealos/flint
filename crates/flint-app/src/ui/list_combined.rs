@@ -2914,9 +2914,16 @@ impl Render for CombinedResourceList {
                     .border_b_1()
                     .border_color(theme.border)
                     .aria_label(format!("Showing only {label}"))
-                    .child(format!("Showing only {label}"))
+                    // A long one wraps, so Show All stays in a narrow pane.
+                    .child(
+                        div()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .child(format!("Showing only {label}")),
+                    )
                     .child(
                         Button::new("combined-show-all")
+                            .flex_none()
                             .xsmall()
                             .ghost()
                             .label("Show All")

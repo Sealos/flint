@@ -1596,6 +1596,34 @@ impl ExternalSecretsView {
         objects
     }
 
+    /// Every object of `kind`, as last read: those its count counts.
+    pub(in crate::ui) fn counted(&self, kind: EsKind) -> CountedObjects {
+        let mut objects = CountedObjects::default();
+        let Some(inventory) = self.loaded.as_ref().map(|loaded| &loaded.inventory) else {
+            return objects;
+        };
+        let stores = match kind {
+            EsKind::ExternalSecret => {
+                for es in inventory.external_secrets.items() {
+                    objects.insert(Some(&es.namespace), &es.name, es.uid.as_deref());
+                }
+                return objects;
+            }
+            EsKind::ClusterExternalSecret => {
+                for ces in inventory.cluster_external_secrets.items() {
+                    objects.insert(None, &ces.name, ces.uid.as_deref());
+                }
+                return objects;
+            }
+            EsKind::SecretStore => &inventory.secret_stores,
+            EsKind::ClusterSecretStore => &inventory.cluster_secret_stores,
+        };
+        for store in stores.items() {
+            objects.insert(store.key.namespace(), &store.key.name, store.uid.as_deref());
+        }
+        objects
+    }
+
     /// The `ExternalSecret`s that read from `store`, healthy ones too, as last read: those Read by
     /// counts. `None` when they could not be listed.
     pub(in crate::ui) fn readers(&self, store: &StoreKey) -> Option<CountedObjects> {

@@ -2849,8 +2849,8 @@ impl ResourceList {
                     only.label, self.label
                 ),
                 FoundBy::ExternalSecrets => format!(
-                    "Showing the {} the External Secrets screen counted{across}. Open {} in the \
-                     navigation to see all.",
+                    "Showing the {}, as the External Secrets screen counted them{across}. Open {} in \
+                     the navigation to see all.",
                     only.label, self.label
                 ),
                 FoundBy::Workload(name) => format!(

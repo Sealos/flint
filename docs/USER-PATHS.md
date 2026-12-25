@@ -1485,8 +1485,9 @@ Deferred until cluster sets are scheduled (#199).
   cluster that had nothing when it was last read says when that was, not that it has nothing.
 - The screen shows every namespace: the header names it, and the namespace filter is off, reads All namespaces and
   keeps its value for the lists.
-- A count opens its kind's list, narrowed to the failing objects when some fail. Read by opens the list of exactly the
-  `ExternalSecret`s it counts, healthy ones too. In a set both open the combined list.
+- A count opens its kind's list, narrowed to the failing objects when some fail, else to all it counts, whatever the
+  namespace filter says. Read by opens the list of exactly the `ExternalSecret`s it counts, healthy ones too. In a set
+  both open the combined list.
 - In a set, Show Only on a cluster's line narrows the lists to that cluster, and Show All Clusters brings the others
   back. The counts and the notes stay the whole set's.
 - What is wrong with a row can be read without opening it: the message has lines of its own below

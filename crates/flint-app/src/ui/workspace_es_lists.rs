@@ -12,7 +12,7 @@ use flint_core::external_secrets::EsKind;
 use gpui_kit::*;
 
 use super::super::dashboard::ProblemList;
-use super::super::external_secrets::{kind_label, store_key};
+use super::super::external_secrets::{ExternalSecretsView, kind_label, store_key};
 use super::super::list::{CountedObjects, FoundBy, ObjectFilter};
 use super::super::registry::{
     ActionError, OpenExternalSecretsKind, OpenExternalSecretsReadBy, OpenView,
@@ -51,24 +51,30 @@ impl Workspace {
             Ok(kind) => kind,
             Err(e) => return self.refuse(e.for_person(), cx),
         };
-        let failing: Vec<(String, CountedObjects)> = self
-            .shown_screens(cx)
-            .into_iter()
-            .map(|(cluster, view)| {
-                let objects = view.read(cx).failing(kind);
-                (cluster, objects)
-            })
-            .filter(|(_, objects)| objects.len() > 0)
-            .collect();
-        if failing.is_empty() {
-            let all = OpenView {
-                kind: kind.qualified_plural().to_owned(),
-                ..OpenView::default()
-            };
-            return self.open_view(&all, window, cx);
+        let screens = self.shown_screens(cx);
+        let of_each = |objects: &dyn Fn(&ExternalSecretsView) -> CountedObjects| {
+            screens
+                .iter()
+                .map(|(cluster, view)| (cluster.clone(), objects(view.read(cx))))
+                .filter(|(_, objects)| objects.len() > 0)
+                .collect::<Vec<_>>()
+        };
+        let failing = of_each(&|view| view.failing(kind));
+        if !failing.is_empty() {
+            let label = format!("failing {}", kind_label(kind));
+            return self.show_counted_external_secrets(kind, label, failing, window, cx);
         }
-        let label = format!("failing {}", kind_label(kind));
-        self.show_counted_external_secrets(kind, label, failing, window, cx);
+        // The counted ones, as a namespace filter or a search left on the list would hide some.
+        let all = of_each(&|view| view.counted(kind));
+        if !all.is_empty() {
+            let label = kind_label(kind).to_owned();
+            return self.show_counted_external_secrets(kind, label, all, window, cx);
+        }
+        let empty = OpenView {
+            kind: kind.qualified_plural().to_owned(),
+            ..OpenView::default()
+        };
+        self.open_view(&empty, window, cx);
     }
 
     /// What [`OpenExternalSecretsReadBy`] opens: the cluster, and what reads from the store there.

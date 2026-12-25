@@ -985,7 +985,8 @@ fn cluster_text(shown: &str, out_of_date: bool) -> String {
     }
 }
 
-fn members_section(model: &SetModel, theme: &Theme) -> impl IntoElement {
+fn members_section(model: &SetModel, on: &mut Drawing<'_, '_>) -> impl IntoElement + use<> {
+    let theme = on.theme;
     section("Clusters", theme).child(
         v_flex()
             .id("external-secrets-set-members")
@@ -1037,7 +1038,9 @@ fn members_section(model: &SetModel, theme: &Theme) -> impl IntoElement {
                         el.child(part(line.detail.clone(), theme.muted_foreground))
                     })
                     .when(line.state.counts() && model.members.len() > 1, |el| {
-                        el.child(only_button(line, model.only.as_ref()))
+                        // A block, so focus on it scrolls it into view.
+                        let key = format!("{}/only", line.id);
+                        el.child(on.block(key, only_button(line, model.only.as_ref())))
                     })
                     .tooltip({
                         let text = line.description();
@@ -1160,16 +1163,17 @@ impl Render for ExternalSecretsSetView {
         let reading_none = model.counted() == 0;
         let width = self.width.available(super::text_size::zoom(window));
         let mut reveals = Reveals::new(&self.blocks, &self.scroll);
+        let mut on = Drawing {
+            prefix: "external-secrets-set",
+            set: true,
+            width,
+            theme,
+            read_only: None,
+            reveals: &mut reveals,
+            cx,
+        };
+        let members = members_section(&model, &mut on);
         let read = (!reading_none).then(|| {
-            let mut on = Drawing {
-                prefix: "external-secrets-set",
-                set: true,
-                width,
-                theme,
-                read_only: None,
-                reveals: &mut reveals,
-                cx,
-            };
             (
                 tiles(
                     "external-secrets-set-count",
@@ -1200,7 +1204,7 @@ impl Render for ExternalSecretsSetView {
                 .text_lg()
                 .child(format!("External Secrets · {}", self.label)),
         )
-        .child(members_section(&model, theme))
+        .child(members)
         .when(reading_none, |el| {
             el.child(note(
                 "external-secrets-set-status",
