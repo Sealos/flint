@@ -899,9 +899,9 @@ impl Launcher for KubeLauncher {
             let status = attached.take_status().ok_or_else(missing)?.shared();
             let ended = status.clone();
             let resize = attached.terminal_size();
-            // `join` closes the command's stdin and waits for kube's task: join only once the task
-            // is ending. Dropping `finish` before then (the session was closed) drops `attached`,
-            // which aborts the task and closes the WebSocket.
+            // Joined only for how kube's task ended, once it is ending. Dropping `finish` before
+            // then (the session was closed) drops `attached`, which aborts the task and closes the
+            // WebSocket.
             let finish = async move {
                 ended.await;
                 attached
