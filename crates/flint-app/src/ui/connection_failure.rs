@@ -190,7 +190,7 @@ impl ConnectQuestion {
             area.w_full()
                 // The area's own idle border is the page's colour, which shows on the strip.
                 .when(!self.focus.is_focused(window), |area| {
-                    area.border_color(gpui_kit::transparent_black())
+                    area.border_color(theme.border.opacity(0.))
                 })
                 .text_xs()
                 .text_color(theme.muted_foreground)
