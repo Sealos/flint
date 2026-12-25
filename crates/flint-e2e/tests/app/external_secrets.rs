@@ -143,9 +143,12 @@ fn up_129_external_secrets_of_a_set() -> Result<()> {
     // combined list.
     app.click("external-secrets-set-member-0/only")?;
     app.wait_for("/sets/open/external_secrets/only", Equals(A.into()))?;
-    app.request("resize_window", json!({"width": 760.0, "height": 1100}))?;
+    // Too short for the stores on any screen, so the test scrolls to them.
+    app.request("resize_window", json!({"width": 760.0, "height": 700}))?;
     app.screenshot("up129-external-secrets-set-only-760")?;
-    app.click("external-secrets-set-store-0-secretstores/demo/vault/read-by")?;
+    let read_by = "external-secrets-set-store-0-secretstores/demo/vault/read-by";
+    app.scroll_into_view("external-secrets-set", read_by)?;
+    app.click(read_by)?;
     app.wait_for("/sets/open/external_secrets", Exists(false))?;
     app.wait_for(
         "/sets/open/list/kind",
