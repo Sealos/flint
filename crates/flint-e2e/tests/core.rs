@@ -578,8 +578,9 @@ async fn a_dropped_watch_reconnects() {
     let mut sub = core.subscribe(&kind);
     until(&mut sub, "synced", |s| s.state == SyncState::Synced).await;
     server.wait_for_watches(&gvr, 1, WAIT).await.unwrap();
-    // Holds the reconnect long enough for a snapshot to show it (they come every 100 ms).
-    server.inject(Fault::delay(Duration::from_millis(300)).on(&gvr).times(1));
+    // Holds the reconnect long enough for this test to see a snapshot of it on a busy machine
+    // (they come every 100 ms).
+    server.inject(Fault::delay(Duration::from_secs(2)).on(&gvr).times(1));
     server.send_watch(&gvr, WatchStep::Drop);
     let stale = until(&mut sub, "reconnecting", |s| {
         matches!(s.state, SyncState::Reconnecting { .. })

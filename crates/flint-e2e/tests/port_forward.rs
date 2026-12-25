@@ -9,7 +9,7 @@ use flint_core::port_forward::{
     ForwardFailureKind, ForwardRequest, ForwardSnapshot, ForwardState, ForwardTarget, PortForward,
     wait_for,
 };
-use flint_e2e::fake_api::{CONTEXT, FakeApiServer, Fault};
+use flint_e2e::fake_api::{CONTEXT, FakeApiServer, Fault, RequestRecord};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
@@ -380,12 +380,19 @@ async fn a_missing_pod_ends_the_forward_on_its_first_connection() {
     );
 }
 
+/// The requests the server received, without the usage reads the core makes on a timer.
+fn asked_of(server: &FakeApiServer) -> Vec<RequestRecord> {
+    let mut requests = server.requests();
+    requests.retain(|r| !r.path.starts_with("/apis/metrics.k8s.io/"));
+    requests
+}
+
 /// Waits until the server has stopped receiving requests, then returns how many it has seen.
 async fn settled(server: &FakeApiServer) -> usize {
-    let mut seen = server.requests().len();
+    let mut seen = asked_of(server).len();
     loop {
         tokio::time::sleep(Duration::from_millis(400)).await;
-        let now = server.requests().len();
+        let now = asked_of(server).len();
         if now == seen {
             return now;
         }
@@ -421,7 +428,7 @@ async fn a_port_in_use_is_refused_before_anything_reaches_the_cluster() {
             assert_eq!(shown.local_port, None);
         }
     }
-    let after = server.requests();
+    let after = asked_of(&server);
     assert_eq!(
         after.len(),
         before,
