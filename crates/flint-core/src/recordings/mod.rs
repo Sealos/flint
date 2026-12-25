@@ -44,6 +44,15 @@ pub use trigger::{
 pub use uncaptured::{Missed, ReadWhole, TrackReads, Uncaptured};
 pub use writer::{FlushError, Recorder, RecorderError, Submitted};
 
+/// What recordings did not capture, as it changes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecordingLosses {
+    /// Counts up whenever it has changed: rows lost, a starred recording full, pods left out.
+    pub changes: u64,
+    /// The recordings not ended that are starred and at their size limit: they store nothing more.
+    pub full: std::sync::Arc<[RecordingId]>,
+}
+
 /// A recording this Flint runs now, as [`crate::CoreHandle::running_recordings`] publishes it:
 /// what it records, and the server it reads from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,4 +66,6 @@ pub struct RunningRecording {
     /// The uid of the object it is bound to, when its start knew it: another object of the
     /// same name is not the one recorded. `None` for one that follows a name.
     pub object: Option<String>,
+    /// Since when and why it is paused now: nothing is recorded meanwhile.
+    pub paused: Option<Gap>,
 }

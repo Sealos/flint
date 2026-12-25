@@ -2,7 +2,7 @@
 //! changed on one dedicated thread, since any of those calls can hang on a stuck mount and the
 //! manager's loop answers the write gate. A stuck scan holds up only later scans.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 use std::time::Duration;
@@ -11,7 +11,8 @@ use notify::event::ModifyKind;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc;
 
-use super::{Changed, Internal};
+use super::{Changed, FolderFile, Internal};
+use crate::kubeconfig::folder;
 use crate::settings;
 
 /// Changes to watched files often come in bursts (editor save, `kind` rewriting the file).
@@ -27,6 +28,8 @@ const MAX_SETTLE_PASSES: usize = 4;
 #[derive(Clone)]
 pub(super) struct WatchScope {
     pub(super) kubeconfig: Vec<PathBuf>,
+    /// Those of them never read as a folder.
+    pub(super) files_only: Vec<PathBuf>,
     pub(super) config_dir: PathBuf,
 }
 
@@ -151,10 +154,13 @@ impl Classes {
             lock(&self.lost).extend(gone.cloned());
         }
         let mut changed = classify(&event.paths, dir_left, &watched);
-        changed.kubeconfig_rewritten = changed.rearm
-            || (changed.kubeconfig
-                && !matches!(event.kind, EventKind::Modify(ModifyKind::Metadata(_))));
-        (changed.kubeconfig || changed.settings).then_some(changed)
+        let rewritten = !matches!(event.kind, EventKind::Modify(ModifyKind::Metadata(_)));
+        changed.kubeconfig_rewritten = changed.rearm || (changed.kubeconfig && rewritten);
+        for file in &mut changed.folder_files {
+            file.rewritten = rewritten;
+        }
+        (changed.kubeconfig || changed.settings || !changed.folder_files.is_empty())
+            .then_some(changed)
     }
 }
 
@@ -178,7 +184,7 @@ fn scan_scope(scope: &WatchScope) -> Watched {
     // Create the config directory, so a settings.toml written there later (by hand or by
     // another Flint) is noticed. Failing is fine: the app's own writes create it too.
     let _ = std::fs::create_dir_all(&scope.config_dir);
-    Watched::for_files(&scope.kubeconfig, &scope.config_dir)
+    Watched::for_files(&scope.kubeconfig, &scope.files_only, &scope.config_dir)
 }
 
 type Scan = Box<dyn Fn(&WatchScope) -> Watched + Send>;
@@ -324,21 +330,52 @@ pub(super) struct Watched {
     /// Missing directories whose creation means the watches are redone.
     pub(super) pending: HashSet<PathBuf>,
     pub(super) kube: HashSet<PathBuf>,
+    /// The kubeconfig folders, any file in which may be a kubeconfig: each name events may give
+    /// one, and its configured path.
+    pub(super) folders: HashMap<PathBuf, PathBuf>,
     pub(super) settings: HashSet<PathBuf>,
 }
 
 impl Watched {
     /// What to watch for `kubeconfig` files and the settings in `config_dir`, as the disk has
-    /// them now.
-    pub(super) fn for_files(kubeconfig: &[PathBuf], config_dir: &Path) -> Self {
-        let kube: HashSet<PathBuf> = kubeconfig.iter().flat_map(|p| watch_names(p)).collect();
+    /// them now. A folder among them, unless it is in `files_only`, takes one watch for all its
+    /// files, plus one for each folder its links lead to.
+    pub(super) fn for_files(
+        kubeconfig: &[PathBuf],
+        files_only: &[PathBuf],
+        config_dir: &Path,
+    ) -> Self {
+        let mut kube = HashSet::new();
+        let mut folders = HashMap::new();
+        for path in kubeconfig {
+            if files_only.contains(path) || !path.is_dir() {
+                kube.extend(watch_names(path));
+                continue;
+            }
+            // Its own watch says when it goes, so its parent is watched only for a link to it.
+            if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                kube.extend(watch_names(path));
+            }
+            for name in [resolved(path), path.clone()] {
+                folders.insert(name, path.clone());
+            }
+            kube.extend(
+                folder::links(path)
+                    .iter()
+                    .flat_map(|link| watch_names(link)),
+            );
+        }
         let settings_path = config_dir.join(settings::SETTINGS_FILE);
         let settings: HashSet<PathBuf> = watch_names(&settings_path).into_iter().collect();
-        let (dirs, pending) = watch_plan(kube.iter().chain(&settings));
+        let (mut dirs, pending) = watch_plan(kube.iter().chain(&settings));
+        dirs.extend(folders.values().map(|folder| resolved(folder)));
+        // The folder itself changes too: its permissions, say.
+        kube.extend(folders.keys().cloned());
         Watched {
             dirs,
             pending,
             kube,
+            folders,
             settings,
         }
     }
@@ -350,6 +387,9 @@ impl Watched {
             dirs: union(&self.dirs, &other.dirs),
             pending: union(&self.pending, &other.pending),
             kube: union(&self.kube, &other.kube),
+            folders: (self.folders.iter().chain(&other.folders))
+                .map(|(name, path)| (name.clone(), path.clone()))
+                .collect(),
             settings: union(&self.settings, &other.settings),
         }
     }
@@ -364,8 +404,18 @@ pub(super) fn classify(paths: &[PathBuf], dir_left: bool, watched: &Watched) -> 
         .iter()
         .any(|p| watched.pending.contains(p) || (dir_left && watched.dirs.contains(p)));
     let any = |set: &HashSet<PathBuf>| rearm || paths.iter().any(|p| set.contains(p));
+    let folder_file = |p: &PathBuf| {
+        let folder = watched.folders.get(p.parent()?)?;
+        let name = p.file_name().filter(|name| !folder::left_out(name))?;
+        // One that is a kubeconfig path otherwise too, a link's target say, is changed as that.
+        (!watched.kube.contains(p)).then(|| FolderFile {
+            path: folder.join(name),
+            rewritten: false,
+        })
+    };
     Changed {
         kubeconfig: any(&watched.kube),
+        folder_files: paths.iter().filter_map(folder_file).collect(),
         settings: any(&watched.settings),
         rearm,
         kubeconfig_rewritten: false,
@@ -440,6 +490,16 @@ async fn debounce(mut raw: mpsc::UnboundedReceiver<Changed>, out: mpsc::Unbounde
             changed.settings |= more.settings;
             changed.rearm |= more.rearm;
             changed.kubeconfig_rewritten |= more.kubeconfig_rewritten;
+            for file in more.folder_files {
+                match changed
+                    .folder_files
+                    .iter_mut()
+                    .find(|f| f.path == file.path)
+                {
+                    Some(known) => known.rewritten |= file.rewritten,
+                    None => changed.folder_files.push(file),
+                }
+            }
         }
         if out.send(Internal::FilesChanged(changed)).is_err() {
             break;
@@ -493,6 +553,7 @@ mod tests {
     fn scope() -> WatchScope {
         WatchScope {
             kubeconfig: Vec::new(),
+            files_only: Vec::new(),
             config_dir: PathBuf::from("/cfg"),
         }
     }
@@ -563,6 +624,7 @@ mod tests {
         for name in ["/one", "/two", "/three"] {
             h.watcher.request(WatchScope {
                 kubeconfig: Vec::new(),
+                files_only: Vec::new(),
                 config_dir: PathBuf::from(name),
             });
         }

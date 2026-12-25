@@ -74,7 +74,8 @@ pub enum RolloutFailure {
     Superseded,
 }
 
-pub(crate) fn wait_text(timeout: Duration) -> String {
+/// `timeout` in words: "10 minutes", or in seconds when it is no whole number of minutes.
+pub fn wait_text(timeout: Duration) -> String {
     let seconds = timeout.as_secs();
     if seconds >= 60 && seconds.is_multiple_of(60) {
         let minutes = seconds / 60;

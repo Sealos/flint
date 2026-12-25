@@ -407,9 +407,9 @@ pub struct StoreRow {
     pub provider: String,
     /// `None` when the `ExternalSecret`s could not be listed.
     pub readers: Option<usize>,
-    /// `Ready`, `Not ready` or `Unknown`.
     /// Opens those: none when they could not be listed.
     pub open_readers: Option<OpenExternalSecretsReadBy>,
+    /// `Ready`, `Not ready` or `Unknown`.
     pub ready: StoreStatus,
     /// How long it has not been ready (`5m`), where the operator says.
     pub not_ready_for: Option<String>,
@@ -460,9 +460,12 @@ impl StoreRow {
             None => "read by an unknown number of ExternalSecrets".to_owned(),
         };
         format!(
-            "{} {}, {}, {}, {readers}",
+            "{} {}{}, {}, {}, {readers}",
             self.kind.kind(),
             self.name,
+            self.namespace
+                .as_ref()
+                .map_or_else(String::new, |namespace| format!(" in {namespace}")),
             self.provider,
             self.status_text().to_lowercase(),
         )
@@ -1170,6 +1173,7 @@ pub struct ExternalSecretsView {
     /// The main area shows the screen (not Home, a set or Settings over it).
     shown: bool,
     focus: FocusHandle,
+    width: super::list::WidthProbe,
     scroll: ScrollHandle,
     /// The rows and their buttons, for Up and Down to scroll to.
     blocks: RevealBlocks,
@@ -1234,6 +1238,7 @@ impl ExternalSecretsView {
             connected,
             shown: true,
             focus: cx.focus_handle(),
+            width: Default::default(),
             scroll: ScrollHandle::new(),
             blocks: RevealBlocks::default(),
             _reads: Task::ready(()),
@@ -1254,6 +1259,10 @@ impl ExternalSecretsView {
     /// Starts reading (at once) or stops, as [`Self::reading`] says. Stopping drops the read in
     /// flight, so nothing it would have answered lands.
     fn restart(&mut self, cx: &mut Context<Self>) {
+        // A check under way is dropped with its read, so it was none.
+        if self.targets_pending {
+            self.targets_at = None;
+        }
         if self.reading() {
             self._reads = self.read_loop(cx);
         } else {
@@ -1312,7 +1321,7 @@ impl ExternalSecretsView {
     /// How long to wait for the next read: less while the operator's answer to a refresh is
     /// waited for.
     fn read_every(&self) -> Duration {
-        if self.follows.waits() {
+        if self.follows.waits(Timestamp::now()) {
             FOLLOW_EVERY
         } else {
             READ_EVERY
@@ -1353,7 +1362,7 @@ impl ExternalSecretsView {
                 let checked = |at: Timestamp| {
                     now.duration_since(at).unsigned_abs() + FOLLOW_EVERY / 2 < READ_EVERY
                 };
-                if self.follows.waits() && self.targets_at.is_some_and(checked) {
+                if self.follows.waits(now) && self.targets_at.is_some_and(checked) {
                     self.hold_open();
                     return Next::Wait;
                 }
@@ -1641,9 +1650,9 @@ impl ExternalSecretsView {
         (&self.scope.cluster, self.scope.server.as_deref())
     }
 
-    /// Follows a refresh the cluster stored at `at`: `asked` for `what`.
-    pub(in crate::ui) fn follow(&mut self, what: Followed, asked: Vec<Asked>, at: Timestamp) {
-        self.follows.add(what, asked, at);
+    /// Follows a refresh the cluster stored: `asked` for `what`.
+    pub(in crate::ui) fn follow(&mut self, what: Followed, asked: Vec<Asked>, now: Timestamp) {
+        self.follows.add(what, asked, now);
     }
 
     /// The refreshes under way behind a store of this cluster. Told as [`Self::set_read_only`].
@@ -1763,9 +1772,8 @@ impl ExternalSecretsView {
             let Some(action) = &row.refresh else {
                 continue;
             };
-            if let Some(at) = self
-                .follows
-                .waited_since(Some(&action.namespace), &action.name)
+            if let Some(target) = self.failing_external_secret(&action.namespace, &action.name)
+                && let Some(at) = self.follows.waited_since(&target, now)
                 && let Some(age) = age_since(Some(at), now)
             {
                 row.message
@@ -1928,11 +1936,13 @@ impl Render for ExternalSecretsView {
             Status::Ready => None,
         };
         let refreshes = refreshes_section(&model, theme);
+        let width = self.width.available(super::text_size::zoom(window));
         let mut reveals = Reveals::new(&self.blocks, &self.scroll);
         let read = (model.status == Status::Ready).then(|| {
             let mut on = Drawing {
                 prefix: "external-secrets",
                 set: false,
+                width,
                 theme,
                 read_only: self.read_only.as_deref(),
                 reveals: &mut reveals,
@@ -1980,16 +1990,19 @@ impl Render for ExternalSecretsView {
             el.child(counts).child(attention).child(stores)
         });
         // The ring is outside what scrolls, so it frames the pane at any scroll position.
-        div().size_full().min_w_0().relative().child(screen).when(
-            self.focus.is_focused(window),
-            |el| {
+        div()
+            .size_full()
+            .min_w_0()
+            .relative()
+            .child(self.width.element())
+            .child(screen)
+            .when(self.focus.is_focused(window), |el| {
                 el.child(
                     super::theme::pane_focus_ring(theme)
                         .id("external-secrets-focus-ring")
                         .test_support(),
                 )
-            },
-        )
+            })
     }
 }
 

@@ -11,6 +11,7 @@ mod action_log_model;
 #[cfg(test)]
 mod action_log_tests;
 mod alert_center;
+mod alert_reach;
 mod alert_webhook;
 #[cfg(test)]
 mod alert_webhook_tests;
@@ -35,7 +36,9 @@ mod clusters;
 mod compare;
 mod confirm;
 mod confirm_keys;
+mod connection_failure;
 mod connection_progress;
+mod connection_route;
 mod dashboard;
 #[cfg(test)]
 #[path = "dashboard_wiring_tests.rs"]
@@ -66,6 +69,8 @@ mod home_table;
 mod icons;
 mod keep_watching;
 mod keymap;
+mod kubeconfig_skipped;
+mod kubeconfig_unreadable;
 mod list;
 mod list_combined_usage;
 mod list_coverage;
@@ -87,14 +92,17 @@ mod narrow_text;
 mod nav;
 mod notice;
 mod object;
+mod object_links;
 mod palette;
 mod palette_model;
 mod pending_threshold;
+mod port_forward_row;
 mod port_forward_view;
 mod problem_coverage;
 mod quit_flush;
 mod quit_prompt;
 mod recordings;
+mod recordings_list;
 mod recordings_model;
 #[cfg(test)]
 mod recordings_tests;
@@ -130,6 +138,7 @@ mod settings_webhook;
 mod settings_webhook_tests;
 mod shell_command;
 mod shell_dialog;
+mod shown_server;
 mod since_last_looked;
 mod single_instance;
 mod startup;

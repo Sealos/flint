@@ -17,7 +17,7 @@ use gpui_kit::{
     WindowBounds, WindowOptions, px, size,
 };
 
-use super::{Remembered, ResourceList, UsageSource};
+use super::{Remembered, ResourceList, UsageSource, UsageSubject};
 use crate::ui::support_tests::{open_workspace_with, replicasets};
 
 pub(super) const WAIT: Duration = Duration::from_secs(10);
@@ -1548,22 +1548,33 @@ async fn pod_usage_stops_on_home_and_resumes_on_return_to_the_list(cx: &mut Test
         matches!(shown.read(cx).usage.source(), UsageSource::Pods(..))
     })
     .await;
+    let readings = |list: &ResourceList| match list.usage.source() {
+        UsageSource::Pods(usage, _) => Some(Arc::clone(usage)),
+        _ => None,
+    };
+    let old = list.read_with(cx, |list, _| readings(list)).unwrap();
     let before = polls();
     assert!(before > 0);
     t.dispatch(cx, "workspace::OpenHome", serde_json::Value::Null)
         .unwrap();
-    // Only after a full poll interval does the idle feed forget its last reading.
-    let covered = list.clone();
+    // Only after a full poll interval does the idle feed forget its last reading. The covered list
+    // reads nothing, so the feed itself is asked.
+    let core = t.model.read_with(cx, |model, _| model.core().clone());
     cx.wait_for(
         t.window,
         flint_core::metrics::POLL_INTERVAL + WAIT,
-        move |_, cx| matches!(covered.read(cx).usage.source(), UsageSource::Hidden),
+        move |_, _| {
+            let telemetry = core.telemetry(CONTEXT);
+            let source = UsageSource::of(UsageSubject::Pods, telemetry.as_ref());
+            matches!(source, UsageSource::Hidden)
+        },
     )
     .await;
     assert_eq!(polls(), before);
     t.activate(cx, CONTEXT).await;
     cx.wait_for(t.window, WAIT, move |_, cx| {
-        matches!(list.read(cx).usage.source(), UsageSource::Pods(..))
+        let list = list.read(cx);
+        !list.is_stale() && readings(list).is_some_and(|usage| !Arc::ptr_eq(&usage, &old))
     })
     .await;
     assert!(polls() > before);
@@ -2506,6 +2517,24 @@ async fn a_row_not_judged_yet_is_marked_with_problems_on(cx: &mut TestAppContext
         .unwrap()
     };
     assert_eq!(marks(cx), [true, false]);
+    // #1468: each says so on a line of its own, and the selected one again under the list.
+    list.update(cx, |list, cx| {
+        list.select_when_listed(Some("default".into()), "web".into(), cx);
+    });
+    cx.run_until_parked();
+    let labels = cx
+        .update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            ["reason-uid-fresh", "reason-uid-web", "list-selected-reason"].map(|id| {
+                let found = window.try_find(id);
+                found.and_then(|found| found.label().map(|label| label.to_string()))
+            })
+        })
+        .unwrap();
+    let [fresh, web, selected] = labels.map(|label| label.unwrap());
+    assert_eq!(fresh, super::problems::UNJUDGED);
+    assert_eq!(web, "Container keeps crashing and restarting");
+    assert_eq!(selected, format!("web: {web}"));
     list.update(cx, |list, cx| {
         list.problems.toggle();
         cx.notify();
@@ -2515,6 +2544,64 @@ async fn a_row_not_judged_yet_is_marked_with_problems_on(cx: &mut TestAppContext
         [false, false],
         "nothing is hidden, so nothing is marked"
     );
+}
+
+// #1468: a list narrowed by a problem count says why each row is in it, whatever its problems
+// are now; one narrowed by a count of held objects or by Show Pods says nothing of problems.
+#[gpui_kit::test]
+async fn only_a_problem_counts_list_says_why(cx: &mut TestAppContext) {
+    use super::{CountedObjects, FoundBy, ObjectFilter};
+    let (core, _dir) = core();
+    let (window, list) = open(cx, core);
+    show_pod_with_problems_on(cx, &list, "web");
+    let mut objects = CountedObjects::default();
+    objects.insert(Some("default"), "web", Some("uid-web"));
+    let objects = Arc::new(objects);
+    let web = FoundBy::Workload("web".into());
+    let mut tall = None;
+    for (found_by, healthy) in [
+        (FoundBy::Overview, false),
+        (FoundBy::Overview, true),
+        (FoundBy::Held, false),
+        (web, false),
+    ] {
+        let problems = if healthy {
+            super::problems_tests::healthy(&["uid-web"])
+        } else {
+            super::problems_tests::checked_with_pod("web", "uid-web", &[])
+        };
+        let counted = ObjectFilter {
+            label: "pods".into(),
+            found_by: found_by.clone(),
+            objects: objects.clone(),
+        };
+        cx.update_window(window, |_, window, cx| {
+            list.update(cx, |list, cx| {
+                list.set_problems([("test".to_owned(), problems)].into(), cx);
+                list.show_counted(counted, window, cx);
+            })
+        })
+        .unwrap();
+        // The rows are filtered on the core's own thread.
+        cx.wait_for(window, WAIT, |window, _| {
+            window.try_find("row-uid-web").is_some()
+        })
+        .await;
+        let (says, height) = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let height = f32::from(window.find("row-uid-web").bounds().size.height);
+                (window.try_find("reason-uid-web").is_some(), height)
+            })
+            .unwrap();
+        if found_by == FoundBy::Overview {
+            assert!(says, "healthy: {healthy}");
+            assert_eq!(*tall.get_or_insert(height), height, "healthy: {healthy}");
+        } else {
+            assert!(!says, "{found_by:?}");
+            assert!(height < tall.unwrap(), "{found_by:?}");
+        }
+    }
 }
 
 #[gpui_kit::test]
@@ -3377,4 +3464,164 @@ async fn choosing_a_namespace_during_a_failed_read_keeps_the_usage_columns(
     .await;
     cx.run_until_parked();
     assert_eq!(usage(cx), before);
+}
+
+/// `count` pods.
+fn some_pods(count: usize, version: u64) -> Arc<KindSnapshot> {
+    let names: Vec<String> = (0..count).map(|i| format!("pod-{i}")).collect();
+    let rows: Vec<_> = names.iter().map(|n| ("demo", n.as_str(), 0)).collect();
+    pods(&rows, SyncState::Synced, version)
+}
+
+/// The version of the rows the list has, and how many it lists.
+fn listed(cx: &mut TestAppContext, list: &Entity<ResourceList>) -> (u64, usize) {
+    list.read_with(cx, |list, _| {
+        let (shown, rows) = list.shown();
+        (shown.version, rows)
+    })
+}
+
+/// Waits until the list has the rows of `expected`'s version, as many as it says.
+async fn current(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    list: &Entity<ResourceList>,
+    expected: (u64, usize),
+) {
+    let list = list.clone();
+    cx.wait_for(window, WAIT, move |_, cx| {
+        let (shown, rows) = list.read(cx).shown();
+        (shown.version, rows) == expected
+    })
+    .await;
+}
+
+// The readings beside the rows are not taken while the list is covered. It says that it is loading
+// until the newest are in, and computes over those alone.
+#[gpui_kit::test]
+async fn a_covered_list_reads_its_usage_once_when_it_is_shown(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, list) = open(cx, core);
+    list.update(cx, |list, cx| list.set_snapshot(some_pods(1, 1), cx));
+    current(cx, window, &list, (1, 1)).await;
+    cx.run_until_parked();
+    // Followed anew, its telemetry offers a reading at once, which is not the one it has.
+    let fresh = list.update(cx, |list, cx| {
+        list.usage.set_source(UsageSource::Unknown);
+        list.follow_usage_again(cx);
+        list.set_shown(false, cx);
+        list.costs
+    });
+    let costs = |cx: &mut TestAppContext| list.read_with(cx, |list, _| list.costs);
+    cx.run_until_parked();
+    let covered = costs(cx);
+    assert_eq!(covered.usage_reads, fresh.usage_reads);
+    list.update(cx, |list, cx| {
+        list.set_snapshot(some_pods(3, 2), cx);
+        list.set_shown(true, cx);
+        assert!(list.is_stale(), "its rows wait for the readings");
+        assert_eq!(list.costs.computes, covered.computes);
+    });
+    current(cx, window, &list, (2, 3)).await;
+    let shown = costs(cx);
+    assert_eq!(shown.usage_reads, fresh.usage_reads + 1);
+    assert_eq!(shown.computes, covered.computes + 1);
+}
+
+// A signal of the cluster's telemetry that brings the list nothing new leaves its rows alone.
+#[gpui_kit::test]
+async fn a_covered_list_keeps_its_rows_while_its_readings_stay_the_same(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, list) = open(cx, core);
+    list.update(cx, |list, cx| list.set_snapshot(some_pods(3, 1), cx));
+    current(cx, window, &list, (1, 3)).await;
+    cx.run_until_parked();
+    let before = list.update(cx, |list, cx| {
+        assert_eq!(*list.usage.source(), UsageSource::NoFeed);
+        list.set_shown(false, cx);
+        list.follow_usage_again(cx);
+        list.costs
+    });
+    cx.run_until_parked();
+    list.update(cx, |list, cx| {
+        assert_eq!(list.shown().1, 3, "covered");
+        list.set_shown(true, cx);
+        assert!(!list.is_stale());
+        assert_eq!(list.costs, before);
+    });
+}
+
+// Covered, changed, shown and covered in any order: once it is shown and its work is done, the
+// list has the newest rows, and at no time a row older than the feed's while it was covered.
+#[gpui_kit::test]
+async fn a_list_ends_current_after_any_order_of_events(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, list) = open(cx, core);
+    list.update(cx, |list, cx| list.set_snapshot(some_pods(2, 1), cx));
+    let mut seed = 0x1166_u64;
+    let mut next = move || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) % 5
+    };
+    let mut version = 1;
+    for round in 0..200 {
+        let mut log = Vec::new();
+        for _ in 0..8 {
+            let step = next();
+            log.push(step);
+            match step {
+                0 => list.update(cx, |list, cx| list.set_shown(false, cx)),
+                1 => list.update(cx, |list, cx| list.set_shown(true, cx)),
+                2 | 3 => {
+                    version += 1;
+                    let rows = some_pods(version as usize % 7 + 1, version);
+                    let covered = list.update(cx, |list, cx| {
+                        list.set_snapshot(rows, cx);
+                        !list.is_shown()
+                    });
+                    assert!(
+                        !covered || listed(cx, &list).1 == 0,
+                        "round {round}: {log:?}"
+                    );
+                }
+                _ => cx.run_until_parked(),
+            }
+        }
+        list.update(cx, |list, cx| list.set_shown(true, cx));
+        current(cx, window, &list, (version, version as usize % 7 + 1)).await;
+    }
+}
+
+// The Namespaces list adds nothing up while it is covered, and has the sums when it is shown.
+#[gpui_kit::test]
+async fn a_covered_namespaces_list_adds_nothing_up_until_it_is_shown(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, list) = open_kind(
+        cx,
+        core,
+        ("", "namespaces", "Namespace"),
+        "Namespaces",
+        900.,
+    );
+    let mut namespaces = (*some_pods(3, 1)).clone();
+    namespaces.kind = KindId::namespaces();
+    list.update(cx, |list, cx| {
+        list.set_snapshot(Arc::new(namespaces), cx);
+        list.set_shown(false, cx);
+        list.follow_namespaces_again(cx);
+    });
+    let waiting = list.clone();
+    cx.wait_for(window, WAIT, move |_, cx| {
+        waiting.read(cx).cover.source_owed
+    })
+    .await;
+    list.update(cx, |list, cx| {
+        assert_eq!(list.costs.namespace_sums, 0, "covered");
+        list.set_shown(true, cx);
+    });
+    current(cx, window, &list, (1, 3)).await;
+    // More of what it adds up may arrive by now.
+    assert!(list.read_with(cx, |list, _| list.costs.namespace_sums) > 0);
 }

@@ -27,6 +27,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jiff::Timestamp;
 
+use super::super::alert_center::menu::{
+    Scope as AlertScope, render_button as render_alerts_button,
+};
+use super::super::alert_reach::Reach;
 use super::super::clusters::{Coverage, PickedCluster};
 use super::super::dashboard::FeedId;
 use super::super::dashboard::cluster_card::{
@@ -152,6 +156,8 @@ pub(in crate::ui) struct HomePage {
     problems_expanded: bool,
     /// Why the last card's Sign in was refused, until the next one.
     pub(in crate::ui) sign_in_error: Option<String>,
+    /// The cluster that one was of. `None` for a Sign in to several.
+    pub(super) sign_in_asked: Option<String>,
     _read: Option<Task<()>>,
     _watch: Vec<Task<()>>,
     /// Keeps the cards' clusters' Warning events and claims polled while the cards show.
@@ -467,6 +473,8 @@ impl Workspace {
     pub(in crate::ui) fn open_alerts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_fleet_page(window, cx);
         self.home.alerts.get_or_insert_default();
+        // Alerts says when the webhooks can't be sent to, so look again, however it was opened.
+        crate::ui::alert_webhook::reload(cx).detach();
         self.home.recordings_dirty = true;
         self.refresh_home(cx);
         cx.notify();
@@ -520,7 +528,7 @@ impl Workspace {
         }
     }
 
-    fn record_last_looked(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn record_last_looked(&mut self, cx: &mut Context<Self>) {
         if self.has_unacknowledged_since(cx) {
             return;
         }
@@ -546,11 +554,15 @@ impl Workspace {
         self.ui_state.set_last_looked_at(Some(now))
     }
 
-    fn has_unacknowledged_since(&self, cx: &App) -> bool {
+    pub(in crate::ui) fn has_unacknowledged_since(&self, cx: &App) -> bool {
         let Some(alerts) = cx.try_global::<super::super::alert_center::Alerts>() else {
             return false;
         };
         let cutoff = self.home.since_last_looked;
+        // Acknowledged a moment ago, they can still come back.
+        if crate::ui::alert_center::undo::offered(cx) {
+            return true;
+        }
         alerts.0.read(cx).recent_alerts().any(|alert| {
             !alert.acknowledged
                 && !alert.suppressed
@@ -797,7 +809,8 @@ impl Workspace {
         {
             self.refresh_home(cx);
         }
-        if self.home_shown(cx) || self.set_dashboard().is_some() {
+        // The Overview's rows offer Replay too.
+        if self.home_shown(cx) || self.set_dashboard().is_some() || self.dashboard.is_some() {
             self.refresh_home_recordings(cx);
         }
         self.show_home_target(window, cx);
@@ -835,7 +848,7 @@ impl Workspace {
     }
 
     /// Use the same route and sign-in eligibility for the card note and its button.
-    fn home_sign_in(
+    pub(super) fn home_sign_in(
         &self,
         cluster: &str,
         cx: &App,
@@ -1109,6 +1122,8 @@ impl Workspace {
         let model = self.model.read(cx);
         let names = model.names();
         let settings = model.settings_problem();
+        let ids = plan.watched.iter().map(|(cluster, _)| cluster.as_str());
+        let reach = Reach::over(model, ids);
         let mut watched: Vec<_> = plan
             .watched
             .into_iter()
@@ -1135,7 +1150,9 @@ impl Workspace {
                     .home_card(&cluster, status, cx)
                     .filter(|card| unreachable.is_none() || card.card.carried)
                     .filter(|card| blocked.is_none() || card.card.state.note() == blocked);
+                let moved = super::super::clusters::moved_word(&coverage, view);
                 WatchedCard {
+                    alerts_off: false,
                     coverage,
                     keep,
                     card,
@@ -1150,6 +1167,8 @@ impl Workspace {
                     waiting_for,
                     cluster,
                     session: view.and_then(|view| view.session),
+                    kept: super::super::clusters::kept_watching(view),
+                    moved,
                     session_tip: view.and_then(keep_watching::session_tip),
                     sign_in,
                 }
@@ -1157,6 +1176,9 @@ impl Workspace {
             .collect();
         let missing = model.missing_watches();
         watched.extend(self.missing_cards(&missing, &names));
+        for card in &mut watched {
+            card.alerts_off = reach.is_muted(&card.cluster);
+        }
         if !self.home.sidebar_order {
             home::order_worst_first(&mut watched);
         }
@@ -1286,6 +1308,7 @@ impl Workspace {
             problems,
             held_clusters,
             since_last_looked,
+            reach,
             error: self.home.sign_in_error.clone(),
             paused: settings.map(|problem| match model.still_watched_note() {
                 Some(still) => format!("{}. {still}", problem.paused()),
@@ -1370,6 +1393,7 @@ impl Workspace {
         target: home::CardSignIn,
         cx: &mut Context<Self>,
     ) {
+        self.home.sign_in_asked = Some(target.cluster.clone());
         let asked = self.model.read(cx).core().sign_in_watched(
             &target.cluster,
             &target.server,
@@ -1389,6 +1413,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let clicked = SignInClick::now();
+        self.home.sign_in_asked = None;
         let core = self.model.read(cx).core().clone();
         match click {
             SignInsClick::Start(targets) => {
@@ -1494,8 +1519,10 @@ impl Workspace {
         let on_sign_ins: OnSignIns = Rc::new(move |click, cx| {
             let _ = workspace.update(cx, |ws, cx| ws.sign_in_home_clusters(click, cx));
         });
+        let view = self.home_view(cx);
+        let alerts = AlertScope::Fleet(view.reach.clone());
         let page = home::render(
-            &self.home_view(cx),
+            &view,
             &actions,
             &SignInClicks {
                 one: on_sign_in,
@@ -1509,7 +1536,7 @@ impl Workspace {
                 blocks: &self.home.blocks,
                 focused: self.home.focused,
             },
-            super::super::alert_center::render_button(cx).map(IntoElement::into_any_element),
+            render_alerts_button(alerts, cx).map(IntoElement::into_any_element),
             cx,
         );
         let Some(set) = self.large_home_set(cx) else {
@@ -1642,12 +1669,17 @@ impl Workspace {
                 .iter()
                 .map(|watched| HomeCardState {
                     cluster: watched.cluster.clone(),
-                    status: watched
-                        .missing
-                        .or_else(|| watched.read_phase().word())
-                        .unwrap_or_else(|| {
-                            super::super::clusters::CoverageView::word(&watched.coverage)
-                        }),
+                    status: watched.missing.map_or_else(
+                        || {
+                            super::super::clusters::state_words(
+                                &watched.coverage,
+                                watched.kept,
+                                None,
+                                watched.read_phase().word().or(watched.moved),
+                            )
+                        },
+                        str::to_owned,
+                    ),
                     sign_in_wait: watched.waiting_for.clone(),
                     note: watched.unreachable.clone(),
                     dot: if let Some(word) = watched.read_phase().word() {

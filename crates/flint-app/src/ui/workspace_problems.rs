@@ -12,6 +12,7 @@ use gpui_kit::*;
 
 use super::super::alert_center::{AlertObject, AlertOverview, Alerts, Followed, Following};
 use super::super::dashboard::HELM_RELEASES_KIND;
+use super::super::list::ResourceList;
 use super::super::list::problems::{ClusterProblems, nav_badges};
 use super::super::registry::OpenObject;
 use super::Workspace;
@@ -204,7 +205,7 @@ impl Workspace {
     /// Gives the open list and the navigation the values of the clusters on screen. A cluster
     /// not read yet is not checked, so values of the last cluster never show for this one. The
     /// counts cover what the list shows: its namespaces and, in a set, its chosen clusters.
-    fn show_problems(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn show_problems(&mut self, cx: &mut Context<Self>) {
         let clusters: Vec<ClusterId> = match &self.sets.running {
             Some(run) => run
                 .current_members()
@@ -221,6 +222,8 @@ impl Workspace {
             .collect();
         let (namespaces, chosen) = match (&self.sets.running, &self.cluster) {
             (Some(run), _) => run.list.read(cx).problem_scope(),
+            // The Overview counts every namespace, and so do the badges beside it.
+            (None, Some(_)) if self.dashboard.is_some() => (Vec::new(), Vec::new()),
             (None, Some(cluster)) => (self.ui_state.namespace_filter(cluster).to_vec(), Vec::new()),
             (None, None) => (Vec::new(), Vec::new()),
         };
@@ -236,6 +239,18 @@ impl Workspace {
             run.list
                 .update(cx, |list, cx| list.set_problems(values, cx));
         } else if let Some(list) = &self.list {
+            list.update(cx, |list, cx| list.set_problems(values, cx));
+        }
+    }
+
+    /// Tells a list just opened on the selected cluster what is known of its problems, so its rows
+    /// do not wait for the next tick to say it and then grow a line.
+    pub(super) fn show_problems_in(&self, list: &Entity<ResourceList>, cx: &mut App) {
+        let Some(cluster) = &self.cluster else {
+            return;
+        };
+        if let Some(known) = self.problem_feed.values.get(cluster).cloned() {
+            let values = HashMap::from([(cluster.clone(), known)]);
             list.update(cx, |list, cx| list.set_problems(values, cx));
         }
     }

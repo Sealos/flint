@@ -739,6 +739,7 @@ pub struct ExternalSecretsSetView {
     /// The main area shows the screen (not Home or Settings over it).
     shown: bool,
     focus: FocusHandle,
+    width: super::list::WidthProbe,
     scroll: ScrollHandle,
     /// The cluster the person narrowed the lists to.
     only: Option<ClusterId>,
@@ -774,6 +775,7 @@ impl ExternalSecretsSetView {
             members: Vec::new(),
             shown: true,
             focus: cx.focus_handle(),
+            width: Default::default(),
             scroll: ScrollHandle::new(),
             only: None,
             opened: Opened::default(),
@@ -1156,11 +1158,13 @@ impl Render for ExternalSecretsSetView {
         let model = self.model_at(Timestamp::now(), cx);
         let theme = cx.theme();
         let reading_none = model.counted() == 0;
+        let width = self.width.available(super::text_size::zoom(window));
         let mut reveals = Reveals::new(&self.blocks, &self.scroll);
         let read = (!reading_none).then(|| {
             let mut on = Drawing {
                 prefix: "external-secrets-set",
                 set: true,
+                width,
                 theme,
                 read_only: None,
                 reveals: &mut reveals,
@@ -1211,6 +1215,7 @@ impl Render for ExternalSecretsSetView {
             .size_full()
             .min_w_0()
             .relative()
+            .child(self.width.element())
             .child(screen)
             // The pane's focus ring, for Tab.
             .when(self.focus.is_focused(window), |el| {

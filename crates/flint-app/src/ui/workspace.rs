@@ -32,6 +32,9 @@ use gpui_kit::*;
 
 use super::action_log::ActionLogView;
 use super::alert_center::AlertGoal;
+use super::alert_center::menu::{
+    Choices as AlertChoices, Scope as AlertScope, render_button as render_alerts_button,
+};
 use super::closing;
 use super::cluster_tag;
 use super::clusters::{
@@ -39,6 +42,7 @@ use super::clusters::{
     connection_stopped, state_label,
 };
 use super::confirm::{self, DialogText};
+use super::connection_failure;
 use super::connection_progress;
 use super::dashboard::{DashboardEvent, DashboardView, HistoryRange};
 use super::detail::{
@@ -50,6 +54,7 @@ use super::external_secrets::ExternalSecretsView;
 use super::focus::{RevealBlocks, Reveals, cycle_focus_within, release_unfocused_input};
 use super::icons::FlintIcon;
 use super::keep_watching;
+use super::kubeconfig_unreadable::{none_listed_text, unreadable_text};
 use super::list::combined::SelectCombinedRow;
 use super::list::{ListEvent, Remembered, ResourceList};
 use super::log_view::{LogRequest, LogView};
@@ -61,12 +66,15 @@ use super::registry::{
     self, AddNamespace, BackToList, CancelYamlEdit, CopyKubeconfigPath, DefaultWatchAllKinds,
     DefaultWatchOpenViewsOnly, DisconnectCluster, EditYaml, FocusFilter, GoToYamlProblem,
     LockCluster, NextYamlProblem, OnView, OpenClusterOverview, OpenExternalSecrets, OpenObject,
-    OpenView, PreviousYamlProblem, RenameCluster, RetryConnection, SelectCluster, SelectRow,
-    ShowAllNamespaces, ShowHelmReleases, ShowOverview, ShowRowMenu, ShowSettingsSection, ShowYaml,
-    ToggleKeepWatching, ToggleNamespace, TrustCluster, UnlockCluster, UntrustCluster,
-    UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
+    OpenView, PreviousYamlProblem, RenameCluster, SelectCluster, SelectRow, ShowAllNamespaces,
+    ShowHelmReleases, ShowOverview, ShowRowMenu, ShowSettingsSection, ShowYaml, ToggleKeepWatching,
+    ToggleNamespace, TrustCluster, UnlockCluster, UntrustCluster, UseDefaultWatchMode,
+    WatchAllKinds, WatchOpenViewsOnly,
 };
-use super::registry::{KeepWatchingForSession, StopWatchingForSession, UseSavedKeepWatching};
+use super::registry::{
+    KeepWatchingCluster, KeepWatchingForSession, ShowClusterSessions, StopWatchingCluster,
+    StopWatchingForSession, UseSavedKeepWatching,
+};
 use super::resource_actions;
 use super::row_menu;
 use super::startup::StartupView;
@@ -371,6 +379,8 @@ pub struct Workspace {
     right_selected: bool,
     /// The detail pane, when it outlived its list to keep an edit.
     held_edit: Option<unapplied::HeldEdit>,
+    /// The object a followed link means, until its row is selected.
+    followed: Option<related::Followed>,
     /// What last had focus in the list or the detail with no dialog open, and the layout that
     /// hides it: a dialog gives focus back to it, though it may have been hidden meanwhile.
     pane_focus: Option<(WeakFocusHandle, MainPanes)>,
@@ -428,6 +438,8 @@ pub struct Workspace {
     /// that change, and the list reopening after it, must not take it away.
     action_error_held: bool,
     _action_error: Task<()>,
+    /// Restart Shell reading the pod of the tab it acts on. Another press starts over.
+    restart: Task<()>,
     /// The searched kubeconfig path last copied from the sidebar (its button says "Copied"), and
     /// the timer that takes the mark away.
     pub(super) copied_path: Option<PathBuf>,
@@ -436,6 +448,8 @@ pub struct Workspace {
     pub(super) recording_actions: recording::RecordingActions,
     /// The name last copied from a row's menu, shown as "Copied" for a moment.
     pub(super) copied_name: Option<String>,
+    /// Another line said for a moment in the same place.
+    pub(super) note: Option<String>,
     pub(super) _copied_name: Task<()>,
     /// The menu of a problem row on Home or the set dashboard, named by the row's element id.
     pub(super) problem_menus: super::row_menu::RowMenus<String>,
@@ -488,6 +502,7 @@ impl Workspace {
         // is `system`, and re-applied whenever the settings change.
         // A set's members can change while a comparison of it is open.
         cx.observe_self(Self::sync_compare_members).detach();
+        cx.observe_self(Self::sync_helm_links).detach();
         let appearance = cx.observe_window_appearance(window, |this, window, cx| {
             this.show_appearance(window, cx);
         });
@@ -671,6 +686,7 @@ impl Workspace {
             menu_row_pending: false,
             right_selected: false,
             held_edit: None,
+            followed: None,
             pane_focus: None,
             dock,
             dock_maximized: false,
@@ -700,10 +716,12 @@ impl Workspace {
             action_error: None,
             action_error_held: false,
             _action_error: Task::ready(()),
+            restart: Task::ready(()),
             copied_path: None,
             _copied_path: Task::ready(()),
             recording_actions: Default::default(),
             copied_name: None,
+            note: None,
             _copied_name: Task::ready(()),
             problem_menus: Default::default(),
             problem_rows_drawn: None,
@@ -762,6 +780,7 @@ impl Workspace {
         super::dock_model::live_badge(
             dock.open_sessions_on(cluster, cx),
             dock.forward_counts_on(&now, cx),
+            self.forwards_stay(cluster, cx),
         )
     }
 
@@ -959,34 +978,6 @@ impl Workspace {
         );
     }
 
-    /// What a shell of `request` opened now is on: its cluster's connection, and the uid of its
-    /// pod as its dialog or the detail pane it was asked for in has it. `None` when either is not
-    /// known.
-    fn shell_opens_on(
-        &self,
-        request: &ShellRequest,
-        cx: &App,
-    ) -> Option<(flint_core::handle::ReadOn, String)> {
-        let read_on = self.cluster_summary(&request.cluster, cx)?.read_on()?;
-        let shown = || {
-            let detail = self.detail.as_ref()?.read(cx);
-            let object = detail.object();
-            if object.cluster != request.cluster
-                || object.namespace.as_deref() != Some(request.namespace.as_str())
-            {
-                return None;
-            }
-            detail
-                .shell_pods()
-                .into_iter()
-                .chain(detail.shell_pod())
-                .find(|pod| pod.pod == request.pod)?
-                .uid
-        };
-        let uid = request.uid.clone().or_else(shown)?;
-        (!uid.is_empty()).then_some((read_on, uid))
-    }
-
     /// Opens (or shows) the log tab for `request`, its session bound to `member` (a set row's
     /// admitted definition) if any and pinned to `server`.
     pub(in crate::ui) fn open_logs_bound(
@@ -1048,10 +1039,17 @@ impl Workspace {
     ) {
         let key = TabKey::Logs(request.clone());
         let cluster = self.tab_cluster(&key, cx).bound_to(binding);
+        let opened_on = self.read_on_now(&request.cluster, cx);
         let id = self.open_tab(
             key,
             cluster,
-            |window, cx| DockTab::Logs(cx.new(|cx| view(request, window, cx))),
+            |window, cx| {
+                DockTab::Logs(cx.new(|cx| {
+                    let mut view = view(request, window, cx);
+                    view.set_opened_on(opened_on);
+                    view
+                }))
+            },
             focus,
             window,
             cx,
@@ -1086,122 +1084,6 @@ impl Workspace {
         }
         cx.notify();
         id
-    }
-
-    /// Starts tab `id`'s ended session again (Reconnect Logs, Restart Shell) in a new tab beside
-    /// it, keeping the ended one's output. A tab opened from a cluster set's row goes back only
-    /// to the server it was admitted on, once the core confirms the context never left it.
-    fn restart_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(member) = self.sets.tab_pin(id).cloned() else {
-            self.restart_tab_on(id, None, window, cx);
-            return;
-        };
-        let Some(key) = self.dock.read(cx).tab(id).map(|t| t.item(cx).tab_key()) else {
-            return;
-        };
-        let opening = match &key {
-            TabKey::Logs(_) => Opening::ReconnectLogs,
-            TabKey::Shell(_) => Opening::RestartShell,
-            TabKey::Compare(..) | TabKey::Forwards | TabKey::Helm(_) | TabKey::SetLogs(_) => {
-                return;
-            }
-        };
-        let check = self.model.read(cx).core().check_member(&member);
-        self.sets.restart = cx.spawn_in(window, async move |this, cx| {
-            let changed = check.await;
-            let _ = this.update_in(cx, |ws, window, cx| match changed {
-                Some(why) => ws.refuse(refused(opening, &why), cx),
-                None => ws.restart_tab_on(id, Some(member), window, cx),
-            });
-        });
-    }
-
-    /// [`Self::restart_tab`] once checked: on `member`'s server if it has one, else on the server
-    /// its context points at now. Refused, saying why, while the cluster is not connected, and
-    /// for a shell whose context points at another server than the tab was opened on, or, with a
-    /// chosen command, is on another connection.
-    fn restart_tab_on(
-        &mut self,
-        id: u64,
-        member: Option<flint_core::handle::AdmittedMember>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(key) = self.dock.read(cx).tab(id).map(|t| t.item(cx).tab_key()) else {
-            return;
-        };
-        let opening = match &key {
-            TabKey::Logs(_) => Opening::ReconnectLogs,
-            TabKey::Shell(_) => Opening::RestartShell,
-            // Runs no session to start again, or (merged logs) one per cluster, each retrying.
-            TabKey::Compare(..) | TabKey::Forwards | TabKey::Helm(_) | TabKey::SetLogs(_) => {
-                return;
-            }
-        };
-        if let Some(reason) = self.sessions_blocked(key.context(), cx) {
-            self.refuse(refused(opening, &reason), cx);
-            return;
-        }
-        if matches!(key, TabKey::Shell(_))
-            && let Some(why) = self.writes_paused_why(key.context(), cx)
-        {
-            self.refuse(refused(opening, &why), cx);
-            return;
-        }
-        if matches!(key, TabKey::Shell(_)) && self.is_protected(key.context(), cx) {
-            let shown = self.cluster_names(cx).exact(key.context());
-            self.refuse(refused(opening, &protected_reason(&shown)), cx);
-            return;
-        }
-        // A shell starts again only on the server its tab was opened on: a context re-pointed
-        // since would put the new shell, under the same tab and title, on another cluster.
-        if matches!(key, TabKey::Shell(_))
-            && let Some(why) = self.restart_server_changed(id, key.context(), cx)
-        {
-            self.refuse(refused(opening, &why), cx);
-            return;
-        }
-        if let TabKey::Shell(request) = &key
-            && let Some(why) = self.command_context_changed(request, cx)
-        {
-            self.refuse(refused(opening, &why), cx);
-            return;
-        }
-        self.clear_action_error(cx);
-        let cluster = self.tab_cluster(&key, cx);
-        let server = match &member {
-            Some(member) => Some(member.server().to_owned()),
-            None => self.shown_server(key.context(), cx),
-        };
-        let core = self.session_core(member.as_ref(), cx);
-        let opened = self.dock.update(cx, |dock, cx| {
-            dock.open_beside(
-                id,
-                cluster,
-                move |window, cx| match key {
-                    TabKey::Logs(request) => {
-                        DockTab::Logs(cx.new(|cx| LogView::at(core, request, server, window, cx)))
-                    }
-                    TabKey::Shell(request) => {
-                        let session =
-                            core.exec(request.exec_request(Default::default()).at(server));
-                        DockTab::Shell(cx.new(|cx| TerminalView::new(session, request, window, cx)))
-                    }
-                    // It returned above: these tabs have no session to start again.
-                    TabKey::Compare(..)
-                    | TabKey::Forwards
-                    | TabKey::Helm(_)
-                    | TabKey::SetLogs(_) => {
-                        unreachable!("these tabs do not restart")
-                    }
-                },
-                window,
-                cx,
-            )
-        });
-        if let Some(opened) = opened {
-            self.sets.keep_tab_pin(opened, member);
-        }
     }
 
     /// Says why Logs or Shell did not open, over the dock, for [`ACTION_ERROR_SHOWN`].
@@ -1288,7 +1170,7 @@ impl Workspace {
             Some(member) => Some(member.server().to_owned()),
             None => self.shown_server(&request.cluster, cx),
         };
-        let opened_on = self.shell_opens_on(&request, cx);
+        let opened_on = self.shell_origin(&request, cx);
         let id = self.open_tab(
             key,
             cluster,
@@ -1319,7 +1201,14 @@ impl Workspace {
             // Each member's session, and each forward, is bound on its own.
             TabKey::Compare(..) | TabKey::SetLogs(_) | TabKey::Forwards => 0,
         };
-        TabCluster::new(context, self.shown_server(context, cx).as_deref()).defined_by(definition)
+        let cluster = TabCluster::new(context, self.shown_server(context, cx).as_deref())
+            .defined_by(definition);
+        match key {
+            // Its pin is refused after any change of the whole connection, another user or token
+            // too, also once that is put back: each gives the context a new slot.
+            TabKey::Helm(_) => cluster.bound_to(summary.map_or(0, |c| c.generation)),
+            _ => cluster,
+        }
     }
 
     /// Why tab `id`'s session cannot start again on `context`: the context points at another
@@ -1538,7 +1427,15 @@ impl Workspace {
         for log in logs {
             let cluster = log.read(cx).tab_key().context().to_owned();
             let blocked = self.sessions_blocked(&cluster, cx);
-            log.update(cx, |l, cx| l.set_reconnect_blocked(blocked, cx));
+            // Not while the cluster takes no session: what its context is on may not be settled.
+            let moved = blocked
+                .is_none()
+                .then(|| self.reconnect_moved(&log, cx))
+                .flatten();
+            log.update(cx, |l, cx| {
+                l.set_reconnect_blocked(blocked, cx);
+                l.set_reconnect_moved(moved, cx);
+            });
         }
     }
 
@@ -1636,6 +1533,12 @@ impl Workspace {
         let waiting = model
             .active_cluster()
             .is_some_and(|c| c.state == ConnectionState::AwaitingConfirmation);
+        let connected = model
+            .active_cluster()
+            .is_some_and(|c| matches!(c.state, ConnectionState::Connected(_)));
+        let waits_for_connect = model.active_cluster().is_some_and(
+            |c| matches!(&c.state, ConnectionState::Failed(why) if why.waits_for_connect()),
+        );
         let discovered = active
             .as_ref()
             .and_then(|c| model.discovered(c))
@@ -1704,6 +1607,7 @@ impl Workspace {
             let model = model.read(cx);
             nav.retain_sections(|cluster| model.discovered(cluster));
             nav.set_connection_failed(failed, cx);
+            nav.set_connected(connected, waits_for_connect, cx);
             nav.set_awaiting_confirmation(waiting, cx);
             nav.set_cluster(
                 active.clone(),
@@ -1863,6 +1767,7 @@ impl Workspace {
         if let Some((view, _)) = self.dashboard.take() {
             self.last_overview = view.read(cx).last_overview();
             self.nav.update(cx, |nav, cx| nav.set_overview(false, cx));
+            self.show_problems(cx);
         }
         self.close_external_secrets(cx);
     }
@@ -2028,6 +1933,7 @@ impl Workspace {
         release_unfocused_input(window, cx);
         self.dashboard = Some((view, events));
         self.nav.update(cx, |nav, cx| nav.set_overview(true, cx));
+        self.show_problems(cx);
         cx.notify();
     }
 
@@ -2053,6 +1959,11 @@ impl Workspace {
             }
             DashboardEvent::HistoryRangeChanged(range) => {
                 self.dashboard_range = *range;
+                return;
+            }
+            DashboardEvent::Copy(command) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(command.clone()));
+                self.show_copied("the install command".to_owned(), cx);
                 return;
             }
         };
@@ -2187,6 +2098,7 @@ impl Workspace {
         }
         // The closed list's filter, if it had focus.
         release_unfocused_input(window, cx);
+        self.show_problems_in(&list, cx);
         self.list = Some(list);
         self.push_list_thresholds(cx);
         let save = self.ui_state.set_last_view(&cluster, entry.id.as_str());
@@ -2245,6 +2157,11 @@ impl Workspace {
                     name: selected.name.clone(),
                     uid: selected.uid.clone(),
                 };
+                if let Some(why) = self.replacement(&object, cx) {
+                    list.update(cx, |list, cx| list.clear_selection(cx));
+                    self.refuse_after_clearing(why, window, cx);
+                    return;
+                }
                 if self
                     .detail
                     .as_ref()
@@ -2641,6 +2558,10 @@ impl Workspace {
                     .test_support()
             });
         }
+        list = list.children(super::kubeconfig_skipped::note(
+            &model.kubeconfig_skipped,
+            theme,
+        ));
         if let Some(error) = &model.last_error {
             list = list.child(
                 div()
@@ -2818,18 +2739,17 @@ impl Workspace {
             coverage,
             problems,
             pinned,
+            muted,
             details,
         } = status;
-        let keep_badge = keep_view.as_ref().and_then(|view| {
-            coverage.keep_badge(view).map(|badge| {
-                phase
-                    .word()
-                    .map_or(badge, |word| keep_watching::for_session(word, view.session))
-            })
-        });
+        let keep_badge = keep_view
+            .as_ref()
+            .and_then(|view| coverage.keep_badge(view, phase.word()));
+        let moved = super::clusters::moved_word(&coverage, keep_view.as_ref());
         let state_chip = phase
             .word()
-            .map(|word| (word, phase.warning()))
+            .map(|word| (word.to_owned(), phase.warning()))
+            .or_else(|| moved.map(|word| (word.to_owned(), true)))
             .or_else(|| coverage.state_chip());
         let keep_tip = keep_watching::view_tip(keep_view.as_ref(), false);
         // Kept watching while its background connection can't read it: why comes first, not
@@ -2864,6 +2784,7 @@ impl Workspace {
 
         let tip = (name.clone(), self.model.clone(), self.nav.clone());
         let rename = name.clone();
+        let model = self.model.clone();
         let control_title = control_name(&title, &name);
         let row = h_flex()
             .id(SharedString::from(format!("cluster-{name}")))
@@ -2914,6 +2835,17 @@ impl Workspace {
                         .flex_none()
                         .text_color(theme.muted_foreground)
                         .child(Icon::new(FlintIcon::Pin).size_3())
+                        .test_support(),
+                )
+            })
+            .when(muted, |row| {
+                row.child(
+                    div()
+                        .id(SharedString::from(format!("cluster-muted-{name}")))
+                        .aria_label("Alerts off")
+                        .flex_none()
+                        .text_color(theme.muted_foreground)
+                        .child(Icon::new(FlintIcon::BellOff).size_3())
                         .test_support(),
                 )
             })
@@ -2987,7 +2919,7 @@ impl Workspace {
                             .into_any_element(),
                         (None, Some((chip, amber))) => div()
                             .id(SharedString::from(format!("cluster-state-{name}")))
-                            .aria_label(chip)
+                            .aria_label(chip.clone())
                             .pt_0p5()
                             .flex()
                             .child(if amber {
@@ -3009,20 +2941,25 @@ impl Workspace {
                     // The sessions open on this cluster: what disconnecting it would end.
                     .when_some(live, |col, LiveBadge { label, tip, failed }| {
                         col.child(
+                            // Enter and Space press it, not the row under the sidebar's cursor.
                             div()
-                                .id(SharedString::from(format!("cluster-live-{name}")))
-                                .aria_label(format!("{label}: {tip}"))
+                                .key_context(registry::SIDEBAR_BUTTON)
                                 .pt_0p5()
                                 .flex()
-                                .child(if failed {
-                                    Tag::danger().outline().xsmall().child(label)
-                                } else {
-                                    Tag::secondary().outline().xsmall().child(label)
-                                })
-                                .tooltip(move |window, cx| {
-                                    Tooltip::new(tip.clone()).build(window, cx)
-                                })
-                                .test_support(),
+                                .child(
+                                    Button::new(SharedString::from(format!("cluster-live-{name}")))
+                                        .accessibility_label(format!("{label}: {tip}"))
+                                        .outline()
+                                        .xsmall()
+                                        .when(failed, |button| button.text_color(theme.danger))
+                                        .label(label)
+                                        .tooltip(tip)
+                                        .on_click(registry::on_click_contained(
+                                            ShowClusterSessions {
+                                                cluster: name.to_string(),
+                                            },
+                                        )),
+                                ),
                         )
                     }),
             )
@@ -3047,6 +2984,7 @@ impl Workspace {
             return row.into_any_element();
         }
         let (has_server, endpoint) = (cluster.info.server.is_some(), cluster.endpoint);
+        let listed = cluster.info.grant_server();
         row.context_menu(move |menu, window, cx| {
             let menu = menu.item(PopupMenuItem::new("Rename…").on_click(registry::on_click(
                 RenameCluster {
@@ -3068,13 +3006,18 @@ impl Workspace {
                 PopupMenuItem::new("Helm Releases…")
                     .on_click(registry::on_click(ShowHelmReleases::of(rename.clone()))),
             );
-            let menu = menu.item(
-                PopupMenuItem::new(keep_watching::button_label(keep_view.as_ref())).on_click(
-                    registry::on_click(ToggleKeepWatching {
-                        cluster: rename.clone(),
-                    }),
-                ),
-            );
+            // The direction and server this menu was opened on: a click does nothing else.
+            let watch = PopupMenuItem::new(keep_watching::button_label(keep_view.as_ref()));
+            let menu = menu.item(if keep_watching::click_saves_on(keep_view.as_ref()) {
+                watch.on_click(registry::on_click(KeepWatchingCluster {
+                    cluster: rename.clone(),
+                    server: listed.clone(),
+                }))
+            } else {
+                watch.on_click(registry::on_click(StopWatchingCluster {
+                    cluster: rename.clone(),
+                }))
+            });
             let menu = session_menu(menu, &rename, &session_items);
             let menu = menu.when(can_disconnect, |menu| {
                 menu.item(
@@ -3085,6 +3028,11 @@ impl Workspace {
                     )),
                 )
             });
+            let alerts = AlertChoices::of(model.read(cx), &rename);
+            let menu = match alerts {
+                Some(alerts) => alerts.submenu("Alerts".to_owned(), menu, window, cx),
+                None => menu,
+            };
             cluster_tag::tag_submenu(menu, rename.clone(), endpoint, tag, window, cx)
         })
         .into_any_element()
@@ -3189,13 +3137,19 @@ impl Workspace {
         let filter = self.ui_state.namespace_filter(&name).to_vec();
         let list = self.list.as_ref().map(|l| l.read(cx));
         let every_namespace = self.external_secrets_open();
+        let overview = self.dashboard.is_some();
         let controls = header_controls(
             &self.model.read(cx).coverage(cluster),
             list,
             every_namespace,
+            overview,
         );
         // What the screen shows, not the filter saved for the lists.
-        let filter = if every_namespace { Vec::new() } else { filter };
+        let filter = if every_namespace || overview {
+            Vec::new()
+        } else {
+            filter
+        };
         let ns_summary = namespace_button_text(&filter, list.and_then(|l| l.limited_to()));
         let ns_label = namespace_label(&filter, &ns_summary);
 
@@ -3264,7 +3218,10 @@ impl Workspace {
             watch_mode.into_any_element(),
         ]
         .into_iter()
-        .chain(super::alert_center::render_button(cx).map(IntoElement::into_any_element))
+        .chain(
+            render_alerts_button(AlertScope::Cluster(name.clone()), cx)
+                .map(IntoElement::into_any_element),
+        )
         .collect();
         let actions = vec![keep_watching.into_any_element()];
         header_shell(
@@ -3332,7 +3289,10 @@ impl Workspace {
             .tooltip(per_cluster);
         let status = vec![namespaces.into_any_element(), watch_mode.into_any_element()]
             .into_iter()
-            .chain(super::alert_center::render_button(cx).map(IntoElement::into_any_element))
+            .chain(
+                render_alerts_button(AlertScope::Set(self.set_alert_members(cx)), cx)
+                    .map(IntoElement::into_any_element),
+            )
             .collect();
         let actions = vec![keep_watching.into_any_element()];
         header_shell(
@@ -3601,7 +3561,9 @@ impl Workspace {
                     .accessibility_label(summary.to_owned())
                     .track_focus(&self.namespace_button_focus)
                     .tab_stop(false)
-                    .tooltip(if self.external_secrets_open() {
+                    .tooltip(if self.dashboard.is_some() {
+                        format!("{tooltip_head}\n{OVERVIEW_NAMESPACES}")
+                    } else if self.external_secrets_open() {
                         format!("{tooltip_head}\n{EVERY_NAMESPACE}")
                     } else {
                         format!("{tooltip_head}\nFilter by namespace ({kept})")
@@ -3703,6 +3665,7 @@ impl Workspace {
                 &self.model.read(cx).coverage(cluster),
                 self.list.as_ref().map(|l| l.read(cx)),
                 self.external_secrets_open(),
+                self.dashboard.is_some(),
             )
             .namespaces
         })
@@ -3997,7 +3960,7 @@ impl Workspace {
     }
 
     fn render_main(&self, window_width: f32, theme: &Theme, cx: &Context<Self>) -> AnyElement {
-        if let Some(recordings) = self.render_recordings() {
+        if let Some(recordings) = self.render_recordings(cx) {
             return recordings;
         }
         if let Some(action_log) = self.render_action_log() {
@@ -4036,21 +3999,26 @@ impl Workspace {
         }
         let model = self.model.read(cx);
         if model.nothing_listed() {
-            let text = no_contexts_text(
-                model.kubeconfig_env.as_deref(),
-                !model.kubeconfig_errors.is_empty(),
-            );
+            let text = if model.kubeconfig_errors.is_empty() {
+                no_contexts_text(model.kubeconfig_env.as_deref())
+            } else {
+                unreadable_text(&model.kubeconfig_errors, std::env::home_dir().as_deref())
+            };
             return centered(
                 v_flex()
                     .id("main-no-contexts")
+                    .aria_label(text.title)
                     .gap_2()
                     .max_w(px(520.))
                     .child(div().text_lg().child(text.title))
-                    .children(text.lines.into_iter().map(|line| {
+                    .children(text.lines.into_iter().enumerate().map(|(i, line)| {
                         div()
+                            .id(("main-no-contexts-line", i))
+                            .aria_label(line.clone())
                             .text_sm()
                             .text_color(theme.muted_foreground)
                             .child(line)
+                            .test_support()
                     }))
                     .child(
                         Button::new("main-kubeconfig-paths")
@@ -4185,27 +4153,12 @@ impl Workspace {
                                  Flint connects once it can.",
                     )),
             ),
-            (_, Coverage::Failed(message)) => centered(
-                v_flex()
-                    .gap_1()
-                    .max_w(px(640.))
-                    .child(div().text_color(theme.danger).child("Connection failed"))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child(message.to_string()),
-                    )
-                    .children(connection_progress::retry_notice(
-                        model.active_progress(),
-                        theme,
-                    ))
-                    .child(
-                        div()
-                            .pt_2()
-                            .child(theme::retry_button("connection-retry", RetryConnection)),
-                    ),
-            ),
+            (_, Coverage::Failed(error)) => centered(connection_failure::failed(
+                &cluster,
+                error,
+                model.active_progress(),
+                theme,
+            )),
             _ => centered(connection_progress::connecting(
                 &cluster,
                 model.active_progress(),
@@ -4246,7 +4199,8 @@ fn cluster_dot_problem(
     let Some(badge) = problems else {
         return (label, None);
     };
-    let corner = super::theme::status_dot(badge.color(theme), true)
+    // Hollow when nothing was found and not everything was checked.
+    let corner = super::theme::status_dot(badge.color(theme), !badge.partial_only())
         .absolute()
         .top(px(2.))
         .right(px(2.));
@@ -4764,6 +4718,7 @@ fn empty_state(
         Some(_) => "(set but empty)".to_owned(),
         None => "(not set)".to_owned(),
     };
+    let none_listed = none_listed_text(&model.kubeconfig_errors);
     v_flex()
         .key_context(registry::SIDEBAR_BUTTON)
         .px_2()
@@ -4773,8 +4728,8 @@ fn empty_state(
         .child(
             div()
                 .id("kubeconfig-empty")
-                .aria_label("No contexts found in your kubeconfig files.")
-                .child("No contexts found in your kubeconfig files.")
+                .aria_label(none_listed)
+                .child(none_listed)
                 .test_support(),
         )
         .child({
@@ -4927,31 +4882,23 @@ fn searched_path_text(path: &std::path::Path, exists: bool) -> String {
 
 /// What the main area says when no kubeconfig file had a context.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct NoContextsText {
-    title: &'static str,
-    lines: Vec<String>,
+pub(super) struct NoContextsText {
+    pub(super) title: &'static str,
+    pub(super) lines: Vec<String>,
 }
 
 /// Where Flint looked for contexts and what to do about it, given `KUBECONFIG` as Flint saw it.
 /// Paths are named the way the user sets them (`~`, `KUBECONFIG`, `kubeconfig_paths`), never
-/// as full local paths: the sidebar lists the files themselves. When a file could not be
-/// read (`unreadable`), that is the likely cause, so it is said first.
-fn no_contexts_text(kubeconfig_env: Option<&std::ffi::OsStr>, unreadable: bool) -> NoContextsText {
+/// as full local paths: the sidebar lists the files themselves. With a file that could not be
+/// read, [`unreadable_text`] is shown instead.
+fn no_contexts_text(kubeconfig_env: Option<&std::ffi::OsStr>) -> NoContextsText {
     let searched = match kubeconfig_env {
         Some(v) if !v.is_empty() => "the files KUBECONFIG names".to_owned(),
         // An empty KUBECONFIG falls back to the default file, as with kubectl.
         Some(_) => "~/.kube/config (KUBECONFIG is empty)".to_owned(),
         None => "~/.kube/config (KUBECONFIG is not set)".to_owned(),
     };
-    let mut lines = Vec::new();
-    if unreadable {
-        lines.push(
-            "A kubeconfig file could not be read: the sidebar names it and the error. Fix the \
-             file, and Flint reloads it."
-                .to_owned(),
-        );
-    }
-    lines.extend([
+    let lines = vec![
         format!(
             "Flint looked in {searched}, and in any kubeconfig_paths in settings.toml. No contexts could be loaded."
         ),
@@ -4961,7 +4908,7 @@ fn no_contexts_text(kubeconfig_env: Option<&std::ffi::OsStr>, unreadable: bool) 
              restarts."
             .to_owned(),
         "The sidebar lists every file searched.".to_owned(),
-    ]);
+    ];
     NoContextsText {
         title: "No clusters found",
         lines,
@@ -5017,8 +4964,7 @@ fn header_breadcrumb(crumbs: Vec<(SharedString, String)>, mono_last: bool, theme
 }
 
 /// The main header around `breadcrumb`: `status` chips and `actions` after it on the same row,
-/// or on a second row when the area is narrow. Status chips and actions form separate groups
-/// with a vertical separator between them.
+/// as two groups with a separator between them, or on a second row when the area is narrow.
 fn header_shell(
     breadcrumb: Div,
     detail_alone: bool,
@@ -5027,44 +4973,21 @@ fn header_shell(
     actions: Vec<AnyElement>,
     theme: &Theme,
 ) -> AnyElement {
-    let has_both = !status.is_empty() && !actions.is_empty();
-    let controls = h_flex()
-        .flex_none()
-        .items_center()
-        .gap_2()
-        .when(!status.is_empty(), |el| {
-            el.child(
-                h_flex()
-                    .id("header-status-group")
-                    .flex_none()
-                    .items_center()
-                    .gap_1p5()
-                    .children(status)
-                    .test_support(),
-            )
-        })
-        .when(has_both, |el| {
-            el.child(
-                div()
-                    .id("header-controls-separator")
-                    .flex_none()
-                    .w(px(1.))
-                    .h(px(14.))
-                    .bg(theme.border)
-                    .test_support(),
-            )
-        })
-        .when(!actions.is_empty(), |el| {
-            el.child(
-                h_flex()
-                    .id("header-actions-group")
-                    .flex_none()
-                    .items_center()
-                    .gap_1()
-                    .children(actions)
-                    .test_support(),
-            )
-        });
+    // On a row of their own they wrap together where they don't fit, instead of running into the
+    // sidebar. A separator could end up alone on a line.
+    let controls = if two_rows {
+        h_flex()
+            .min_w_0()
+            .flex_wrap()
+            .justify_end()
+            .items_center()
+            .gap_x_1p5()
+            .gap_y_1()
+            .children(status)
+            .children(actions)
+    } else {
+        header_groups(status, actions, theme)
+    };
     let first_row = super::theme::moves_window(h_flex())
         .h(px(HEADER_HEIGHT))
         .flex_none()
@@ -5100,7 +5023,8 @@ fn header_shell(
                 h_flex()
                     .id("header-controls-row")
                     .w_full()
-                    .h(px(HEADER_HEIGHT))
+                    .min_h(px(HEADER_HEIGHT))
+                    .pb_1()
                     .flex_none()
                     .px_3()
                     .gap_2()
@@ -5119,6 +5043,48 @@ fn header_shell(
     }
 }
 
+/// The header's status chips and actions on one row, with a separator between them.
+fn header_groups(status: Vec<AnyElement>, actions: Vec<AnyElement>, theme: &Theme) -> Div {
+    let has_both = !status.is_empty() && !actions.is_empty();
+    h_flex()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .when(!status.is_empty(), |el| {
+            el.child(
+                h_flex()
+                    .id("header-status-group")
+                    .flex_none()
+                    .items_center()
+                    .gap_1p5()
+                    .children(status)
+                    .test_support(),
+            )
+        })
+        .when(has_both, |el| {
+            el.child(
+                div()
+                    .id("header-controls-separator")
+                    .flex_none()
+                    .w(px(1.))
+                    .h(px(14.))
+                    .bg(theme.border)
+                    .test_support(),
+            )
+        })
+        .when(!actions.is_empty(), |el| {
+            el.child(
+                h_flex()
+                    .id("header-actions-group")
+                    .flex_none()
+                    .items_center()
+                    .gap_1()
+                    .children(actions)
+                    .test_support(),
+            )
+        })
+}
+
 /// Whether a main area this wide puts the detail-alone header's controls on a second row.
 fn header_needs_two_rows(main_width: f32) -> bool {
     main_width < HEADER_ONE_ROW_MIN_WIDTH
@@ -5135,15 +5101,20 @@ struct HeaderControls {
 }
 
 /// A cluster's header: none works while its connection failed (no namespaces to pick, nothing
-/// to watch; the main area offers Retry), and the namespace filter only for a namespaced kind.
+/// to watch; the main area offers Retry), and the namespace filter only for a namespaced kind,
+/// never on the Overview, which covers every namespace.
 fn header_controls(
     coverage: &Coverage,
     list: Option<&super::list::ResourceList>,
     every_namespace: bool,
+    overview: bool,
 ) -> HeaderControls {
     let stopped = connection_stopped(coverage);
     HeaderControls {
-        namespaces: !stopped && !every_namespace && list.is_none_or(|l| l.namespaced()),
+        namespaces: !stopped
+            && !every_namespace
+            && !overview
+            && list.is_none_or(|l| l.namespaced()),
         keep_watching: !stopped,
         watch_mode: !stopped,
     }
@@ -5216,6 +5187,10 @@ pub fn namespace_summary(filter: &[String]) -> String {
 /// The External Secrets screens as the header names them.
 const EXTERNAL_SECRETS: &str = "External Secrets";
 
+/// Why the namespace filter is off on the Overview.
+const OVERVIEW_NAMESPACES: &str =
+    "Overview covers all namespaces. A saved filter still applies to lists.";
+
 /// Why the namespace filter is off on an External Secrets screen.
 const EVERY_NAMESPACE: &str = "External Secrets always shows every namespace.";
 
@@ -5275,7 +5250,10 @@ impl Workspace {
         };
         let model = self.model.read(cx);
         let cluster = model.active_cluster().map(|c| c.info.name.as_str());
-        if super::app_menus::inputs_match(cx, cluster, panes, names) {
+        let stops_watching = cluster
+            .and_then(|cluster| model.keep_watching(cluster))
+            .is_some_and(|view| !keep_watching::saves_on(view));
+        if super::app_menus::inputs_match(cx, cluster, stops_watching, panes, names) {
             cx.defer(super::app_menus::refresh);
             return;
         }
@@ -5285,10 +5263,12 @@ impl Workspace {
             .iter()
             .map(|c| (c.info.name.clone(), names.with_real(&c.info.name)))
             .collect();
-        let given = super::app_menus::Given::new(cluster.clone(), panes, names.clone());
+        let given =
+            super::app_menus::Given::new(cluster.clone(), stops_watching, panes, names.clone());
         cx.defer(move |cx| {
             super::app_menus::update_for(cx, given, |inputs| {
                 inputs.cluster = cluster;
+                inputs.stops_watching = stops_watching;
                 inputs.clusters = clusters;
                 inputs.panes = panes;
             })
@@ -5319,13 +5299,21 @@ impl Render for Workspace {
         self.sync_narrow_layout(window_width, window, cx);
         self.sync_usage_visibility(cx);
         self.follow_set_list(cx);
+        self.follow_list(cx);
         self.follow_screen(cx);
         self.follow_dock_clusters(cx);
+        let maximized = self.dock_maximized;
+        self.dock
+            .update(cx, |dock, cx| dock.set_maximized(maximized, cx));
         self.two_row_header = self.header_has_two_rows(window_width, cx);
         let names = self.cluster_names(cx);
         self.sync_menus(&names, cx);
         if let Some(view) = &self.recordings {
-            view.update(cx, |view, cx| view.set_names(names.clone(), cx));
+            let settings = self.model.read(cx).settings.clone();
+            view.update(cx, |view, cx| {
+                view.set_names(names.clone(), cx);
+                view.set_sets(&settings.cluster_sets, cx);
+            });
         }
         if let Some(view) = &self.action_log {
             view.update(cx, |view, cx| view.set_names(names, cx));
@@ -5515,6 +5503,9 @@ impl Render for Workspace {
                     .when_some(self.copied_name.clone(), |el, name| {
                         el.child(copied_strip(&name, theme))
                     })
+                    .when_some(self.note.clone(), |el, note| {
+                        el.child(said_strip(note, theme))
+                    })
                     .when_some(self.recording_note().map(str::to_owned), |el, note| {
                         el.child(recording_strip(note, theme))
                     })
@@ -5555,6 +5546,18 @@ fn copied_strip(name: &str, theme: &Theme) -> impl IntoElement {
         IconName::Check,
         theme.info,
         copied_text(name),
+        theme,
+    )
+    .test_support()
+}
+
+/// What a row's Copy Name copied: a strip like [`refusal_strip`], with a check mark.
+fn said_strip(text: String, theme: &Theme) -> impl IntoElement {
+    status_strip(
+        "said-note",
+        IconName::Check,
+        theme.info,
+        text.clone(),
         theme,
     )
     .test_support()
@@ -5658,7 +5661,7 @@ mod home_entry;
 
 #[cfg(test)]
 #[path = "workspace_home_tests.rs"]
-mod home_tests;
+pub(in crate::ui) mod home_tests;
 
 #[path = "workspace_keys.rs"]
 mod keys;
@@ -5685,6 +5688,12 @@ mod settings_network;
 
 #[path = "workspace_settings_webhook.rs"]
 mod settings_webhook;
+
+#[path = "workspace_related.rs"]
+mod related;
+
+#[path = "workspace_restart.rs"]
+mod restart;
 
 #[path = "workspace_row_actions.rs"]
 mod row_actions;
@@ -6118,11 +6127,10 @@ mod tests {
     // paths beyond `~` (the sidebar lists the files).
     #[test]
     fn no_contexts_names_the_sources_and_the_fix() {
-        let unset = no_contexts_text(None, false);
-        let set = no_contexts_text(
-            Some(std::ffi::OsStr::new("/Users/someone/private/kube.yaml")),
-            false,
-        );
+        let unset = no_contexts_text(None);
+        let set = no_contexts_text(Some(std::ffi::OsStr::new(
+            "/Users/someone/private/kube.yaml",
+        )));
         for text in [&unset, &set] {
             let all = text.lines.join(" ");
             assert_eq!(text.title, "No clusters found");
@@ -6140,21 +6148,13 @@ mod tests {
         );
         assert!(unset.lines[0].contains("KUBECONFIG is not set"));
         assert!(set.lines[0].contains("the files KUBECONFIG names"));
-        let empty = no_contexts_text(Some(std::ffi::OsStr::new("")), false);
+        let empty = no_contexts_text(Some(std::ffi::OsStr::new("")));
         assert!(
             empty.lines[0].contains("~/.kube/config (KUBECONFIG is empty)"),
             "an empty KUBECONFIG falls back to ~/.kube/config, as with kubectl: {:?}",
             empty.lines
         );
-        // A file that failed to parse is the likely cause: said first.
-        let broken = no_contexts_text(None, true);
-        assert!(
-            broken.lines[0].contains("could not be read"),
-            "{:?}",
-            broken.lines
-        );
-        assert_eq!(broken.lines[1..], unset.lines[..]);
-        assert!(broken.lines[1].contains("No contexts could be loaded"));
+        assert!(unset.lines[0].contains("No contexts could be loaded"));
     }
 
     #[test]

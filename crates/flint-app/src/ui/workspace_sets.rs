@@ -1706,7 +1706,7 @@ impl Workspace {
     /// Tells the running set's list whether it is covered, as the workspace draws. A list shown
     /// again merges and computes once, over the newest rows.
     pub(super) fn follow_set_list(&mut self, cx: &mut Context<Self>) {
-        let shown = !self.selection_covered(cx);
+        let shown = self.lists_shown(cx);
         let Some(run) = &mut self.sets.running else {
             return;
         };
@@ -2288,6 +2288,11 @@ impl Workspace {
             name: row.name,
             uid: row.uid,
         };
+        if let Some(why) = self.replacement(&object, cx) {
+            list.update(cx, |list, cx| list.clear_selection(cx));
+            self.refuse_after_clearing(why, window, cx);
+            return;
+        }
         if self
             .detail
             .as_ref()
@@ -2828,22 +2833,37 @@ impl Workspace {
                             .test_support()
                     }),
             )
+            // One chip per member, so one member's words don't run into the next's.
             .children(run.members.iter().map(|member| {
                 let context = member.context();
-                let text = format!(
-                    "{}: {}",
-                    names.exact(context),
-                    self.set_member_watch(run, member, cx)
-                );
-                div()
+                let name = names.exact(context);
+                let state = self.set_member_watch(run, member, cx);
+                h_flex()
                     .id(SharedString::from(format!("set-member-watch-{context}")))
-                    .aria_label(text.clone())
-                    .text_color(theme.muted_foreground)
-                    .child(text)
+                    .aria_label(format!("{name}: {state}"))
+                    .gap_1()
+                    .px_1p5()
+                    .border_1()
+                    .border_color(theme.border)
+                    .rounded(theme.radius)
+                    .child(
+                        div()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("{name}:")),
+                    )
+                    .child(div().text_color(theme.foreground).child(state))
                     .test_support()
             }))
             .child(div().flex_1())
             .children(self.render_set_edit(run, theme))
+            .children(self.set_close_note(run, cx).map(|note| {
+                div()
+                    .id("set-close-note")
+                    .aria_label(note.clone())
+                    .text_color(theme.muted_foreground)
+                    .child(note)
+                    .test_support()
+            }))
             .when(set_watch::offered(&self.set_watch_plan(run, cx)), |el| {
                 el.child(
                     Button::new("watch-cluster-set")
@@ -3098,6 +3118,10 @@ mod kinds;
 mod usage;
 #[path = "workspace_set_watch.rs"]
 mod watch;
+
+#[cfg(test)]
+#[path = "workspace_hidden_list_tests.rs"]
+mod hidden_list_tests;
 
 #[cfg(test)]
 #[path = "workspace_sets_tests.rs"]

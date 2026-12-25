@@ -16,6 +16,7 @@ use crate::ui::support_tests::{
     TestWorkspace, WAIT, kubeconfig_yaml, objects, open_fake_shell, open_replicaset_workspace,
     open_window_over, open_workspace, replicasets,
 };
+use crate::ui::terminal_model::ShellOrigin;
 use crate::ui::view_state::Focus;
 
 /// Test hooks into the workspace's private state, for the view tests of every module
@@ -912,14 +913,14 @@ async fn shells_open_in_the_dock_and_outlive_a_cluster_switch(cx: &mut TestAppCo
         ws.dock.read(cx).active_terminal().unwrap().downgrade()
     });
     // It notes what it was opened on, for its logs.
-    let (on, uid) = first
+    let on = first
         .upgrade()
         .unwrap()
         .read_with(cx, |shell, _| shell.opened_on().cloned())
         .expect("the connection and the pod");
-    assert_eq!(on.server, t.server);
+    assert_eq!(on.read_on.server, t.server);
     let shown = t.detail(cx).unwrap();
-    assert_eq!(shown.read_with(cx, |d, _| d.forward_uid()), Some(uid));
+    assert_eq!(shown.read_with(cx, |d, _| d.forward_uid()), on.pod);
     // `kind-alpha` never connects, so the shell fails at once and says why; the tab stays.
     let failed = first.upgrade().unwrap();
     cx.wait_for(t.window, WAIT, move |_, cx| {
@@ -985,7 +986,7 @@ async fn shells_open_in_the_dock_and_outlive_a_cluster_switch(cx: &mut TestAppCo
 }
 
 // covers UP-41: Restart Shell starts a new shell in a tab beside the failed one and shows it,
-// on the server the context points at now; the failed tab keeps its output.
+// on the server it was opened on; the failed tab keeps its output.
 #[gpui_kit::test]
 async fn a_failed_shell_restarts_beside_itself(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -1011,6 +1012,11 @@ async fn a_failed_shell_restarts_beside_itself(cx: &mut TestAppContext) {
         Err(ActionError::NotAvailable("dock::ReconnectLogs".into())),
         "a shell tab"
     );
+    let uid = t
+        .detail(cx)
+        .and_then(|d| d.read_with(cx, |d, _| d.forward_uid()))
+        .expect("the pod's uid");
+    super::super::restart::answer_pod_reads(cx, super::super::restart::web(&uid));
     t.dispatch(cx, "dock::RestartShell", Value::Null).unwrap();
     cx.run_until_parked();
     let (ids, active, now) = t.workspace.read_with(cx, |ws, cx| {
@@ -1095,12 +1101,11 @@ async fn a_container_without_a_shell_offers_its_logs(cx: &mut TestAppContext) {
     let shell = t.workspace.read_with(cx, |ws, cx| {
         ws.dock.read(cx).active_terminal().unwrap().clone()
     });
-    let read_on = t.model.read_with(cx, |model, _| {
-        let mut clusters = model.clusters.iter();
-        let alpha = clusters.find(|c| c.info.name == "kind-alpha").unwrap();
-        alpha.read_on().expect("a whole definition")
-    });
     assert_eq!(t.dispatch(cx, logs, Value::Null), unavailable(logs));
+    let origin = shell.read_with(cx, |shell, _| shell.opened_on().cloned());
+    shell.update(cx, |shell, _| {
+        shell.set_opened_on(origin.clone().map(|on| ShellOrigin { pod: None, ..on }))
+    });
     fake.set_state(failed_shell(flint_core::ExecFailureKind::MissingShell));
     draw_now(cx, &t);
     assert_eq!(
@@ -1113,7 +1118,7 @@ async fn a_container_without_a_shell_offers_its_logs(cx: &mut TestAppContext) {
         "which pod it was is not known"
     );
     shell.update(cx, |shell, cx| {
-        shell.set_opened_on(Some((read_on, "uid-web".into())));
+        shell.set_opened_on(origin);
         cx.notify();
     });
     draw_now(cx, &t);

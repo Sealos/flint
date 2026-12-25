@@ -42,6 +42,9 @@ struct LiveForward {
     kept: bool,
     /// Its cluster was a running-set member when it started.
     in_set: bool,
+    /// Its cluster left that set and is kept watching, so it went on: it is a kept cluster's
+    /// forward from then on, until the cluster joins the running set again.
+    outlived_set: bool,
     /// Admitted through that membership: its listener checks every connection against the
     /// route the member was admitted on, for its whole life.
     set_bound: bool,
@@ -91,6 +94,18 @@ struct Signal {
     ended: watch::Sender<Option<ForwardState>>,
 }
 
+/// Ends a forward with `end`, unless something ended it already. What came first is why it
+/// ended: a disconnect says so before the connection goes, and its last answers after.
+fn end_first(ended: &watch::Sender<Option<ForwardState>>, end: ForwardState) {
+    ended.send_if_modified(|ended| {
+        let first = ended.is_none();
+        if first {
+            *ended = Some(end);
+        }
+        first
+    });
+}
+
 /// Why a forward a proxy change held ended, from what ended it.
 fn ended_text(end: Option<&ForwardState>) -> String {
     match end {
@@ -119,7 +134,7 @@ impl ForwardSignals {
         let signals = self.lock();
         for id in ids {
             if let Some(signal) = signals.live.get(id) {
-                signal.ended.send_replace(Some(ForwardState::Stopped));
+                end_first(&signal.ended, ForwardState::Stopped);
             }
         }
     }
@@ -128,7 +143,7 @@ impl ForwardSignals {
     pub(crate) fn end_cluster(&self, cluster: &str) {
         for signal in self.lock().live.values() {
             if signal.cluster == cluster {
-                signal.ended.send_replace(Some(ForwardState::Stopped));
+                end_first(&signal.ended, ForwardState::Stopped);
             }
         }
     }
@@ -137,9 +152,7 @@ impl ForwardSignals {
     pub(crate) fn end_connection(&self, connection: &CredentialId) {
         for signal in self.lock().live.values() {
             if signal.connection.is(connection) {
-                signal
-                    .ended
-                    .send_replace(Some(ForwardState::Failed(unauthorized())));
+                end_first(&signal.ended, ForwardState::Failed(unauthorized()));
             }
         }
     }
@@ -149,7 +162,7 @@ impl ForwardSignals {
         let mut signals = self.lock();
         signals.quitting = true;
         for signal in signals.live.values() {
-            signal.ended.send_replace(Some(ForwardState::Stopped));
+            end_first(&signal.ended, ForwardState::Stopped);
         }
     }
 
@@ -273,6 +286,7 @@ impl ClusterManager {
                 connection,
                 kept,
                 in_set,
+                outlived_set: false,
                 set_bound,
                 ended,
                 binding,
@@ -384,6 +398,7 @@ impl ClusterManager {
     /// Whether it started on a set's member that is now neither in the set nor active.
     fn left_its_set(&self, live: &LiveForward) -> bool {
         live.in_set
+            && !live.outlived_set
             && !self.members.contains_key(&live.cluster)
             && self.active.as_deref() != Some(live.cluster.as_str())
     }
@@ -406,15 +421,8 @@ impl ClusterManager {
             };
             self.note_forward(live.outcome(Some(why)));
         }
-        // What ended it first is why it ended: a disconnect says so before the connection goes.
         if let Some(end) = end {
-            live.ended.send_if_modified(|ended| {
-                let first = ended.is_none();
-                if first {
-                    *ended = Some(end);
-                }
-                first
-            });
+            end_first(&live.ended, end);
         }
         self.release_background_slots();
     }
@@ -789,6 +797,7 @@ impl ClusterManager {
         let grants = self.kept_grants();
         let mut over = Vec::new();
         let mut now_kept = Vec::new();
+        let mut outlived = Vec::new();
         let mut rebound = Vec::new();
         for (id, live) in &self.forwards.live {
             if live.ended.is_closed() {
@@ -835,10 +844,20 @@ impl ClusterManager {
             if kept && !live.kept {
                 now_kept.push(*id);
             }
+            let member = self.members.contains_key(&live.cluster);
+            let outlives = !member && (live.outlived_set || (kept && self.left_its_set(live)));
+            if outlives != live.outlived_set {
+                outlived.push((*id, outlives));
+            }
         }
         for id in now_kept {
             if let Some(live) = self.forwards.live.get_mut(&id) {
                 live.kept = true;
+            }
+        }
+        for (id, outlives) in outlived {
+            if let Some(live) = self.forwards.live.get_mut(&id) {
+                live.outlived_set = outlives;
             }
         }
         for (id, (pin, connection)) in rebound {

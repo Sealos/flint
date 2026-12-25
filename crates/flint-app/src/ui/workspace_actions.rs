@@ -17,17 +17,18 @@ use gpui_kit::*;
 
 use std::rc::Rc;
 
-use super::super::helm_view::{HelmView, Pane as HelmPane};
+use super::super::helm_view::{HelmView, Link as HelmLink, Pane as HelmPane};
 use super::super::registry::{
-    FocusHelmFilter, RefreshHelmReleases, SelectHelmRelease, ShowHelmDetails, ShowHelmHistory,
-    ShowHelmManifest, ShowHelmValues, ToggleHelmProblemsOnly,
+    ConnectHelmCluster, FocusHelmFilter, RefreshHelmReleases, SelectHelmRelease, ShowHelmDetails,
+    ShowHelmHistory, ShowHelmManifest, ShowHelmValues, ToggleHelmProblemsOnly,
 };
+use super::namespace_summary;
 use flint_core::compare::CompareTarget;
 use flint_core::helm::HelmPin;
 use flint_core::keep_watching::SessionKeepWatching;
 
 use super::super::alert_center::inbox::{
-    ClearAlertFilters, CloseAlertHistory, SetAlertFilter, ShowAlertHistory,
+    ClearAlertFilters, CloseAlertHistory, SetAlertFilter, ShowAlertHistory, ShowClusterAlerts,
     suppressions::{EndSuppression, ShowSuppressed, ToggleSuppressed},
 };
 use super::super::compare::{self, CompareView};
@@ -53,8 +54,8 @@ use super::super::registry::{
     FocusNextPane, FocusPreviousPane, FocusSearch, Forward, ForwardCurrent, GoBack, GoForward,
     GoToYamlProblem, Guards, Hide, HideOthers, JumpToEnd, JumpToStart, LeaveSearch, MaximizeDock,
     NextMatch, NextTab, NextYamlProblem, OnView, OpenContainerLogs, OpenContainerShell,
-    OpenCrossClusterProblem, OpenHome, OpenHomeProblemList, OpenLogs, OpenObject, OpenPodLogs,
-    OpenPreviousLogs, OpenSelectedRow, OpenSelectorLogs, OpenShell, OpenShellLogs,
+    OpenCrossClusterProblem, OpenHome, OpenHomeProblemList, OpenLogs, OpenNewLogs, OpenObject,
+    OpenPodLogs, OpenPreviousLogs, OpenSelectedRow, OpenSelectorLogs, OpenShell, OpenShellLogs,
     OpenShellWithCommand, OpenView, PaneName, PasteText, PrevMatch, PrevTab, PreviousYamlProblem,
     ReconnectLogs, Refresh, RefreshExternalSecret, RefreshExternalSecretsBehindStore,
     ReloadYamlEdit, RestartShell, RetryConnection, RetryPodStream, ReviewYamlEdit, RunShellCommand,
@@ -62,15 +63,15 @@ use super::super::registry::{
     ScrollPageUp, ScrollTabsLeft, ScrollTabsRight, ScrollToBottom, ScrollToTop, SelectAllLines,
     SelectCluster, SelectFirst, SelectLast, SelectLine, SelectNext, SelectNextLine, SelectPrev,
     SelectPrevLine, SelectRow, SelectText, SetDockHeight, SetLogContext, SetLogRange, SetLogSince,
-    SetNamespaces, SetPaneWidth, ShowAll, ShowAllNamespaces, ShowOverview, ShowRowMenu,
-    ShowTabList, ShowYaml, SortBy, SortByAscending, SortByDescending, ToggleAnnotations,
-    ToggleClusterSidebar, ToggleClusterSwitcher, ToggleCommandPalette, ToggleExclude,
-    ToggleGrouped, ToggleHomeHealthy, ToggleHomeLayout, ToggleHomeOrder, ToggleHomeProblems,
-    ToggleLabels, ToggleLogRegex, ToggleManagedFields, ToggleMatchingOnly, ToggleNamespace,
-    ToggleNavSection, ToggleNavigation, ToggleOldRevisions, TogglePause, ToggleProblemGroup,
-    ToggleProblemsOnly, ToggleResourceSwitcher, ToggleSecretValue, ToggleSinceLastLookedCluster,
-    ToggleSources, ToggleTabErrorDetails, ToggleTimestamps, ToggleWide, ToggleWrap,
-    UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
+    SetNamespaces, SetPaneWidth, ShowAll, ShowAllNamespaces, ShowMetricsInstall, ShowOverview,
+    ShowRowMenu, ShowTabList, ShowYaml, SortBy, SortByAscending, SortByDescending,
+    ToggleAnnotations, ToggleClusterSidebar, ToggleClusterSwitcher, ToggleCommandPalette,
+    ToggleExclude, ToggleGrouped, ToggleHomeHealthy, ToggleHomeLayout, ToggleHomeOrder,
+    ToggleHomeProblems, ToggleLabels, ToggleLogRegex, ToggleManagedFields, ToggleMatchingOnly,
+    ToggleNamespace, ToggleNavSection, ToggleNavigation, ToggleOldRevisions, TogglePause,
+    ToggleProblemGroup, ToggleProblemsOnly, ToggleResourceSwitcher, ToggleSecretValue,
+    ToggleSinceLastLookedCluster, ToggleSources, ToggleTabErrorDetails, ToggleTimestamps,
+    ToggleWide, ToggleWrap, UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
 };
 use super::super::registry::{
     ApplyAcrossSet, ContinueFleetRun, DeleteAcrossSet, DismissFleetRun, FleetFromHomeProblem,
@@ -78,12 +79,17 @@ use super::super::registry::{
 };
 use super::super::registry::{
     BackToList, CancelSignIn, DisconnectCluster, DismissKubeconfigNotice, DismissRemovedCluster,
-    Handler, KeepWatchingForSession, ShowHelmReleases, StopWatchingForSession,
-    StopWatchingMissingCluster, ToggleKeepWatching, UseSavedKeepWatching,
+    Handler, KeepWatchingCluster, KeepWatchingForSession, ShowHelmReleases, StopWatchingCluster,
+    StopWatchingForSession, StopWatchingMissingCluster, ToggleKeepWatching, UseSavedKeepWatching,
 };
 use super::super::registry::{
     ClearClusterTag, LockCluster, RenameCluster, SetClusterPinned, SetClusterTag, TrustCluster,
     UnlockCluster, UntrustCluster,
+};
+use super::super::registry::{
+    ClearEndedForwards, CloseEndedTabs, CopyForwardAddress, CopyForwardUrl, DismissForwardFailures,
+    ForwardPort, OpenForwardedPort, RestartPortForward, ShowClusterSessions, ShowForwardFailure,
+    ShowPortForward, ShowPortForwards, StartPortForward, StopAllPortForwards, StopPortForward,
 };
 use super::super::registry::{
     ClearHomeFilters, CycleHomeCoverageFilter, CycleHomeSetFilter, CycleHomeSeverityFilter,
@@ -91,10 +97,11 @@ use super::super::registry::{
     StopHomeSignIns, ToggleHomeHeldFilter,
 };
 use super::super::registry::{
-    CollapseCompareRow, CompareObject, CopyComparePath, CopyCompareValue, OpenCompare,
-    PageDownCompareField, PageUpCompareField, RefreshCompare, ScrollToCompareFieldEnd,
-    ScrollToCompareFieldStart, SelectCompareRow, SelectNextCompareRow, SelectPreviousCompareRow,
-    ToggleCompareRow, ToggleCompareSame, ToggleCompareVolatile,
+    CollapseCompareRow, CompareObject, CopyComparePath, CopyCompareValue, CopyComparison,
+    OpenCompare, PageDownCompareField, PageUpCompareField, RefreshCompare, ReopenCompareColumn,
+    ScrollToCompareFieldEnd, ScrollToCompareFieldStart, SelectCompareRow, SelectNextCompareRow,
+    SelectPreviousCompareRow, ToggleCompareRow, ToggleCompareSame, ToggleCompareStatus,
+    ToggleCompareVolatile,
 };
 use super::super::registry::{
     CordonNode, DeleteObject, DismissWriteNotice, DismissWriteNotices, DrainNode, HoldReplicas,
@@ -103,15 +110,12 @@ use super::super::registry::{
     ShowDrainReport, StopFollowingRollout, StopFollowingRollouts, SuspendCronJob,
     ToggleWriteNotices, TriggerCronJob, UncordonNode, UndoRollout, UnprotectNode,
 };
-use super::super::registry::{
-    DismissForwardFailures, ForwardPort, OpenForwardedPort, RestartPortForward, ShowForwardFailure,
-    ShowPortForward, ShowPortForwards, StartPortForward, StopAllPortForwards, StopPortForward,
-};
 use super::super::registry::{NextProblem, PreviousProblem, SelectProblem, ToggleProblemSwitcher};
 use super::super::registry::{
     OpenExternalSecretsKind, OpenExternalSecretsReadBy, ShowExternalSecretsOf,
     ShowMoreExternalSecrets, ToggleExternalSecretsGroup,
 };
+use super::super::registry::{OpenRelatedObject, ToggleIdentifiers};
 use super::super::resource_actions::{self, ResourceAction};
 use super::super::shell_dialog;
 use super::super::terminal_view::TerminalView;
@@ -158,6 +162,23 @@ enum StopWatching {
     UseSaved,
 }
 
+/// Why saving `on` for `cluster` would change nothing: what is saved, and what a choice for this
+/// session does meanwhile.
+fn saved_watch_refusal(cluster: &str, on: bool, session: Option<bool>, saved: bool) -> String {
+    match (on, session) {
+        (true, Some(false)) => format!(
+            "{cluster} is already saved as kept watching and is off for this session: use Use \
+             Saved Keep Watching Setting"
+        ),
+        (true, _) => format!("{cluster} is already kept watching"),
+        (false, Some(true)) if !saved => format!(
+            "{cluster} is watched for this session only, with nothing saved: use Stop Watching \
+             Cluster For This Session"
+        ),
+        (false, _) => format!("{cluster} is not saved as kept watching"),
+    }
+}
+
 impl Workspace {
     /// Every workspace action and its handler, for [`Bind`].
     pub fn bind_actions<B: Bind<Self>>(bind: B) -> B {
@@ -178,6 +199,7 @@ impl Workspace {
         .bind::<NextProblem>(|this, _, window, cx| this.step_problem(1, window, cx))
         .bind::<PreviousProblem>(|this, _, window, cx| this.step_problem(-1, window, cx))
         .bind::<OpenObject>(Self::open_object)
+        .bind::<OpenRelatedObject>(Self::open_related)
         .bind::<RefreshExternalSecret>(Self::refresh_external_secret)
         .bind::<RefreshExternalSecretsBehindStore>(Self::refresh_behind_store)
         .bind::<OpenExternalSecretsKind>(Self::open_external_secrets_kind)
@@ -223,6 +245,12 @@ impl Workspace {
         .bind::<ToggleHomeProblems>(|ws, _, _, cx| ws.toggle_home_problems(cx))
         .bind::<SelectCluster>(Self::select_cluster)
         .bind::<ToggleKeepWatching>(Self::toggle_keep_watching)
+        .bind::<KeepWatchingCluster>(|ws, a, window, cx| {
+            ws.set_saved_watch(&a.cluster, true, a.server.as_deref(), window, cx);
+        })
+        .bind::<StopWatchingCluster>(|ws, a, window, cx| {
+            ws.set_saved_watch(&a.cluster, false, None, window, cx);
+        })
         .bind::<StopWatchingMissingCluster>(|ws, a, _, cx| ws.stop_missing_watch(&a.cluster, cx))
         .bind::<DismissKubeconfigNotice>(|ws, _, _, cx| ws.dismiss_kubeconfig_notice(cx))
         .bind::<DismissRemovedCluster>(|ws, _, _, cx| ws.dismiss_removed_cluster(cx))
@@ -246,8 +274,16 @@ impl Workspace {
         .bind::<RefreshHelmReleases>(|ws, _, window, cx| {
             ws.on_helm(cx, |view, cx| {
                 view.refocus_from_find(window, cx);
-                view.refresh(cx);
+                view.read_again(cx);
             });
+        })
+        .bind::<ConnectHelmCluster>(|ws, _, window, cx| {
+            let Some(view) = ws.dock.read(cx).active_helm().cloned() else {
+                return;
+            };
+            let cluster = view.read(cx).cluster().to_owned();
+            view.update(cx, HelmView::read_again);
+            ws.select_cluster(&SelectCluster { cluster }, window, cx);
         })
         .bind::<FocusHelmFilter>(|ws, _, window, cx| {
             ws.on_helm(cx, |view, cx| view.focus_filter(window, cx));
@@ -288,6 +324,10 @@ impl Workspace {
         .bind::<ShowPortForwards>(Self::show_port_forwards)
         .bind::<ShowPortForward>(Self::show_port_forward)
         .bind::<ShowForwardFailure>(Self::show_forward_failure)
+        .bind::<ClearEndedForwards>(Self::clear_ended_forwards)
+        .bind::<CopyForwardAddress>(Self::copy_forward_address)
+        .bind::<CopyForwardUrl>(Self::copy_forward_url)
+        .bind::<ShowClusterSessions>(Self::show_cluster_sessions)
         .bind::<DismissForwardFailures>(Self::dismiss_forward_failures)
         .bind::<StartPortForward>(Self::start_port_forward)
         .bind::<StopPortForward>(Self::stop_port_forward)
@@ -403,6 +443,12 @@ impl Workspace {
                 this.model.update(cx, |model, _| model.cancel_connection());
             }
         })
+        .bind::<super::super::registry::CopyConnectionError>(|this, _, _, cx| {
+            if let Some(text) = this.model.read(cx).connection_error_to_copy() {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                this.show_copied("the error".to_owned(), cx);
+            }
+        })
         .bind::<WatchAllKinds>(|this, _, _, cx| this.set_watch_mode(true, Some(WatchMode::All), cx))
         .bind::<WatchOpenViewsOnly>(|this, _, _, cx| {
             this.set_watch_mode(true, Some(WatchMode::OnView), cx)
@@ -416,6 +462,12 @@ impl Workspace {
         })
         .bind::<OpenView>(Self::open_view)
         .bind::<SetNamespaces>(Self::set_namespaces)
+        .bind::<ShowMetricsInstall>(|this, _, window, cx| {
+            this.show_overview(true, window, cx);
+            if let Some((view, _)) = &this.dashboard {
+                view.update(cx, |view, cx| view.show_install(cx));
+            }
+        })
         .bind::<ToggleNamespace>(Self::toggle_namespace)
         .bind::<AddNamespace>(Self::add_namespace)
         .bind::<ShowAllNamespaces>(|this, _, _, cx| {
@@ -447,6 +499,7 @@ impl Workspace {
         })
         .bind::<OpenPodLogs>(Self::open_pod_logs)
         .bind::<OpenShellLogs>(|ws, _, window, cx| ws.open_shell_logs(window, cx))
+        .bind::<OpenNewLogs>(|ws, _, window, cx| ws.open_new_logs(window, cx))
         .bind::<RetryPodStream>(Self::retry_pod_stream)
         .bind::<SetDockHeight>(|this, action, window, cx| match check_dock_height(action) {
             Ok(()) => {
@@ -509,6 +562,7 @@ impl Workspace {
             .when::<SetAlertFilter>(alerts_open)
             .when::<ClearAlertFilters>(alerts_open)
             .when::<ShowAlertHistory>(alerts_open)
+            .when::<ShowClusterAlerts>(|ws, _| ws.can_open_alerts())
             .when::<CloseAlertHistory>(alerts_open)
             .when::<ToggleSuppressed>(alerts_open)
             .when::<EndSuppression>(alerts_open)
@@ -534,6 +588,17 @@ impl Workspace {
             .when::<DismissRemovedCluster>(|ws, cx| ws.model.read(cx).removed_active().is_some())
             .add::<ToggleKeepWatching>(Self::settings_ok, |ws, a, cx| {
                 ws.check_cluster::<ToggleKeepWatching>(&a.cluster, cx)
+            })
+            .add::<KeepWatchingCluster>(Self::settings_ok, |ws, a, cx| {
+                ws.check_saved_watch::<KeepWatchingCluster>(
+                    &a.cluster,
+                    true,
+                    a.server.as_deref(),
+                    cx,
+                )
+            })
+            .add::<StopWatchingCluster>(Self::settings_ok, |ws, a, cx| {
+                ws.check_saved_watch::<StopWatchingCluster>(&a.cluster, false, None, cx)
             })
             // Nothing is written: these need no readable settings.
             .add::<KeepWatchingForSession>(
@@ -579,6 +644,9 @@ impl Workspace {
             .add::<UntrustCluster>(Self::settings_ok, |ws, a, cx| ws.check_untrust(a, cx))
             .when::<RetryConnection>(|ws, cx| ws.retry_enabled(cx))
             .when::<CancelConnection>(|ws, cx| ws.model.read(cx).can_cancel_connection())
+            .when::<super::super::registry::CopyConnectionError>(|ws, cx| {
+                ws.model.read(cx).connection_error_to_copy().is_some()
+            })
             .when::<WatchAllKinds>(|ws, cx| ws.cluster.is_some() && ws.settings_ok(cx))
             .when::<WatchOpenViewsOnly>(|ws, cx| ws.cluster.is_some() && ws.settings_ok(cx))
             .when::<UseDefaultWatchMode>(|ws, cx| ws.cluster.is_some() && ws.settings_ok(cx))
@@ -592,6 +660,11 @@ impl Workspace {
                 |ws, _| ws.cluster.is_some() || ws.sets.is_open(),
                 |ws, a, cx| ws.check_open_object(a, cx),
             )
+            .add::<OpenRelatedObject>(view_open!(detail), |ws, a, cx| {
+                ws.related_target(a, cx)
+                    .map(drop)
+                    .map_err(ActionError::rejected::<OpenRelatedObject>)
+            })
             .add::<RefreshExternalSecret>(
                 |ws, _| ws.external_secrets.is_some(),
                 |ws, a, cx| ws.refresh_one_target(a, cx).map(drop),
@@ -642,7 +715,11 @@ impl Workspace {
                 |ws, cx| ws.namespace_filter_applies(cx),
                 |_, a, _| check_name::<AddNamespace>(&a.namespace),
             )
-            .when::<ShowAllNamespaces>(|ws, cx| ws.namespace_filter_applies(cx))
+            // Not on the Overview, where clearing the lists' filter would go unseen.
+            .when::<ShowMetricsInstall>(|ws, _| ws.cluster.is_some())
+            .when::<ShowAllNamespaces>(|ws, cx| {
+                ws.namespace_filter_applies(cx) && ws.dashboard.is_none()
+            })
             .when::<OpenNamespaceFilter>(|ws, cx| ws.namespace_filter_shown(cx))
             .when::<NamespacePickerNext>(|ws, _| ws.namespace_popover_open)
             .when::<NamespacePickerPrevious>(|ws, _| ws.namespace_popover_open)
@@ -705,6 +782,7 @@ impl Workspace {
             .when::<ShowOverview>(view_open!(detail))
             .when::<ShowYaml>(view_open!(detail))
             .when::<ToggleLabels>(view_open!(detail))
+            .when::<ToggleIdentifiers>(view_open!(detail))
             .when::<ToggleAnnotations>(view_open!(detail))
             .when::<ToggleManagedFields>(view_open!(detail, DetailView::has_managed_fields))
             .when::<EditYaml>(view_open!(detail, DetailView::can_start_edit))
@@ -799,6 +877,34 @@ impl Workspace {
                     && detail(ws, cx).is_some_and(|d| d.forward_check::<ForwardPort>().is_ok())
             })
             .when::<ShowPortForwards>(|_, _| true)
+            .when::<ClearEndedForwards>(|ws, cx| {
+                ws.forwards(cx)
+                    .is_some_and(|view| view.read(cx).has_ended())
+            })
+            .add::<CopyForwardAddress>(
+                |_, _| true,
+                |ws, a, cx| {
+                    ws.forward_address(a.id, cx)
+                        .map(drop)
+                        .ok_or_else(ActionError::unavailable::<CopyForwardAddress>)
+                },
+            )
+            .add::<CopyForwardUrl>(
+                |_, _| true,
+                |ws, a, cx| {
+                    ws.forward_http_url(a.id, cx)
+                        .map(drop)
+                        .ok_or_else(ActionError::unavailable::<CopyForwardUrl>)
+                },
+            )
+            .add::<ShowClusterSessions>(
+                |_, _| true,
+                |ws, a, cx| {
+                    ws.next_session_tab(&a.cluster, cx)
+                        .map(drop)
+                        .ok_or_else(ActionError::unavailable::<ShowClusterSessions>)
+                },
+            )
             .when::<ShowForwardFailure>(|ws, cx| !ws.forward_failures(cx).is_empty())
             .when::<DismissForwardFailures>(|ws, cx| !ws.forward_failures(cx).is_empty())
             .add::<ShowPortForward>(
@@ -923,6 +1029,10 @@ impl Workspace {
                 },
             )
             .when::<RefreshHelmReleases>(|ws, cx| ws.dock.read(cx).active_helm().is_some())
+            .when::<ConnectHelmCluster>(|ws, cx| {
+                let tab = ws.dock.read(cx).active_helm();
+                tab.is_some_and(|view| view.read(cx).offers_connect())
+            })
             .when::<SelectHelmRelease>(|ws, cx| ws.dock.read(cx).active_helm().is_some())
             .when::<FocusHelmFilter>(|ws, cx| ws.dock.read(cx).active_helm().is_some())
             .when::<ToggleHelmProblemsOnly>(|ws, cx| ws.dock.read(cx).active_helm().is_some())
@@ -933,6 +1043,11 @@ impl Workspace {
             .when::<RefreshCompare>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
             .when::<ToggleCompareSame>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
             .when::<ToggleCompareVolatile>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
+            .when::<ToggleCompareStatus>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
+            .when::<CopyComparison>(|ws, cx| {
+                let shown = ws.dock.read(cx).active_compare();
+                shown.is_some_and(|view| view.read(cx).can_copy())
+            })
             .when::<SelectNextCompareRow>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
             .when::<SelectPreviousCompareRow>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
             .when::<ToggleCompareRow>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
@@ -942,6 +1057,16 @@ impl Workspace {
             .when::<ScrollToCompareFieldStart>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
             .when::<ScrollToCompareFieldEnd>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
             .when::<CopyComparePath>(|ws, cx| ws.compare_row_selected(cx))
+            .add::<ReopenCompareColumn>(
+                |ws, cx| ws.dock.read(cx).active_compare().is_some(),
+                |ws, a, cx| {
+                    let shown = ws.dock.read(cx).active_compare();
+                    shown
+                        .ok_or_else(|| "no comparison is shown".to_owned())
+                        .and_then(|view| view.read(cx).check_reopen(a, cx))
+                        .map_err(ActionError::rejected::<ReopenCompareColumn>)
+                },
+            )
             .add::<SelectCompareRow>(
                 |ws, cx| ws.dock.read(cx).active_compare().is_some(),
                 |ws, a, cx| {
@@ -984,6 +1109,7 @@ impl Workspace {
                 |_, a, _| check_pod_logs(a),
             )
             .when::<OpenShellLogs>(view_open!(shell, TerminalView::offers_logs))
+            .when::<OpenNewLogs>(view_open!(log, LogView::offers_new_logs))
             .add::<RetryPodStream>(
                 |ws, cx| {
                     ws.shown_workload_logs(cx)
@@ -1012,6 +1138,7 @@ impl Workspace {
                 let dock = ws.dock.read(cx);
                 dock.is_visible() && dock.strip_fit().hidden_after() > 0
             })
+            .when::<CloseEndedTabs>(|ws, cx| !ws.dock.read(cx).ended_tabs(cx).is_empty())
             .when::<ShowTabList>(|ws, cx| ws.dock.read(cx).tab_count() > 0)
             .when::<CopyTabError>(|ws, cx| ws.dock.read(cx).shown_error(cx).is_some())
             .when::<ToggleTabErrorDetails>(|ws, cx| ws.dock.read(cx).shown_error(cx).is_some())
@@ -1250,10 +1377,31 @@ impl Workspace {
                 clusters
                     .into_iter()
                     .filter(|c| !clearing || model.cluster_tag(c).is_some())
+                    // Each of the two lists only the clusters it applies to.
+                    .filter(|c| {
+                        let on = if spec.name == KeepWatchingCluster::name_for_type() {
+                            true
+                        } else if spec.name == StopWatchingCluster::name_for_type() {
+                            false
+                        } else {
+                            return true;
+                        };
+                        // A fallback shown for an unreadable kubeconfig file is not saved.
+                        // Stopping only removes an entry by name, so it is always offered.
+                        (c.confirmed || !on)
+                            && model
+                                .keep_watching(&c.info.name)
+                                .is_some_and(|view| keep_watching::saves_on(view) == on)
+                    })
                     .map(|c| {
                         let name = c.info.name.clone();
                         let short = names.of(&name);
                         Choice {
+                            // The watch is saved for the server listed, or not at all.
+                            bound: (spec.name == KeepWatchingCluster::name_for_type())
+                                .then(|| c.info.grant_server())
+                                .flatten()
+                                .map(|server| ("server", server)),
                             aliases: Vec::new(),
                             detail: if spec.name == SelectCluster::name_for_type() {
                                 Some(model.picker_detail(c, short != name))
@@ -1300,6 +1448,7 @@ impl Workspace {
                         .flat_map(|s| &s.entries)
                         .filter(|e| e.listable)
                         .map(|e| Choice {
+                            bound: None,
                             value: e.id.to_string(),
                             label: e.label.clone(),
                             aliases: e.aliases().map(str::to_owned).collect(),
@@ -1328,6 +1477,7 @@ impl Workspace {
                                 .iter()
                                 .filter(|c| !pod.not_running.contains(c))
                                 .map(|c| Choice {
+                                    bound: None,
                                     value: c.clone(),
                                     label: c.clone(),
                                     aliases: Vec::new(),
@@ -1344,6 +1494,7 @@ impl Workspace {
                     .unwrap_or_default()
                     .iter()
                     .map(|c| Choice {
+                        bound: None,
                         value: c.name.clone(),
                         label: c.name.clone(),
                         aliases: Vec::new(),
@@ -1354,12 +1505,14 @@ impl Workspace {
             ArgKind::Choice(words) => choices(words.iter().copied().map(Choice::plain).collect()),
             ArgKind::Bool => choices(vec![
                 Choice {
+                    bound: None,
                     value: "true".into(),
                     label: "Yes".into(),
                     aliases: Vec::new(),
                     detail: None,
                 },
                 Choice {
+                    bound: None,
                     value: "false".into(),
                     label: "No".into(),
                     aliases: Vec::new(),
@@ -1745,9 +1898,9 @@ impl Workspace {
             return;
         };
         let opened_on = opened_on.clone();
-        let view = view.read(cx);
+        let view = view.clone();
         if let Some(uid) = &action.uid
-            && !view.reads_pod(&action.pod, uid)
+            && !view.read(cx).reads_pod(&action.pod, uid)
         {
             let why = format!(
                 "{} is no longer the pod listed: it was replaced or removed",
@@ -1756,7 +1909,6 @@ impl Workspace {
             self.refuse(refused(Opening::Logs, &why), cx);
             return;
         }
-        let pinned = view.pinned_server().map(|s| s.map(str::to_owned));
         let request = LogRequest {
             cluster: tab.cluster.clone(),
             subject: LogSubject::Pod(flint_core::LogTarget {
@@ -1766,14 +1918,14 @@ impl Workspace {
             }),
             previous: false,
         };
-        // The context as it is now must be the one the workload tab opened on: same server,
-        // same definition. Else its pods are another cluster's.
-        if repointed || self.tab_cluster(&TabKey::Logs(request.clone()), cx) != opened_on {
+        // The context as it is now must be the one the workload tab opened on, whole. Else its pods
+        // are another cluster's, or read as another user.
+        let Some(on) = self.log_tab_on(repointed, &opened_on, &view, cx) else {
             let shown = self.cluster_names(cx).exact(&tab.cluster);
             let why = format!("{shown} has changed since this log tab opened");
             self.refuse(refused(Opening::Logs, &why), cx);
             return;
-        }
+        };
         let member = self.sets.tab_pin(id).cloned();
         if member.is_some()
             && let Some(why) = self.set_row_refusal(&tab.cluster, cx)
@@ -1781,11 +1933,13 @@ impl Workspace {
             self.refuse(refused(Opening::Logs, &why), cx);
             return;
         }
-        let server = match pinned {
-            Some(server) => server,
-            None => self.shown_server(&tab.cluster, cx),
-        };
-        self.open_logs_bound(request, member, server, true, window, cx);
+        match (&action.uid, request.subject.clone()) {
+            (Some(uid), LogSubject::Pod(target)) => {
+                let on = (on, uid.clone());
+                self.open_pod_logs_read(request.cluster, target, member, on, window, cx);
+            }
+            _ => self.open_logs_read(request, member, on, window, cx),
+        }
     }
 
     /// Opens the logs of the container the shown shell tab found no shell in: on the connection
@@ -1798,9 +1952,13 @@ impl Workspace {
             return;
         };
         let view = view.read(cx);
-        let Some(opened_on) = view.opened_on().filter(|_| view.offers_logs()).cloned() else {
+        let Some(origin) = view.opened_on().filter(|_| view.offers_logs()).cloned() else {
             return;
         };
+        let Some(pod) = origin.pod else {
+            return;
+        };
+        let opened_on = (origin.read_on, pod);
         let shell = view.request().clone();
         let member = self.sets.tab_pin(id).cloned();
         let now = self
@@ -1883,7 +2041,7 @@ impl Workspace {
             self.refuse(refused(Opening::Logs, &why), cx);
             return;
         }
-        if repointed || self.tab_cluster(&TabKey::Logs(tab.clone()), cx) != opened_on {
+        if self.log_tab_on(repointed, &opened_on, &view, cx).is_none() {
             let shown = self.cluster_names(cx).exact(&tab.cluster);
             let why = format!("{shown} has changed since this log tab opened");
             self.refuse(refused(Opening::Logs, &why), cx);
@@ -2025,6 +2183,71 @@ impl Workspace {
             }
             Err(e) => tracing::warn!("{e}"),
         }
+    }
+
+    /// Why `cluster` is no longer what was `listed`: it shows another server, or one that no load
+    /// confirmed. Nothing was listed for a menu item, which acts on what is shown now.
+    fn listed_server_changed(
+        &self,
+        cluster: &str,
+        listed: Option<&str>,
+        cx: &App,
+    ) -> Option<String> {
+        let listed = listed?;
+        let summary = self.cluster_summary(cluster, cx)?;
+        if !summary.confirmed {
+            Some(format!(
+                "{cluster} is not confirmed: a kubeconfig file can't be read"
+            ))
+        } else if summary.info.grant_server().as_deref() != Some(listed) {
+            Some(format!("{cluster} now points at a different server"))
+        } else {
+            None
+        }
+    }
+
+    /// Whether `cluster` is still on the server it was listed on, and saving `on` for it would
+    /// change what its Keep Watching toggle shows.
+    fn check_saved_watch<A: Action>(
+        &self,
+        cluster: &str,
+        on: bool,
+        listed: Option<&str>,
+        cx: &App,
+    ) -> Result<(), ActionError> {
+        self.check_cluster::<A>(cluster, cx)?;
+        if let Some(why) = self.listed_server_changed(cluster, listed, cx) {
+            return Err(ActionError::rejected::<A>(why));
+        }
+        match self.model.read(cx).keep_watching(cluster) {
+            Some(view) if keep_watching::saves_on(view) != on => Err(ActionError::rejected::<A>(
+                saved_watch_refusal(cluster, on, view.session, view.saved),
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// [`Self::toggle_keep_watching`] in one direction only: nothing happens if the toggle would
+    /// now do the opposite of what was asked, or the cluster changed since it was listed.
+    pub(in crate::ui) fn set_saved_watch(
+        &mut self,
+        cluster: &str,
+        on: bool,
+        listed: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.listed_server_changed(cluster, listed, cx).is_some() {
+            return;
+        }
+        let view = self.model.read(cx).keep_watching(cluster);
+        if view.is_none_or(|view| keep_watching::saves_on(view) != on) {
+            return;
+        }
+        let toggle = ToggleKeepWatching {
+            cluster: cluster.to_owned(),
+        };
+        self.toggle_keep_watching(&toggle, window, cx);
     }
 
     /// Turns keeping a cluster watched off, or on. This never lets a sign-in command run, which
@@ -2269,10 +2492,11 @@ impl Workspace {
             window,
             cx,
         );
+        self.on_helm(cx, HelmView::opened_again);
         // A problem can show an existing tab. A new tab reads when its pin arrives.
         match pin {
             Some(pin) => self.on_helm(cx, |view, cx| view.pin_to(pin, cx)),
-            None => self.on_helm(cx, HelmView::refresh),
+            None => self.on_helm(cx, HelmView::read_again),
         }
         if let (Some(namespace), Some(name)) = (&action.namespace, &action.name) {
             self.on_helm(cx, |view, cx| view.select_when_ready(namespace, name, cx));
@@ -2364,6 +2588,15 @@ impl Workspace {
     fn compare_row_selected(&self, cx: &App) -> bool {
         let shown = self.dock.read(cx).active_compare();
         shown.is_some_and(|view| view.read(cx).has_cursor_row())
+    }
+
+    /// Tells each Helm tab how its cluster's connection is, so it reads once that is up.
+    pub(in crate::ui) fn sync_helm_links(&mut self, cx: &mut Context<Self>) {
+        let views: Vec<_> = self.dock.read(cx).helm_tabs().cloned().collect();
+        for view in views {
+            let link = HelmLink::of(self.cluster_summary(view.read(cx).cluster(), cx));
+            view.update(cx, |view, cx| view.set_link(link, cx));
+        }
     }
 
     /// Tells each open comparison which members one opened now would be kept to.
@@ -2689,7 +2922,13 @@ impl Workspace {
             .map(|n| n.trim().to_owned())
             .filter(|n| !n.is_empty())
             .collect();
-        self.set_namespace_filter(ui_state::normalize(names), cx);
+        let names = ui_state::normalize(names);
+        // The Overview does not follow the filter, so the change is said here.
+        if self.dashboard.is_some() && !self.sets.is_open() {
+            let lists = namespace_summary(&names);
+            self.show_note(format!("Saved namespace filter for lists: {lists}"), cx);
+        }
+        self.set_namespace_filter(names, cx);
     }
 
     fn toggle_namespace(

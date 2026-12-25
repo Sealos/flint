@@ -27,7 +27,6 @@ const GOOD_WHEN_TRUE: &[&str] = &[
     "Initialized",
     "ContainersReady",
     "PodScheduled",
-    "PodReadyToStartContainers",
     "Progressing",
     "Established",
     "NamesAccepted",
@@ -76,8 +75,17 @@ const BAD_WHEN_TRUE: &[&str] = &[
     "Fallback",
 ];
 
-/// Types whose `True` is good news and whose `False` says nothing is wrong: a Job's outcome.
-const DONE_WHEN_TRUE: &[&str] = &["Complete", "SuccessCriteriaMet"];
+/// Types whose `True` is good news and whose `False` says nothing is wrong: a Job's outcome, and a
+/// pod's sandbox, which is not there before the pod starts and after it finished. A pod that can't
+/// get one has a failing `Ready` too.
+const DONE_WHEN_TRUE: &[&str] = &[
+    "Complete",
+    "SuccessCriteriaMet",
+    "PodReadyToStartContainers",
+];
+
+/// Why a pod whose containers all ended well is not ready.
+const POD_COMPLETED: &str = "PodCompleted";
 
 /// What a condition says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +115,10 @@ pub fn condition_health(type_: &str, status: &str, reason: Option<&str>) -> Cond
         };
     }
     if type_ == SCALING_ACTIVE && !is && reason == Some(SCALING_DISABLED) {
+        return Neutral;
+    }
+    // A pod that finished its work is not ready, and nothing is wrong.
+    if ["Ready", "ContainersReady"].contains(&type_) && !is && reason == Some(POD_COMPLETED) {
         return Neutral;
     }
     if GOOD_WHEN_TRUE.contains(&type_) {

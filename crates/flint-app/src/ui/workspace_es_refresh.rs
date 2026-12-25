@@ -255,6 +255,21 @@ impl Workspace {
         alive
     }
 
+    /// Says that a store's refresh still in review was not made: the review asked for now takes its
+    /// place.
+    fn replace_review(&mut self, cx: &mut Context<Self>) {
+        let reviewing = |busy: &Busy| busy.is_alive() && matches!(busy.phase, Phase::Reviewing(_));
+        let replaced = self.store_refreshes.iter().find(|busy| reviewing(busy));
+        let Some(store) = replaced.map(|busy| store_name(&busy.run.store)) else {
+            return;
+        };
+        self.store_refreshes.retain(|busy| !reviewing(busy));
+        self.refuse(
+            format!("Nothing behind {store} was refreshed: another review took its place."),
+            cx,
+        );
+    }
+
     fn end_refresh(&mut self, run: &StoreRun) {
         self.store_refreshes.retain(|busy| busy.run != *run);
     }
@@ -379,7 +394,13 @@ impl Workspace {
                                             RefreshResult::Refreshed(Box::new(outcome.clone()));
                                         let asked = [(target.clone(), result)];
                                         let on = (on.0.as_str(), on.1.as_deref());
-                                        ws.follow_refresh(on, Subject::One, &asked, cx);
+                                        ws.follow_refresh(
+                                            on,
+                                            Subject::One,
+                                            &asked,
+                                            &[Timestamp::now()],
+                                            cx,
+                                        );
                                     }
                                     Err(error) => ws.refuse(not_refreshed(&target, error), cx),
                                 }
@@ -390,6 +411,7 @@ impl Workspace {
                 });
             });
         });
+        self.replace_review(cx);
         self.set_write_review(task);
     }
 
@@ -418,6 +440,7 @@ impl Workspace {
             server: asked.asked.read.pin.server.clone(),
             store: asked.store.clone(),
         };
+        self.replace_review(cx);
         let alive = self.mark_refresh(&run, Phase::Reviewing(asked.batch.targets.len()));
         let handle = window.window_handle();
         let task = cx.spawn(async move |this, cx| {
@@ -523,12 +546,15 @@ impl Workspace {
             };
             let (tell, mut told) = mpsc::unbounded();
             let running = core.run_refresh_reporting(review.clone(), move |done| {
-                let _ = tell.unbounded_send(done);
+                // A target is followed from its own write, as the batch may run for long.
+                let _ = tell.unbounded_send((done, Timestamp::now()));
             });
             let (this, run, batch) = (this.clone(), run.clone(), batch.clone());
             cx.spawn(async move |cx| {
+                let mut ended_at = Vec::new();
                 let progress = async {
-                    while let Some(done) = told.next().await {
+                    while let Some((done, at)) = told.next().await {
+                        ended_at.push(at);
                         let _ = this.update(cx, |ws, cx| ws.refresh_got_to(&run, done, cx));
                     }
                 };
@@ -562,7 +588,7 @@ impl Workspace {
                         ws.remember_refresh(&run, &batch, &results, cx);
                         let on = (run.cluster.as_str(), run.server.as_deref());
                         let what = Subject::Behind(run.store.clone());
-                        ws.follow_refresh(on, what, &results, cx);
+                        ws.follow_refresh(on, what, &results, &ended_at, cx);
                         ws.read_external_secrets_again(cx);
                     });
                 });
@@ -602,20 +628,24 @@ impl Workspace {
         }
     }
 
-    /// Has the open screen follow those of `results` the cluster stored.
+    /// Has the open screen follow those of `results` the cluster stored, each from when its turn
+    /// ended (`ended_at`, in the same order).
     fn follow_refresh(
         &mut self,
         (cluster, server): (&str, Option<&str>),
         what: Subject,
         results: &[(RefreshTarget, RefreshResult)],
+        ended_at: &[Timestamp],
         cx: &mut Context<Self>,
     ) {
         let asked = results
             .iter()
-            .filter(|(_, result)| refreshed(result))
-            .filter_map(|(target, result)| match result {
+            .zip(ended_at)
+            .filter(|((_, result), _)| refreshed(result))
+            .filter_map(|((target, result), at)| match result {
                 RefreshResult::Refreshed(outcome) => Some(AskedFor {
                     target: target.clone(),
+                    at: *at,
                     before: outcome.synced_before,
                 }),
                 _ => None,

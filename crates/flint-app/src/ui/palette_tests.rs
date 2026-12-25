@@ -1600,6 +1600,7 @@ fn a_selection_stays_only_on_the_same_slot() {
 fn exactness_ranks_stored_values_then_labels_case_first() {
     use super::exactness;
     let arn = Choice {
+        bound: None,
         value: "arn:aws:eks:eu-west-1:1:cluster/prod".into(),
         label: "cluster/prod".into(),
         detail: None,
@@ -1879,4 +1880,249 @@ fn the_palette_shows_only_rows_that_fit_the_window() {
     assert!(fit < super::ROWS_SHOWN);
     assert!(super::PALETTE_CHROME + fit as f32 * row <= 480. / (22. / 15.));
     assert_eq!(super::rows_that_fit(50.), 3, "a few rows at the least");
+}
+
+/// A keep-watching view with watching saved `on` or not.
+fn watch_view(on: bool) -> flint_core::keep_watching::KeepWatchView {
+    use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
+    KeepWatchView {
+        status: if on {
+            KeepWatching::Watching
+        } else {
+            KeepWatching::Off
+        },
+        may_need_browser: false,
+        waiting_turn: false,
+        feed_up: false,
+        connect_failure: None,
+        retry_at: None,
+        sign_in: BackgroundSignIn::NotNeeded,
+        command: None,
+        shown_sign_in: None,
+        definition: Some(1),
+        refusal: None,
+        session: None,
+        saved: on,
+        route: None,
+        grant_route: None,
+        credential: None,
+    }
+}
+
+fn watch_views(cx: &mut TestAppContext, t: &TestWorkspace, views: &[(&str, bool)]) {
+    t.model.update(cx, |m, cx| {
+        m.set_keep_watching_for_test(
+            views
+                .iter()
+                .map(|(cluster, on)| ((*cluster).to_owned(), watch_view(*on)))
+                .collect(),
+        );
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
+fn saved_watch_commands(cx: &mut TestAppContext, t: &TestWorkspace) -> Vec<String> {
+    t.model.read_with(cx, |m, _| {
+        m.sent
+            .iter()
+            .filter(|command| matches!(command, flint_core::Command::SetKeepWatching { .. }))
+            .map(|command| format!("{command:?}"))
+            .collect()
+    })
+}
+
+// The watch is saved for the server that was listed, or not at all.
+#[gpui_kit::test]
+async fn keep_watching_refuses_a_server_that_changed_while_it_was_listed(cx: &mut TestAppContext) {
+    use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
+
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let view = KeepWatchView {
+        status: KeepWatching::Off,
+        may_need_browser: false,
+        waiting_turn: false,
+        feed_up: false,
+        connect_failure: None,
+        retry_at: None,
+        sign_in: BackgroundSignIn::NotNeeded,
+        command: None,
+        shown_sign_in: None,
+        definition: Some(1),
+        refusal: None,
+        session: None,
+        saved: false,
+        route: None,
+        grant_route: None,
+        credential: None,
+    };
+    t.model.update(cx, |m, cx| {
+        m.set_keep_watching_for_test(std::collections::BTreeMap::from([(
+            "kind-beta".to_owned(),
+            view,
+        )]));
+        cx.notify();
+    });
+    open_palette(cx, &t).await;
+    t.type_text(cx, "keep watching cluster");
+    assert_eq!(selected(&shown(cx, &t)), "Keep Watching Cluster…");
+    t.press(cx, "enter");
+    t.type_text(cx, "beta");
+    t.model.update(cx, |m, cx| {
+        let beta = m
+            .clusters
+            .iter_mut()
+            .find(|c| c.info.name == "kind-beta")
+            .unwrap();
+        beta.info.server = Some("https://moved.example:6443".into());
+        beta.endpoint = beta.endpoint.wrapping_add(1);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    t.press(cx, "enter");
+    cx.run_until_parked();
+    t.model.read_with(cx, |m, _| {
+        assert!(
+            !m.sent
+                .iter()
+                .any(|command| matches!(command, flint_core::Command::SetKeepWatching { .. })),
+            "{:?}",
+            m.sent
+        );
+    });
+}
+
+// While an earlier kubeconfig file can't be read, the row shows a fallback server and keeps the
+// confirmed one's endpoint: the watch is not saved for a server that was not listed.
+#[gpui_kit::test]
+async fn keep_watching_refuses_a_fallback_shown_after_it_was_listed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    watch_views(cx, &t, &[("kind-beta", false)]);
+    open_palette(cx, &t).await;
+    t.type_text(cx, "keep watching cluster");
+    t.press(cx, "enter");
+    t.type_text(cx, "beta");
+    t.model.update(cx, |m, cx| {
+        let beta = m
+            .clusters
+            .iter_mut()
+            .find(|c| c.info.name == "kind-beta")
+            .unwrap();
+        beta.info.server = Some("https://fallback.example:6443".into());
+        beta.confirmed = false;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    t.press(cx, "enter");
+    cx.run_until_parked();
+    assert_eq!(saved_watch_commands(cx, &t), Vec::<String>::new());
+}
+
+// The highlighted cluster leaving the list highlights no other: Enter then does nothing.
+#[gpui_kit::test]
+async fn a_highlighted_cluster_that_leaves_the_list_passes_enter_to_no_other(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    watch_views(cx, &t, &[("kind-alpha", true), ("kind-beta", true)]);
+    open_palette(cx, &t).await;
+    t.type_text(cx, "stop watching cluster");
+    assert_eq!(selected(&shown(cx, &t)), "Stop Watching Cluster…");
+    t.press(cx, "enter");
+    t.press(cx, "down");
+    let highlighted = selected(&shown(cx, &t)).to_owned();
+    assert!(highlighted.contains("beta"), "{highlighted}");
+    // Another choice stops watching it while the palette is open.
+    watch_views(cx, &t, &[("kind-alpha", true), ("kind-beta", false)]);
+    let state = shown(cx, &t);
+    assert_eq!(state.selected, None, "{state:?}");
+    t.press(cx, "enter");
+    cx.run_until_parked();
+    assert_eq!(saved_watch_commands(cx, &t), Vec::<String>::new());
+}
+
+// The same address through another proxy is not the server that was listed.
+#[gpui_kit::test]
+async fn keep_watching_refuses_a_proxy_that_changed_while_it_was_listed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    watch_views(cx, &t, &[("kind-beta", false)]);
+    open_palette(cx, &t).await;
+    t.type_text(cx, "keep watching cluster");
+    t.press(cx, "enter");
+    t.type_text(cx, "beta");
+    t.model.update(cx, |m, cx| {
+        let beta = m
+            .clusters
+            .iter_mut()
+            .find(|c| c.info.name == "kind-beta")
+            .unwrap();
+        beta.info.proxy_url = Some("http://proxy.example:3128".into());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    t.press(cx, "enter");
+    cx.run_until_parked();
+    assert_eq!(saved_watch_commands(cx, &t), Vec::<String>::new());
+}
+
+// Stopping only removes the saved entry, so an unconfirmed cluster can still be stopped.
+#[gpui_kit::test]
+async fn stop_watching_is_offered_for_an_unconfirmed_cluster(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    watch_views(cx, &t, &[("kind-beta", true)]);
+    t.model.update(cx, |m, cx| {
+        let beta = m
+            .clusters
+            .iter_mut()
+            .find(|c| c.info.name == "kind-beta")
+            .unwrap();
+        beta.confirmed = false;
+        cx.notify();
+    });
+    open_palette(cx, &t).await;
+    t.type_text(cx, "stop watching cluster");
+    t.press(cx, "enter");
+    t.type_text(cx, "beta");
+    t.press(cx, "enter");
+    cx.run_until_parked();
+    let sent = saved_watch_commands(cx, &t);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains("definition: None"), "{sent:?}");
+}
+
+// A row that leaves the list and returns is still bound to what it was first listed with.
+#[gpui_kit::test]
+async fn a_cluster_that_returns_to_the_list_keeps_what_it_was_first_listed_with(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    watch_views(cx, &t, &[("kind-beta", false)]);
+    open_palette(cx, &t).await;
+    t.type_text(cx, "keep watching cluster");
+    t.press(cx, "enter");
+    let show = |cx: &mut TestAppContext, confirmed, server: &str| {
+        t.model.update(cx, |m, cx| {
+            let beta = m
+                .clusters
+                .iter_mut()
+                .find(|c| c.info.name == "kind-beta")
+                .unwrap();
+            beta.confirmed = confirmed;
+            beta.info.server = Some(server.to_owned());
+            cx.notify();
+        });
+        cx.run_until_parked();
+    };
+    show(cx, false, "https://fallback.example:6443");
+    show(cx, true, "https://moved.example:6443");
+    t.type_text(cx, "beta");
+    t.press(cx, "enter");
+    cx.run_until_parked();
+    assert_eq!(saved_watch_commands(cx, &t), Vec::<String>::new());
 }

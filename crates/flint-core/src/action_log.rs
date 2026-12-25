@@ -464,11 +464,24 @@ fn failed(error: &WriteError, noted: &Noted) -> Outcome {
     }
 }
 
+/// What a write noted as it went, for its caller to ask once it has failed.
+pub(crate) struct WriteNotes(Arc<Mutex<Noted>>);
+
+impl WriteNotes {
+    /// Whether the write that `error` ended may have been made all the same: it was sent, and the
+    /// API server did not refuse it. As its log entry says it.
+    pub(crate) fn may_have_applied(&self, error: &WriteError) -> bool {
+        let noted = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        matches!(failed(error, &noted), Outcome::Unclear { .. })
+    }
+}
+
 fn skipped(skip: &FleetSkip) -> Outcome {
     let why = match skip {
         FleetSkip::Dropped => "left out of the run before it started".to_owned(),
         FleetSkip::AfterFailure => "an earlier cluster failed".to_owned(),
         FleetSkip::Cancelled => "the run was stopped before it".to_owned(),
+        FleetSkip::Paused => "the run paused after its first cluster".to_owned(),
         FleetSkip::NotStarted => "the run did not start".to_owned(),
         FleetSkip::ConnectionChanged(cluster) => format!("the connection of {cluster} changed"),
         FleetSkip::ConnectionEnded(cluster) => format!("the connection of {cluster} ended"),
@@ -523,6 +536,10 @@ impl Unended {
 }
 
 impl Pending {
+    pub(crate) fn notes(&self) -> WriteNotes {
+        WriteNotes(self.noted.clone())
+    }
+
     /// Runs `write`, appends its entry once it has ended, and returns what it answered, with the
     /// entry's id.
     pub(crate) async fn run(

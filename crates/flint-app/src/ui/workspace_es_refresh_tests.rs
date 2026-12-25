@@ -710,7 +710,10 @@ async fn the_screen_is_walked_from_the_keyboard(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(t.find(cx, RING).is_some(), "focus comes back to the screen");
 
-    t.press(cx, "down");
+    // Past the four count tiles again.
+    for _ in 0..5 {
+        t.press(cx, "down");
+    }
     t.press(cx, "enter");
     cx.run_until_parked();
     assert!(
@@ -952,6 +955,20 @@ async fn a_replaced_review_is_not_under_way(cx: &mut TestAppContext) {
         .workspace
         .update(cx, |ws, _| ws.mark_refresh(&run, Phase::Reviewing(2)));
     assert_eq!(under_way(cx), 1);
+    // Another review is asked for: this one says that it was not made.
+    t.workspace.update(cx, |ws, cx| ws.replace_review(cx));
+    assert_eq!(under_way(cx), 0);
+    assert_eq!(
+        t.workspace
+            .read_with(cx, |ws, _| ws.action_error().map(str::to_owned))
+            .as_deref(),
+        Some("Nothing behind SecretStore shop/vault was refreshed: another review took its place.")
+    );
+    drop(alive);
+    let alive = t
+        .workspace
+        .update(cx, |ws, _| ws.mark_refresh(&run, Phase::Reviewing(2)));
+    assert_eq!(under_way(cx), 1);
     drop(alive);
     assert_eq!(under_way(cx), 0);
     t.workspace
@@ -1010,4 +1027,64 @@ async fn counts_open_the_list_of_what_they_count(cx: &mut TestAppContext) {
         ("secretstores.external-secrets.io".to_owned(), None),
         "no store fails"
     );
+}
+
+// covers UP-129 (#1445): in a window at the minimum width, Read by stays beside its row, and the
+// pointer and the keyboard both open its list.
+#[gpui_kit::test]
+async fn read_by_opens_its_list_in_a_narrow_window(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let row = "external-secrets-store-secretstores/shop/vault";
+    let read_by = format!("{row}/read-by");
+    let opened = |cx: &mut TestAppContext| {
+        let list = t.list(cx).expect("the kind's list");
+        let label = list.read_with(cx, |list, _| list.only().map(|only| only.label.clone()));
+        assert_eq!(
+            label.as_deref(),
+            Some("External Secrets that read from SecretStore shop/vault")
+        );
+    };
+    let narrow = |cx: &mut TestAppContext, height: f32| {
+        gpui_kit::VisualTestContext::from_window(t.window, cx)
+            .simulate_resize(gpui_kit::size(gpui_kit::px(760.), gpui_kit::px(height)));
+        // The second frame knows the width.
+        for _ in 0..2 {
+            t.find(cx, row);
+            cx.run_until_parked();
+        }
+    };
+
+    screen(cx, &t).await;
+    narrow(cx, 1400.);
+    let (store, button) = (
+        t.find(cx, row).unwrap().bounds(),
+        t.find(cx, read_by.clone()).unwrap().bounds(),
+    );
+    assert!(button.left() >= store.right(), "{button:?} {store:?}");
+    assert!(button.right() <= gpui_kit::px(760.), "{button:?}");
+    t.click(cx, read_by.clone());
+    opened(cx);
+
+    screen(cx, &t).await;
+    narrow(cx, 600.);
+    cx.update_window(t.window, |_, window, _| window.activate_window())
+        .unwrap();
+    t.focus_workspace(cx);
+    assert!(
+        (0..12).any(|_| {
+            t.press(cx, "tab");
+            t.find(cx, "external-secrets-focus-ring").is_some()
+        }),
+        "Tab reaches the screen"
+    );
+    assert!(
+        (0..40).any(|_| {
+            t.press(cx, "down");
+            t.find(cx, read_by.clone()).unwrap().focused() == Some(true)
+        }),
+        "Down reaches Read by"
+    );
+    t.press(cx, "enter");
+    opened(cx);
 }

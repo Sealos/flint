@@ -1,7 +1,8 @@
 //! The overview's problem list: grouping, showing every row, and what is suppressed.
 
 use flint_core::problems::{
-    Problem, ProblemId, ProblemKind, ProblemOwner, ProblemSubject, WorkloadKind,
+    Problem, ProblemId, ProblemKind, ProblemOwner, ProblemSubject, Scaler, ScalingIssue,
+    WorkloadKind,
 };
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
@@ -177,4 +178,52 @@ fn suppressed_problems_are_never_an_all_clear(cx: &mut TestAppContext) {
     })
     .unwrap();
     assert_eq!(with_suppressed("2 problem rows.", 0), "2 problem rows.");
+}
+
+// An age is given only where the start is known: an autoscaler's can be when Flint first saw it,
+// and a row of several has none while one of them is undated.
+#[test]
+fn a_row_says_how_long_only_where_the_start_is_known() {
+    let now = Timestamp::from_second(1_000_000).unwrap();
+    let ago = |seconds| Some(now - jiff::SignedDuration::from_secs(seconds));
+    let since = |problems: Vec<Problem>| {
+        let scope = OpenScope {
+            cluster: "one".into(),
+            server: None,
+        };
+        let panel = problems_panel(&problems, 0, 0, true, false, &scope, now);
+        match panel {
+            ProblemsPanel::Rows { rows, .. } => rows[0].since.clone(),
+            ProblemsPanel::Unknown => panic!("it was read"),
+        }
+    };
+    let dated = |mut problem: Problem, at| {
+        problem.since = at;
+        problem
+    };
+    assert_eq!(since(vec![dated(node(), ago(120))]).as_deref(), Some("2m"));
+    assert_eq!(
+        since(vec![dated(node(), Some(now))]).as_deref(),
+        Some("just started")
+    );
+    assert_eq!(
+        since(vec![dated(crash(0, None), Some(now))]).as_deref(),
+        Some("last exit just now")
+    );
+    let scaler = problem(
+        ProblemKind::Scaling(Scaler::Keda, ScalingIssue::CannotScale),
+        ProblemSubject::Scaler {
+            scaler: Scaler::Keda,
+            namespace: "shop".into(),
+            name: "web".into(),
+            uid: None,
+        },
+        None,
+    );
+    assert_eq!(since(vec![dated(scaler, ago(120))]), None);
+    let group = vec![
+        dated(crash(0, Some("web")), ago(1800)),
+        crash(1, Some("web")),
+    ];
+    assert_eq!(since(group), None);
 }

@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use crossbeam_queue::ArrayQueue;
 use tokio::sync::{oneshot, watch};
 
+use super::RecordingLosses;
 use super::identity::ConnectionIdentity;
 use super::scrub::LogSource;
 use super::store::{Batch, RecordingError, RecordingId, Retention, Store, now_ms};
@@ -187,7 +188,11 @@ impl Recorder {
         dir: PathBuf,
         retention: Retention,
     ) -> impl Future<Output = Result<Self, RecordingError>> + Send + 'static {
-        Self::open_telling(dir, retention, Arc::new(watch::channel(0).0))
+        Self::open_telling(
+            dir,
+            retention,
+            Arc::new(watch::channel(RecordingLosses::default()).0),
+        )
     }
 
     /// [`Self::open`], counting up in `losses` whenever what a recording did not capture has
@@ -195,7 +200,7 @@ impl Recorder {
     pub(crate) fn open_telling(
         dir: PathBuf,
         retention: Retention,
-        losses: Arc<watch::Sender<u64>>,
+        losses: Arc<watch::Sender<RecordingLosses>>,
     ) -> impl Future<Output = Result<Self, RecordingError>> + Send + 'static {
         let shared = Arc::new(Shared::new());
         let (ready, opened) = oneshot::channel();
@@ -358,20 +363,38 @@ impl Drop for Recorder {
     }
 }
 
+/// How often the recordings told as full are looked at again without a loss.
+const FULL_RECHECK: Duration = Duration::from_secs(5);
+
 /// Runs until stopped: who to answer, and how many accepted rows could not be saved.
 fn run(
     store: &mut Store,
     shared: &Arc<Shared>,
-    losses: &watch::Sender<u64>,
+    losses: &watch::Sender<RecordingLosses>,
 ) -> (Option<Stopped>, u64) {
     let mut told = store.losses();
+    let mut last_full = Instant::now();
     let mut last_retention = Instant::now();
     let mut unsaved = 0u64;
     loop {
         settle_unplaced(store, shared);
-        if told != store.losses() {
+        let changed = told != store.losses();
+        // Another Flint can unstar a full one, which then loses nothing more here.
+        let recheck = last_full.elapsed() >= FULL_RECHECK && !losses.borrow().full.is_empty();
+        if changed || recheck {
             told = store.losses();
-            losses.send_modify(|n| *n = n.wrapping_add(1));
+            last_full = Instant::now();
+            let full = store.full();
+            losses.send_if_modified(|now| {
+                let before = now.full.clone();
+                match full {
+                    Ok(full) => now.full = full.into(),
+                    Err(error) => tracing::debug!(%error, "cannot read which recordings are full"),
+                }
+                let changed = changed || now.full != before;
+                now.changes = now.changes.wrapping_add(u64::from(changed));
+                changed
+            });
         }
         if last_retention.elapsed() >= RETENTION_EVERY {
             last_retention = Instant::now();

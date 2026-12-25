@@ -34,7 +34,7 @@ use super::super::list::{CountedObjects, ObjectFilter};
 use super::super::registry::{self, OpenObject};
 use super::{
     DashboardEvent, DashboardInput, DashboardModel, DashboardView, HistoryRange, Missing,
-    WarningRow, failure_label, metrics,
+    WarningRow, failure_label, metrics, polled_recently,
 };
 
 /// How often an open dashboard reads again with no change from the feed.
@@ -274,6 +274,7 @@ impl DashboardView {
             .settings
             .thresholds_for(&cluster, active.info.server.as_deref());
         let server = active.info.server.clone();
+        let identity = super::rows::Identity::of(active, model.names().exact(&cluster));
         let telemetry = self.feed.interest.as_ref().and_then(|i| i.telemetry());
         let feed = telemetry.as_ref().map(FeedId::of);
         let stalled = telemetry.is_none()
@@ -294,6 +295,12 @@ impl DashboardView {
             if stalled {
                 model.could_not_start_reading();
             }
+            identity.bind(
+                &mut model,
+                telemetry.as_ref(),
+                &thresholds,
+                Timestamp::now(),
+            );
             (model, lists)
         });
         self.feed._read = Some(cx.spawn(async move |this, cx| {
@@ -625,7 +632,7 @@ pub(super) fn read(
         return (model, ProblemLists::new());
     };
     let reads = &telemetry.reads;
-    // The feed's metrics poll waits on the trends' lock, so only the metrics are built under it.
+    // The feed's metrics poll waits on the trends' lock, so only what reads them runs under it.
     let no_trends = TrendStore::new();
     let input = DashboardInput {
         snapshot: &telemetry.snapshot,
@@ -640,7 +647,16 @@ pub(super) fn read(
         now,
     };
     let mut model = DashboardModel::build(&input);
-    model.metrics = telemetry.with_trends(|trends| metrics(&DashboardInput { trends, ..input }));
+    // Only what reads the trends runs under their lock, which the metrics poll waits for.
+    let (history, polled) = telemetry.with_trends(|trends| {
+        let input = DashboardInput {
+            trends,
+            ..input.clone()
+        };
+        (metrics(&input), polled_recently(&input))
+    });
+    model.metrics = history;
+    model.read_usage(&input, polled);
     (model, problem_lists(telemetry, now))
 }
 

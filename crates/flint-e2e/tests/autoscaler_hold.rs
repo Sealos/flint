@@ -174,7 +174,7 @@ fn web() -> ScaledWorkload {
             kind: "Deployment".to_owned(),
             name: "web".to_owned(),
         }),
-        replicas: None,
+        ..ScaledWorkload::default()
     }
 }
 

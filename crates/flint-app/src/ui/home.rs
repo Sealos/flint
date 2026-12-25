@@ -23,7 +23,7 @@ use gpui_kit::*;
 use jiff::Timestamp;
 
 use super::cluster_tag::tag_dot;
-use super::clusters::{Coverage, CoverageView as _};
+use super::clusters::{Coverage, CoverageView as _, state_words};
 use super::dashboard::cluster_card::{
     self, CARD_WIDTH, CardActions, CardLayout, ClusterCard, ClusterRead, ReadPhase, render_card,
 };
@@ -62,7 +62,7 @@ pub(super) struct HomePlan {
 
 /// Splits `clusters` (in sidebar order, with their keep-watching state and their state in the
 /// store) into cards and rows: a card for each cluster kept watching, and for one a feed reads,
-/// as the selected cluster, which the sidebar calls watching too.
+/// as the selected cluster.
 pub(super) fn plan<'a>(
     clusters: impl IntoIterator<Item = (&'a str, KeepWatching, Coverage)>,
 ) -> HomePlan {
@@ -75,19 +75,6 @@ pub(super) fn plan<'a>(
         }
     }
     plan
-}
-
-/// The word for `coverage` on a card or row, lowercase, marked when the state is the session's
-/// choice alone (#962).
-pub(super) fn state_word(coverage: &Coverage, session: Option<bool>) -> String {
-    match coverage {
-        // Its word says so already.
-        Coverage::OffThisSession => coverage.word().to_owned(),
-        // Turned off for the session but read anyway, as the selected cluster or a running set's
-        // member: its state is not the session's choice, which turned watching off.
-        _ if session == Some(false) => coverage.word().to_owned(),
-        _ => keep_watching::for_session(coverage.word(), session),
-    }
 }
 
 /// What a cluster needing sign-in asks of the reader: its row's Sign in once when it shows one
@@ -169,6 +156,9 @@ pub(super) fn unreachable_text(coverage: &Coverage, now: std::time::Instant) -> 
             Some(format!("Can't reach the cluster: {why}. {next}"))
         }
         Coverage::WaitingTurn => Some("Waiting for its turn to connect.".to_owned()),
+        Coverage::Failed(why) if why.waits_for_connect() => {
+            Some(super::connection_failure::line(why))
+        }
         Coverage::Failed(why) => Some(format!(
             "Can't connect: {}.",
             why.as_str().trim().trim_end_matches('.')
@@ -724,6 +714,10 @@ pub(super) struct WatchedCard<'a> {
     pub keep: Option<KeepButton>,
     /// Its choice for this session, if one is set ([`KeepWatchView::session`]).
     pub session: Option<bool>,
+    /// It is kept watching, not only read as the selected cluster.
+    pub kept: bool,
+    /// What it says while it is read and its watch waits to be confirmed ([`moved_word`](super::clusters::moved_word)).
+    pub moved: Option<&'static str>,
     /// What a restart goes back to while that choice is set ([`keep_watching::session_tip`]).
     pub session_tip: Option<&'static str>,
     /// Its card once read; until then its name and state stand in.
@@ -737,6 +731,8 @@ pub(super) struct WatchedCard<'a> {
     /// Why its card shows no values, or a note beside carried ones: a connection issue
     /// ([`unreachable_text`]) or a blocked cluster whose current card has not arrived yet.
     pub unreachable: Option<String>,
+    /// Its alerts are off while others' are on ([`super::alert_reach::Reach::is_muted`]).
+    pub alerts_off: bool,
     /// Its state word when kubeconfig does not list it ([`Self::unreachable`] says why): it can
     /// only be stopped being watched here.
     pub missing: Option<&'static str>,
@@ -802,6 +798,8 @@ pub(super) struct HomeView<'a> {
     pub held_clusters: HeldClusters,
     /// New and resolved incidents per cluster since the user last looked (#1307).
     pub since_last_looked: Option<SinceLastLooked>,
+    /// Which of the watched clusters post alerts, whatever the filter shows.
+    pub reach: super::alert_reach::Reach,
     /// Why the last Sign in was refused.
     pub error: Option<String>,
     /// Why saved watches and alerts are stopped, if `settings.toml` is not in force.
@@ -973,11 +971,18 @@ fn status_of(watched: &WatchedCard<'_>) -> (SharedString, String) {
     let text = SharedString::from(match (watched.missing, &watched.waiting_for) {
         (Some(word), _) => keep_watching::for_session(word, watched.session),
         (None, Some(wait)) => keep_watching::for_session(wait, watched.session),
-        (None, None) => watched.read_phase().word().map_or_else(
-            || state_word(&watched.coverage, watched.session),
-            |word| keep_watching::for_session(word, watched.session),
+        (None, None) => state_words(
+            &watched.coverage,
+            watched.kept,
+            watched.session,
+            watched.read_phase().word().or(watched.moved),
         ),
     });
+    let text = if watched.alerts_off {
+        SharedString::from(format!("{text} · alerts off"))
+    } else {
+        text
+    };
     let tip = match watched.session_tip {
         Some(tip) => format!("{text}. {tip}"),
         None => text.to_string(),
@@ -1629,14 +1634,19 @@ pub(super) fn render(
                     .gap_2()
                     .items_start()
                     .justify_between()
-                    .child(v_flex().gap_1().child(div().text_lg().child("Home")).child(
-                        div().text_sm().text_color(theme.muted_foreground).child(
-                            "Clusters kept watching show their health here. Opening this \
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(div().text_lg().child("Home"))
+                            .child(div().text_sm().text_color(theme.muted_foreground).child(
+                                "Clusters kept watching show their health here. Opening this \
                      screen connects nothing.",
-                        ),
-                    ))
+                            )),
+                    )
                     // The alerts inbox, which reads only what is already held.
-                    .children(alerts),
+                    .children(alerts.map(|alerts| div().flex_none().child(alerts))),
                 cx,
             ),
         )
@@ -1704,6 +1714,7 @@ pub(super) fn render(
         .when_some(view.since_last_looked.as_ref(), |el, summary| {
             el.child(super::since_last_looked::render(summary, theme))
         })
+        .children(super::alert_center::undo::render(cx))
         .when_some(view.error.clone(), |el, error| {
             el.child(
                 div()
@@ -2100,7 +2111,7 @@ mod tests {
     use super::{
         CardRoute, CardSignIn, Coverage, FleetCoverage, HomeCard, HomeRead, ROUTE_CHANGED,
         STALE_AFTER_SECS, WatchedCard, age_text, blocked_text, build, card_sign_in, keep_button,
-        order_label, order_worst_first, plan, row_state, state_word, unreachable_text,
+        order_label, order_worst_first, plan, row_state, unreachable_text,
     };
     use flint_core::cluster_status::FeedSource;
 
@@ -2174,6 +2185,11 @@ mod tests {
             order_label(false),
             "Card order: sidebar order. Activate for worst first."
         );
+    }
+
+    /// A kept cluster's card word, as [`status_of`] makes it.
+    fn state_word(coverage: &Coverage, session: Option<bool>) -> String {
+        super::state_words(coverage, true, session, None)
     }
 
     #[test]
@@ -2260,14 +2276,12 @@ mod tests {
     }
 
     // #1261: a cluster turned off for the session but read as the selected cluster or a set's
-    // member says it is watching, never "watching · this session", which would say the session
-    // turned watching on.
+    // member is not said to be watched, and never "· this session".
     #[test]
-    fn a_cluster_off_for_the_session_but_read_is_plainly_watching() {
-        assert_eq!(state_word(&watching(), Some(false)), "watching");
+    fn a_cluster_off_for_the_session_but_read_is_plainly_connected() {
         assert_eq!(
-            state_word(&watching(), Some(true)),
-            "watching · this session"
+            super::state_words(&watching(), false, Some(false), None),
+            "connected"
         );
     }
 
@@ -2643,12 +2657,15 @@ mod tests {
                 coverage: kept(card.status),
                 keep: None,
                 session: None,
+                kept: true,
+                moved: None,
                 session_tip: None,
                 card: Some(card),
                 sign_in: None,
                 waiting_for: None,
                 cancel: false,
                 unreachable: None,
+                alerts_off: false,
                 missing: None,
             })
             .collect()
@@ -2741,6 +2758,7 @@ mod tests {
                         filter: Default::default(),
                         held_clusters: Default::default(),
                         since_last_looked: None,
+                        reach: Default::default(),
                         paused: None,
                         error: None,
                         sign_ins: Default::default(),
@@ -2938,6 +2956,7 @@ mod tests {
                         filter: Default::default(),
                         held_clusters: Default::default(),
                         since_last_looked: None,
+                        reach: Default::default(),
                         paused: None,
                         error: None,
                         sign_ins: Default::default(),
@@ -3108,6 +3127,7 @@ mod tests {
                         filter: Default::default(),
                         held_clusters: Default::default(),
                         since_last_looked: None,
+                        reach: Default::default(),
                         paused: None,
                         error: None,
                         sign_ins: Default::default(),
@@ -3288,6 +3308,7 @@ mod tests {
                         filter: Default::default(),
                         held_clusters: Default::default(),
                         since_last_looked: None,
+                        reach: Default::default(),
                         paused: None,
                         error: None,
                         sign_ins: Default::default(),
@@ -3738,12 +3759,15 @@ mod tests {
             coverage,
             keep: None,
             session: None,
+            kept: true,
+            moved: None,
             session_tip: None,
             card: None,
             sign_in: None,
             waiting_for: None,
             cancel: false,
             unreachable: unreachable.map(str::to_owned),
+            alerts_off: false,
             missing: None,
         };
         // A healthy card first in the sidebar, a sign-in row after it: "2 watched" lands on the
@@ -3826,12 +3850,15 @@ mod tests {
             coverage: watching(),
             keep: None,
             session: None,
+            kept: true,
+            moved: None,
             session_tip: None,
             card: None,
             sign_in: None,
             waiting_for: None,
             cancel: false,
             unreachable: unreachable.map(str::to_owned),
+            alerts_off: false,
             missing: None,
         };
         let coverage = FleetCoverage::of(&[

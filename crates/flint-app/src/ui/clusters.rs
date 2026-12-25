@@ -4,7 +4,7 @@ use super::dashboard::{
     FEED_START_TIMEOUT, FeedId,
     cluster_card::{CardState, ReadPhase, unreadable_state},
 };
-use flint_core::telemetry::ClusterTelemetry;
+use flint_core::telemetry::{ClusterTelemetry, KindCheck, WatchedKind};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -24,7 +24,10 @@ use gpui_kit::component::Theme;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::*;
 
+use super::alert_reach::Alerting;
 use super::cluster_tag;
+use super::connection_failure;
+use super::connection_route::route_text;
 use super::nav::NavPanel;
 use super::tooltip_text::{cap_width, shorten_path};
 use super::watch_gaps::choice_against_saved;
@@ -125,6 +128,8 @@ pub struct ClustersModel {
     pub clusters: Vec<ClusterSummary>,
     pub shadowed: Vec<flint_core::kubeconfig::ShadowedEntry>,
     pub kubeconfig_errors: Vec<(PathBuf, String)>,
+    /// Files in configured kubeconfig folders that are something else.
+    pub kubeconfig_skipped: Vec<PathBuf>,
     /// Every kubeconfig path the core looked at, and whether it existed, for the empty state.
     pub kubeconfig_paths: Vec<(PathBuf, bool)>,
     /// `KUBECONFIG` as this process saw it, for the empty state.
@@ -150,6 +155,8 @@ pub struct ClustersModel {
     /// The last error not tied to a cluster connection (for example a settings write). Cleared
     /// when the user issues the next command; if that one fails, its error replaces it.
     pub last_error: Option<String>,
+    /// What keeps every alert from being shown now, as the alert center last saw it.
+    pub(in crate::ui) alerts_blocked: Option<&'static str>,
     /// The latest discovery result per cluster, and why the last discovery failed, if it did:
     /// only for the cluster's current slot ([`ClusterSummary::generation`]).
     pub discovery: HashMap<ClusterId, Discovered>,
@@ -253,6 +260,7 @@ impl ClustersModel {
             clusters: Vec::new(),
             shadowed: Vec::new(),
             kubeconfig_errors: Vec::new(),
+            kubeconfig_skipped: Vec::new(),
             kubeconfig_paths: Vec::new(),
             kubeconfig_env: std::env::var_os("KUBECONFIG"),
             loaded: false,
@@ -264,6 +272,7 @@ impl ClustersModel {
             settings_restart_needed: false,
             gaps: Default::default(),
             last_error: None,
+            alerts_blocked: None,
             discovery: HashMap::new(),
             ahead: HashMap::new(),
             connection_progress: None,
@@ -322,6 +331,7 @@ impl ClustersModel {
                 });
                 self.shadowed.clone_from(&snapshot.shadowed);
                 self.kubeconfig_errors = snapshot.errors.clone();
+                self.kubeconfig_skipped.clone_from(&snapshot.skipped);
                 self.kubeconfig_paths = snapshot.paths.clone();
                 self.loaded = true;
                 self.forget_changed_dismissals();
@@ -820,6 +830,8 @@ impl ClustersModel {
         };
         let mut feed =
             ClusterTelemetry::for_tests(Availability::Checked, Default::default(), false);
+        // The stand-in starts as a feed that has checked no kind yet.
+        Arc::make_mut(&mut feed.snapshot).unchecked.clear();
         feed.generation = generation;
         self.feed_for_test.insert(cluster.to_owned(), feed);
     }
@@ -862,6 +874,7 @@ impl ClustersModel {
         let (phase, problems) = self.sidebar_read(cluster, &coverage);
         SidebarStatus {
             details: cluster_details(self, cluster, &coverage, phase, problems),
+            muted: Alerting::at(self, cluster, &coverage, phase).marked(self),
             phase,
             coverage,
             problems,
@@ -875,28 +888,49 @@ impl ClustersModel {
         coverage: &Coverage,
     ) -> (ReadPhase, Option<ProblemBadge>) {
         let feed = self.current_feed(cluster, coverage);
-        let phase = match coverage {
-            Coverage::Idle | Coverage::NotWatched | Coverage::OffThisSession => {
-                self.first_reads.borrow_mut().0.remove(&cluster.info.name);
-                ReadPhase::Current
-            }
-            _ => coverage.display_phase(self.read_phase(cluster, coverage, feed.as_ref())),
-        };
+        let phase = self.phase_with(cluster, coverage, feed.as_ref());
         // A row that says "unavailable" carries no badge from the feed that stopped.
         let problems = (phase != ReadPhase::TimedOut)
             .then_some(())
             .and(feed.as_ref())
             .and_then(|feed| self.counts_for(cluster, feed))
-            .and_then(ProblemBadge::from_counts);
+            .and_then(ProblemBadge::from_counts)
+            // Loading is not failing: no "partial" until every kind has answered or failed.
+            .filter(|badge| !(badge.partial_only() && feed.as_ref().is_some_and(still_loading)));
         (phase, problems)
+    }
+
+    fn phase_with(
+        &self,
+        cluster: &ClusterSummary,
+        coverage: &Coverage,
+        feed: Option<&ClusterTelemetry>,
+    ) -> ReadPhase {
+        match coverage {
+            Coverage::Idle | Coverage::NotWatched | Coverage::OffThisSession => {
+                self.first_reads.borrow_mut().0.remove(&cluster.info.name);
+                ReadPhase::Current
+            }
+            _ => coverage.display_phase(self.read_phase(cluster, coverage, feed)),
+        }
+    }
+
+    /// How far `cluster`'s feed has read it, as its sidebar row says.
+    pub(super) fn phase_of(&self, cluster: &ClusterSummary, coverage: &Coverage) -> ReadPhase {
+        let feed = self.current_feed(cluster, coverage);
+        self.phase_with(cluster, coverage, feed.as_ref())
     }
 
     /// Keep the name separate so status changes never affect matching or recency.
     pub(super) fn picker_detail(&self, cluster: &ClusterSummary, show_context: bool) -> String {
         let coverage = self.coverage(cluster);
+        let loading = self
+            .current_feed(cluster, &coverage)
+            .is_some_and(|feed| still_loading(&feed));
         let health = match self.problem_counts(cluster, &coverage, true) {
             Some(counts) if counts.critical > 0 => "Critical",
             Some(counts) if counts.warning > 0 => "Warning",
+            Some(counts) if counts.incomplete && loading => "Loading",
             Some(counts) if counts.incomplete => "Partial",
             Some(_) => "Healthy",
             None if coverage.watching() => "Unknown",
@@ -949,6 +983,15 @@ impl ClustersModel {
             .cluster_status(&cluster.info.name)
             .filter(|status| status.generation == cluster.generation)?
             .telemetry
+    }
+
+    /// The feed of the cluster called `cluster`, whichever slot it is of.
+    pub(in crate::ui) fn feed_of(&self, cluster: &str) -> Option<ClusterTelemetry> {
+        #[cfg(test)]
+        if let Some(feed) = self.feed_for_test.get(cluster) {
+            return Some(feed.clone());
+        }
+        self.core.telemetry(cluster)
     }
 
     fn counts_for(
@@ -1216,6 +1259,8 @@ pub struct SidebarStatus {
     pub coverage: Coverage,
     pub problems: Option<ProblemBadge>,
     pub pinned: bool,
+    /// Its own setting turns its alerts off while alerts are on in general.
+    pub muted: bool,
     pub details: String,
 }
 
@@ -1231,6 +1276,10 @@ pub(super) fn problem_count_label(count: usize) -> String {
     let noun = if count == 1 { "problem" } else { "problems" };
     format!("{count} {noun}")
 }
+
+/// What a row says when nothing was found and not everything was checked.
+pub(super) const PARTLY_CHECKED: &str =
+    "Some checks couldn't run, so there may be problems Flint cannot see";
 
 /// Cluster and kind counts share a pill. Totals and unknown counts stay plain.
 pub(super) fn problem_pill(
@@ -1259,7 +1308,7 @@ impl ProblemBadge {
     pub fn element(self, name: &str, theme: &Theme) -> impl IntoElement + Styled + use<> {
         problem_pill(
             format!("cluster-problems-{name}"),
-            self.text(),
+            self.pill_text(),
             self.label(),
             self.tooltip(),
             self.color(theme),
@@ -1272,11 +1321,25 @@ impl ProblemBadge {
             warning: badge.warning as usize,
             incomplete: badge.incomplete,
         };
-        (counts.count() > 0).then_some(counts)
+        (counts.count() > 0 || counts.incomplete).then_some(counts)
+    }
+
+    /// Nothing was found and not everything was checked, so it is not known to be healthy.
+    pub fn partial_only(self) -> bool {
+        self.count() == 0 && self.incomplete
     }
 
     pub fn count(self) -> usize {
         self.critical + self.warning
+    }
+
+    /// What the sidebar's pill reads: [`Self::text`], or "partial" for none found.
+    pub fn pill_text(self) -> String {
+        if self.partial_only() {
+            "partial".to_owned()
+        } else {
+            self.text()
+        }
     }
 
     /// The count, marked "+" when some checks could not run.
@@ -1286,6 +1349,9 @@ impl ProblemBadge {
     }
 
     pub fn tooltip(self) -> String {
+        if self.partial_only() {
+            return PARTLY_CHECKED.to_owned();
+        }
         let mut tip = problem_count_label(self.count());
         if self.incomplete {
             tip.push_str(", some checks couldn't run");
@@ -1294,6 +1360,9 @@ impl ProblemBadge {
     }
 
     pub fn label(self) -> String {
+        if self.partial_only() {
+            return PARTLY_CHECKED.to_owned();
+        }
         let incomplete = if self.incomplete {
             ", some checks couldn't run"
         } else {
@@ -1304,6 +1373,9 @@ impl ProblemBadge {
 
     /// Its lines in the row's tooltip.
     pub fn details(self) -> String {
+        if self.partial_only() {
+            return PARTLY_CHECKED.to_owned();
+        }
         let incomplete = if self.incomplete {
             "\nSome checks couldn't run, so there may be more"
         } else {
@@ -1321,6 +1393,10 @@ impl ProblemBadge {
     }
 
     pub(super) fn color(self, theme: &Theme) -> Hsla {
+        // Muted, not amber: an RBAC-limited cluster stays this way.
+        if self.partial_only() {
+            return theme.muted_foreground;
+        }
         let severity = if self.critical > 0 {
             ProblemSeverity::Critical
         } else {
@@ -1330,8 +1406,8 @@ impl ProblemBadge {
     }
 }
 
-/// The sidebar's count: [`TelemetrySnapshot::problem_badge`], shown only when it finds one, and
-/// marked when some checks could not run.
+/// The sidebar's count: [`TelemetrySnapshot::problem_badge`], shown when it finds one or when
+/// some checks could not run.
 ///
 /// [`TelemetrySnapshot::problem_badge`]: flint_core::telemetry::TelemetrySnapshot::problem_badge
 #[cfg(test)]
@@ -1356,6 +1432,67 @@ pub enum DotShape {
     Dash,
 }
 
+/// Whether `feed` is still loading and nothing has failed yet, an External Secrets target
+/// included.
+fn still_loading(feed: &ClusterTelemetry) -> bool {
+    let snapshot = &feed.snapshot;
+    let kinds = || {
+        snapshot
+            .kinds
+            .iter()
+            .filter(|(kind, _)| *kind != WatchedKind::ReplicaSets)
+    };
+    kinds().any(|(_, check)| *check == KindCheck::Starting)
+        && kinds().all(|(kind, check)| *check == KindCheck::Starting || check.known(*kind))
+        && snapshot.unverified.is_empty()
+}
+
+/// What a cluster says that is read while its watch waits to be confirmed on another server or
+/// proxy ([`watch_moved`]): connected, and not watched.
+pub(super) fn moved_word(
+    coverage: &Coverage,
+    view: Option<&KeepWatchView>,
+) -> Option<&'static str> {
+    (coverage.watching() && view.is_some_and(watch_moved))
+        .then_some("connected · watch not confirmed")
+}
+
+/// Whether `view`'s cluster is kept watched in the background now.
+pub(super) fn kept_watching(view: Option<&KeepWatchView>) -> bool {
+    view.is_some_and(|view| view.status == KeepWatching::Watching && view.session != Some(false))
+}
+
+/// The words for a cluster's state, in lower case. The sidebar's chip, badge and tooltip, Home
+/// and the set bar all take them from here, so no two places differ. Only a cluster `kept`
+/// watching is said to be watched: one that is only read, as the selected cluster or a set's
+/// member, is "connected". `unread` is what a feed with no current values says instead
+/// ("starting", "unavailable"). `session` is the choice for this session, if one is set.
+pub(super) fn state_words(
+    coverage: &Coverage,
+    kept: bool,
+    session: Option<bool>,
+    unread: Option<&str>,
+) -> String {
+    let word = match (unread, coverage) {
+        (Some(word), _) => word.to_owned(),
+        (None, Coverage::Watching { .. }) if !kept => "connected".to_owned(),
+        (None, Coverage::Reconnecting { .. }) if kept => "watching · reconnecting…".to_owned(),
+        (None, Coverage::Reconnecting { .. }) => "reconnecting…".to_owned(),
+        _ => coverage.word().to_owned(),
+    };
+    let fed = matches!(
+        coverage,
+        Coverage::Watching { .. } | Coverage::Reconnecting { .. }
+    );
+    // "off · this session" says it already. A session that turned watching off did not choose
+    // the state of a cluster read anyway, and neither did one that keeps nothing watched.
+    if matches!(coverage, Coverage::OffThisSession) || session == Some(false) || (fed && !kept) {
+        word
+    } else {
+        super::keep_watching::for_session(&word, session)
+    }
+}
+
 /// How a cluster's state is shown: its words, its dot and its name in the automation state. A
 /// table of the store's states, deciding none.
 pub trait CoverageView {
@@ -1365,11 +1502,12 @@ pub trait CoverageView {
     /// [`Self::label`] in a sentence's case, as Home's cards and rows say it.
     fn word(&self) -> &'static str;
     /// A background choice may outlive its connection or be superseded by an active watch.
-    fn keep_badge(&self, view: &KeepWatchView) -> Option<String>;
+    /// `unread` as in [`state_words`].
+    fn keep_badge(&self, view: &KeepWatchView, unread: Option<&str>) -> Option<String>;
     /// The sidebar row's chip for a cluster with no keep-watching badge: what its connection is
     /// doing, and whether that is said in amber. `None` leaves the chip's slot empty, at the
     /// same height, so a row never changes height as its cluster connects.
-    fn state_chip(&self) -> Option<(&'static str, bool)>;
+    fn state_chip(&self) -> Option<(String, bool)>;
     fn dot(&self, theme: &Theme) -> (Hsla, DotShape);
     fn read_dot(&self, theme: &Theme, phase: ReadPhase) -> (Hsla, DotShape) {
         match phase {
@@ -1405,7 +1543,7 @@ impl CoverageView for Coverage {
             Self::NeedsSignIn { .. } => "sign-in needed",
             Self::Paused { .. } => "paused",
             Self::NotWatched | Self::Idle => "not watched",
-            Self::Failed(_) => "unavailable",
+            Self::Failed(why) => connection_failure::word(why.kind()),
         }
     }
 
@@ -1419,45 +1557,48 @@ impl CoverageView for Coverage {
             Self::NeedsSignIn { .. } => "Sign-in needed",
             Self::Paused { .. } => "Paused",
             Self::NotWatched | Self::Idle => "Not watched",
-            Self::Failed(_) => "Unavailable",
+            Self::Failed(why) => connection_failure::label(why.kind()),
         }
     }
 
-    fn state_chip(&self) -> Option<(&'static str, bool)> {
-        match self {
-            Self::Connecting { .. } => Some(("connecting…", true)),
-            Self::Reconnecting { .. } => Some(("reconnecting…", true)),
-            Self::Unreachable { .. } => Some(("can't reach · retrying", true)),
-            Self::NeedsSignIn { .. } => Some(("sign-in needed", true)),
-            Self::Failed(_) => Some(("unavailable", true)),
-            Self::WaitingTurn => Some(("waiting to connect", false)),
-            Self::Watching { .. } => Some(("connected", false)),
-            Self::Paused { .. } => Some(("paused", false)),
-            Self::OffThisSession => Some(("off · this session", false)),
-            Self::NotWatched | Self::Idle => None,
+    fn state_chip(&self) -> Option<(String, bool)> {
+        let amber = match self {
+            Self::Connecting { .. }
+            | Self::Reconnecting { .. }
+            | Self::Unreachable { .. }
+            | Self::NeedsSignIn { .. }
+            | Self::Failed(_) => true,
+            Self::WaitingTurn
+            | Self::Watching { .. }
+            | Self::Paused { .. }
+            | Self::OffThisSession => false,
+            Self::NotWatched | Self::Idle => return None,
+        };
+        let mut words = state_words(self, false, None, None);
+        if matches!(self, Self::Unreachable { .. }) {
+            words.push_str(" · retrying");
         }
+        Some((words, amber))
     }
 
-    fn keep_badge(&self, view: &KeepWatchView) -> Option<String> {
-        let matches = match self {
-            // Kept watching, but nothing reads it yet: the badge says what its connection does.
-            Self::Unreachable { .. } | Self::WaitingTurn => {
-                return (view.status == KeepWatching::Watching && view.session != Some(false))
-                    .then(|| super::keep_watching::for_session(self.word(), view.session));
-            }
-            Self::Watching { .. } | Self::Reconnecting { .. } => {
-                view.status == KeepWatching::Watching && view.session != Some(false)
-            }
+    fn keep_badge(&self, view: &KeepWatchView, unread: Option<&str>) -> Option<String> {
+        let kept = kept_watching(Some(view));
+        let shown = match self {
+            // Kept watching, also while nothing reads it yet: the badge says what it does.
+            Self::Unreachable { .. }
+            | Self::WaitingTurn
+            | Self::Watching { .. }
+            | Self::Reconnecting { .. } => kept,
             Self::NeedsSignIn { .. } => matches!(
                 view.status,
                 KeepWatching::NeedsConfirming | KeepWatching::SignInNeeded
             ),
-            Self::Paused { .. } | Self::OffThisSession => true,
+            Self::Paused { .. } | Self::OffThisSession => {
+                super::keep_watching::session_badge(view).is_some()
+            }
             Self::Connecting { .. } | Self::NotWatched | Self::Idle | Self::Failed(_) => false,
         };
-        matches
-            .then(|| super::keep_watching::session_badge(view))
-            .flatten()
+        shown.then(|| state_words(self, kept, view.session, unread))
     }
 
     fn dot(&self, theme: &Theme) -> (Hsla, DotShape) {
@@ -1472,6 +1613,8 @@ impl CoverageView for Coverage {
             Self::OffThisSession | Self::NotWatched | Self::Idle => {
                 (theme.muted_foreground, DotShape::Dash)
             }
+            // Nothing failed: it needs a person, as a sign-in does.
+            Self::Failed(why) if why.waits_for_connect() => (theme.warning, DotShape::Ring),
             Self::Failed(_) => (theme.danger, DotShape::Square),
         }
     }
@@ -1565,7 +1708,7 @@ fn cluster_details_without_source(
     // The connection's own details (its server's version), beside the state the store names.
     let state = match (coverage, &cluster.state) {
         (Coverage::Reconnecting { error }, _) => reconnecting_text(error),
-        (Coverage::Failed(message), _) => format!("Connection failed: {message}"),
+        (Coverage::Failed(why), _) => connection_failure::line(why),
         (_, ConnectionState::Connected(v)) => format!("Connected, Kubernetes {}", v.git_version),
         (_, other) => state_label(other).to_owned(),
     };
@@ -1593,13 +1736,31 @@ fn cluster_details_without_source(
             }
         ),
         Coverage::Connecting { .. } => format!("{}{wait}{problems}{pin}", coverage.label()),
-        _ => format!("{state}\n{}{wait}{problems}{pin}", coverage.label()),
+        // Its title says it already.
+        Coverage::Failed(_) => format!("{state}{wait}{problems}{pin}"),
+        _ => {
+            // As the row's chip or badge says it; not repeated under "Connected, Kubernetes …".
+            let view = model.keep_watching(name);
+            let kept = kept_watching(view);
+            let words = state_words(coverage, kept, None, moved_word(coverage, view));
+            let words = if words == "connected" && state.starts_with("Connected") {
+                String::new()
+            } else {
+                format!("\n{}", super::palette::capitalized(&words))
+            };
+            format!("{state}{words}{wait}{problems}{pin}")
+        }
+    };
+    let alerts = match Alerting::at(model, cluster, coverage, phase) {
+        Alerting::NotWatched => String::new(),
+        alerts => format!("\nAlerts {}", alerts.words()),
     };
     let tag_line = model
         .cluster_tag(cluster)
         .map_or_else(String::new, |t| format!("\n{}", cluster_tag::tag_text(t)));
+    let route = route_text(&cluster.info).map_or_else(String::new, |route| format!("\n{route}"));
     format!(
-        "{name}\n{}\n{state}\n{}{tag_line}",
+        "{name}\n{}\n{state}{alerts}\n{}{route}{tag_line}",
         server_text(cluster.info.server.as_deref()),
         if model.writes_paused(cluster) {
             WRITES_PAUSED_TIP.to_owned()
@@ -1729,6 +1890,7 @@ mod tests {
                 namespace: None,
                 server: None,
                 proxy_url: None,
+                proxy_source: None,
                 source: PathBuf::from("/k"),
             },
             state: ConnectionState::Disconnected,

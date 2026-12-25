@@ -46,7 +46,7 @@ writable from the start.
   opens that cluster. Notifications are on once a cluster is kept watching, unless you turned them off. On macOS they
   need `Flint.app`; on Linux they go through `notify-send`, and clicking one does not reopen the window. **Set Cluster Alerts…** overrides that for one cluster. The header's Alerts inbox keeps recent
   incidents across restarts, even with notifications off, with one entry per cluster saying what is new on it. Each alert inside
-  has **Open**, **Acknowledge** and **Snooze**, and **Acknowledge All** clears the inbox at once. **Investigate with agent** on an
+  has **Open**, **Acknowledge** and **Snooze**, and **Acknowledge All** acknowledges every alert, or only those a filter shows. **Investigate with agent** on an
   alert copies a prompt describing it, for the AI agent of your choice. **Settings > Alert webhook** can also send
   each alert to a webhook, Slack or ntfy, off by default and only after you consent to that URL: only the cluster's
   name, the level, Flint's title for the alert and the time are sent.
@@ -56,10 +56,11 @@ writable from the start.
   dashboard to compare problem counts and usage across watched clusters, the unhealthiest first. A member whose
   context now points at another server is left out.
 - **Compare across clusters.** **Compare Across Clusters** in an object's row menu (or the command palette) opens a
-  dock tab with one column per connected cluster, named exactly, showing the fields that differ. Toggles show matching
-  fields and the fields each cluster assigns for itself, and Refresh reads them again. It is strictly read-only and
-  reads through connections that already exist. A cluster set's dashboard and merged lists also compare members at a
-  glance.
+  dock tab with one column per connected cluster, named exactly, showing the fields that differ and the cluster unlike
+  the most common value. It compares the configuration; toggles add the matching fields, the status and the fields each
+  cluster assigns for itself. An object that is being deleted or not ready is named even when nothing differs. **Copy
+  Comparison** copies the differences as Markdown, with a Secret's values hidden. It is strictly read-only and reads
+  through connections that already exist. A cluster set's dashboard and merged lists also compare members at a glance.
 - **Act across a set.** **Rollout Restart Across Set…**, **Scale Across Set…**, **Apply YAML Across Set…** and
   **Delete Across Set…** dry-run every member, let you leave members out, show one confirmation listing each member's
   change, then write one member at a time and stop at the first failure. Restart, scale and Apply YAML wait for each
@@ -96,7 +97,9 @@ stops it once it has been healthy for 30 minutes, with one notification when it 
 **Change things, carefully.** On an unlocked cluster: YAML editing with a server dry-run and diff, Secret editing
 (masked values are never written back), delete, scale, rollout restart, cordon and drain, **Undo Rollout…** on a
 Deployment (back to the previous revision, with a diff), and for a CronJob **Suspend…**, **Resume Schedule…** and
-**Trigger Now…**. Every write asks first. Actions your RBAC clearly
+**Trigger Now…**. On one cluster at a time: **Pause…** a KEDA ScaledObject, **Hold Replicas…** and **Resume…** for one
+or for an HPA, which gets its range back, and **Protect from Disruption…** for a Karpenter node. Every write asks
+first. Actions your RBAC clearly
 forbids are disabled and name the missing permission; the API server still decides every request. **Action Log** (in
 the sidebar) lists what Flint changed from this computer and how each change and fleet run ended, and exports it; it is
 local activity, not a team audit log.
@@ -181,7 +184,7 @@ shell once at startup, while the window opens, to read its `PATH`, so exec crede
 `gke-gcloud-auth-plugin`, `kubelogin`) are found as in a terminal. If the shell takes longer than 3 seconds or fails,
 Flint uses the `PATH` it was started with plus `/opt/homebrew/bin` and `/usr/local/bin`. Set `path` in `settings.toml`
 (below) to skip the shell and use your own. Only `PATH` is read: a `KUBECONFIG` exported in your shell is not, so
-Flint reads `~/.kube/config` unless you add files with `kubeconfig_paths`.
+Flint reads `~/.kube/config` unless you add files or folders with `kubeconfig_paths`.
 
 **Logs.** Flint writes diagnostics to `~/Library/Logs/Flint/flint.log`, including when opened from Finder or the
 Dock. Use **Go > Go to Folder** in Finder to open `~/Library/Logs/Flint/`. Before attaching a log to a bug report,
@@ -329,7 +332,8 @@ cargo run -p flint-app            # start the app
 ```
 
 Flint reads kubeconfig the way `kubectl` does: the files in `KUBECONFIG` if it is set, otherwise `~/.kube/config`,
-plus any `kubeconfig_paths` from settings. It never writes to kubeconfig files, and it does not connect to any
+plus any `kubeconfig_paths` from settings. A path there may be a folder with one file per cluster: its files are read
+in name order and new ones appear by themselves. It never writes to kubeconfig files, and it does not connect to any
 cluster until you select one.
 
 Settings live in `~/Library/Application Support/Flint/settings.toml` (or in `$FLINT_CONFIG_DIR` if set). Flint >
@@ -343,7 +347,7 @@ blocks Save until it is fixed. Turning `protect_local_clusters` off asks for con
 not. Other keys are edited in the file:
 
 ```toml
-kubeconfig_paths = ["~/work/kubeconfig"]
+kubeconfig_paths = ["~/work/kubeconfig", "~/work/clusters"] # files, or folders of them
 # appearance = "system"   # or "light" / "dark"; View > Appearance writes it
 # path = "/opt/homebrew/bin:/usr/bin:/bin"   # override the PATH taken from your login shell
 watch_mode = "all"                # or "on_view"

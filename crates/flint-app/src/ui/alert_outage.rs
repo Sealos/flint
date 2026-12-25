@@ -244,9 +244,7 @@ impl RecentAlert {
     /// Closes it without a recovery: there is nothing left to do about it.
     fn end_outage(&mut self, now: Timestamp) {
         self.history.resolved_at = Some(now);
-        self.acknowledged = true;
-        self.snoozed_until = None;
-        self.changed();
+        self.set_acknowledged(true);
     }
 }
 

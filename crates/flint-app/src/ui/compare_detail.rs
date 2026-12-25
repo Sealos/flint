@@ -19,8 +19,8 @@ use serde_json::Value;
 use super::super::registry;
 use super::super::tooltip_text::cap_width;
 use super::{
-    CollapseCompareRow, CompareView, CopyComparePath, CopyCompareValue, READING, SideHeader,
-    cell_text, side_name,
+    CollapseCompareRow, CompareView, CopyComparePath, CopyCompareValue, DIFFERS, READING,
+    SideHeader, UNLIKE, cell_text, side_name, value_shown,
 };
 
 /// The most characters of one value drawn. A longer one, or one of more than
@@ -81,12 +81,25 @@ impl DetailModel {
 }
 
 /// A set value as text, whole.
-fn value_text(value: &FieldValue) -> Option<Cow<'_, str>> {
+pub(super) fn value_text(value: &FieldValue) -> Option<Cow<'_, str>> {
     match value {
         FieldValue::Value(Value::String(text)) => Some(Cow::Borrowed(text)),
         FieldValue::Value(other) => Some(Cow::Owned(other.to_string())),
         _ => None,
     }
+}
+
+/// [`value_shown`], with the place `at` of its first difference moved along with a quote.
+pub(super) fn value_shown_at<'a>(
+    value: &'a FieldValue,
+    row: &[FieldValue],
+    at: Option<usize>,
+) -> Option<(Cow<'a, str>, Option<usize>)> {
+    let quoted = value_shown(value, row)?.len() != value_text(value)?.len();
+    Some((
+        value_shown(value, row)?,
+        at.map(|at| at + usize::from(quoted)),
+    ))
 }
 
 /// The first character at which the set values are not all alike.
@@ -107,7 +120,7 @@ fn first_difference(values: &[FieldValue]) -> Option<usize> {
 
 /// Where each value parts from the first set one: its own place, so a long value is drawn
 /// around the difference it has. The first value, and any like it, take the earliest.
-fn differences(values: &[FieldValue]) -> Vec<Option<usize>> {
+pub(super) fn differences(values: &[FieldValue]) -> Vec<Option<usize>> {
     let earliest = first_difference(values);
     let reference = values.iter().find_map(value_text);
     values
@@ -208,15 +221,15 @@ pub(super) fn detail(row: &CompareRow, headers: &[SideHeader], sides: &[SideStat
             .zip(differences(&row.values))
             .map(|(((value, header), side), at)| {
                 let text = value_text(value);
-                let (lines, before, after) = match &text {
-                    Some(text) if !text.is_empty() => lines(text, at),
-                    // An empty value draws as one empty line, told apart from an unset one.
-                    Some(_) => lines_of("\"\""),
-                    None => lines_of(&cell_text(value, side)),
+                let (lines, before, after) = match value_shown_at(value, &row.values, at) {
+                    // Nothing in an empty value to mark.
+                    Some((quoted, _)) if text.as_deref() == Some("") => lines_of(&quoted),
+                    Some((text, at)) => lines(&text, at),
+                    None => lines_of(&cell_text(value, side, &row.values)),
                 };
                 DetailSide {
                     name: header.name.clone(),
-                    status: header.status.clone(),
+                    status: header.full.clone(),
                     lines,
                     before,
                     after,
@@ -233,7 +246,7 @@ fn reading(path: &str, headers: &[SideHeader]) -> DetailModel {
         let (lines, before, after) = lines_of(READING);
         DetailSide {
             name: header.name.clone(),
-            status: header.status.clone(),
+            status: header.full.clone(),
             lines,
             before,
             after,
@@ -268,7 +281,7 @@ pub(super) fn tooltip_text(
     let Some(value) = row.values.get(side) else {
         return String::new();
     };
-    let value = match value_text(value) {
+    let value = match value_shown(value, &row.values) {
         Some(text) => {
             let start: String = text.chars().take(TOOLTIP_CHARS).collect();
             let mut shown: Vec<String> = start.split('\n').map(single_line).collect();
@@ -279,9 +292,13 @@ pub(super) fn tooltip_text(
             }
             shown.join("\n")
         }
-        None => cell_text(value, state),
+        None => cell_text(value, state, &row.values),
     };
-    format!("{}\n{cluster}\n{value}", single_line(&row.path))
+    let unlike = match row.outliers(&comparison.sides).get(side) {
+        Some(true) => format!("\n{DIFFERS} {UNLIKE}"),
+        _ => String::new(),
+    };
+    format!("{}\n{cluster}\n{value}{unlike}", single_line(&row.path))
 }
 
 pub(super) fn tooltip(text: String, window: &mut Window, cx: &mut App) -> AnyView {
@@ -366,9 +383,11 @@ impl CompareView {
         let Some(last) = self.model.rows.len().checked_sub(1) else {
             return;
         };
-        let next = self
-            .cursor_at()
-            .map_or(0, |at| at.saturating_add_signed(by).min(last));
+        let next = match self.cursor_at() {
+            // The first move only shows where the cursor is.
+            None if by.unsigned_abs() <= 1 => 0,
+            at => at.unwrap_or(0).saturating_add_signed(by).min(last),
+        };
         self.cursor = Some(self.model.rows[next].path.clone());
         self.scroll.scroll_to_item(next, ScrollStrategy::Nearest);
         self.rebuild_detail(cx);
@@ -480,7 +499,6 @@ impl CompareView {
                         .items_start()
                         .gap_2()
                         .child(div().flex_1().min_w_0().child(side_name(&side.name)))
-                        .child(div().text_color(muted).child(side.status.clone()))
                         .children(side.copy.then(|| {
                             Button::new(("compare-copy-value", ix))
                                 .xsmall()
@@ -491,6 +509,14 @@ impl CompareView {
                                 }))
                         })),
                 )
+                .child(
+                    div()
+                        .w_full()
+                        .whitespace_normal()
+                        .text_color(muted)
+                        .child(side.status.clone()),
+                )
+                .children(self.render_note("compare-detail-reopen", ix, cx))
                 .children(left_out(side.before, "before this"))
                 .children(lines)
                 .children(left_out(side.after, "after this"))

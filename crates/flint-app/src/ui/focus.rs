@@ -117,6 +117,11 @@ impl<'a> Reveals<'a> {
         handle
     }
 
+    /// The focus handle `key` was given in this frame, if it is drawn.
+    pub fn drawn_handle(&self, key: &str) -> Option<FocusHandle> {
+        self.blocks.handle(key)
+    }
+
     /// `child` as the block `key`, which names it among the screen's blocks. A block holds one
     /// control or one line of them: what is revealed is the whole block, so a block taller than
     /// its control could leave the control out of view.

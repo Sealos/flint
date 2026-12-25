@@ -389,9 +389,12 @@ impl ExecFailureKind {
             }
             ClusterError::UnknownContext(_)
             | ClusterError::Config { .. }
+            | ClusterError::ProxyRoute { .. }
             | ClusterError::ExecPluginNotFound { .. }
             | ClusterError::ExecPlugin { .. } => ExecFailureKind::SignIn,
-            ClusterError::Kube(_) | ClusterError::ProxySettingUnknown => ExecFailureKind::Other,
+            ClusterError::Kube(_) | ClusterError::SignIn(_) | ClusterError::ProxySettingUnknown => {
+                ExecFailureKind::Other
+            }
         }
     }
 }
@@ -2295,6 +2298,7 @@ mod tests {
                     namespace: None,
                     server: Some(server.to_owned()),
                     proxy_url: None,
+                    proxy_source: None,
                     source: file.clone(),
                 })
                 .into_iter()
@@ -2309,6 +2313,8 @@ mod tests {
                 cluster_sources: Default::default(),
                 user_sources: Default::default(),
                 blank: Vec::new(),
+                folders: Vec::new(),
+                skipped: Vec::new(),
                 proxy_generation: 0,
             }
         }

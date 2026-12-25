@@ -12,7 +12,7 @@ use flint_core::thresholds::ThresholdLevel;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Sizable as _, Theme, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -22,6 +22,7 @@ use super::dashboard::cluster_card::{self, CardTone, WORRY_CRITICAL, WORRY_NONE,
 use super::dashboard::held;
 use super::focus::Reveals;
 use super::home::{self, HomeCard, OnSignIn, Standing, WatchedCard};
+use super::icons::FlintIcon;
 use super::registry::{self, SelectCluster, SortHomeTable, ToggleHomeHealthy};
 use super::theme::{severity_color, status_dot};
 use super::version_skew::VersionFilter;
@@ -974,13 +975,18 @@ fn render_table_row(
         .id(SharedString::from(format!("home-table-row-{cluster}")))
         .track_focus(card_handle)
         .aria_label(format!(
-            "{shown}: {}, {}, problems {}, CPU {}, memory {}, {}",
+            "{shown}: {}, {}, problems {}, CPU {}, memory {}, {}{}",
             row.health.label(),
             row.coverage_text,
             row.problems_text,
             row.cpu_text,
             row.memory_text,
             row.updated_text,
+            if watched.alerts_off {
+                ", alerts off"
+            } else {
+                ""
+            },
         ))
         .w_full()
         .min_w_0()
@@ -1013,6 +1019,18 @@ fn render_table_row(
                 .items_center()
                 .overflow_hidden()
                 .child(div().min_w_0().child(name_btn))
+                .when(watched.alerts_off, |el| {
+                    el.child(
+                        div()
+                            .id(SharedString::from(format!("home-alerts-off-{cluster}")))
+                            .aria_label("Alerts off")
+                            .flex_none()
+                            .text_color(theme.muted_foreground)
+                            .child(Icon::new(FlintIcon::BellOff).size_3())
+                            .tooltip(|window, cx| Tooltip::new("Alerts off").build(window, cx))
+                            .test_support(),
+                    )
+                })
                 .when(watched.cancel, |el| {
                     el.child(home::cancel_sign_in_button(cluster, shown))
                 })
@@ -1329,12 +1347,15 @@ mod tests {
             coverage,
             keep: None,
             session: None,
+            kept: true,
+            moved: None,
             session_tip: None,
             card,
             sign_in: None,
             waiting_for: None,
             cancel: false,
             unreachable: None,
+            alerts_off: false,
             missing: None,
         }
     }

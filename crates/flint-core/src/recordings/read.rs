@@ -548,7 +548,8 @@ fn name_servers(
     Ok(())
 }
 
-/// Every recording, or `only` one, newest first, at most [`MAX_LISTED`]. Reads only.
+/// Every recording, or `only` one, newest first, at most [`MAX_LISTED`]: running and starred ones
+/// before any other. Reads only.
 fn recordings(
     conn: &Connection,
     owners: Option<&Path>,
@@ -568,7 +569,8 @@ fn recordings(
                     r.cluster_id, {interrupted}
              FROM recordings r JOIN clusters c ON c.id = r.cluster_id
              WHERE ?2 IS NULL OR r.id = ?2
-             ORDER BY r.started_ms DESC, r.id DESC LIMIT ?1"
+             ORDER BY r.ended_ms IS NULL DESC, r.starred DESC, r.started_ms DESC, r.id DESC
+             LIMIT ?1"
         ))?
         .query_map(params![MAX_LISTED as i64, only.map(|id| id.0)], |row| {
             let kind: String = row.get(3)?;
@@ -600,6 +602,8 @@ fn recordings(
             })
         })?
         .collect::<Result<_, _>>()?;
+    // Past the limit it is ended, unstarred ones that are left out; those listed are by time.
+    listed.sort_by_key(|s| std::cmp::Reverse((s.started_ms, s.id)));
     for summary in &mut listed {
         summary.uncaptured = uncaptured(conn, summary.id, version)?;
     }
@@ -768,6 +772,28 @@ mod tests {
         assert_eq!((listed[1].started_ms, listed[1].ended_ms), (10, Some(20)));
         assert!(!listed[1].starred && !listed[1].paused);
         assert_eq!(listed[0].cluster, listed[1].cluster);
+    }
+
+    // A list holds only so many: those that run or are starred are never the ones left out.
+    #[test]
+    fn running_and_starred_recordings_are_always_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path(), Retention::default()).unwrap();
+        let running = running(&mut store);
+        store
+            .conn
+            .execute_batch(&format!(
+                "WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i <= {MAX_LISTED})
+                 INSERT INTO recordings
+                     (cluster_id, namespace, target_kind, target, started_ms, ended_ms, starred)
+                 SELECT 1, 'shop', 'pod', 'p' || i, i, i, i = 1 FROM n;"
+            ))
+            .unwrap();
+        let listed = store.recordings().unwrap();
+        assert_eq!(listed.len(), MAX_LISTED);
+        assert!(listed.iter().any(|s| s.id == running));
+        assert!(listed.iter().any(|s| s.starred));
+        assert!(listed.is_sorted_by_key(|s| std::cmp::Reverse(s.started_ms)));
     }
 
     fn running(store: &mut Store) -> RecordingId {

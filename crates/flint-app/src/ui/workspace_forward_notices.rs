@@ -13,7 +13,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::super::cluster_chip::cluster_chip;
-use super::super::port_forward_view::ForwardFailed;
+use super::super::port_forward_row::ForwardFailed;
 use super::super::registry::{self, DismissForwardFailures, ShowForwardFailure, ShowPortForward};
 use super::super::tooltip_text::{SHOW_DELAY, cap_width};
 use super::Workspace;
@@ -21,11 +21,13 @@ use super::Workspace;
 /// The most failures shown in full; the rest are counted. A dropped cluster can end many.
 const SHOWN: usize = 3;
 
-/// What the notice of `failed` says, its cluster called `cluster`.
-fn failure_text(failed: &ForwardFailed, cluster: &str) -> String {
-    format!(
-        "Port forward failed on {cluster}: {}: {}",
-        failed.line, failed.why
+/// What the notice of `failed` says, its cluster called `cluster`: as drawn beside the chip that
+/// names it, which leaves room for the reason, and in full.
+fn failure_text(failed: &ForwardFailed, cluster: &str) -> (String, String) {
+    let ForwardFailed { line, why, .. } = failed;
+    (
+        format!("Port forward failed: {line}: {why}"),
+        format!("Port forward failed on {cluster}: {line}: {why}"),
     )
 }
 
@@ -85,12 +87,12 @@ impl Workspace {
         let several = failures.len() > 1;
         let lines = failures.iter().take(SHOWN).enumerate().map(|(ix, failed)| {
             let chip = view.read(cx).chip(&failed.cluster);
-            let text = failure_text(failed, &names.exact(&failed.cluster.context));
+            let (text, full) = failure_text(failed, &names.exact(&failed.cluster.context));
             let label = match chip.mark.tag() {
-                Some(tag) => format!("{text}, colour tag {}", tag.label()),
-                None => text.clone(),
+                Some(tag) => format!("{full}, colour tag {}", tag.label()),
+                None => full.clone(),
             };
-            let full: SharedString = text.clone().into();
+            let full = SharedString::from(full);
             h_flex()
                 .id(("forward-failed", failed.id))
                 .role(Role::Status)

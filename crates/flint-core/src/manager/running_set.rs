@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use super::ClusterManager;
 use crate::cluster::{ClusterError, ClusterId, SafeErrorText};
 use crate::cluster_sets::{MAX_OPEN_TOGETHER_MEMBERS, MIN_CLUSTER_SET_MEMBERS};
+use crate::connection::failure::FailureKind;
 use crate::connection::member::{
     AttemptOutcome, Member, MemberAction, MemberEvent, MemberState, Pause, ServerIdentity,
 };
@@ -51,12 +52,12 @@ const SIGN_IN_SPENT: &str = "its sign-in needs to run again; sign in again";
 /// Why a member's connection made by one sign-in from the set view ended: it needed the sign-in
 /// to run again, which the click did not agree to.
 pub(super) fn sign_in_spent() -> SafeErrorText {
-    SafeErrorText::reduced(SIGN_IN_SPENT)
+    SafeErrorText::reduced(SIGN_IN_SPENT).of_kind(FailureKind::SignIn)
 }
 
 /// Why a member's connection made under consent ended.
 pub(super) fn consent_ended() -> SafeErrorText {
-    SafeErrorText::reduced(CONSENT_SIGN_IN_FAILED)
+    SafeErrorText::reduced(CONSENT_SIGN_IN_FAILED).of_kind(FailureKind::SignIn)
 }
 
 /// Backoff jitter from the standard library's per-instance random keys.
@@ -695,6 +696,12 @@ impl ClusterManager {
     /// Runs `attempt` on the slot: a connection already up counts as its result, and one already
     /// being made is adopted rather than started twice.
     fn start_member_attempt(&mut self, id: &str, attempt: AttemptId, now: Instant) {
+        // Opening a set with it, say, is not connecting it to its moved definition.
+        if let Some(reason) = self.moved.reason(id) {
+            self.schedule.finish(attempt);
+            self.apply_member(id, MemberEvent::Moved { reason }, now);
+            return;
+        }
         let Some(slot) = self.cluster_mut(id) else {
             self.schedule.finish(attempt);
             return;
@@ -970,7 +977,7 @@ impl ClusterManager {
             .and_then(|slot| slot.write_credential.as_ref())
             .is_some_and(WriteCredential::take_refused);
         if refused && self.active.as_deref() != Some(id) {
-            let reason = SafeErrorText::reduced(CREDENTIAL_REFUSED);
+            let reason = SafeErrorText::reduced(CREDENTIAL_REFUSED).of_kind(FailureKind::SignIn);
             self.apply_member(id, MemberEvent::CredentialLost { reason }, now);
         }
     }

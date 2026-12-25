@@ -107,10 +107,13 @@ pub(in crate::ui) struct RecordingActions {
     pub(super) offer: Option<RecordingOffer>,
     /// As the core last published them ([`Workspace::follow_running_recordings`]).
     running: Arc<[RunningRecording]>,
+    /// Those that run and store nothing more: starred, and at their size limit.
+    full: Arc<[RecordingId]>,
     starting: Vec<RecordedAt>,
     /// "Recording Deployment web in demo", for a few seconds after a start.
     note: Option<String>,
     _follow: Option<Task<()>>,
+    _follow_full: Option<Task<()>>,
     _note: Option<Task<()>>,
     _calls: Vec<Task<()>>,
 }
@@ -207,7 +210,11 @@ impl Workspace {
             )
             .add::<StopRecordingById>(
                 |_, _| true,
-                |ws, a, _| match ws.is_running(RecordingId(a.id)) {
+                // One another Flint runs, or whose end was not stored, is listed as running too:
+                // its Stop says so, or ends it there.
+                |ws, a, cx| match ws.is_running(RecordingId(a.id))
+                    || ws.listed_recording(a.id, cx) == Some(true)
+                {
                     true => Ok(()),
                     false => Err(ActionError::rejected::<StopRecordingById>(
                         "it is not running",
@@ -357,6 +364,16 @@ impl Workspace {
             .map(|running| running.id)
     }
 
+    /// Which of the recordings this Flint runs are full.
+    pub(super) fn full_recordings(&self) -> &[RecordingId] {
+        &self.recording_actions.full
+    }
+
+    /// The recordings this Flint runs now, and which of them are paused.
+    pub(super) fn running_recordings(&self) -> &[RunningRecording] {
+        &self.recording_actions.running
+    }
+
     fn is_running(&self, id: RecordingId) -> bool {
         self.recording_actions.running.iter().any(|r| r.id == id)
     }
@@ -403,7 +420,19 @@ impl Workspace {
             namespace: at.namespace,
             target: at.target,
             object: Some(bound.map_or(at.uid, str::to_owned)),
+            paused: None,
         }]);
+    }
+
+    /// Takes `running` as the core would publish it, without reading the store again.
+    #[cfg(test)]
+    pub(in crate::ui) fn pretend_running(
+        &mut self,
+        running: Vec<RunningRecording>,
+        cx: &mut Context<Self>,
+    ) {
+        self.recording_actions.running = Arc::from(running);
+        cx.notify();
     }
 
     /// Whether the detail pane's object was read on the connection its cluster is defined
@@ -618,6 +647,22 @@ impl Workspace {
                     break;
                 }
                 if running.changed().await.is_err() {
+                    break;
+                }
+            }
+        }));
+        let mut losses = self.model.read(cx).core().recording_losses();
+        self.recording_actions._follow_full = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let full = losses.borrow_and_update().full.clone();
+                let told = this.update(cx, |ws, cx| {
+                    // Rows are lost every second: only another set of full ones is drawn.
+                    if ws.recording_actions.full != full {
+                        ws.recording_actions.full = full;
+                        cx.notify();
+                    }
+                });
+                if told.is_err() || losses.changed().await.is_err() {
                     break;
                 }
             }

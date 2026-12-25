@@ -816,6 +816,84 @@ async fn counts_open_the_combined_list_of_what_they_count(cx: &mut TestAppContex
     );
 }
 
+// covers UP-129 (#1445): where a set's stores have no Read by column, it is below its row, and the
+// pointer and the keyboard both open its list.
+#[gpui_kit::test]
+async fn read_by_is_below_its_row_in_a_narrow_set(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    open_set(cx, &t).await;
+    discovered(cx, &t, "kind-alpha", true);
+    discovered(cx, &t, "kind-beta", true);
+    let row = "external-secrets-set-store-1-secretstores/shop/good";
+    let read_by = format!("{row}/read-by");
+    let open = |cx: &mut TestAppContext, height: f32| {
+        t.dispatch(cx, OPEN, Value::Null).unwrap();
+        let view = screen(cx, &t).unwrap();
+        feed(cx, &view, "kind-alpha", failing());
+        feed(cx, &view, "kind-beta", healthy());
+        gpui_kit::VisualTestContext::from_window(t.window, cx)
+            .simulate_resize(size(px(760.), px(height)));
+        // The second frame knows the width.
+        for _ in 0..2 {
+            t.find(cx, row);
+            cx.run_until_parked();
+        }
+    };
+    let opened = |cx: &mut TestAppContext| {
+        assert!(screen(cx, &t).is_none(), "the list takes its place");
+        let label = t.workspace.read_with(cx, |ws, cx| {
+            let list = ws.set_list_for_test().unwrap();
+            list.read(cx).objects_label().map(str::to_owned)
+        });
+        assert_eq!(
+            label.as_deref(),
+            Some("External Secrets that read from SecretStore shop/good on kind-beta")
+        );
+    };
+
+    open(cx, 1400.);
+    let (store, button) = (
+        t.find(cx, row).unwrap().bounds(),
+        t.find(cx, read_by.clone()).unwrap().bounds(),
+    );
+    assert!(button.top() >= store.bottom(), "{button:?} {store:?}");
+    assert!(button.right() <= px(760.), "{button:?}");
+    t.click(cx, read_by.clone());
+    opened(cx);
+
+    open(cx, 600.);
+    cx.update_window(t.window, |_, window, _| window.activate_window())
+        .unwrap();
+    t.focus_workspace(cx);
+    assert!(
+        (0..12).any(|_| {
+            t.press(cx, "tab");
+            t.find(cx, "external-secrets-set-focus-ring").is_some()
+        }),
+        "Tab reaches the screen"
+    );
+    let focused = |cx: &mut TestAppContext, id: &str| {
+        t.find(cx, id.to_owned()).unwrap().focused() == Some(true)
+    };
+    assert!(
+        (0..40).any(|_| {
+            t.press(cx, "down");
+            focused(cx, row)
+        }),
+        "Down reaches the row"
+    );
+    t.press(cx, "down");
+    assert!(focused(cx, &read_by), "Read by comes after its row");
+    let at = t.find(cx, read_by.clone()).unwrap().bounds();
+    assert!(
+        at.top() >= px(0.) && at.bottom() <= px(600.),
+        "scrolled into view: {at:?}"
+    );
+    t.press(cx, "enter");
+    opened(cx);
+}
+
 // covers UP-129: what a total leaves out is apart from its number.
 #[test]
 fn a_total_keeps_its_coverage_apart_from_its_number() {

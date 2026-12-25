@@ -164,6 +164,8 @@ pub struct DashboardState {
     /// The values the CPU and memory tiles show (`1.50 cores`, `2.0 GiB`), when drawn.
     pub cpu_reading: Option<String>,
     pub memory_reading: Option<String>,
+    /// The "Used now" line of the CPU capacity card (`500m (25%)`, or `unavailable`).
+    pub capacity_cpu_used: Option<String>,
     /// Whether the activity feed could be read at all.
     pub warnings_available: bool,
     /// What the feed says while one or both sources are missing.
@@ -218,6 +220,10 @@ pub struct SettingsState {
     pub alerts_refusal: Option<String>,
     pub alerts_delivery: Option<String>,
     pub alerts_test: Option<String>,
+    /// How many watched clusters will alert, as the section says it.
+    pub alerts_reach: Option<String>,
+    /// The contexts of the watched clusters that will not.
+    pub alerts_silent: Vec<String>,
     pub watch_mode: &'static str,
     pub log_buffer_lines: u32,
     pub log_buffer_mib: u32,
@@ -853,8 +859,8 @@ pub struct HomeCardState {
     pub cpu_level: Option<&'static str>,
     pub memory_level: Option<&'static str>,
     pub cluster: String,
-    /// `watching`, `sign-in needed` or `paused`.
-    pub status: &'static str,
+    /// `watching`, `connected`, `sign-in needed` or `paused`.
+    pub status: String,
     /// The card in one line, once it has been read from the cluster's feed.
     pub card: Option<String>,
     /// How old its data is ("updated 12 s ago"), once its feed has read the cluster.
@@ -1176,6 +1182,9 @@ pub struct HelmTabState {
     pub pane: String,
     /// The selected release as `namespace/name`.
     pub release: Option<String>,
+    /// The line above the pane: the release, the revision read, and whether it is being read
+    /// again or could not be.
+    pub header: Option<String>,
     /// The lines shown in the pane, including any loading or error message.
     pub lines: Vec<String>,
     /// The pane has more lines than `lines` holds.
@@ -1189,9 +1198,12 @@ pub struct CompareTabState {
     pub verdict: String,
     pub show_same: bool,
     pub include_volatile: bool,
+    pub include_status: bool,
     pub sides: Vec<CompareSideState>,
     /// Each row shown, as `path: value, value`.
     pub rows: Vec<String>,
+    /// What the tab says in place of the rows when it lists none.
+    pub empty: Option<String>,
     /// How old the read is, as the tab says it.
     pub read: Option<String>,
     /// The row opened in full, as its path and each cluster's lines.
@@ -1203,6 +1215,10 @@ pub struct CompareTabState {
 pub struct CompareSideState {
     pub name: String,
     pub status: String,
+    /// Where its context points, once that is not where the comparison opened.
+    pub server: Option<String>,
+    /// Its connection changed, and Reopen can read it now.
+    pub can_reopen: bool,
 }
 
 /// The rows of a port-forward or Helm release tab.

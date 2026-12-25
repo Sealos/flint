@@ -249,6 +249,27 @@ impl Workspace {
         find(self.override_rows(cx))
     }
 
+    /// Shows `context`'s row in Cluster overrides, given one if it has none, with the keyboard
+    /// cursor on its Alerts choice.
+    pub(super) fn show_override_of(
+        &mut self,
+        context: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.settings_page.open || self.settings_page.section != Section::ClusterOverrides {
+            return;
+        }
+        let Some((index, _)) = self.row_of(context, cx) else {
+            return;
+        };
+        self.settings_page.cursor = Some(Stop::Threshold(ThresholdStop::Alerts(index)));
+        self.track_threshold_cursor(cx);
+        self.scroll_to_settings_cursor(cx);
+        self.focus_settings_stop(window, cx);
+        cx.notify();
+    }
+
     /// The threshold `cluster` (a context name, or the global value without one) has for
     /// `metric`, and its control.
     fn threshold_target(

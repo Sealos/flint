@@ -137,6 +137,15 @@ CLI or a different UI later. And if GPUI ever has to be replaced, the work is li
 
 - A **cluster** in Flint is one kubeconfig context. Kubeconfig files are read from `KUBECONFIG`, `~/.kube/config`,
   and any extra paths the user adds in settings. Flint watches those files and reloads when they change.
+  - **Folders** (`kubeconfig/folder.rs`). Only an extra path may be a folder. The configured paths stay what identifies
+    a read; each read lists the folder again and ranks its files by name right after it, so every rule for a listed file
+    ("What a load confirms" below) holds for them. A read is consistent only if the folder shows the same files at its
+    end. A folder that can't be listed fails with every file it showed before. A file that does not parse and has none of
+    a kubeconfig's keys is skipped instead of failed, unless it gave something when it last loaded. The folder takes one
+    watch, not one per file; a link in it adds the folder of its target. A context whose definition moves to another file
+    of the folder waits until it is connected by hand (`manager/moved_definition.rs`), asked where a connection starts as
+    a disconnect's mark is. A changed file that gave nothing when last read is only noted: the next read says whether it
+    was a kubeconfig being written, and ends forwards and plugin runs only then.
 - Connecting runs the context's auth: client certificates, tokens, and exec plugins (`aws`,
   `gke-gcloud-auth-plugin`, `kubelogin`, …). `kube` handles all of these.
 - **PATH:** apps started from Finder (or from some Linux desktop launchers) do not get the user's shell `PATH`, so
@@ -165,6 +174,11 @@ CLI or a different UI later. And if GPUI ever has to be replaced, the work is li
   (`read::DETAIL_TIMEOUT`, 30 s): events that do not arrive in time leave the object shown with why they are missing.
   The read stops when the pane that asked for it closes or moves to another row (its reply is dropped), so stepping
   through rows on a stalled server does not leave reads, their connections and the objects they hold behind (#258).
+  While the pane shows its Overview and the kind is current, `ui/detail_events.rs` reads the events alone again
+  (`CoreHandle::fetch_object_events`), spaced from the start of the last read and further apart while reads fail.
+- **Links between objects** (`ui/object_links.rs`, read from the object alone) dispatch `workspace::OpenRelatedObject`.
+  `ui/workspace_related.rs` checks the connection the pane's object was read on, finds the kind by its exact group, opens
+  it as Open Object does, and clears the selection when the row that has the name has another uid than the reference.
 - One window shows a cluster sidebar. Exactly one cluster is **active**, meaning the one in view.
 - Planned after 1.0 (#247). The last N clusters the user selected (`warm_clusters`, default 3, counting the active one) stay **warm**: connected,
   with their watches running in the background, so switching to them is instant. The least recently used is made
@@ -555,7 +569,7 @@ adds a `DockTab` and `TabKey` variant; the module documentation lists the steps.
   their own), and its tab stops answering for its request, so Logs or Shell opens on the new server.
 - **Restarting.** Reconnect Logs and Restart Shell (`dock::ReconnectLogs`, Cmd-R in the dock;
   `dock::RestartShell`, Cmd-R, or Ctrl+Shift+R on Linux, where a shell tab hands Ctrl-R to the shell) start the
-  active tab's ended or failed session again, on the server its context points at now, in a new tab right after it
+  active tab's ended or failed session again, on the connection the tab was opened on, in a new tab right after it
   (`Dock::open_beside`), which is shown. The ended tab keeps its lines or scrollback until it is closed, so starting
   again never discards output. A deleted pod's log tab cannot be reconnected (`DockItem::can_restart`). The dock
   emits `DockEvent::Restart` and the workspace builds the session, refusing while the cluster is not connected with a
@@ -564,6 +578,11 @@ adds a `DockTab` and `TabKey` variant; the module documentation lists the steps.
   log and shell tabs carry Reconnect and Restart Shell buttons, and a Copy Error button (`dock::CopyTabError`) that
   copies the failure's full text as the tab shows it, with credentials hidden. A shell the server refused for
   want of permission offers no Restart Shell, which would fail the same way.
+  Each tab remembers the whole connection it was opened on (`ReadOn`: server, user, credentials, TLS settings) and a
+  shell tab its pod's uid (`workspace_restart.rs`). On another connection both are refused; the new session is bound
+  to the one checked. Restart Shell reads the pod by name over the connection the cluster has, and asks before it
+  starts a shell in another pod of that name; the exec is then for that uid, which the core reads again. A log tab
+  that goes on (`log_continue.rs`) keeps the search, filters, range and view, and draws a line above its first row.
 - **Many tabs.** The strip shows whole tabs only (`dock_model::strip_fit`): the tabs are measured while painting and
   fitted from the first one shown. The wheel and the chevrons (`dock::ScrollTabsLeft` and `dock::ScrollTabsRight`)
   scroll one tab at a time without changing the active tab. Each chevron is enabled only when tabs are hidden on
@@ -800,7 +819,8 @@ opens in a tab in the bottom dock.
   control character other than a tab acts as a key even inside a bracketed paste (Ctrl-C), so text holding one is
   asked about in any mode. Enter cancels; only the paste button sends it, and only to the shell attempt it was asked
   for, while it still takes pastes the way the question said (`ExecSession::ask_paste`, `paste_confirmed`): as typed
-  lines, or as one paste without its escape characters. Whether the program has
+  lines, or as one paste without its escape characters. The question follows the rule for keys that a write's
+  confirmation has (`confirm_keys.rs`). Whether the program has
   bracketed paste on is the core's call when the paste arrives (`ExecSession::paste_if_bracketed`), not the tab's
   last snapshot: bash turns it off while it runs a command. A clipboard over 256 KB is refused with a note rather
   than queued: the session's input channel is unbounded (#152).
@@ -1218,7 +1238,8 @@ generous rows, and the keyboard is a primary way to use the app.
   by `AlertKey` across raise and resolution events. The file is owner-only because it keeps server URLs. Saved on each
   change and on quit, merged with the file under a cross-process lock, since Flint processes on different
   kubeconfigs share the directory. A file that is unreadable, too large or of another version reads as empty, and one
-  bad record is skipped alone. A record is listed once its context shows the same server, compared exactly, and gets
+  bad record is skipped alone. An older Flint that writes the file drops what it does not know: which problems
+  recovered, and when an alert was acknowledged or snoozed. A record is listed once its context shows the same server, compared exactly, and gets
   a tag of the new run.
 - `actions.jsonl`: what Flint changed on clusters (`action_log`, UP-166). Every object write goes through
   `CoreHandle::run_write_entry`, which adds one entry once the cluster has answered or the write was refused, a fleet

@@ -27,6 +27,9 @@ use flint_core::problems::ProblemSeverity;
 /// The most characters of one name shown in a notification.
 const MAX_NAME_CHARS: usize = 64;
 
+/// The most characters of a whole line shown in a list, which cuts it to its own width.
+const MAX_LINE_CHARS: usize = 240;
+
 /// The most characters of a name examined, so a huge value costs a bounded amount of work.
 const MAX_SCANNED_CHARS: usize = 4096;
 
@@ -97,8 +100,9 @@ impl Notification {
         }
     }
 
-    /// The notification that a recording started by itself on trouble (ADR-0018), for the
-    /// cluster `cluster_label` calls, as [`Self::from_event`] names it.
+    /// The notification that a recording started by itself on trouble, or that one waits for a
+    /// sign-in and records nothing meanwhile (ADR-0018), for the cluster `cluster_label` calls,
+    /// as [`Self::from_event`] names it. A click opens Recordings; nothing signs in by itself.
     pub fn recording_started(started: &flint_core::AutoRecording, cluster_label: &str) -> Self {
         let target = match &started.target {
             flint_core::recordings::RecordingTarget::Workload { kind, name } => {
@@ -107,12 +111,20 @@ impl Notification {
             flint_core::recordings::RecordingTarget::Pod { name } => clean(name),
             flint_core::recordings::RecordingTarget::Selector { selector } => clean(selector),
         };
-        Self {
-            title: format!("Recording started: {}", clean(cluster_label)),
-            body: format!(
-                "Recording trouble on {}/{target}: logs, events and usage",
-                clean(&started.namespace)
+        let namespace = clean(&started.namespace);
+        let (heading, body) = match started.news {
+            flint_core::RecordingNews::Started => (
+                "Recording started",
+                format!("Recording trouble on {namespace}/{target}: logs, events and usage"),
             ),
+            flint_core::RecordingNews::SignInNeeded => (
+                "Recording paused",
+                format!("{namespace}/{target}: sign-in needed. Nothing is recorded until then"),
+            ),
+        };
+        Self {
+            title: format!("{heading}: {}", clean(cluster_label)),
+            body,
             cluster: Arc::from(started.cluster.as_str()),
             tag: format!("{RECORDING_TAG_PREFIX}{}", started.id.0),
         }
@@ -180,6 +192,15 @@ fn subject_label(subject: &AlertSubject) -> String {
 /// `text` safe to show on one line: whitespace becomes a space, control, invisible and markup
 /// characters are removed, and a long value keeps both ends around an ellipsis.
 pub(crate) fn clean(text: &str) -> String {
+    clean_to(text, MAX_NAME_CHARS)
+}
+
+/// [`clean`] for a line whose names were cleaned on their own: a list with room shows all of it.
+pub(crate) fn clean_line(text: &str) -> String {
+    clean_to(text, MAX_LINE_CHARS)
+}
+
+fn clean_to(text: &str, most: usize) -> String {
     let kept: Vec<char> = text
         .chars()
         .take(MAX_SCANNED_CHARS)
@@ -190,11 +211,11 @@ pub(crate) fn clean(text: &str) -> String {
     if kept.is_empty() {
         return UNNAMED.to_owned();
     }
-    if kept.len() <= MAX_NAME_CHARS {
+    if kept.len() <= most {
         return kept.iter().collect();
     }
-    let tail = (MAX_NAME_CHARS - 1) / 2;
-    let head = MAX_NAME_CHARS - 1 - tail;
+    let tail = (most - 1) / 2;
+    let head = most - 1 - tail;
     let start = kept[..head].iter();
     let end = kept[kept.len() - tail..].iter();
     start.chain(['…'].iter()).chain(end).collect()
@@ -438,6 +459,7 @@ mod tests {
                 name: "api<b>\u{202e}".into(),
             },
             id: flint_core::recordings::RecordingId(42),
+            news: flint_core::RecordingNews::Started,
         };
         let notification = Notification::recording_started(&started, "prod");
         assert_eq!(notification.title, "Recording started: prod");
@@ -450,6 +472,18 @@ mod tests {
         assert!(!notification.body.contains('<'));
         assert_eq!(notification.tag, "flint-recording-42");
         assert_eq!(&*notification.cluster, "prod");
+
+        // covers UP-114: one that waits for a sign-in says so, and opens Recordings too.
+        let paused = flint_core::AutoRecording {
+            news: flint_core::RecordingNews::SignInNeeded,
+            ..started
+        };
+        let notification = Notification::recording_started(&paused, "prod");
+        assert_eq!(notification.title, "Recording paused: prod");
+        assert!(notification.body.starts_with("shop/Deployment/api"));
+        assert!(notification.body.contains("sign-in needed"));
+        assert_safe(&notification.body);
+        assert_eq!(notification.tag, "flint-recording-42");
     }
 
     #[test]

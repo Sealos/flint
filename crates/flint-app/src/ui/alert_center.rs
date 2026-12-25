@@ -35,7 +35,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use flint_core::alerts::{AlertConfig, AlertEvent, AlertKey, AlertSubject, CoverageLoss};
+use flint_core::alerts::{
+    AlertConfig, AlertEvent, AlertKey, AlertSubject, ClusterSnapshot, CoverageLoss, Recovery,
+};
 use flint_core::discovery::ClusterDiscovery;
 use flint_core::handle::{ActivationRefused, ClusterSummary, ConnectionState, ReadPin};
 use flint_core::incident_history::{
@@ -49,9 +51,7 @@ use flint_core::telemetry::{
     TelemetrySnapshot,
 };
 use gpui_kit::base::actions::Cancel;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{Sizable as _, WindowExt as _};
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
 use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
@@ -60,15 +60,16 @@ use serde::Serialize;
 
 use super::clusters::{ClustersModel, Discovered, PickedCluster};
 use super::dashboard::HELM_RELEASES_KIND;
+use super::pending_threshold;
 use super::quit_flush::QuitFlush;
+use super::shown_server::{ShownServer, still_shown};
 use super::watch_gaps::MissingWatch;
 use super::workspace::SettingsDir;
 use super::workspace::forwards::{self, AlertSwitch};
-use super::{menu_fit, pending_threshold, registry};
 use crate::notifications::investigate_prompt::{InvestigatePrompt, event_prompt};
 use crate::notifications::{
     ACCEPTED_TEXT, DeliveryError, Notification, NotificationSender, RECORDING_TAG_PREFIX, clean,
-    distinct_labels, platform_sender,
+    clean_line, distinct_labels, platform_sender,
 };
 
 /// The most notifications held until the OS answers the permission prompt.
@@ -228,6 +229,9 @@ impl ClusterAlertChoice {
 pub struct SetClusterAlerts {
     pub cluster: String,
     pub choice: ClusterAlertChoice,
+    /// From a menu: the choice is refused if the context shows another server since.
+    #[serde(skip)]
+    pub(super) shown: Option<ShownServer>,
 }
 
 /// The identity of the cluster that raised an alert.
@@ -383,6 +387,54 @@ pub enum Reading<'a> {
     NotWatched,
 }
 
+/// The kinds of problem a pass cannot judge at all, and those it judges only in part.
+pub(super) struct Unjudged {
+    pub(super) unchecked: Vec<ProblemKind>,
+    pub(super) partial: Vec<ProblemKind>,
+}
+
+impl Reading<'_> {
+    pub(super) fn unjudged(&self) -> Unjudged {
+        let (snapshot, out_of_scope) = match self {
+            Self::Kept { snapshot, coverage } => (snapshot, coverage.unchecked()),
+            Self::Feed {
+                snapshot,
+                discovery,
+            } => (snapshot, out_of_scope_kinds(*discovery)),
+            Self::SignIn | Self::Missing | Self::Moved | Self::Lost | Self::NotWatched => {
+                return Unjudged {
+                    unchecked: ALL_KINDS.to_vec(),
+                    partial: Vec::new(),
+                };
+            }
+        };
+        // A kind out of scope is not vouched for at all, even in part.
+        let partial = (snapshot.partial.iter())
+            .filter(|kind| !out_of_scope.contains(kind))
+            .copied()
+            .collect();
+        let mut unchecked = snapshot.unchecked.clone();
+        for kind in out_of_scope {
+            if !unchecked.contains(&kind) {
+                unchecked.push(kind);
+            }
+        }
+        Unjudged { unchecked, partial }
+    }
+
+    /// Whether a pass over it can find a problem of any kind.
+    pub(super) fn checks_anything(&self) -> bool {
+        let read = match self {
+            Self::Feed { snapshot, .. } | Self::Kept { snapshot, .. } => {
+                !matches!(snapshot.alert_snapshot(), ClusterSnapshot::Unavailable)
+            }
+            Self::SignIn | Self::Missing | Self::Moved | Self::Lost | Self::NotWatched => false,
+        };
+        let Unjudged { unchecked, partial } = self.unjudged();
+        read && (ALL_KINDS.iter()).any(|kind| !unchecked.contains(kind) || partial.contains(kind))
+    }
+}
+
 /// What `summary`'s state and feed say about it.
 pub fn reading<'a>(
     summary: &ClusterSummary,
@@ -430,6 +482,50 @@ fn feed_reading<'a>(
         },
         (reading, _) => reading,
     }
+}
+
+/// What is known of a cluster now, as [`read_now`] found it.
+pub(super) struct ReadNow<'a> {
+    pub(super) reading: Reading<'a>,
+    /// It is kept watching ([`kept_watching`]), on this server or, until confirmed, another.
+    watching: bool,
+    /// Its server is not certain now: a kubeconfig file can't be read, or was not confirmed.
+    provisional: bool,
+    snapshot: Option<&'a Arc<TelemetrySnapshot>>,
+    discovery: Option<&'a Arc<ClusterDiscovery>>,
+}
+
+/// Gives `use_it` what a pass started now would read of `cluster`. Passes and every screen that
+/// says whether a cluster alerts ask this, so they cannot differ.
+pub(super) fn read_now<T>(
+    model: &ClustersModel,
+    cluster: &ClusterSummary,
+    use_it: impl FnOnce(ReadNow<'_>) -> T,
+) -> T {
+    let id = cluster.info.name.as_str();
+    let feed = model.feed_of(id);
+    let found = model.discovery.get(id);
+    let slot = verified_discovery(found, cluster.generation);
+    let view = model.keep_watching(id);
+    let provisional = cluster.paused || !cluster.confirmed;
+    // Only a kubeconfig that could be read says that it moved.
+    let moved = !provisional && view.is_some_and(super::clusters::watch_moved);
+    let watching = !cluster.paused && (kept_watching(view) || moved);
+    let reading = kept_reading(
+        view.map(|view| view.status),
+        watching && !moved,
+        feed_reading(cluster, feed.as_ref(), slot),
+    );
+    use_it(ReadNow {
+        reading: match reading {
+            Reading::Lost | Reading::NotWatched if moved => Reading::Moved,
+            reading => reading,
+        },
+        watching,
+        provisional,
+        snapshot: feed.as_ref().map(|feed| &feed.snapshot),
+        discovery: found.and_then(|found| found.discovery.as_ref()),
+    })
 }
 
 /// A sign-in failure still leaves the watch enabled. A queued first attempt or
@@ -685,6 +781,12 @@ pub struct RecentAlert {
     /// and notification delivery are independent, so each new event notifies with a fresh,
     /// unacknowledged tag.
     pub acknowledged: bool,
+    /// When it was last acknowledged or snoozed, or either undone.
+    ack_changed: Option<Timestamp>,
+    /// A summary counts it, sent or not: see [`Delivery`] for that.
+    pub(super) in_summary: bool,
+    /// The Flint that raised it notes every recovery ([`Incident::notes_recovery`]).
+    notes_recovery: bool,
     /// A suppression hides its problem: it is no new alert until nothing does. Its snooze and
     /// acknowledgement stay as they are.
     pub suppressed: bool,
@@ -730,6 +832,63 @@ impl RecentAlert {
         self.revision = self.revision.saturating_add(1);
     }
 
+    /// Acknowledges it, or takes that back, and returns the snooze this ended.
+    fn set_acknowledged(&mut self, acknowledged: bool) -> Option<Timestamp> {
+        self.acknowledged = acknowledged;
+        self.set_snoozed(None)
+    }
+
+    /// Snoozes it, or ends that, and returns the snooze before.
+    fn set_snoozed(&mut self, until: Option<Timestamp>) -> Option<Timestamp> {
+        self.ack_changed = Some(undo::later(self.ack_changed));
+        self.changed();
+        std::mem::replace(&mut self.snoozed_until, until)
+    }
+
+    /// When the problem it raised was found clear again, or its outage was over, if it was.
+    /// Never from lost coverage: only the recovery of the same problem on the same cluster and
+    /// server says so.
+    pub(super) fn recovered_at(&self) -> Option<Timestamp> {
+        self.history
+            .resolved_at
+            .filter(|_| inbox::Level::of(&self.event).needs_attention())
+    }
+
+    /// Whether `recovery` is the end of the problem it raised, on the same cluster. An outage is
+    /// followed on its own ([`outage`]).
+    fn ended_by(&self, recovery: &AlertEvent) -> bool {
+        matches!((&self.event, recovery), (AlertEvent::Raised(raised), AlertEvent::Resolved(resolved))
+            if raised.key == resolved.key)
+    }
+
+    /// The problem it is about, for an alert about one.
+    fn key(&self) -> Option<&AlertKey> {
+        match &self.event {
+            AlertEvent::Raised(alert) | AlertEvent::Resolved(alert) => Some(&alert.key),
+            _ => None,
+        }
+    }
+
+    /// The recovery it tells of or ended with: the cluster and server, the problem (`None` for an
+    /// outage) and the time. Every entry of one recovery gives the same.
+    pub(super) fn recovery(&self) -> Option<(&str, Option<&str>, Option<&AlertKey>, Timestamp)> {
+        let at = match &self.event {
+            AlertEvent::Resolved(_) | AlertEvent::ClusterAvailable { .. } => self.at,
+            _ => self.recovered_at()?,
+        };
+        Some((&self.notification.cluster, self.server(), self.key(), at))
+    }
+
+    /// It is needed until its suppression ends or its outage is over: without it, that would be told
+    /// again.
+    fn must_stay(&self) -> bool {
+        self.suppressed || self.is_kept_outage()
+    }
+
+    pub(super) fn is_outage(&self) -> bool {
+        matches!(self.event, AlertEvent::ClusterUnavailable { .. })
+    }
+
     /// It only keeps that a problem started while suppressed. It is no alert until it is told.
     pub(super) fn never_told(&self) -> bool {
         self.delivery == Delivery::Suppressed
@@ -756,10 +915,18 @@ impl RecentAlert {
             body: self.notification.body.clone(),
             delivery: self.delivery.stored(),
             acknowledged: self.acknowledged,
+            ack_changed: self.ack_changed,
+            in_summary: self.in_summary,
+            notes_recovery: self.notes_recovery,
             suppressed: self.suppressed,
             snoozed_until: self.snoozed_until,
             event: self.event.clone(),
         })
+    }
+
+    #[cfg(test)]
+    pub(in crate::ui) fn recover_for_test(&mut self, at: Timestamp) {
+        self.history.resolved_at = Some(at);
     }
 
     #[cfg(test)]
@@ -779,6 +946,9 @@ impl RecentAlert {
             origin,
             delivery,
             acknowledged,
+            ack_changed: None,
+            in_summary: false,
+            notes_recovery: true,
             suppressed: false,
             snoozed_until: None,
             at,
@@ -797,6 +967,8 @@ pub struct AlertTracker {
     /// Clusters whose last pass could check every kind of problem.
     checked: BTreeSet<Arc<str>>,
     recent: VecDeque<RecentAlert>,
+    /// The IDs of the entries whose acknowledgement can still be undone.
+    undoable: HashSet<String>,
     /// Incidents of earlier runs whose context has not shown their server yet, oldest first.
     waiting: Vec<Incident>,
     /// The server each context of an earlier run's incident had when kubeconfig last listed it
@@ -817,6 +989,7 @@ impl AlertTracker {
         Self {
             checked: BTreeSet::new(),
             recent: VecDeque::new(),
+            undoable: HashSet::new(),
             waiting: Vec::new(),
             listed: HashMap::new(),
             run,
@@ -917,6 +1090,8 @@ impl AlertTracker {
             self.outbox.push(event.clone());
         }
 
+        let server = origin.pin.server.as_deref();
+        self.end_raises(&notification.cluster, server, now, |r| r.ended_by(&event));
         self.recent.push_back(RecentAlert {
             id: format!("{}-{}", self.run, self.next),
             revision: 0,
@@ -929,6 +1104,9 @@ impl AlertTracker {
                 Delivery::Off
             },
             acknowledged: false,
+            ack_changed: None,
+            in_summary: false,
+            notes_recovery: true,
             suppressed: false,
             snoozed_until: None,
             at: now,
@@ -947,9 +1125,60 @@ impl AlertTracker {
         notification
     }
 
+    /// Marks what `ended` chooses of the raises of `cluster` at `server` as over at `now`.
+    fn end_raises(
+        &mut self,
+        cluster: &str,
+        server: Option<&str>,
+        now: Timestamp,
+        ended: impl Fn(&RecentAlert) -> bool,
+    ) {
+        for raise in &mut self.recent {
+            if raise.history.resolved_at.is_none() && raise.belongs(cluster, server) && ended(raise)
+            {
+                raise.history.resolved_at = Some(now);
+                raise.changed();
+            }
+        }
+    }
+
+    /// Lists `event` of the cluster of `of`, which a summary counts and nothing tells on its own.
+    fn enter_summarised(&mut self, event: AlertEvent, of: &pass::Standing, now: Timestamp) {
+        let tag = self.enter(event, &of.origin, &of.label, false, now).tag;
+        let mut entries = self.recent.iter_mut().rev();
+        if let Some(entry) = entries.find(|r| r.notification.tag == tag) {
+            entry.in_summary = true;
+            entry.changed();
+        }
+        if of.deliver {
+            self.delivered(&tag, Delivery::Summarised);
+        }
+    }
+
+    /// A problem of the cluster of `of` recovered with no event of its own. One a summary counts gets
+    /// an entry that says so. One this engine never told only ends its earlier alerts.
+    fn recovered(&mut self, recovery: Recovery, of: &pass::Standing, now: Timestamp) {
+        if recovery.in_summary {
+            let event = AlertEvent::Resolved(recovery.alert);
+            return self.enter_summarised(event, of, now);
+        }
+        let (server, key) = (of.origin.pin.server.as_deref(), &recovery.alert.key);
+        self.end_raises(
+            &of.cluster,
+            server,
+            now,
+            |r| matches!(&r.event, AlertEvent::Raised(alert) if alert.key == *key),
+        );
+    }
+
     fn next_tag(&mut self) -> String {
         self.next += 1;
         format!("flint-alert-{}-{}", self.run, self.next)
+    }
+
+    /// Whether another entry can be listed with none that must stay going for it.
+    fn has_room(&self) -> bool {
+        self.recent.len() < MAX_INCIDENTS || self.recent.iter().any(|r| !r.must_stay())
     }
 
     /// Keep actionable entries longest when the inbox hits its safety ceiling.
@@ -957,17 +1186,24 @@ impl AlertTracker {
         while self.recent.len() > MAX_INCIDENTS {
             // Replay needs each resolution until the raises it closes have aged out,
             // even when the resolution itself was acknowledged.
-            // One still marked is needed once its suppression ends, and an open outage until it is
-            // over, or it would be told again.
-            let first = |wanted: fn(&RecentAlert) -> bool| {
-                let kept = |r: &RecentAlert| r.suppressed || r.is_kept_outage();
-                self.recent.iter().position(|r| !kept(r) && wanted(r))
-            };
-            let oldest = first(|r| r.acknowledged && !matches!(r.event, AlertEvent::Resolved(_)))
-                .or_else(|| {
-                    first(|r| !matches!(r.event, AlertEvent::Raised(_) | AlertEvent::Resolved(_)))
+            // The newest has only just arrived: with nothing else to go, the oldest does. One whose
+            // acknowledgement can still be undone goes only if nothing else can.
+            let newest = self.recent.len() - 1;
+            let may_go = |at: usize, r: &RecentAlert| at != newest && !r.must_stay();
+            let first = |wanted: fn(&RecentAlert) -> bool, undoable: bool| {
+                (self.recent.iter().enumerate()).position(|(at, r)| {
+                    may_go(at, r) && wanted(r) && self.undoable.contains(&r.id) == undoable
                 })
-                .or_else(|| first(|_| true))
+            };
+            let done =
+                |r: &RecentAlert| r.acknowledged && !matches!(r.event, AlertEvent::Resolved(_));
+            let minor = |r: &RecentAlert| {
+                !matches!(r.event, AlertEvent::Raised(_) | AlertEvent::Resolved(_))
+            };
+            let oldest = first(done, false)
+                .or_else(|| first(minor, false))
+                .or_else(|| first(|_| true, false))
+                .or_else(|| first(|_| true, true))
                 .unwrap_or(0);
             self.recent.remove(oldest);
         }
@@ -1023,6 +1259,9 @@ impl AlertTracker {
                 origin,
                 delivery: Delivery::restored(incident.delivery),
                 acknowledged: incident.acknowledged,
+                ack_changed: incident.ack_changed,
+                in_summary: incident.in_summary,
+                notes_recovery: incident.notes_recovery,
                 suppressed: incident.suppressed,
                 snoozed_until: incident.snoozed_until,
                 at: incident.at,
@@ -1086,42 +1325,11 @@ impl AlertTracker {
         let Some(alert) = self.recent.iter_mut().find(|r| r.notification.tag == tag) else {
             return false;
         };
-        let changed = !alert.acknowledged;
-        if changed {
-            alert.changed();
+        if alert.acknowledged {
+            return false;
         }
-        alert.acknowledged = true;
-        alert.snoozed_until = None;
-        changed
-    }
-
-    fn bulk_action(&self) -> AcknowledgeAllAlerts {
-        AcknowledgeAllAlerts {
-            snapshot: Some(
-                self.recent
-                    .iter()
-                    .filter(|r| !r.acknowledged && !r.suppressed)
-                    .map(|r| (r.id.clone(), r.revision))
-                    .collect(),
-            ),
-        }
-    }
-
-    fn acknowledge_all(&mut self, action: &AcknowledgeAllAlerts) {
-        for alert in &mut self.recent {
-            if alert.acknowledged
-                || alert.suppressed
-                || action
-                    .snapshot
-                    .as_ref()
-                    .is_some_and(|snapshot| snapshot.get(&alert.id) != Some(&alert.revision))
-            {
-                continue;
-            }
-            alert.changed();
-            alert.acknowledged = true;
-            alert.snoozed_until = None;
-        }
+        alert.set_acknowledged(true);
+        true
     }
 
     /// Snoozes a stored entry once, until its snooze expires or it is acknowledged.
@@ -1132,8 +1340,7 @@ impl AlertTracker {
         if alert.acknowledged || alert.snoozed_until.is_some() {
             return false;
         }
-        alert.snoozed_until = Some(now + snooze_for(hours));
-        alert.changed();
+        alert.set_snoozed(Some(now + snooze_for(hours)));
         true
     }
 
@@ -1145,8 +1352,7 @@ impl AlertTracker {
         if alert.snoozed_until.is_none() {
             return false;
         }
-        alert.snoozed_until = None;
-        alert.changed();
+        alert.set_snoozed(None);
         true
     }
 
@@ -1162,7 +1368,8 @@ impl AlertTracker {
         changed
     }
 
-    /// Unacknowledged problem alerts in the inbox. Recovery events do not need attention.
+    /// Unacknowledged problem alerts in the inbox. Recoveries, and problems that recovered, do not
+    /// need attention.
     pub fn unacknowledged_count(&self) -> usize {
         self.recent
             .iter()
@@ -1170,6 +1377,7 @@ impl AlertTracker {
                 !r.acknowledged
                     && !r.suppressed
                     && r.snoozed_until.is_none()
+                    && r.recovered_at().is_none()
                     && inbox::Level::of(&r.event).needs_attention()
             })
             .count()
@@ -1256,6 +1464,8 @@ pub struct AlertRowState {
     /// A suppression hides its problem.
     pub suppressed: bool,
     pub snoozed: bool,
+    /// The problem it raised was found clear again.
+    pub recovered: bool,
     /// When it was raised.
     pub at: String,
     /// Read back from the history of an earlier run.
@@ -1289,7 +1499,6 @@ pub struct AlertCenter {
     enabled: bool,
     /// The global setting, which a cluster's own choice overrides.
     global: bool,
-    exceptions: usize,
     /// Clusters with alerts off, shared with a batch being sent.
     muted: Arc<Mutex<MutedClusters>>,
     /// An overview to show once the workspace is on this cluster.
@@ -1304,6 +1513,9 @@ pub struct AlertCenter {
     delivery: Option<Delivery>,
     /// What the OS last answered when alerts were turned on, kept while they are off.
     permission: Option<Result<(), DeliveryError>>,
+    /// Why the OS would refuse a notification, by its last answer to a check, a notification or a
+    /// test. An answer that never came says nothing.
+    refusal: Option<DeliveryError>,
     test: Option<TestOutcome>,
     /// Changes at each toggle: work started under an older value is cancelled.
     session: Arc<AtomicU64>,
@@ -1316,6 +1528,8 @@ pub struct AlertCenter {
     announced: u64,
     next_suppression_expiry: Option<Timestamp>,
     note: Option<&'static str>,
+    /// What the last bulk acknowledgement changed, while it can be undone.
+    undo: undo::Offer,
     /// Where the inbox is saved. `None` keeps it for this run only.
     history: Option<IncidentStore>,
     /// What was last handed to be saved, and its revision.
@@ -1326,6 +1540,7 @@ pub struct AlertCenter {
     /// The grace the passes use.
     grace: SignedDuration,
     _note: Task<()>,
+    _undo: Task<()>,
     _tasks: Vec<Task<()>>,
     _observe: [Subscription; 2],
 }
@@ -1579,13 +1794,13 @@ impl AlertCenter {
             failing_since: None,
             enabled: false,
             global: false,
-            exceptions: 0,
             muted: Arc::default(),
             overview: None,
             following: None,
             activating: Vec::new(),
             delivery: None,
             permission: None,
+            refusal: None,
             test: None,
             session: Arc::new(AtomicU64::new(0)),
             awaiting_permission: false,
@@ -1593,12 +1808,14 @@ impl AlertCenter {
             announced,
             next_suppression_expiry: None,
             note: None,
+            undo: undo::Offer::None,
             history,
             saved,
             revision: 0,
             coverage_loss_after: None,
             grace: AlertConfig::default().coverage_loss_after,
             _note: Task::ready(()),
+            _undo: Task::ready(()),
             _tasks: vec![on_change, on_timer],
             _observe: [observe, save],
         };
@@ -1622,8 +1839,25 @@ impl AlertCenter {
         })
     }
 
-    /// Saves the history off the UI thread if it changed.
+    /// Notes what the OS said of a notification or of the permission for them.
+    fn os_answered(&mut self, answer: &Result<(), DeliveryError>) {
+        match answer {
+            Ok(()) => self.refusal = None,
+            Err(DeliveryError::Unanswered) => {}
+            Err(error) => self.refusal = Some(error.clone()),
+        }
+    }
+
+    /// Follows up on any change: tells the model what blocks alerts, for every screen that says
+    /// whether a cluster alerts, and saves the history off the UI thread if it changed.
     fn persist(&mut self, cx: &mut Context<Self>) {
+        let blocked = self.blocked();
+        if self.model.read(cx).alerts_blocked != blocked {
+            self.model.update(cx, |model, cx| {
+                model.alerts_blocked = blocked;
+                cx.notify();
+            });
+        }
         let incidents = self.tracker.incidents();
         if incidents != self.saved {
             // Carry the lifecycle forward when the earliest event later ages out.
@@ -1740,17 +1974,8 @@ impl AlertCenter {
             })
             .map(|(name, _)| name.clone())
             .collect();
-        let known = known().count();
-        let enabled = global || (readable && muted.len() < known);
-        let exceptions = if !readable {
-            0
-        } else if global {
-            muted.len()
-        } else {
-            known - muted.len()
-        };
-        if global != self.global || exceptions != self.exceptions {
-            self.exceptions = exceptions;
+        let enabled = global || (readable && muted.len() < known().count());
+        if global != self.global {
             self.global = global;
             cx.notify();
         }
@@ -1811,6 +2036,7 @@ impl AlertCenter {
         {
             self.delivery = None;
         }
+        self.os_answered(&answer);
         self.permission = Some(answer.clone());
         match answer {
             Ok(()) if held.is_empty() => {}
@@ -1861,29 +2087,11 @@ impl AlertCenter {
             .map(|(summary, label)| {
                 let id = summary.info.name.as_str();
                 let server = summary.info.server.as_deref();
-                let feed = core.telemetry(id);
-                let found = model.discovery.get(id);
-                let slot = verified_discovery(found, summary.generation);
                 let on = model.settings.alerts_on_while(id, server, any_watching);
-                let view = model.keep_watching(id);
-                let provisional = summary.paused || !summary.confirmed;
-                // Only a kubeconfig that could be read says that it moved.
-                let moved = !provisional && view.is_some_and(super::clusters::watch_moved);
-                let watching = !summary.paused && (kept_watching(view) || moved);
-                let reading = kept_reading(
-                    view.map(|view| view.status),
-                    watching && !moved,
-                    feed_reading(summary, feed.as_ref(), slot),
-                );
-                let reading = match reading {
-                    Reading::Lost | Reading::NotWatched if moved => Reading::Moved,
-                    reading => reading,
-                };
-                let held = Held::of(
-                    reading,
-                    feed.as_ref().map(|feed| &feed.snapshot),
-                    found.and_then(|found| found.discovery.as_ref()),
-                );
+                let (provisional, watching, held) = read_now(model, summary, |now| {
+                    let held = Held::of(now.reading, now.snapshot, now.discovery);
+                    (now.provisional, now.watching, held)
+                });
                 #[cfg(test)]
                 let held = match &self.read_for_test {
                     Some(read) => Held::Feed {
@@ -2258,6 +2466,7 @@ impl AlertCenter {
                 .background_spawn(async move { sender.send(&notification) })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                this.os_answered(&result);
                 this.test = Some(TestOutcome::Answered(result));
                 cx.notify();
             });
@@ -2294,6 +2503,7 @@ impl AlertCenter {
                     this.delivery = None;
                 }
                 for (tag, answer) in answers {
+                    this.os_answered(&answer);
                     let delivery = match answer {
                         Ok(()) => Delivery::Accepted,
                         Err(error) => Delivery::Refused(error),
@@ -2629,6 +2839,22 @@ impl AlertCenter {
         investigation_in(recent, model, &model.names())
     }
 
+    pub(super) fn model(&self) -> &Entity<ClustersModel> {
+        &self.model
+    }
+
+    /// What keeps every alert from being shown, if anything known does.
+    fn blocked(&self) -> Option<&'static str> {
+        if self.failing_since.is_some() {
+            return Some("checks are failing");
+        }
+        Some(match self.refusal.as_ref()? {
+            DeliveryError::NotPermitted => "the system does not allow notifications",
+            DeliveryError::NeedsAppBundle => "only Flint.app can post notifications",
+            DeliveryError::Failed(_) | DeliveryError::Unanswered => "notifications fail",
+        })
+    }
+
     pub(in crate::ui) fn view_count(&self) -> usize {
         self.tracker.unacknowledged_count()
     }
@@ -2708,15 +2934,16 @@ impl AlertCenter {
         &mut self,
         cluster: &str,
         choice: ClusterAlertChoice,
+        shown: Option<&ShownServer>,
         cx: &mut Context<Self>,
     ) {
-        let server = self
-            .model
-            .read(cx)
-            .clusters
-            .iter()
-            .find(|c| c.info.name == cluster)
-            .and_then(|c| c.info.server.clone());
+        let model = self.model.read(cx);
+        let label = model.names().exact(cluster);
+        let summary = match still_shown(&model.clusters, cluster, &label, shown, "alert setting") {
+            Ok(summary) => summary,
+            Err(why) => return self.refuse(why, cx),
+        };
+        let server = summary.and_then(|c| c.info.server.clone());
         let Some(server) = server else {
             self.refuse(
                 "This cluster has no API server, so it cannot have its own alert setting."
@@ -2785,6 +3012,7 @@ impl AlertCenter {
                     acknowledged: r.acknowledged,
                     suppressed: r.suppressed,
                     snoozed: r.snoozed_until.is_some(),
+                    recovered: r.recovered_at().is_some(),
                     at: r.at.to_string(),
                     earlier_run: r.earlier_run,
                 })
@@ -2798,8 +3026,14 @@ impl AlertCenter {
 /// running center, or when the OS has not refused.
 pub fn refusal(cx: &App) -> Option<String> {
     let center = cx.try_global::<Alerts>()?.0.read(cx);
-    match &center.delivery {
-        Some(Delivery::Refused(error)) if center.global => Some(error.message()),
+    if !center.global {
+        return None;
+    }
+    // The last delivery stays listed after a later answer: only what still holds is a refusal.
+    match (&center.refusal, &center.delivery) {
+        (Some(error), _) | (None, Some(Delivery::Refused(error @ DeliveryError::Unanswered))) => {
+            Some(error.message())
+        }
         _ => None,
     }
 }
@@ -2951,15 +3185,8 @@ pub(in crate::ui) fn install_full(
     let c = center.clone();
     cx.on_action(move |action: &AcknowledgeAlerts, cx| {
         c.update(cx, |center, cx| {
-            let mut changed = false;
-            for tag in &action.tags {
-                if center.tracker.acknowledge(tag) {
-                    changed = true;
-                }
-            }
-            if changed {
-                cx.notify();
-            }
+            let done = center.tracker.acknowledge_tags(&action.tags);
+            center.acknowledged(done, cx);
         });
     });
     let c = center.clone();
@@ -3001,9 +3228,13 @@ pub(in crate::ui) fn install_full(
     let c = center.clone();
     cx.on_action(move |action: &AcknowledgeAllAlerts, cx| {
         c.update(cx, |center, cx| {
-            center.tracker.acknowledge_all(action);
-            cx.notify();
+            let done = center.tracker.acknowledge_all(action);
+            center.acknowledged(done, cx);
         });
+    });
+    let c = center.clone();
+    cx.on_action(move |_: &UndoAcknowledgeAlerts, cx| {
+        c.update(cx, |center, cx| center.undo_acknowledge(cx));
     });
     let c = center.clone();
     cx.on_action(move |action: &OpenAlert, cx| {
@@ -3016,7 +3247,7 @@ pub(in crate::ui) fn install_full(
     let c = center.clone();
     cx.on_action(move |action: &SetClusterAlerts, cx| {
         c.update(cx, |center, cx| {
-            center.set_cluster_choice(&action.cluster, action.choice, cx);
+            center.set_cluster_choice(&action.cluster, action.choice, action.shown.as_ref(), cx);
         });
     });
     cx.on_system_notification_response(move |response, cx| {
@@ -3119,92 +3350,9 @@ fn earlier_run_label(at: Timestamp, now: Timestamp, zone: &jiff::tz::TimeZone) -
     format!("From an earlier run, {}", at.strftime(format))
 }
 
-/// A menu row: the whole title, whose label tells clusters apart, then the shortened body.
+/// A row's text: the whole title, whose label tells clusters apart, then the body.
 fn menu_row(notification: &Notification) -> String {
-    format!("{}: {}", notification.title, clean(&notification.body))
-}
-
-fn alerts_label(global: bool, exceptions: usize) -> String {
-    let (default, other) = if global { ("on", "off") } else { ("off", "on") };
-    if exceptions == 0 {
-        format!("Alerts: {default}")
-    } else {
-        format!("Alerts: default {default} · {exceptions} {other}")
-    }
-}
-
-/// The header's notifications menu: the setting, what it covers, what the OS last answered, and
-/// a link to Alerts. `None` in a window without a running center.
-pub fn render_button(cx: &App) -> Option<impl IntoElement + use<>> {
-    let center = cx.try_global::<Alerts>()?.0.clone();
-    let state = center.read(cx);
-    let setting = match state.failing_since {
-        _ if state.model.read(cx).settings_error.is_some() => "Alerts: paused".to_owned(),
-        Some(_) => "Alerts: checks failing".to_owned(),
-        None => alerts_label(state.global, state.exceptions),
-    };
-    let label: SharedString = match (state.note, state.tracker.unacknowledged_count()) {
-        (Some(note), 0) => note.into(),
-        (Some(note), count) => format!("{note} ({count})").into(),
-        (None, 0) => setting.into(),
-        (None, count) => format!("{setting} ({count})").into(),
-    };
-    Some(
-        Button::new("alerts-menu")
-            .xsmall()
-            .ghost()
-            .label(label)
-            .tab_stop(true)
-            .tooltip("Desktop notifications for problems on watched clusters")
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
-                menu_fit::dismiss_when_shrunk(window, cx);
-                let state = center.read(cx);
-                let pending = pending_threshold::PendingChoices::of(state.model.read(cx));
-                let menu = menu_fit::fit_menu(menu, window)
-                    .item(
-                        PopupMenuItem::new("Desktop notifications")
-                            .checked(state.global)
-                            .on_click(registry::on_click(ToggleDesktopNotifications)),
-                    )
-                    .label(COVERAGE)
-                    .label(NOT_COVERED);
-                let mut menu = pending_threshold::submenu(menu, pending, window, cx);
-                let state = center.read(cx);
-                let model = state.model.read(cx);
-                if let Some(active) = model.active_cluster() {
-                    let id = active.info.name.clone();
-                    let server = active.info.server.as_deref();
-                    let own =
-                        ClusterAlertChoice::of(model.settings.cluster_alerts_choice(&id, server));
-                    let default = if state.global { "on" } else { "off" };
-                    menu = menu.separator().label("This cluster");
-                    for (text, choice) in [
-                        (
-                            format!("Use the default ({default})"),
-                            ClusterAlertChoice::Default,
-                        ),
-                        ("Alerts on".to_owned(), ClusterAlertChoice::On),
-                        ("Alerts off".to_owned(), ClusterAlertChoice::Off),
-                    ] {
-                        menu = menu.item(
-                            PopupMenuItem::new(text)
-                                .checked(own == choice)
-                                .disabled(server.is_none())
-                                .on_click(registry::on_click(SetClusterAlerts {
-                                    cluster: id.clone(),
-                                    choice,
-                                })),
-                        );
-                    }
-                }
-                if let Some(delivery) = &state.delivery {
-                    menu = menu.separator().label(delivery.text());
-                }
-                menu.separator().item(
-                    PopupMenuItem::new("Show Alerts").on_click(registry::on_click(ShowAlerts)),
-                )
-            }),
-    )
+    format!("{}: {}", notification.title, clean_line(&notification.body))
 }
 
 /// Registers a leaf submenu of the Alerts menu so Left/Right Arrow navigation stays consistent
@@ -3222,8 +3370,14 @@ mod hidden;
 #[path = "alert_inbox.rs"]
 pub(super) mod inbox;
 
+#[path = "alert_menu.rs"]
+pub(super) mod menu;
 #[path = "alert_outage.rs"]
 mod outage;
+
+#[path = "alert_undo.rs"]
+pub(super) mod undo;
+pub use undo::UndoAcknowledgeAlerts;
 
 #[path = "alert_pass.rs"]
 mod pass;

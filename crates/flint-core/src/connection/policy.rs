@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use tokio::sync::watch;
 
 use crate::auth_plugin::{RunQueue, SlotWaits};
-use crate::cluster::{ClusterId, SendCheck};
+use crate::cluster::{ClusterId, SendCheck, SignInStage};
 use crate::credential::CredentialSource;
 
 /// What a connection is to the app right now.
@@ -194,6 +194,8 @@ pub(crate) struct CredentialAccess {
     sign_in_slot: Option<SignInSlot>,
     /// How long its runs waited for that slot.
     slot_waits: SlotWaits,
+    /// How far its program is in the connection being made ([`ProgramRun`]).
+    program: Arc<watch::Sender<ProgramRun>>,
     /// Whether one of its programs started, or its runs were withdrawn before any did
     /// ([`LAUNCH_IDLE`], [`LAUNCHED`], [`WITHDRAWN`]): set by one compare-exchange, so a start and a
     /// withdrawal never both win.
@@ -258,6 +260,20 @@ pub(crate) struct SignInSlot {
     pub(crate) by: Option<tokio::time::Instant>,
 }
 
+/// How far the credential's program is while a connection is made. A run dropped halfway (its
+/// attempt ran out of time) stays [`Self::Running`], so the attempt can say what it waited for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ProgramRun {
+    #[default]
+    NotStarted,
+    /// It is about to start: it waits for the terminal, or is checked once more.
+    Waiting,
+    Running,
+    /// kube resolves an auth provider's credential, and may run a command of its own for it.
+    Provider,
+    Ended,
+}
+
 /// How an unattended run was ended at its deadline
 /// ([`crate::auth_plugin::UNATTENDED_DEADLINE`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -301,6 +317,7 @@ impl CredentialAccess {
             deadline_end: Arc::default(),
             sign_in_slot: None,
             slot_waits: SlotWaits::default(),
+            program: Arc::new(watch::channel(ProgramRun::default()).0),
             launch: Arc::new(AtomicU8::new(LAUNCH_IDLE)),
             credential_given: Arc::default(),
             once_used: Arc::default(),
@@ -332,6 +349,22 @@ impl CredentialAccess {
     /// Whether a program of this access has been started.
     pub(crate) fn launched(&self) -> bool {
         self.launch.load(Ordering::SeqCst) == LAUNCHED
+    }
+
+    /// How far the sign-in of the connection being made is, or was when it ran out of time. None
+    /// if it has not begun or is over.
+    pub(crate) fn sign_in_stage(&self) -> Option<SignInStage> {
+        match *self.program.borrow() {
+            ProgramRun::NotStarted | ProgramRun::Ended => None,
+            ProgramRun::Waiting => Some(SignInStage::Waiting),
+            ProgramRun::Running => Some(SignInStage::Running),
+            ProgramRun::Provider => Some(SignInStage::Provider),
+        }
+    }
+
+    /// How far its program is, now and as it changes.
+    pub(crate) fn program_runs(&self) -> watch::Receiver<ProgramRun> {
+        self.program.subscribe()
     }
 
     /// Whether a program of this access ran and gave a credential, so a failure after it is not
@@ -710,6 +743,11 @@ impl CredentialLease {
             Ok(_) | Err(LAUNCHED) => Some(start()),
             Err(_) => None,
         }
+    }
+
+    /// Records how far the program of the connection being made is ([`ProgramRun`]).
+    pub(crate) fn note_program(&self, run: ProgramRun) {
+        self.grant.access.program.send_replace(run);
     }
 
     /// A program of the access ran and gave a credential Flint can use.

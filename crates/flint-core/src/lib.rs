@@ -94,6 +94,8 @@ pub use alerts::{
     ClusterLimitReached, ClusterSnapshot, OpenAlert, OpenAlertState,
 };
 pub use cluster::{ClusterId, SafeErrorText, ServerVersion};
+pub use connection::failure::FailureKind;
+pub use connection::proxy::ProxySource;
 pub use discovery::{
     ClusterDiscovery, NavEntry, NavEntryError, NavSection, Navigation, SectionKind,
 };
@@ -104,7 +106,8 @@ pub use handle::{
     AutoRecording, ClusterSummary, ClustersSnapshot, Command, ConnectionIdentity,
     ConnectionProgress, ConnectionState, CoreConfig, CoreHandle, Event, ForwardReconnect,
     LogSession, LogUpdates, OverviewInterest, PROXY_REPORT_AFTER, ProxyApplied,
-    ProxyReconnectReport, ReloadError, SignInWait, SlotBinding, Subscription, WatchTiming,
+    ProxyReconnectReport, RecordingNews, ReloadError, RunningSignIn, SignInWait, SlotBinding,
+    Subscription, WatchTiming,
 };
 pub use kind_use::{KindUse, ObjectCount, UseTracker};
 pub use logs::{
@@ -120,7 +123,7 @@ pub use problems::{
     ProblemSubject, ProblemWaits, ReplicaSetIndex, Scaler, ScalingIssue,
 };
 pub use protection::{Protection, SessionUnlocks, WriteRefusal};
-pub use read::{KindId, KindInfo, ObjectDetail, group_rank};
+pub use read::{KindId, KindInfo, ObjectDetail, ObjectEvents, group_rank};
 pub use recheck::DefinitionHolds;
 pub use replicas::{Health, ReplicaFacts, ReplicaKind, Rollout, UpdateMode};
 pub use settings::{Appearance, GlobalAlerts, Keymap, Settings, WatchMode};
