@@ -133,7 +133,7 @@ impl ClusterManager {
 
     /// Makes `id`'s slot and member say that it waits for a person. A cluster nobody had
     /// connected stays as it is: selecting it connects it.
-    fn show_moved(&mut self, id: &str) {
+    pub(super) fn show_moved(&mut self, id: &str) {
         let Some(reason) = self.moved_reason(id) else {
             return;
         };

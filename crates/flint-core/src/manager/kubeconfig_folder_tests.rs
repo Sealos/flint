@@ -564,6 +564,39 @@ async fn a_token_from_another_file_waits_too_and_so_does_the_way_back() {
     }
 }
 
+// The front end puts back a selection that waits, or opens something of it: no answer either.
+#[tokio::test]
+async fn a_moved_cluster_put_back_goes_on_waiting() {
+    let plugin = failing_plugin();
+    let setup = Setup::with(&[
+        ("b.yaml", &config("dev", LOCAL)),
+        ("c.yaml", &config("other", LOCAL)),
+    ]);
+    let mut manager = setup.manager(false);
+    manager.reload_kubeconfig().await;
+    manager.activate("dev".to_owned());
+    setup.put("a.yaml", &config_as("dev", LOCAL, &plugin.user_yaml()));
+    files_changed(&mut manager).await;
+    let slot = manager.cluster("dev").unwrap();
+    let pin = slot.summary(&manager.contexts, false, false).read_pin();
+    let generation = slot.generation;
+
+    for left in [false, true] {
+        if left {
+            manager.activate("other".to_owned());
+        }
+        let opened = manager.activate_pinned("dev".to_owned(), &pin, generation, 0);
+        assert!(opened.is_ok());
+        let_run(&mut manager).await;
+        assert_eq!(manager.active.as_deref(), Some("dev"));
+        assert!(waits(&manager, "dev"));
+        assert_eq!(starts(&plugin), 0);
+    }
+    manager.activate("dev".to_owned());
+    let_run(&mut manager).await;
+    assert_eq!(starts(&plugin), 1);
+}
+
 // Only the user entry moves: its file has no context at all.
 #[tokio::test]
 async fn a_user_entry_from_another_file_makes_its_cluster_wait() {

@@ -931,32 +931,58 @@ pub(crate) struct SignInCommand {
     pub(crate) line: String,
     /// The program's file name alone, if it can be told ([`crate::redact::command_name`]).
     pub(crate) program: Option<String>,
+    /// The names of the environment variables the user entry sets for it, never their values.
+    pub(crate) variables: Vec<String>,
 }
 
-/// The command `context` signs in with: its exec plugin's, or its auth provider's. `None` if it
-/// runs none or none can be told.
+/// The command signing in to `context` runs: its exec plugin's, or its auth provider's. `None` if
+/// connecting would run nothing: another credential, an incomplete entry, or a provider that kube
+/// as built here refuses or takes a token from.
 pub(crate) fn sign_in_command(kubeconfig: &Kubeconfig, context: &str) -> Option<SignInCommand> {
     let auth = crate::cluster::user_of(kubeconfig, context)?;
-    let (program, line) = match CredentialSource::of(auth) {
-        CredentialSource::Plugin => (
-            auth.exec.as_ref()?.command.as_deref()?,
-            shown_command(auth)?,
-        ),
+    match CredentialSource::of(auth) {
+        CredentialSource::Plugin => Some(SignInCommand {
+            line: shown_command(auth)?,
+            program: crate::redact::command_name(auth.exec.as_ref()?.command.as_deref()?),
+            variables: set_variables(auth.exec.as_ref()?),
+        }),
         CredentialSource::AuthProvider => {
             let config = &auth.auth_provider.as_ref()?.config;
+            // kube's `token_from_gcp_provider`: an `id-token` is used as it is. An `access-token`
+            // is until it expires, and then the command runs, unless the expiry can't be read.
+            let unreadable = config.contains_key("access-token")
+                && config
+                    .get("expiry")
+                    .is_some_and(|expiry| expiry.parse::<jiff::Timestamp>().is_err());
+            let gcp = auth.auth_provider.as_ref()?.name == "gcp";
+            if !gcp || config.contains_key("id-token") || unreadable {
+                return None;
+            }
             let program = config.get("cmd-path")?;
             let args = config.get("cmd-args").map_or("", String::as_str);
-            (
-                program.as_str(),
-                command_line(program, args.split_whitespace())?,
-            )
+            Some(SignInCommand {
+                line: command_line(program, args.split_whitespace())?,
+                program: crate::redact::command_name(program),
+                variables: Vec::new(),
+            })
         }
-        CredentialSource::Definition | CredentialSource::TokenFile(_) => return None,
-    };
-    Some(SignInCommand {
-        program: crate::redact::command_name(program),
-        line,
-    })
+        CredentialSource::Definition | CredentialSource::TokenFile(_) => None,
+    }
+}
+
+/// The names of the variables `exec` sets, each once and in the entry's order. Nothing from a `=`
+/// on is part of a name: it would be a value.
+fn set_variables(exec: &ExecConfig) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for item in exec.env.iter().flatten() {
+        let name = item.get("name").and_then(|name| name.split('=').next());
+        if let Some(name) = name.filter(|name| !name.is_empty())
+            && !names.iter().any(|known| known == name)
+        {
+            names.push(name.to_owned());
+        }
+    }
+    names
 }
 
 /// The program as the plugin is started with it, and the `PATH` its `env` sets, if it does.

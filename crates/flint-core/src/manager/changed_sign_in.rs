@@ -10,11 +10,17 @@
 //! selected already, its Connect, Retry and a pick of its row name the slot and definition on
 //! show ([`ClusterManager::activate_shown`]), so none of them agrees to another one.
 //!
+//! A question left for another cluster stays unanswered. A pinned activation
+//! ([`ClusterManager::activate_pinned`]) opens something of a cluster or puts back a selection, for
+//! which the front end needs no choice of the person: of a cluster that waits for one, it selects
+//! the cluster with its question and connects nothing.
+//!
 //! What may connect is asked where a connection starts ([`ClusterManager::ensure_connected`]), so
 //! no retry, reload or pause that ends has to know about it.
 
 // module-tests: changed_sign_in_tests.rs
 
+use std::collections::HashMap;
 use std::time::Instant;
 
 use super::ClusterManager;
@@ -22,9 +28,10 @@ use crate::ClusterId;
 use crate::cluster::SafeErrorText;
 use crate::connection::member::MemberEvent;
 use crate::handle::{ConnectionState, Event};
-use crate::keep_watching::sign_in_command;
+use crate::keep_watching::{SignInCommand, sign_in_command};
 
 /// The definition the selected cluster connects on without asking.
+#[derive(Clone)]
 struct InUse {
     cluster: ClusterId,
     definition: Option<u64>,
@@ -37,6 +44,8 @@ pub(super) struct ChangedSignIn {
     in_use: Option<InUse>,
     /// The selected cluster's question, while it asks.
     asking: Option<Question>,
+    /// What each cluster whose question was left unanswered connects on without asking.
+    left: HashMap<ClusterId, InUse>,
 }
 
 struct Question {
@@ -60,6 +69,11 @@ impl ChangedSignIn {
                 ran: false,
             });
         }
+    }
+
+    /// `id` connected on the definition it has now, which only something the person agreed to does.
+    pub(super) fn connected(&mut self, id: &str) {
+        self.left.remove(id);
     }
 
     fn covers(&self, id: &str, definition: Option<u64>) -> bool {
@@ -94,13 +108,22 @@ impl ClusterManager {
                 .in_use
                 .as_ref()
                 .is_some_and(|used| used.cluster == id)
-            && self
-                .cluster(id)
-                .is_some_and(|slot| !self.changed_sign_in.covers(id, slot.fingerprint))
+            && self.cluster(id).is_some_and(|slot| {
+                !matches!(
+                    slot.state,
+                    ConnectionState::Connecting | ConnectionState::Connected(_)
+                ) && !self.changed_sign_in.covers(id, slot.fingerprint)
+            })
             && !self.paused(id)
             && !self.moved.holds(id)
             && !self.disconnects.holds(id)
-            && self.definition_runs_a_command(id)
+            && self.sign_in_command_of(id).is_some()
+    }
+
+    /// The command that connecting `id` runs, if it runs one: what a question is about. Exact, where
+    /// [`ClusterManager::definition_runs_a_command`] counts anything unclear as one.
+    fn sign_in_command_of(&self, id: &str) -> Option<SignInCommand> {
+        sign_in_command(&self.kubeconfig.merged, id)
     }
 
     /// Makes `id` ask, and says so, if it has to before it connects. Nothing may start then.
@@ -153,13 +176,16 @@ impl ClusterManager {
     }
 
     fn ask_before_sign_in(&mut self, id: &str) {
+        let Some(command) = self.sign_in_command_of(id) else {
+            return;
+        };
         // One that never signed in is asked about like any other, should an edit bring it back.
         if self.changed_sign_in.in_use.as_ref().is_some_and(|u| !u.ran)
             && let Some(used) = &mut self.changed_sign_in.in_use
         {
             used.definition = None;
         }
-        let reason = SafeErrorText::sign_in_changed(sign_in_command(&self.kubeconfig.merged, id));
+        let reason = SafeErrorText::sign_in_changed(&command);
         let asked = self.changed_sign_in.asks(id);
         let Some(slot) = self.cluster_mut(id) else {
             return;
@@ -187,13 +213,40 @@ impl ClusterManager {
         }
     }
 
-    /// Whether `id` is selected and asks, saying so once more if it does.
-    pub(super) fn shows_question(&self, id: &str) -> bool {
-        let asks = self.changed_sign_in.asks(id) && self.active.as_deref() == Some(id);
-        if asks {
-            self.tell_state(id);
+    /// Whether only the person may connect `id`, because its definition changed.
+    pub(super) fn waits_for_answer(&self, id: &str) -> bool {
+        self.changed_sign_in.asks(id)
+            || self.changed_sign_in.left.contains_key(id)
+            || self.moved.holds(id)
+    }
+
+    /// Selects `id`, which [waits for the person](Self::waits_for_answer), without connecting it.
+    pub(super) fn select_unanswered(&mut self, id: ClusterId) {
+        if self.active.as_deref() == Some(&id) {
+            self.tell_state(&id);
+            return;
         }
-        asks
+        // Before what it connects on is replaced, the question of the cluster left for it.
+        self.keep_left_question(&id);
+        if let Some(used) = self.changed_sign_in.left.remove(&id) {
+            self.changed_sign_in.in_use = Some(used);
+        }
+        self.disconnects.lift(&id);
+        self.make_selected(id.clone());
+        if self.moved.holds(&id) {
+            self.show_moved(&id);
+            self.tell_state(&id);
+        }
+    }
+
+    /// Remembers that the selected cluster's question, if it asks, is left for `id` unanswered.
+    fn keep_left_question(&mut self, id: &str) {
+        let changed = &mut self.changed_sign_in;
+        if let Some(asked) = changed.asking.as_ref().filter(|q| q.cluster != id)
+            && let Some(used) = &changed.in_use
+        {
+            changed.left.insert(asked.cluster.clone(), used.clone());
+        }
     }
 
     /// The person selected `id`, which answers its question if it asks: it may connect on the
@@ -202,6 +255,8 @@ impl ClusterManager {
         let Some(shown) = self.cluster(id).map(|slot| slot.fingerprint) else {
             return;
         };
+        self.keep_left_question(id);
+        self.changed_sign_in.left.remove(id);
         if self.changed_sign_in.asks(id) {
             self.changed_sign_in.asking = None;
         }

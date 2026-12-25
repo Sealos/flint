@@ -2282,6 +2282,9 @@ impl ClusterManager {
                     result => result,
                 };
                 let connected = result.is_ok();
+                if connected {
+                    self.changed_sign_in.connected(&cluster);
+                }
                 let outcome = match &result {
                     Ok(_) => AttemptOutcome::Connected,
                     Err(error) if (rejected || unattended || once) && !waited_out => {
@@ -3385,10 +3388,17 @@ impl ClusterManager {
             return;
         };
         slot.awaits_selection = false;
-        let idle = !matches!(
-            slot.state,
-            ConnectionState::Connecting | ConnectionState::Connected(_)
-        );
+        self.make_selected(id);
+    }
+
+    /// Makes `id` the selected cluster, and connects it unless something holds that back.
+    fn make_selected(&mut self, id: ClusterId) {
+        let idle = self.cluster(&id).is_some_and(|slot| {
+            !matches!(
+                slot.state,
+                ConnectionState::Connecting | ConnectionState::Connected(_)
+            )
+        });
         self.retries.retry.selected(idle);
         if self.active.as_deref() != Some(&id) {
             // Judged while it is still in the background, so a connection already refused is
@@ -3459,8 +3469,9 @@ impl ClusterManager {
         if self.disconnects.holds(&id) && self.disconnects.count.ends_write(&id, asked) {
             return Err(ActivationRefused::Disconnected);
         }
-        // A click on something of the selected cluster's is no answer to what it asks.
-        if !self.shows_question(&id) {
+        if self.waits_for_answer(&id) {
+            self.select_unanswered(id);
+        } else {
             self.activate(id);
         }
         Ok(())

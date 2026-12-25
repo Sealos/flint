@@ -124,10 +124,14 @@ async fn run_until(
     manager.internal_rx = Some(internal);
 }
 
+/// Long enough for a program started by mistake to note its start, on a busy machine too: one that
+/// is meant to run takes a small part of it ([`run_until`]).
+const LATE: Duration = Duration::from_secs(2);
+
 /// Lets anything that was started run for a while.
 async fn let_run(manager: &mut ClusterManager) {
     let mut internal = manager.internal_rx.take().unwrap();
-    let until = tokio::time::Instant::now() + Duration::from_millis(500);
+    let until = tokio::time::Instant::now() + LATE;
     while let Ok(Some(message)) = tokio::time::timeout_at(until, internal.recv()).await {
         manager.handle_internal(message).await;
         sync(manager);
@@ -581,4 +585,186 @@ async fn the_question_names_the_command_and_hides_secrets() {
         let text = question(&manager).unwrap().to_string();
         assert!(text.contains("runs login to sign in"), "{text}");
     }
+}
+
+/// Selects `id` as the front end does for something it lists, or to put a selection back: pinned
+/// to the slot shown at `generation`.
+fn activate_as_shown(manager: &mut ClusterManager, id: &str, generation: u64) -> bool {
+    let slot = manager.cluster(id).unwrap();
+    let pin = slot.summary(&manager.contexts, false, false).read_pin();
+    manager
+        .activate_pinned(id.to_owned(), &pin, generation, 0)
+        .is_ok()
+}
+
+// The front end selects another cluster and puts the selection back. That is no choice of the
+// person: the cluster is selected again with its question, however often that happens.
+#[tokio::test]
+async fn a_selection_put_back_is_no_answer() {
+    for before in [TOKEN.to_owned(), token_plugin().user_yaml()] {
+        let plugin = token_plugin();
+        let setup = Setup::new().await;
+        let mut manager = setup.connected(&before).await;
+        setup.edit(&mut manager, &plugin.user_yaml()).await;
+        let shown = manager.cluster("dev").unwrap().generation;
+        let other = manager.cluster("other").unwrap().generation;
+
+        for _ in 0..2 {
+            assert!(activate_as_shown(&mut manager, "other", other));
+            assert!(question(&manager).is_none(), "not selected");
+            assert!(activate_as_shown(&mut manager, "dev", shown));
+            let_run(&mut manager).await;
+            assert_eq!(manager.active.as_deref(), Some("dev"));
+            assert_eq!(asked_command(&manager), Some(&*command_of(&plugin)));
+            assert_eq!(plugin.starts().len(), 0);
+        }
+
+        let click = answer(&manager);
+        manager.handle_command(click).await;
+        run_until(&mut manager, "connected", connected).await;
+        assert_eq!(plugin.starts().len(), 1);
+
+        // Answered, it is a cluster like any other: put back, it stays connected or connects.
+        assert!(activate_as_shown(&mut manager, "other", other));
+        assert!(activate_as_shown(&mut manager, "dev", shown));
+        run_until(&mut manager, "connected", connected).await;
+    }
+}
+
+// The same through a member of an open set, whose own attempts must not answer either.
+#[tokio::test]
+async fn a_member_put_back_is_no_answer() {
+    let plugin = token_plugin();
+    let setup = Setup::new().await;
+    let mut manager = setup.connected(TOKEN).await;
+    open_set(&mut manager);
+    setup.edit(&mut manager, &plugin.user_yaml()).await;
+    let shown = manager.cluster("dev").unwrap().generation;
+    let other = manager.cluster("other").unwrap().generation;
+    assert!(activate_as_shown(&mut manager, "other", other));
+    let_run(&mut manager).await;
+    assert!(activate_as_shown(&mut manager, "dev", shown));
+    manager.tick_members(std::time::Instant::now() + Duration::from_secs(3600));
+    let_run(&mut manager).await;
+    assert!(question(&manager).is_some());
+    assert_eq!(plugin.starts().len(), 0);
+}
+
+// An edit undone while another cluster was selected still connects by itself once it is back.
+#[tokio::test]
+async fn a_selection_put_back_on_the_definition_that_ran_connects() {
+    let (first, second) = (token_plugin(), token_plugin());
+    let setup = Setup::new().await;
+    let mut manager = setup.connected(&first.user_yaml()).await;
+    setup.edit(&mut manager, &second.user_yaml()).await;
+    manager.activate("other".to_owned());
+    setup.edit(&mut manager, &first.user_yaml()).await;
+    let shown = manager.cluster("dev").unwrap().generation;
+    assert!(activate_as_shown(&mut manager, "dev", shown));
+    run_until(&mut manager, "connected", connected).await;
+    assert_eq!((first.starts().len(), second.starts().len()), (2, 0));
+}
+
+/// An auth provider `name` with `config`, as a user entry.
+fn provider(name: &str, config: &[(&str, &str)]) -> String {
+    let config: String = config
+        .iter()
+        .map(|(key, value)| format!("        {key}: '{value}'\n"))
+        .collect();
+    format!("    auth-provider:\n      name: {name}\n      config:\n{config}")
+}
+
+// Only an entry whose sign-in runs a program asks. A provider that uses its own token, one Flint
+// can't use and a missing user say what they said before, and a token rewritten in the entry, as
+// `kubectl` does at each refresh, interrupts nothing.
+#[tokio::test]
+async fn an_entry_that_runs_no_program_does_not_ask() {
+    let setup = Setup::new().await;
+    let missing = setup
+        .yaml(TOKEN)
+        .replace("    user: u\n", "    user: gone\n");
+    let expired = ("expiry", "2020-01-01T00:00:00Z");
+    let command = ("cmd-path", "/opt/tools/login");
+    for (text, connects) in [
+        (setup.yaml(&provider("oidc", &[("id-token", "b")])), true),
+        (
+            setup.yaml(&provider("oidc", &[("id-token", "b"), command])),
+            true,
+        ),
+        (
+            setup.yaml(&provider("gcp", &[("id-token", "b"), command])),
+            true,
+        ),
+        (setup.yaml(&provider("oidc", &[("client-id", "b")])), false),
+        (setup.yaml(&provider("azure", &[command])), false),
+        (setup.yaml(&provider("gcp", &[("scopes", "b")])), false),
+        (
+            setup.yaml(&provider(
+                "gcp",
+                &[("access-token", "b"), ("expiry", "soon"), command],
+            )),
+            false,
+        ),
+        (missing, false),
+    ] {
+        let mut manager = setup
+            .connected(&provider("oidc", &[("id-token", "a")]))
+            .await;
+        setup.write(&mut manager, &text).await;
+        assert!(question(&manager).is_none(), "{text}");
+        if connects {
+            run_until(&mut manager, "connected", connected).await;
+        } else {
+            let failed = |m: &ClusterManager| matches!(state(m), ConnectionState::Failed(_));
+            run_until(&mut manager, "failed", failed).await;
+            assert!(question(&manager).is_none(), "{text}");
+        }
+    }
+    // A cached token is used only until it expires, and then the command runs.
+    for config in [
+        &[command][..],
+        &[("access-token", "b"), expired, command],
+        &[
+            ("access-token", "b"),
+            ("expiry", "2999-01-01T00:00:00Z"),
+            command,
+        ],
+    ] {
+        let mut manager = setup.connected(TOKEN).await;
+        setup.edit(&mut manager, &provider("gcp", config)).await;
+        assert_eq!(asked_command(&manager), Some("/opt/tools/login"));
+    }
+}
+
+// What the entry sets for its program is named, never quoted.
+#[tokio::test]
+async fn the_question_names_the_variables_the_entry_sets() {
+    let plugin = token_plugin();
+    let user = plugin.user_yaml();
+    let more = "      - name: \"AWS\\nPROFILE\"\n        value: hunter2\n      \
+                - name: SECRET=hunter2\n        value: hunter2\n";
+    let setup = Setup::new().await;
+    let mut manager = setup.connected(&user).await;
+    setup.edit(&mut manager, &format!("{user}{more}")).await;
+    let asked = question(&manager).unwrap();
+    assert_eq!(
+        asked.variables(),
+        ["PLUGIN_DIR", "AWS\\u{a}PROFILE", "SECRET"]
+    );
+    assert_eq!(asked.command(), Some(&*command_of(&plugin)), "unchanged");
+    assert!(!format!("{asked:?}").contains("hunter2"));
+}
+
+// The definition and the proxy setting change in one load: the definition is asked about.
+#[tokio::test]
+async fn a_definition_changed_with_the_proxy_setting_asks() {
+    let (first, second) = (token_plugin(), token_plugin());
+    let setup = Setup::new().await;
+    let mut manager = setup.connected(&first.user_yaml()).await;
+    let slot = manager.cluster_mut("dev").unwrap();
+    slot.proxy_generation = slot.proxy_generation.wrapping_add(1);
+    setup.edit(&mut manager, &second.user_yaml()).await;
+    let_run(&mut manager).await;
+    assert_eq!(asked_command(&manager), Some(&*command_of(&second)));
+    assert_eq!((first.starts().len(), second.starts().len()), (1, 0));
 }

@@ -429,6 +429,7 @@ impl ClusterError {
             text,
             kind: FailureKind::of(self),
             command: None,
+            variables: Vec::new(),
         }
     }
 
@@ -496,6 +497,7 @@ pub struct SafeErrorText {
     text: String,
     kind: FailureKind,
     command: Option<String>,
+    variables: Vec<String>,
 }
 
 impl SafeErrorText {
@@ -521,15 +523,22 @@ impl SafeErrorText {
     }
 
     /// Why a context waits to be connected by hand: its definition was edited, and connecting it
-    /// now runs `command`, if that can be told.
-    pub(crate) fn sign_in_changed(command: Option<SignInCommand>) -> Self {
-        let program = command.as_ref().and_then(|c| c.program.as_deref());
+    /// now runs `command`.
+    pub(crate) fn sign_in_changed(command: &SignInCommand) -> Self {
+        let program = command.program.as_deref();
         let program = program.map_or_else(|| "a program".to_owned(), crate::display::single_line);
-        Self::reduced(&format!(
+        let text = Self::reduced(&format!(
             "Its definition in your kubeconfig changed. Connecting runs {program} to sign in."
         ))
         .of_kind(FailureKind::WaitsForConnect)
-        .running(command.as_ref())
+        .running(Some(command));
+        let names = command.variables.iter();
+        SafeErrorText {
+            variables: names
+                .map(|name| crate::display::single_line(name))
+                .collect(),
+            ..text
+        }
     }
 
     /// This text, for a context whose connection would run `command`.
@@ -542,6 +551,12 @@ impl SafeErrorText {
     /// as the kubeconfig sets it, on one line, with what looks secret hidden.
     pub fn command(&self) -> Option<&str> {
         self.command.as_deref()
+    }
+
+    /// The names of the environment variables the edited entry sets for that command, cleaned as it
+    /// is. Never their values.
+    pub fn variables(&self) -> &[String] {
+        &self.variables
     }
 
     /// Whether this says that a context waits to be connected by hand, and nothing failed.
@@ -561,6 +576,7 @@ impl SafeErrorText {
             text,
             kind: FailureKind::Other,
             command: None,
+            variables: Vec::new(),
         }
     }
 
