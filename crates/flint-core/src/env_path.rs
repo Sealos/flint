@@ -727,8 +727,14 @@ mod tests {
         }
     }
 
-    fn leak<T>(value: T) -> &'static T {
-        Box::leak(Box::new(value))
+    /// Keeps `value` until the process ends, as the lookup's threads need. It stays reachable from
+    /// a static, so the leak check of `memory.yml` does not count it as lost.
+    fn leak<T: Send + Sync + 'static>(value: T) -> &'static T {
+        static KEPT: Mutex<Vec<&'static (dyn std::any::Any + Send + Sync)>> =
+            Mutex::new(Vec::new());
+        let value: &'static T = Box::leak(Box::new(value));
+        KEPT.lock().unwrap().push(value);
+        value
     }
 
     /// What `app` holds once it is known, waiting `within` at most.
