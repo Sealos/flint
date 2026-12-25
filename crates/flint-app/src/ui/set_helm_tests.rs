@@ -145,6 +145,11 @@ async fn a_cell_opens_its_release_on_that_member_and_leaves_the_dashboard(cx: &m
     assert!(t.find(cx, cell("a", "other", "shop")).is_some());
     assert!(t.find(cx, cell("b", "other", "shop")).is_none());
     t.click(cx, cell("b", "demo", "shop"));
+    // Said now: a refusal's notice is gone by the time the wait below gives up.
+    let refused = t
+        .workspace
+        .read_with(cx, |ws, _| ws.action_error().map(str::to_owned));
+    assert_eq!(refused, None, "the click was refused");
     let (window, workspace) = (t.window, t.workspace.clone());
     cx.wait_for(window, WAIT, move |_, cx| {
         let ws = workspace.read(cx);
