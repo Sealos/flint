@@ -46,7 +46,7 @@ pub fn generate() -> Result<Tls> {
     let key = KeyPair::generate()?;
     let cert = params.signed_by(&key, &ca)?;
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = flint_core::tls::crypto_provider().context("crypto provider")?;
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .context("TLS versions")?
@@ -75,7 +75,7 @@ mod tests {
     async fn handshake(tls: &Tls, name: ServerName<'static>) -> std::io::Result<String> {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(tls.ca_der.clone()).unwrap();
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = flint_core::tls::crypto_provider().unwrap();
         let client = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()

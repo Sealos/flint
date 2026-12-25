@@ -647,7 +647,8 @@ type Client = hyper_util::client::legacy::Client<
 /// The client: TLS checked against the platform's trust store, as kube's own is.
 fn client() -> Result<Client, String> {
     use rustls_platform_verifier::BuilderVerifierExt as _;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider =
+        crate::tls::crypto_provider().map_err(|e| format!("TLS could not be set up: {e}"))?;
     let tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .and_then(|builder| builder.with_platform_verifier())

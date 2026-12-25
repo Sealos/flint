@@ -82,6 +82,7 @@ pub mod table;
 pub mod telemetry;
 pub mod terminal;
 pub mod thresholds;
+pub mod tls;
 pub mod view;
 mod watch;
 pub mod write;
