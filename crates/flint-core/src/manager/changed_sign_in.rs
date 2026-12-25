@@ -169,7 +169,7 @@ impl ClusterManager {
                 // The end of a pause leaves the slot shown before: a click made on that is none on
                 // the definition known now. A kept feed is bound to its slot, so there only a
                 // question that comes up changes it.
-                let known = paused.contains(&id) && !self.keep.feeds.contains_key(&id);
+                let known = paused.contains(&id) && self.kept_attempt(&id).is_none();
                 let generation = self.next_generation();
                 if let Some(slot) = self.cluster_mut(&id)
                     && (known || (!asked && asks(&slot.state)))
