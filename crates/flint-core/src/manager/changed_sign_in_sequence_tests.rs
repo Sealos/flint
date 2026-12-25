@@ -15,6 +15,8 @@ use crate::settings::Settings;
 use crate::watch::HubRegistry;
 
 const SEQUENCES: u64 = 3000;
+/// Threads that share them.
+const BATCHES: u64 = 4;
 const STEPS: usize = 30;
 const IDS: [&str; 3] = ["a", "b", "c"];
 const BROKEN: &str = "clusters: [oops";
@@ -83,6 +85,8 @@ struct Known {
     ran: Option<u64>,
     /// Its latest attempt.
     attempt: u64,
+    /// What it asked about since the last answer, to tell the failures apart.
+    asked: &'static str,
 }
 
 struct Sequence {
@@ -303,6 +307,7 @@ impl Sequence {
             if matches!(step, Step::Answered(answered) if answered == at) {
                 known.agreed = shown;
                 known.ran = None;
+                known.asked = "";
             }
             // Another definition is what the files give for certain: an answer covers one only.
             if readable && known.agreed != shown {
@@ -314,7 +319,7 @@ impl Sequence {
                 known.attempt = slot.attempt;
                 known.up = None;
                 if runs && known.agreed != shown && known.ran != shown {
-                    return Err("a program runs unasked".to_owned());
+                    return Err(format!("a program runs unanswered{}", known.asked));
                 }
             }
             let up = matches!(
@@ -331,6 +336,14 @@ impl Sequence {
                 ConnectionState::Failed(why) if why.waits_for_connect() => Some(why.command()),
                 _ => None,
             };
+            if let ConnectionState::Failed(why) = &slot.state
+                && asks.is_some()
+            {
+                known.asked = match why.as_str().contains(".yaml") {
+                    true => " though it asked about a take-over",
+                    false => " though it asked about an edit",
+                };
+            }
             if asks.is_some() && !readable {
                 return Err("it asks about a file that can't be read".to_owned());
             }
@@ -378,8 +391,44 @@ impl Drop for Running {
     }
 }
 
-#[tokio::test]
-async fn random_sequences_run_no_program_unasked_and_leave_nobody_stuck() {
+/// The shortest failing sequence of each kind, by its last step and what is wrong: its length, its
+/// seed and its steps.
+type Failures = BTreeMap<String, (usize, u64, Vec<String>)>;
+
+#[test]
+fn random_sequences_run_no_program_unasked_and_leave_nobody_stuck() {
+    let batches: Vec<Failures> = std::thread::scope(|scope| {
+        let runs: Vec<_> = (0..BATCHES)
+            .map(|batch| {
+                scope.spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    runtime.block_on(run(batch))
+                })
+            })
+            .collect();
+        runs.into_iter().map(|run| run.join().unwrap()).collect()
+    });
+    let mut failures = Failures::new();
+    for (kind, found) in batches.into_iter().flatten() {
+        if failures
+            .get(&kind)
+            .is_none_or(|(least, ..)| found.0 < *least)
+        {
+            failures.insert(kind, found);
+        }
+    }
+    let told: Vec<String> = failures
+        .iter()
+        .map(|(kind, (_, seed, trace))| format!("seed {seed}: {kind}\n  {}", trace.join("\n  ")))
+        .collect();
+    assert!(told.is_empty(), "{}", told.join("\n"));
+}
+
+/// Runs every [`BATCHES`]th sequence, from `batch` on.
+async fn run(batch: u64) -> Failures {
     let dir = tempfile::tempdir().unwrap();
     let folder = dir.path().join("clusters");
     std::fs::create_dir(&folder).unwrap();
@@ -401,9 +450,8 @@ async fn random_sequences_run_no_program_unasked_and_leave_nobody_stuck() {
         panic!("building a client contacts nothing");
     };
 
-    // The shortest failing sequence of each kind, by its last step and what is wrong.
-    let mut failures: BTreeMap<String, (usize, u64, Vec<String>)> = BTreeMap::new();
-    for seed in 0..SEQUENCES {
+    let mut failures = Failures::new();
+    for seed in (batch..SEQUENCES).step_by(BATCHES as usize) {
         let _running = Running(seed);
         let mut random = Random(seed);
         let (events, _rx) = crate::events::channel();
@@ -440,14 +488,15 @@ async fn random_sequences_run_no_program_unasked_and_leave_nobody_stuck() {
             known.shown = sequence.manager.cluster(id).unwrap().fingerprint;
             known.agreed = known.shown;
         }
+        // What the last sequence started and dropped goes.
+        tokio::task::yield_now().await;
         for _ in 0..STEPS {
             let step = sequence.step(&mut random).await;
             sequence.manager.sync_selected_retry();
             if let Err(why) = sequence.check(step) {
                 let steps = sequence.trace.len();
                 let last = sequence.trace[steps - 1].split(' ').next().unwrap();
-                let moved = sequence.trace.iter().any(|step| step.starts_with("take"));
-                let kind = format!("{why}, after {last}, with a take-over: {moved}");
+                let kind = format!("{why}, after {last}");
                 let shortest = failures.get(&kind).is_none_or(|(least, ..)| steps < *least);
                 if shortest {
                     failures.insert(kind, (steps, seed, sequence.trace));
@@ -456,9 +505,5 @@ async fn random_sequences_run_no_program_unasked_and_leave_nobody_stuck() {
             }
         }
     }
-    let told: Vec<String> = failures
-        .iter()
-        .map(|(kind, (_, seed, trace))| format!("seed {seed}: {kind}\n  {}", trace.join("\n  ")))
-        .collect();
-    assert!(told.is_empty(), "{}", told.join("\n"));
+    failures
 }
