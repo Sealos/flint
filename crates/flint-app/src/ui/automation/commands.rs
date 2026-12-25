@@ -363,6 +363,7 @@ async fn mouse_up(
 
 /// Moves the pointer to `pointer` and turns the wheel there by `by` points (positive scrolls
 /// down), holding its modifiers: a real scroll event, taken by whatever scrolls under the point.
+/// With shift held the turn goes sideways (positive scrolls right), as macOS delivers it.
 async fn scroll(
     target: &Target,
     cx: &mut AsyncApp,
@@ -386,8 +387,12 @@ async fn scroll(
         window.dispatch_event(
             ScrollEvent {
                 position: at,
-                // A view's scroll offset grows negative as it scrolls down.
-                delta: ScrollDelta::Pixels(point(px(0.), px(-by))),
+                // A view's scroll offset grows negative as it scrolls down or right.
+                delta: ScrollDelta::Pixels(if modifiers.shift {
+                    point(px(-by), px(0.))
+                } else {
+                    point(px(0.), px(-by))
+                }),
                 modifiers,
                 touch_phase: TouchPhase::Moved,
                 ..ScrollEvent::default()

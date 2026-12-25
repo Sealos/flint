@@ -248,6 +248,8 @@ fn compare_marks_the_odd_cluster_and_reopens_a_moved_one() -> Result<()> {
     };
     write(&c)?;
     let app = App::launch(AppOptions::new(&kubeconfig))?;
+    // Too narrow for the third cluster's column, on any screen.
+    app.request("resize_window", json!({"width": 900, "height": 700}))?;
     for cluster in [C, TwoClusters::B, TwoClusters::A] {
         connect(&app, cluster)?;
     }
@@ -278,6 +280,9 @@ fn compare_marks_the_odd_cluster_and_reopens_a_moved_one() -> Result<()> {
         Equals(true.into()),
     )?;
     app.screenshot_themes("compare_moved")?;
+    // The columns scroll sideways together; the end of them shows the third.
+    app.scroll_across("compare-side#0", 2_000.)?;
+    app.screenshot_themes("compare_moved_scrolled")?;
     app.click("compare-reopen-2")?;
     let state = app.wait_for(
         "/dock/tabs/0/compare/rows",

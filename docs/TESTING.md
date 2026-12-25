@@ -148,8 +148,9 @@ A test-only control socket lets e2e tests and agents drive the real app. The cod
     button when `pressed` (a drag after `mouse_down`, ended by `mouse_up`). `state.nav.scroll_offset` is how far the
     navigation is scrolled and `state.nav_width` the navigation pane's width, both in points.
   - `scroll {id, by}` / `scroll {x, y, by}`: a real mouse wheel turn of `by` points over that element's center (or
-    point), taken by whatever scrolls there: positive scrolls down, negative up. For a test to bring an element drawn
-    out of view into view before it clicks it, as a person scrolls to it.
+    point), taken by whatever scrolls there: positive scrolls down, negative up. With `modifiers: ["shift"]` it
+    goes sideways, positive to the right. For a test to bring an element drawn out of view into view before it clicks
+    it, as a person scrolls to it.
   - `resize_window {width, height}`: resizes the window, in points (100 to 8000), to check narrow and short layouts.
   - The app also appends `window-closed` and `quit-hooks` to `automation-lifecycle.log` in its config directory, so a
     test can read the order of its exit after the socket is gone.

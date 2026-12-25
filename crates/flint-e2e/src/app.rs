@@ -826,6 +826,15 @@ impl App {
             .map(drop)
     }
 
+    /// [`App::scroll`] sideways: positive scrolls right, negative left.
+    pub fn scroll_across(&self, id: &str, by: f32) -> Result<(), AppError> {
+        self.pointer(
+            "scroll",
+            json!({ "id": id, "by": by, "modifiers": ["shift"] }),
+        )
+        .map(drop)
+    }
+
     /// Scrolls `container` with the wheel until the point of the drawn element `id` that
     /// [`App::click`] presses (its center) is inside `container`'s visible area, as a person
     /// scrolls to what they want to click. While `id` is drawn out of view it scrolls down a
