@@ -254,6 +254,7 @@ pub(super) fn unread_word(cause: Option<MemberCause>) -> Option<&'static str> {
     Some(match cause? {
         MemberCause::SignIn => super::keep_watching::SIGN_IN_NEEDED,
         MemberCause::Paused | MemberCause::Provisional => "paused",
+        MemberCause::Waits { .. } => "not connected",
         MemberCause::Removed
         | MemberCause::Moved
         | MemberCause::Failed(_)

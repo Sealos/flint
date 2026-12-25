@@ -84,8 +84,18 @@ impl Default for WatchTiming {
 #[derive(Debug, Clone)]
 pub enum Command {
     /// Make a cluster the active one, connecting it if it is not connected. Selecting a cluster
-    /// whose connection failed retries it.
+    /// whose connection failed retries it. For the active one this answers no question about a
+    /// changed definition: [`Self::ActivateShown`] does.
     Activate(ClusterId),
+    /// [`Self::Activate`], only if the cluster is still on the slot `generation` and the definition
+    /// `fingerprint` its [`ClusterSummary`] showed. A selected cluster whose definition changed
+    /// waits for a person before it runs a program to sign in
+    /// ([`crate::SafeErrorText::waits_for_connect`]): this never agrees to one not on show.
+    ActivateShown {
+        cluster: ClusterId,
+        generation: u64,
+        fingerprint: Option<u64>,
+    },
     /// Ends the selected cluster's connection attempt and its automatic retries, if it is still
     /// the slot `generation`. It stays failed until selected or retried.
     CancelConnection { cluster: ClusterId, generation: u64 },

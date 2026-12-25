@@ -603,12 +603,14 @@ impl ClusterManager {
 
     /// The role a connection of `id` has now. A pause outranks the rest, and only the selected
     /// cluster is in the foreground. One switched away from keeps its token and sessions, and
-    /// asks for a sign-in rather than run a command when the token is due.
+    /// asks for a sign-in rather than run a command when the token is due. A cluster selected with
+    /// a change of its definition nobody answered stays in the background, so no attempt of it,
+    /// one under way included, may run its program because of the selection.
     pub(super) fn connection_role(&self, id: &str) -> Role {
         let member = self.members.contains_key(id);
         if self.paused(id) || (member && !self.member_on_its_server(id)) {
             Role::Paused
-        } else if self.active.as_deref() == Some(id) {
+        } else if self.active.as_deref() == Some(id) && !self.unanswered.contains_key(id) {
             Role::Foreground
         } else {
             Role::Background
@@ -696,10 +698,9 @@ impl ClusterManager {
     /// Runs `attempt` on the slot: a connection already up counts as its result, and one already
     /// being made is adopted rather than started twice.
     fn start_member_attempt(&mut self, id: &str, attempt: AttemptId, now: Instant) {
-        // Opening a set with it, say, is not connecting it to its moved definition.
-        if let Some(reason) = self.moved.reason(id) {
+        // Opening a set with it, say, is not connecting it to its changed definition.
+        if self.waits_for_answer(id) {
             self.schedule.finish(attempt);
-            self.apply_member(id, MemberEvent::Moved { reason }, now);
             return;
         }
         let Some(slot) = self.cluster_mut(id) else {

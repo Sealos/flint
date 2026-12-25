@@ -130,6 +130,12 @@ impl CompareView {
             ConnectionState::Connecting => {
                 Err("Connecting… Reopen once it is connected.".to_owned())
             }
+            ConnectionState::Failed(ref why)
+                if why.waits_for_connect()
+                    && self.source.read(cx).active.as_deref() == Some(cluster) =>
+            {
+                Err("Not connected. Choose Connect for this cluster, then Reopen.".to_owned())
+            }
             _ => Err("Not connected. Select this cluster to connect it, then Reopen.".to_owned()),
         }
     }

@@ -7306,5 +7306,8 @@ async fn a_set_that_does_not_open_hides_no_forwards_failure(cx: &mut TestAppCont
 #[path = "workspace_watch_words_tests.rs"]
 mod watch_words_tests;
 
+#[path = "workspace_question_tests.rs"]
+mod question_tests;
+
 #[path = "workspace_set_related_tests.rs"]
 mod related_tests;

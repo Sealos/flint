@@ -4,10 +4,12 @@ use flint_core::api_error::{ProxyFailure, Transport};
 use flint_core::cluster::ClusterError;
 use flint_core::kubeconfig::ContextInfo;
 use flint_core::{ConnectionState, Event, FailureKind, ProxySource};
+use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, ClipboardItem, TestAppContext, px};
+use serde_json::{Value, json};
 
 use super::super::settings_view::Section;
-use super::super::support_tests::{TestWorkspace, open_workspace};
+use super::super::support_tests::{Program, TestWorkspace, open_workspace};
 use super::{copied_error, label, settings_section, title, word};
 
 fn info(proxy_source: Option<ProxySource>) -> ContextInfo {
@@ -298,6 +300,191 @@ async fn a_moved_definitions_row_says_not_connected(cx: &mut TestAppContext) {
     for never in ["failed", "navailable"] {
         assert!(!row.contains(never), "{row}");
     }
+}
+
+/// kind-beta selected, and its kubeconfig edited so that it signs in with `program`.
+async fn beta_edited_to(cx: &mut TestAppContext, t: &TestWorkspace, program: &Program) {
+    t.activate(cx, "kind-beta").await;
+    t.wait_for_state(cx, "kind-beta", |s| matches!(s, ConnectionState::Failed(_)))
+        .await;
+    program.sign_in(cx, t, "kind-beta").await;
+}
+
+// covers UP-06: an edited definition that signs in with a program names the command, secrets
+// hidden, and runs it on Connect alone, which the keyboard reaches too.
+#[gpui_kit::test]
+async fn an_edited_sign_in_names_its_command_and_waits_for_connect(cx: &mut TestAppContext) {
+    for by_key in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        let program = Program::new(dir.path(), "cloud-login");
+        beta_edited_to(cx, &t, &program).await;
+        t.wait_for_element(cx, "connection-command").await;
+        assert_eq!(
+            t.label(cx, "connection-failed").as_deref(),
+            Some("Not connected")
+        );
+        assert_eq!(
+            t.label(cx, "connection-error").as_deref(),
+            Some(
+                "Its definition in your kubeconfig changed. Connecting runs cloud-login to sign in."
+            )
+        );
+        let command = format!("{} --region eu --token [hidden]", program.path().display());
+        assert_eq!(t.label(cx, "connection-command"), Some(command));
+        assert_eq!(
+            t.label(cx, "connection-variables").as_deref(),
+            Some("Sets CLOUD_PROFILE, CLOUD_REGION")
+        );
+        assert_eq!(t.label(cx, "connection-retry").as_deref(), Some("Connect"));
+        assert!(t.find(cx, "connection-copy-error").is_none());
+
+        // Picking the cluster where it is selected is no answer.
+        let select = json!({ "cluster": "kind-beta" });
+        t.dispatch(cx, "workspace::SelectCluster", select).unwrap();
+        t.wait_for_element(cx, "connection-command").await;
+        program.assert_did_not_run(cx);
+
+        if by_key {
+            t.focus_workspace(cx);
+            t.press_key_of(cx, "workspace::RetryConnection");
+        } else {
+            t.click(cx, "connection-retry");
+        }
+        t.wait_for_state(
+            cx,
+            "kind-beta",
+            |s| matches!(s, ConnectionState::Failed(why) if !why.waits_for_connect()),
+        )
+        .await;
+        assert_eq!(program.runs(), 1);
+    }
+}
+
+/// Presses Tab until a control of the question has focus, at most once round the window.
+fn tab_to_question(cx: &mut TestAppContext, t: &TestWorkspace) -> bool {
+    (0..30).any(|_| {
+        t.press(cx, "tab");
+        let workspace = t.workspace.clone();
+        cx.update_window(t.window, |_, window, cx| {
+            workspace.read(cx).question_has_focus(window, cx)
+        })
+        .unwrap()
+    })
+}
+
+// covers UP-06: Tab reaches Connect, and Enter there connects.
+#[gpui_kit::test]
+async fn tab_and_enter_answer_the_question(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let program = Program::new(dir.path(), "cloud-login");
+    beta_edited_to(cx, &t, &program).await;
+    t.wait_for_element(cx, "connection-command").await;
+    t.focus_workspace(cx);
+    // Its only stop: the command is short enough to be read as it is.
+    assert!(tab_to_question(cx, &t), "Tab reaches it");
+    t.press(cx, "enter");
+    t.wait_for_state(
+        cx,
+        "kind-beta",
+        |s| matches!(s, ConnectionState::Failed(why) if !why.waits_for_connect()),
+    )
+    .await;
+    assert_eq!(program.runs(), 1);
+}
+
+// covers UP-06: Retry Connection from Home, where the question is not on screen, brings it up and
+// runs nothing.
+#[gpui_kit::test]
+async fn a_question_not_on_screen_is_shown_before_it_is_answered(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let program = Program::new(dir.path(), "cloud-login");
+    beta_edited_to(cx, &t, &program).await;
+    t.dispatch(cx, "workspace::OpenHome", Value::Null).unwrap();
+    assert!(t.find(cx, "connection-command").is_none());
+
+    t.dispatch(cx, "workspace::RetryConnection", Value::Null)
+        .unwrap();
+    t.wait_for_element(cx, "connection-command").await;
+    t.model.read_with(cx, |model, _| {
+        assert!(model.active_waits_for_connect());
+    });
+    program.assert_did_not_run(cx);
+}
+
+// covers UP-06: once the edited file can't be read, the screen says that instead, with no Connect
+// that would do nothing, and the question comes back with the file.
+#[gpui_kit::test]
+async fn an_unreadable_file_replaces_the_question(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let program = Program::new(dir.path(), "cloud-login");
+    beta_edited_to(cx, &t, &program).await;
+    t.wait_for_element(cx, "connection-command").await;
+    let path = dir.path().join("kubeconfig");
+    let edited = std::fs::read_to_string(&path).unwrap();
+    let core = t.model.read_with(cx, |model, _| model.core().clone());
+
+    std::fs::write(&path, "clusters: [oops").unwrap();
+    core.reload_kubeconfig().await.unwrap();
+    t.wait_for_element(cx, "connection-waiting").await;
+    for gone in ["connection-command", "connection-error", "connection-retry"] {
+        assert!(t.find(cx, gone).is_none(), "{gone}");
+    }
+    // The screen follows the core's store, which can be a step ahead of the list.
+    t.wait_for_state(cx, "kind-beta", |s| {
+        *s == ConnectionState::AwaitingConfirmation
+    })
+    .await;
+    let offered = t.available(cx);
+    assert!(!offered.contains(&"workspace::RetryConnection"));
+    program.assert_did_not_run(cx);
+
+    std::fs::write(&path, edited).unwrap();
+    core.reload_kubeconfig().await.unwrap();
+    t.wait_for_element(cx, "connection-command").await;
+    assert_eq!(t.label(cx, "connection-retry").as_deref(), Some("Connect"));
+    program.assert_did_not_run(cx);
+}
+
+// covers UP-06: a command of any length can be read to its end, by the wheel and, once Tab reached
+// it, by the keys, with Connect in view all the time.
+#[gpui_kit::test]
+async fn all_of_a_long_command_can_be_read(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let program =
+        Program::new(dir.path(), "cloud-login").with_args(vec!["--scope=all".into(); 400]);
+    beta_edited_to(cx, &t, &program).await;
+    t.wait_for_element(cx, "connection-variables").await;
+    let bounds = |cx: &mut TestAppContext, id: &'static str| t.find(cx, id).unwrap().bounds();
+    let area = bounds(cx, "connection-command-area");
+    assert!(area.size.height <= px(121.), "{area:?}");
+    let end = |cx: &mut TestAppContext| bounds(cx, "connection-variables").bottom();
+    assert!(end(cx) > area.bottom(), "cut at first");
+    let connect = bounds(cx, "connection-retry");
+    assert!(connect.top() >= area.bottom(), "{connect:?}");
+
+    t.focus_workspace(cx);
+    // The command comes before Connect, as it is drawn.
+    assert!(tab_to_question(cx, &t), "Tab reaches it");
+    t.press(cx, "end");
+    assert!(end(cx) <= area.bottom(), "the keys reach its end");
+    t.press(cx, "home");
+    assert!(end(cx) > area.bottom());
+
+    cx.update_window(t.window, |_, window, cx| {
+        window.scroll(
+            "connection-command-area",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-20000.))),
+            cx,
+        );
+    })
+    .unwrap();
+    assert!(end(cx) <= area.bottom(), "the wheel does too");
+    program.assert_did_not_run(cx);
 }
 
 // covers UP-04: a proxy failure leads to the proxy setting in one click.

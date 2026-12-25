@@ -26,7 +26,7 @@ fn seed_pods(fake: &FakeApiServer, pods: &[(&str, &str)]) {
 }
 
 /// Chooses `clusters` in the sidebar and opens them together. Opening contacts each of them.
-fn open_together(app: &App, clusters: &[&str]) -> Result<()> {
+pub fn open_together(app: &App, clusters: &[&str]) -> Result<()> {
     pick(app, clusters)?;
     app.dispatch("cluster_sets::OpenPickedClusters", Value::Null)?;
     app.wait_for("/sets/open", Exists(true))?;

@@ -117,8 +117,8 @@ pub(crate) enum MemberEvent {
     Canceled {
         reason: SafeErrorText,
     },
-    /// The context's definition moved to another file: whatever the member is doing, it waits,
-    /// with no retry, until it is activated.
+    /// The context's definition changed or moved to another file, and connecting it takes the
+    /// person: whatever the member is doing, it waits, with no retry, until it is activated.
     Moved {
         reason: SafeErrorText,
     },

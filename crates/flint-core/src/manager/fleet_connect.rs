@@ -329,7 +329,7 @@ impl ClusterManager {
     }
 
     /// Whether `id` is selected or in the open set, which connect it by rules of their own.
-    fn leads(&self, id: &str) -> bool {
+    pub(super) fn leads(&self, id: &str) -> bool {
         self.active.as_deref() == Some(id) || self.members.contains_key(id)
     }
 

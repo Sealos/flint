@@ -521,6 +521,9 @@ async fn a_selected_cluster_whose_definition_moves_waits_to_be_connected() {
         unreachable!()
     };
     assert!(why.as_str().contains("a.yaml"), "{}", why.as_str());
+    let command = plugin.path().display().to_string();
+    assert_eq!(why.command(), Some(&*command), "what Connect would run");
+    assert_eq!(why.variables(), ["PLUGIN_DIR"], "and with what");
     assert_eq!(starts(&plugin), 0);
     assert!(
         manager.write_gate("dev").is_err(),
@@ -560,6 +563,98 @@ async fn a_token_from_another_file_waits_too_and_so_does_the_way_back() {
         files_changed(&mut manager).await;
         assert!(waits(&manager, "dev"), "back in `b.yaml`");
     }
+}
+
+// The front end puts back a selection that waits, or opens something of it: no answer either.
+#[tokio::test]
+async fn a_moved_cluster_put_back_goes_on_waiting() {
+    let plugin = failing_plugin();
+    let setup = Setup::with(&[
+        ("b.yaml", &config("dev", LOCAL)),
+        ("c.yaml", &config("other", LOCAL)),
+    ]);
+    let mut manager = setup.manager(false);
+    manager.reload_kubeconfig().await;
+    manager.activate("dev".to_owned());
+    setup.put("a.yaml", &config_as("dev", LOCAL, &plugin.user_yaml()));
+    files_changed(&mut manager).await;
+    let slot = manager.cluster("dev").unwrap();
+    let pin = slot.summary(&manager.contexts, false, false).read_pin();
+    let generation = slot.generation;
+
+    for left in [false, true] {
+        if left {
+            manager.activate("other".to_owned());
+        }
+        let opened = manager.activate_pinned("dev".to_owned(), &pin, generation, 0);
+        assert!(opened.is_ok());
+        let_run(&mut manager).await;
+        assert_eq!(manager.active.as_deref(), Some("dev"));
+        assert!(waits(&manager, "dev"));
+        assert_eq!(starts(&plugin), 0);
+    }
+    manager.activate("dev".to_owned());
+    let_run(&mut manager).await;
+    assert_eq!(starts(&plugin), 1);
+}
+
+// Selecting it while the file that took it over can't be read answers nothing either.
+#[tokio::test]
+async fn a_moved_cluster_picked_while_its_file_is_unreadable_goes_on_waiting() {
+    let plugin = failing_plugin();
+    let setup = Setup::with(&[
+        ("b.yaml", &config("dev", LOCAL)),
+        ("c.yaml", &config("other", LOCAL)),
+    ]);
+    let mut manager = setup.manager(false);
+    manager.reload_kubeconfig().await;
+    manager.activate("dev".to_owned());
+    let moved = config_as("dev", LOCAL, &plugin.user_yaml());
+    setup.put("a.yaml", &moved);
+    files_changed(&mut manager).await;
+    setup.put("a.yaml", "clusters: [oops");
+    files_changed(&mut manager).await;
+    manager.activate("other".to_owned());
+    manager.activate("dev".to_owned());
+    setup.put("a.yaml", &moved);
+    files_changed(&mut manager).await;
+    let_run(&mut manager).await;
+    assert!(waits(&manager, "dev"));
+    assert_eq!(starts(&plugin), 0);
+
+    manager.activate("other".to_owned());
+    manager.activate("dev".to_owned());
+    let_run(&mut manager).await;
+    assert_eq!(starts(&plugin), 1);
+}
+
+// The file that took it over goes again: back on exactly the definition that was connected, it
+// connects by itself, as after any edit undone. Its unlock stays ended.
+#[tokio::test]
+async fn a_take_over_undone_connects_again_and_stays_locked() {
+    let server = super::late_path_tests::api().await;
+    let setup = Setup::with(&[("b.yaml", &config("dev", &server))]);
+    let mut manager = setup.manager(false);
+    manager.reload_kubeconfig().await;
+    manager.activate("dev".to_owned());
+    let connected = |manager: &ClusterManager| {
+        let state = &manager.cluster("dev").unwrap().state;
+        matches!(state, ConnectionState::Connected(_))
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !connected(&manager) && std::time::Instant::now() < deadline {
+        let_run(&mut manager).await;
+    }
+    assert!(connected(&manager));
+    manager.unlocks.unlock("dev", &server);
+
+    setup.put("a.yaml", &config_as("dev", &server, "    token: other\n"));
+    files_changed(&mut manager).await;
+    assert!(waits(&manager, "dev"));
+    std::fs::remove_file(setup.folder().join("a.yaml")).unwrap();
+    files_changed(&mut manager).await;
+    assert!(!waits(&manager, "dev"));
+    assert!(!manager.unlocks.is_unlocked("dev", &server));
 }
 
 // Only the user entry moves: its file has no context at all.

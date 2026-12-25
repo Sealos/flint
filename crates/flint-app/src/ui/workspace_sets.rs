@@ -48,10 +48,10 @@ use super::super::port_forward_view;
 use super::super::registry::{
     self, ActionError, ActivateSelectedCluster, Bind, CloseClusterSet, CloseDetail,
     DeleteClusterSet, EditClusterSet, FocusFilter, ForwardCurrent, Guards, OpenClusterSet,
-    OpenClusterSetDashboard, OpenPickedClusters, OpenSelectedRow, RenameClusterSet, RetrySetMember,
-    SaveClusterSet, SelectCluster, SelectFirst, SelectLast, SelectNext, SelectPrev,
-    ShowClusterSetList, ShowRowMenu, ToggleClusterPicking, TogglePickedCluster,
-    ToggleSelectedClusterInChoice, WatchClusterSet,
+    OpenClusterSetDashboard, OpenPickedClusters, OpenSelectedRow, RenameClusterSet,
+    RetryConnection, RetrySetMember, SaveClusterSet, SelectCluster, SelectFirst, SelectLast,
+    SelectNext, SelectPrev, ShowClusterSetList, ShowRowMenu, ToggleClusterPicking,
+    TogglePickedCluster, ToggleSelectedClusterInChoice, WatchClusterSet,
 };
 use super::super::set_members::{
     self, MemberAction, MemberCause, MemberHelp, MemberLine, MemberSignIn, SignInTarget,
@@ -457,6 +457,9 @@ fn member_note(
     let status = report.and_then(|r| match r.status {
         MemberStatus::SignInNeeded { .. } => Some("Sign-in needed"),
         MemberStatus::Reconnecting { .. } => Some("Reconnecting"),
+        MemberStatus::Failed { ref error, .. } if error.waits_for_connect() => {
+            Some("Not connected")
+        }
         MemberStatus::Failed { .. } => Some("Failed"),
         _ => None,
     });
@@ -1883,7 +1886,7 @@ impl Workspace {
             signed_out: self.members_with(run, MemberCause::SignIn, cx),
             failed: causes
                 .iter()
-                .filter(|(_, cause)| matches!(cause, MemberCause::Failed(_)))
+                .filter(|(_, cause)| cause.is_unconnected())
                 .filter_map(|(cluster, _)| {
                     let report = run.reports.iter().find(|r| r.cluster == *cluster)?;
                     Some((cluster.clone(), set_members::failure_text(report)?))
@@ -2490,6 +2493,7 @@ impl Workspace {
     pub(super) fn render_set_view(
         &self,
         window_width: f32,
+        window: &Window,
         theme: &Theme,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
@@ -2563,6 +2567,7 @@ impl Workspace {
                     cx,
                 ))
                 .child(self.render_set_bar(run, theme, cx))
+                .children(self.question_strip(window, cx))
                 .child(body)
                 .test_support()
                 .into_any_element(),
@@ -2609,7 +2614,7 @@ impl Workspace {
                     .is_some_and(|c| self.model.read(cx).sessions_paused(c))
                     .then_some(MemberCause::Paused)
             })
-            .or_else(|| failed_cause(report))
+            .or_else(|| failed_cause(report, self.cluster.as_deref() == Some(context)))
     }
 
     /// The members whose sign-in is what keeps them from showing rows.
@@ -2702,6 +2707,11 @@ impl Workspace {
                                 MemberAction::Retry => {
                                     super::theme::retry_button(id, sign_in.retry(&cluster))
                                 }
+                                MemberAction::Connect => Button::new(id)
+                                    .xsmall()
+                                    .outline()
+                                    .label(action.label())
+                                    .on_click(registry::on_click(RetryConnection)),
                                 MemberAction::Select => Button::new(id)
                                     .xsmall()
                                     .outline()

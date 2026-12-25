@@ -4,20 +4,18 @@
 //! watching, and its session unlock ends. An edit within one file, or a move to a file listed by
 //! itself, connects again as before.
 //!
-//! The mark is asked where a connection starts ([`ClusterManager::ensure_connected`]), as a
-//! disconnect's is, so no retry or reload has to know about it.
+//! That it waits is a change nobody answered, as an edited sign-in is
+//! ([`super::changed_sign_in`]), with the file it moved to. Its background watch is kept apart: only
+//! confirming the watch, or choosing the cluster, lets that go on.
 
 // module-tests: kubeconfig_folder_tests.rs
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 use super::ClusterManager;
 use crate::ClusterId;
-use crate::cluster::{SafeErrorText, context_fingerprint};
-use crate::connection::member::MemberEvent;
-use crate::handle::ConnectionState;
+use crate::cluster::context_fingerprint;
 use crate::kubeconfig::{ContextInfo, LoadedKubeconfig};
 
 /// A definition, and the files its context, cluster and user entries came from.
@@ -55,42 +53,23 @@ impl Origin {
     }
 }
 
-/// Where each context's definition came from, and which contexts wait for a person.
+/// Where each context's definition came from, and whose background watch waits for a person.
 #[derive(Default)]
 pub(super) struct MovedDefinitions {
     /// From the last load that confirmed it, or the first that showed it. Kept when a context
     /// goes, since it may come back from another file.
     seen: HashMap<ClusterId, Origin>,
-    /// The contexts that wait, with the file each one's definition moved to.
-    waiting: HashMap<ClusterId, PathBuf>,
-    /// Those whose background watch waits too. Confirming the watch lets that go on alone.
+    /// The contexts whose definition moved and whose background watch waits for a person.
     unwatched: HashSet<ClusterId>,
 }
 
 impl MovedDefinitions {
-    /// Whether nothing may connect `id` until a person does.
-    pub(super) fn holds(&self, id: &str) -> bool {
-        self.waiting.contains_key(id)
-    }
-
     /// Whether `id`'s background watch waits for a person.
     pub(super) fn holds_watch(&self, id: &str) -> bool {
         self.unwatched.contains(id)
     }
 
-    /// Why `id` waits, as shown.
-    pub(super) fn reason(&self, id: &str) -> Option<SafeErrorText> {
-        let file = self.waiting.get(id)?;
-        Some(SafeErrorText::moved_to(&crate::display::file_name(file)))
-    }
-
-    /// The person chose `id`: it may connect.
-    pub(super) fn lift(&mut self, id: &str) {
-        self.waiting.remove(id);
-        self.unwatched.remove(id);
-    }
-
-    /// The person confirmed watching `id` on the definition it shows.
+    /// The person confirmed watching `id` on the definition it shows, or chose the cluster.
     pub(super) fn lift_watch(&mut self, id: &str) {
         self.unwatched.remove(id);
     }
@@ -121,33 +100,7 @@ impl ClusterManager {
         for (id, file) in moved {
             self.unlocks.lock(&id);
             self.moved.unwatched.insert(id.clone());
-            self.moved.waiting.insert(id, file);
+            self.unanswered.entry(id).or_default().moved_to = Some(file);
         }
-        let waiting: Vec<ClusterId> = self.moved.waiting.keys().cloned().collect();
-        for id in waiting {
-            self.show_moved(&id);
-        }
-    }
-
-    /// Makes `id`'s slot and member say that it waits for a person. A cluster nobody had
-    /// connected stays as it is: selecting it connects it.
-    fn show_moved(&mut self, id: &str) {
-        let Some(reason) = self.moved.reason(id) else {
-            return;
-        };
-        let leads = self.active.as_deref() == Some(id) || self.members.contains_key(id);
-        let Some(slot) = self.cluster_mut(id) else {
-            return;
-        };
-        let was_connected = slot.reconnect || !matches!(slot.state, ConnectionState::Disconnected);
-        slot.awaits_selection = true;
-        slot.reconnect = false;
-        if leads || was_connected {
-            slot.state = ConnectionState::Failed(reason.clone());
-        }
-        if self.active.as_deref() == Some(id) {
-            self.end_selected_retry();
-        }
-        self.apply_member(id, MemberEvent::Moved { reason }, Instant::now());
     }
 }

@@ -11,7 +11,7 @@ use crate::ui::detail::{DetailView, ObjectRef};
 use crate::ui::support_tests::{TestWorkspace, WAIT, open_replicaset_workspace, open_workspace};
 
 /// The workspace with pods `web` and `api` listed, `web` open with an edit typed.
-async fn editing(
+pub(super) async fn editing(
     cx: &mut TestAppContext,
     dir: &std::path::Path,
 ) -> (TestWorkspace, Entity<DetailView>) {

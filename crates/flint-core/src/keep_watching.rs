@@ -897,26 +897,105 @@ fn source_of(auth: &AuthInfo) -> Option<Vec<u8>> {
 fn shown_command(auth: &AuthInfo) -> Option<String> {
     let exec = auth.exec.as_ref()?;
     let program = exec.command.as_deref()?.trim();
-    if program.is_empty() {
-        return None;
-    }
-    let mut parts = vec![program.to_owned()];
+    let args = exec.args.iter().flatten().map(String::as_str);
+    (!program.is_empty()).then(|| command_line(program.to_owned(), args))
+}
+
+/// `program`, and `args` with anything that looks secret hidden.
+fn command_line<'a>(program: String, args: impl Iterator<Item = &'a str>) -> String {
+    let mut parts = vec![program];
     let mut hide_next = false;
-    for arg in exec.args.iter().flatten() {
+    for arg in args {
         if std::mem::take(&mut hide_next) {
             parts.push("[hidden]".to_owned());
             continue;
         }
         match arg.split_once('=') {
             Some((name, _)) if secret_name(name) => parts.push(format!("{name}=[hidden]")),
-            Some(_) => parts.push(arg.clone()),
+            Some(_) => parts.push(arg.to_owned()),
             None => {
                 hide_next = arg.starts_with('-') && secret_name(arg);
-                parts.push(arg.clone());
+                parts.push(arg.to_owned());
             }
         }
     }
-    Some(parts.join(" "))
+    parts.join(" ")
+}
+
+/// The command signing in to a context runs, as far as it may be shown.
+pub(crate) struct SignInCommand {
+    /// The program as written, in quotes if it starts or ends with a space, and its arguments,
+    /// with anything that looks secret hidden.
+    pub(crate) line: String,
+    /// The program's file name alone, if it can be told ([`crate::redact::command_name`]).
+    pub(crate) program: Option<String>,
+    /// The names of the environment variables the user entry sets for it, never their values.
+    pub(crate) variables: Vec<String>,
+}
+
+impl SignInCommand {
+    /// `None` for an empty name alone, which runs nothing. One of spaces is a name like any other.
+    fn of<'a>(
+        name: &str,
+        args: impl Iterator<Item = &'a str>,
+        variables: Vec<String>,
+    ) -> Option<Self> {
+        let program = match name {
+            "" => return None,
+            name if name.trim() == name => name.to_owned(),
+            name => format!("\"{name}\""),
+        };
+        Some(SignInCommand {
+            line: command_line(program, args),
+            program: crate::redact::command_name(name),
+            variables,
+        })
+    }
+}
+
+/// The command signing in to `context` runs: its exec plugin's, or its auth provider's. `None` if
+/// connecting would run nothing: another credential, an incomplete entry, or a provider that kube
+/// as built here refuses or takes a token from.
+pub(crate) fn sign_in_command(kubeconfig: &Kubeconfig, context: &str) -> Option<SignInCommand> {
+    let auth = crate::cluster::user_of(kubeconfig, context)?;
+    match CredentialSource::of(auth) {
+        CredentialSource::Plugin => {
+            let exec = auth.exec.as_ref()?;
+            let args = exec.args.iter().flatten().map(String::as_str);
+            SignInCommand::of(exec.command.as_deref()?, args, set_variables(exec))
+        }
+        CredentialSource::AuthProvider => {
+            let config = &auth.auth_provider.as_ref()?.config;
+            // kube's `token_from_gcp_provider`: an `id-token` is used as it is. An `access-token`
+            // is until it expires, and then the command runs, unless the expiry can't be read.
+            let unreadable = config.contains_key("access-token")
+                && config
+                    .get("expiry")
+                    .is_some_and(|expiry| expiry.parse::<jiff::Timestamp>().is_err());
+            let gcp = auth.auth_provider.as_ref()?.name == "gcp";
+            if !gcp || config.contains_key("id-token") || unreadable {
+                return None;
+            }
+            let args = config.get("cmd-args").map_or("", String::as_str);
+            SignInCommand::of(config.get("cmd-path")?, args.split_whitespace(), Vec::new())
+        }
+        CredentialSource::Definition | CredentialSource::TokenFile(_) => None,
+    }
+}
+
+/// The names of the variables `exec` sets, each once and in the entry's order. Nothing from a `=`
+/// on is part of a name: it would be a value.
+fn set_variables(exec: &ExecConfig) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for item in exec.env.iter().flatten() {
+        let name = item.get("name").and_then(|name| name.split('=').next());
+        if let Some(name) = name.filter(|name| !name.is_empty())
+            && !names.iter().any(|known| known == name)
+        {
+            names.push(name.to_owned());
+        }
+    }
+    names
 }
 
 /// The program as the plugin is started with it, and the `PATH` its `env` sets, if it does.

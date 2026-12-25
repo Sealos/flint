@@ -42,7 +42,7 @@ use super::clusters::{
     connection_stopped, state_label,
 };
 use super::confirm::{self, DialogText};
-use super::connection_failure;
+use super::connection_failure::{self, ConnectQuestion};
 use super::connection_progress;
 use super::dashboard::{DashboardEvent, DashboardView, HistoryRange};
 use super::detail::{
@@ -330,6 +330,8 @@ pub struct Workspace {
     nav: Entity<NavPanel>,
     /// The cluster the main area shows: the active one.
     cluster: Option<ClusterId>,
+    /// The question about the selected cluster's changed definition, while it asks.
+    connect_question: ConnectQuestion,
     /// The generation of `cluster`'s slot the views are of: a new one (the context started over
     /// in the core, re-pointed or back after being removed) closes them, as a switch does, so
     /// nothing is restored from the old catalog (#255).
@@ -662,6 +664,7 @@ impl Workspace {
             ui_state,
             nav,
             cluster: None,
+            connect_question: ConnectQuestion::new(cx),
             generation: None,
             list: None,
             problem_feed: Default::default(),
@@ -819,10 +822,71 @@ impl Workspace {
     }
 
     /// Connects (and discovers) the active cluster again after a failure.
-    fn retry(&mut self, cx: &mut Context<Self>) {
-        if let Some(cluster) = self.cluster.clone() {
+    /// One that waits for a person because its definition changed connects as the question on
+    /// screen shows it; while something else is in front, this brings the question up instead.
+    fn retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cluster) = self.cluster.clone() else {
+            return;
+        };
+        if !self.model.read(cx).active_waits_for_connect() {
             self.model.update(cx, |m, _| m.activate(cluster));
+            return;
         }
+        // Settings covers whatever the main area draws.
+        let question = self
+            .connect_question
+            .on_screen(&cluster)
+            .filter(|_| !self.settings_page.open);
+        match question {
+            Some(question) => {
+                self.model.update(cx, |m, _| m.activate_shown(question));
+                if self.connect_question.has_focus(window, cx) {
+                    self.recover_focus(window, cx);
+                }
+            }
+            None => self.bring_up_question(window, cx),
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::ui) fn question_has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.connect_question.has_focus(window, cx)
+    }
+
+    /// Shows the selected cluster's question by closing what is in front of it. An open set and a
+    /// YAML edit stay: the question is a strip over them.
+    pub(super) fn bring_up_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_settings(window, cx);
+        if self.settings_page.open {
+            // Its own unsaved edits are asked about first.
+            return;
+        }
+        self.navigated(cx);
+        self.leave_home();
+        if self.recordings.is_some() {
+            self.close_recordings(cx);
+            self.recover_focus(window, cx);
+        }
+        self.leave_action_log(window, cx);
+        cx.notify();
+    }
+
+    /// The selected cluster's question as a strip, while it asks, for a main area that shows
+    /// something else.
+    fn question_strip(&self, window: &Window, cx: &App) -> Option<AnyElement> {
+        let model = self.model.read(cx);
+        let cluster = model.active_cluster()?;
+        let Coverage::Failed(error) = model.coverage(cluster) else {
+            return None;
+        };
+        if !error.waits_for_connect() {
+            return None;
+        }
+        let shown = self.cluster_names(cx).exact(&cluster.info.name);
+        Some(
+            self.connect_question
+                .strip(cluster, &shown, &error, window, cx),
+        )
     }
 
     /// Follows a pane-edge drag, and saves the widths once it pauses.
@@ -1536,9 +1600,7 @@ impl Workspace {
         let connected = model
             .active_cluster()
             .is_some_and(|c| matches!(c.state, ConnectionState::Connected(_)));
-        let waits_for_connect = model.active_cluster().is_some_and(
-            |c| matches!(&c.state, ConnectionState::Failed(why) if why.waits_for_connect()),
-        );
+        let waits_for_connect = model.active_waits_for_connect();
         let discovered = active
             .as_ref()
             .and_then(|c| model.discovered(c))
@@ -1572,7 +1634,14 @@ impl Workspace {
             // the open set stays until the selection is restored.
             let stale_alert =
                 self.sets.is_open() && self.alert_click_cancelled(active.as_deref(), cx);
-            if !self.sets.has_member(active.as_deref()) && !member_left && !stale_alert {
+            // An edit of the selected cluster's definition only replaces its own views: a set open
+            // beside it is not that cluster's to close.
+            let set_stays = self.sets.is_open() && !moved;
+            if !self.sets.has_member(active.as_deref())
+                && !member_left
+                && !stale_alert
+                && !set_stays
+            {
                 self.close_list(cx);
             }
             // Its filter or YAML, if one had focus that has moved on (to a dock tab, say): focus
@@ -3959,7 +4028,13 @@ impl Workspace {
         }
     }
 
-    fn render_main(&self, window_width: f32, theme: &Theme, cx: &Context<Self>) -> AnyElement {
+    fn render_main(
+        &self,
+        window_width: f32,
+        window: &Window,
+        theme: &Theme,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         if let Some(recordings) = self.render_recordings(cx) {
             return recordings;
         }
@@ -3971,18 +4046,19 @@ impl Workspace {
         {
             return home;
         }
-        if let Some(set_view) = self.render_set_view(window_width, theme, cx) {
+        if let Some(set_view) = self.render_set_view(window_width, window, theme, cx) {
             return set_view;
         }
         if let Some(detail) = self.edit_shown_alone(cx) {
             // The pane's own header belongs to the detail view, so a strip over the top edge
             // drags the window, as with no cluster. It is drawn first: the header's buttons sit
             // above it and take their presses before it sees them.
-            return div()
+            let pane = div()
                 .id("held-edit-pane")
                 .flex_1()
                 .min_w_0()
-                .h_full()
+                .min_h_0()
+                .w_full()
                 .relative()
                 .child(
                     super::theme::moves_window(div())
@@ -3994,7 +4070,13 @@ impl Workspace {
                 )
                 .child(detail)
                 .children(self.detail_tag_strip(theme, cx))
-                .test_support()
+                .test_support();
+            return v_flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .children(self.question_strip(window, cx))
+                .child(pane)
                 .into_any_element();
         }
         let model = self.model.read(cx);
@@ -4157,7 +4239,9 @@ impl Workspace {
                 &cluster,
                 error,
                 model.active_progress(),
-                theme,
+                &self.connect_question,
+                window,
+                cx,
             )),
             _ => centered(connection_progress::connecting(
                 &cluster,
@@ -5278,6 +5362,7 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.connect_question.begin_frame();
         self.sync_namespace_picker_with_dialog(window, cx);
         self.close_finished_held_edit(window, cx);
         self.settings_follow_dialog(window, cx);
@@ -5481,6 +5566,7 @@ impl Render for Workspace {
                                 .child(
                                     h_flex().flex_1().min_h_0().w_full().child(self.render_main(
                                         window_width,
+                                        window,
                                         theme,
                                         cx,
                                     )),

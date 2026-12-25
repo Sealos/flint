@@ -18,7 +18,7 @@ use crate::handle::{AdmittedMember, FailedNext};
 impl ClusterManager {
     /// What brings member `id` back, its connection having failed.
     pub(super) fn failed_next(&self, id: &str) -> FailedNext {
-        if self.cluster(id).is_none_or(|slot| slot.awaits_selection) {
+        if self.held_by_change(id) || self.cluster(id).is_none_or(|slot| slot.awaits_selection) {
             return FailedNext::Select;
         }
         let canceled = self.members.get(id).is_some_and(Member::retries_stopped);

@@ -826,3 +826,107 @@ async fn an_access_increase_checks_the_files_as_they_are_now() {
     core.trust(CONTEXT, &server.url());
     until_pins(&config, 1).await;
 }
+
+/// A sign-in program in `dir` that notes each run in `<name>.runs` and answers with a token.
+fn sign_in_program(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = dir.join(name);
+    let script = format!(
+        "#!/bin/sh\necho run >> '{}'\nprintf '%s' '{{\"apiVersion\":\
+         \"client.authentication.k8s.io/v1\",\"kind\":\"ExecCredential\",\"status\":\
+         {{\"token\":\"t\"}}}}'\n",
+        path.with_extension("runs").display()
+    );
+    std::fs::write(&path, script).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn runs(program: &std::path::Path) -> usize {
+    std::fs::read_to_string(program.with_extension("runs"))
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+/// Reloads and returns the slot of [`CONTEXT`] as the load published it.
+async fn reloaded(core: &CoreHandle) -> flint_core::ClusterSummary {
+    let events = core.events();
+    core.reload_kubeconfig().await.unwrap();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Event::ClustersChanged(list) = events.recv().await.expect("core running")
+                && let Some(slot) = list.clusters.iter().find(|c| c.info.name == CONTEXT)
+            {
+                return slot.clone();
+            }
+        }
+    })
+    .await
+    .expect("the reload is published")
+}
+
+fn asked_command(slot: &flint_core::ClusterSummary) -> Option<&str> {
+    match &slot.state {
+        ConnectionState::Failed(why) if why.waits_for_connect() => why.command(),
+        _ => None,
+    }
+}
+
+// covers UP-06, UP-54: an edit that makes the selected cluster sign in with a program ends its
+// connection and asks. The program runs, and the server hears from Flint again, only after Connect
+// for the definition on show. A write reviewed before stays refused throughout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_edit_to_a_sign_in_program_waits_for_connect() {
+    let server = FakeApiServer::start().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kubeconfig");
+    let core = core_with_deployment(&server, dir.path(), &path).await;
+    let whole = std::fs::read_to_string(&path).unwrap();
+    assert!(whole.contains("user: {}"), "{whole}");
+    let programs = [
+        sign_in_program(dir.path(), "first-login"),
+        sign_in_program(dir.path(), "second-login"),
+    ];
+    let edited = |program: &std::path::Path| {
+        whole.replace(
+            "user: {}",
+            &format!(
+                "user: {{exec: {{apiVersion: client.authentication.k8s.io/v1, command: '{}', \
+                 args: [--region, eu], interactiveMode: Never}}}}",
+                program.display()
+            ),
+        )
+    };
+    let review = prepare_review(&core, &server).await;
+    let before = mutating(&server);
+
+    let mut clicks = Vec::new();
+    for program in &programs {
+        std::fs::write(&path, edited(program)).unwrap();
+        let slot = reloaded(&core).await;
+        let command = format!("{} --region eu", program.display());
+        assert_eq!(asked_command(&slot), Some(&*command));
+        clicks.push(Command::ActivateShown {
+            cluster: CONTEXT.to_owned(),
+            generation: slot.generation,
+            fingerprint: slot.fingerprint,
+        });
+    }
+    let [first, second] = <[Command; 2]>::try_from(clicks).unwrap();
+    let quiet = server.arrivals().len();
+    core.send(first);
+    assert!(core.run_write(review.clone().into_intent()).await.is_err());
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(programs.each_ref().map(|p| runs(p)), [0, 0]);
+    assert_eq!(server.arrivals().len(), quiet, "nothing asks the server");
+
+    let events = core.events();
+    core.send(second);
+    Seen::default()
+        .until_discovered(&core, &events, &deployment_kind())
+        .await;
+    assert_eq!(programs.each_ref().map(|p| runs(p)), [0, 1]);
+    assert!(core.run_write(review.into_intent()).await.is_err());
+    assert_eq!(mutating(&server), before, "no mutating request");
+}

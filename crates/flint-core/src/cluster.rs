@@ -13,6 +13,7 @@ use crate::connection::policy::{CredentialAccess, CredentialGrant, CredentialLea
 use crate::connection::proxy::{self, ProxySource};
 use crate::credential::{self, CredentialSource, WriteCredential};
 use crate::display;
+use crate::keep_watching::SignInCommand;
 use crate::kubeconfig::definition::ContextDefinition;
 use crate::protection::{ClusterClients, WriteAccess};
 use crate::redact;
@@ -427,6 +428,8 @@ impl ClusterError {
         SafeErrorText {
             text,
             kind: FailureKind::of(self),
+            command: None,
+            variables: Vec::new(),
         }
     }
 
@@ -493,6 +496,8 @@ const SHOWN_CHARS: usize = 200;
 pub struct SafeErrorText {
     text: String,
     kind: FailureKind,
+    command: Option<String>,
+    variables: Vec<String>,
 }
 
 impl SafeErrorText {
@@ -517,6 +522,43 @@ impl SafeErrorText {
         .of_kind(FailureKind::WaitsForConnect)
     }
 
+    /// Why a context waits to be connected by hand: its definition was edited, and connecting it
+    /// now runs `command`.
+    pub(crate) fn sign_in_changed(command: &SignInCommand) -> Self {
+        let program = command.program.as_deref();
+        let program = program.map_or_else(|| "a program".to_owned(), crate::display::single_line);
+        Self::reduced(&format!(
+            "Its definition in your kubeconfig changed. Connecting runs {program} to sign in."
+        ))
+        .of_kind(FailureKind::WaitsForConnect)
+        .running(Some(command))
+    }
+
+    /// This text, for a context whose connection would run `command`.
+    pub(crate) fn running(self, command: Option<&SignInCommand>) -> Self {
+        let Some(command) = command else {
+            return self;
+        };
+        let names = command.variables.iter();
+        SafeErrorText {
+            command: Some(display::single_line(&command.line)),
+            variables: names.map(|name| display::single_line(name)).collect(),
+            ..self
+        }
+    }
+
+    /// The command connecting would run to sign in, while it waits for a person to agree to that:
+    /// as the kubeconfig sets it, on one line, with what looks secret hidden.
+    pub fn command(&self) -> Option<&str> {
+        self.command.as_deref()
+    }
+
+    /// The names of the environment variables the entry sets for that command, cleaned as it
+    /// is. Never their values.
+    pub fn variables(&self) -> &[String] {
+        &self.variables
+    }
+
     /// Whether this says that a context waits to be connected by hand, and nothing failed.
     pub fn waits_for_connect(&self) -> bool {
         self.kind == FailureKind::WaitsForConnect
@@ -533,6 +575,8 @@ impl SafeErrorText {
         SafeErrorText {
             text,
             kind: FailureKind::Other,
+            command: None,
+            variables: Vec::new(),
         }
     }
 
@@ -1415,7 +1459,10 @@ fn runs_exec_plugin(kubeconfig: &Kubeconfig, context: &str) -> bool {
 }
 
 /// `context`'s user entry.
-fn user_of<'a>(kubeconfig: &'a Kubeconfig, context: &str) -> Option<&'a kube::config::AuthInfo> {
+pub(crate) fn user_of<'a>(
+    kubeconfig: &'a Kubeconfig,
+    context: &str,
+) -> Option<&'a kube::config::AuthInfo> {
     let user = kubeconfig
         .contexts
         .iter()

@@ -296,10 +296,10 @@ impl Workspace {
             return None;
         }
         let run = self.sets.running.as_ref()?;
-        if !matches!(
-            self.set_member_cause(run, cluster, cx),
-            Some(MemberCause::Failed(_))
-        ) {
+        if !self
+            .set_member_cause(run, cluster, cx)
+            .is_some_and(MemberCause::is_unconnected)
+        {
             return None;
         }
         let report = run.reports.iter().find(|r| r.cluster == cluster)?;
