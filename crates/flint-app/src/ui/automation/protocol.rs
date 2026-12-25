@@ -65,7 +65,8 @@ pub enum Command {
     /// Release the left button at the point `Pointer` names, then let go of the modifiers.
     MouseUp(Pointer),
     /// Turn the mouse wheel at the point `Pointer` names by `by` points: positive scrolls down,
-    /// to what is below, negative up. Whatever scrolls under that point takes it.
+    /// to what is below, negative up. With shift held it scrolls sideways, positive to the right.
+    /// Whatever scrolls under that point takes it.
     Scroll {
         pointer: Pointer,
         by: f32,
