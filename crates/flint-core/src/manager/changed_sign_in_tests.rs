@@ -1,0 +1,577 @@
+//! UP-06: an edited definition runs its sign-in program only once the person agrees. The programs
+//! are fakes that note each start, so "did not run" is counted.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use super::keep_watching::tests::{allow, consent, open_set, token_plugin};
+use super::late_path_tests::api;
+use super::{Changed, ClusterManager, Internal};
+use crate::auth_plugin::tests::FakePlugin;
+use crate::cluster::SafeErrorText;
+use crate::connection::member::MemberState;
+use crate::handle::{Command, ConnectionState, CoreConfig};
+use crate::keep_watching::KeepWatching;
+use crate::protection::SessionUnlocks;
+use crate::settings::Settings;
+use crate::watch::HubRegistry;
+
+const TOKEN: &str = "    token: t\n";
+const LIMIT: Duration = Duration::from_secs(30);
+
+/// One kubeconfig file with the contexts `dev` and `other` on an API server that answers.
+struct Setup {
+    dir: tempfile::TempDir,
+    server: String,
+}
+
+impl Setup {
+    async fn new() -> Self {
+        Setup {
+            dir: tempfile::tempdir().unwrap(),
+            server: api().await,
+        }
+    }
+
+    fn path(&self) -> PathBuf {
+        self.dir.path().join("kubeconfig")
+    }
+
+    /// The file with `user` (YAML) as `dev`'s user entry.
+    fn yaml(&self, user: &str) -> String {
+        let server = &self.server;
+        format!(
+            "apiVersion: v1\nkind: Config\nclusters:\n- name: c\n  cluster:\n    server: {server}\n\
+             users:\n- name: u\n  user:\n{user}- name: s\n  user:\n{TOKEN}\
+             contexts:\n- name: dev\n  context:\n    cluster: c\n    user: u\n\
+             - name: other\n  context:\n    cluster: c\n    user: s\n"
+        )
+    }
+
+    /// A manager on the file with `user`, with nothing selected.
+    async fn manager(&self, user: &str) -> ClusterManager {
+        std::fs::write(self.path(), self.yaml(user)).unwrap();
+        let (events, _rx) = crate::events::channel();
+        let config = CoreConfig {
+            config_dir: self.dir.path().join("flint"),
+            settings: Settings::default(),
+            settings_error: None,
+            kubeconfig_base: vec![self.path()],
+            home: None,
+            watch_files: false,
+            watch_timing: Default::default(),
+        };
+        let mut manager = ClusterManager::new(
+            config,
+            events,
+            HubRegistry::default(),
+            SessionUnlocks::default(),
+        );
+        manager.reload_kubeconfig().await;
+        manager
+    }
+
+    /// [`Self::manager`] with `dev` selected and connected.
+    async fn connected(&self, user: &str) -> ClusterManager {
+        let mut manager = self.manager(user).await;
+        manager.activate("dev".to_owned());
+        run_until(&mut manager, "connected", connected).await;
+        manager
+    }
+
+    /// Writes `text` to the file, as the watcher reports it.
+    async fn write(&self, manager: &mut ClusterManager, text: &str) {
+        std::fs::write(self.path(), text).unwrap();
+        let changed = Changed {
+            kubeconfig: true,
+            kubeconfig_rewritten: true,
+            ..Changed::default()
+        };
+        manager
+            .handle_internal(Internal::FilesChanged(changed))
+            .await;
+        sync(manager);
+    }
+
+    /// Gives `dev` the user entry `user`.
+    async fn edit(&self, manager: &mut ClusterManager, user: &str) {
+        self.write(manager, &self.yaml(user)).await;
+    }
+}
+
+fn sync(manager: &mut ClusterManager) {
+    manager.sync_keep_watching();
+    manager.sync_selected_retry();
+}
+
+/// Handles the manager's messages as its loop does, until `done`.
+async fn run_until(
+    manager: &mut ClusterManager,
+    what: &str,
+    done: impl Fn(&ClusterManager) -> bool,
+) {
+    let mut internal = manager.internal_rx.take().unwrap();
+    let deadline = tokio::time::Instant::now() + LIMIT;
+    sync(manager);
+    while !done(manager) {
+        let message = tokio::time::timeout_at(deadline, internal.recv()).await;
+        let Ok(Some(message)) = message else {
+            panic!("not {what} in time: {:?}", state(manager));
+        };
+        manager.handle_internal(message).await;
+        sync(manager);
+    }
+    manager.internal_rx = Some(internal);
+}
+
+/// Lets anything that was started run for a while.
+async fn let_run(manager: &mut ClusterManager) {
+    let mut internal = manager.internal_rx.take().unwrap();
+    let until = tokio::time::Instant::now() + Duration::from_millis(500);
+    while let Ok(Some(message)) = tokio::time::timeout_at(until, internal.recv()).await {
+        manager.handle_internal(message).await;
+        sync(manager);
+    }
+    manager.internal_rx = Some(internal);
+}
+
+fn state(manager: &ClusterManager) -> &ConnectionState {
+    &manager.cluster("dev").unwrap().state
+}
+
+fn connected(manager: &ClusterManager) -> bool {
+    matches!(state(manager), ConnectionState::Connected(_))
+}
+
+/// What `dev` asks, if it does.
+fn question(manager: &ClusterManager) -> Option<&SafeErrorText> {
+    match state(manager) {
+        ConnectionState::Failed(why) if why.waits_for_connect() => Some(why),
+        _ => None,
+    }
+}
+
+/// The command `dev`'s question names.
+fn asked_command(manager: &ClusterManager) -> Option<&str> {
+    question(manager)?.command()
+}
+
+/// A click on Connect under the question on show now.
+fn answer(manager: &ClusterManager) -> Command {
+    let slot = manager.cluster("dev").unwrap();
+    Command::ConnectChanged {
+        cluster: "dev".to_owned(),
+        generation: slot.generation,
+        fingerprint: slot.fingerprint,
+    }
+}
+
+fn command_of(plugin: &FakePlugin) -> String {
+    plugin.path().display().to_string()
+}
+
+/// A plugin that notes each start and gives no credential.
+fn failing_plugin() -> FakePlugin {
+    FakePlugin::new("echo $$ >> \"$PLUGIN_DIR/starts\"\nexit 1\n")
+}
+
+// Whatever `dev` signed in with before, a program its new definition names runs on the click alone.
+#[tokio::test]
+async fn an_edit_to_a_program_asks_and_runs_nothing_until_the_click() {
+    let old = token_plugin();
+    for before in [TOKEN.to_owned(), old.user_yaml()] {
+        let new = token_plugin();
+        let setup = Setup::new().await;
+        let mut manager = setup.connected(&before).await;
+        let ran = old.starts().len();
+
+        setup.edit(&mut manager, &new.user_yaml()).await;
+        assert!(manager.cluster("dev").unwrap().client.is_none(), "ended");
+        assert_eq!(asked_command(&manager), Some(&*command_of(&new)));
+        let text = question(&manager).unwrap().to_string();
+        assert!(text.contains("runs plugin to sign in"), "{text}");
+
+        // Nothing else is an answer: more loads, a request for its client, and selecting it
+        // where it is selected.
+        setup.edit(&mut manager, &new.user_yaml()).await;
+        manager.ensure_connected("dev");
+        manager.reconnect_active("dev");
+        manager.activate("dev".to_owned());
+        let_run(&mut manager).await;
+        assert!(question(&manager).is_some());
+        assert_eq!((new.starts().len(), old.starts().len()), (0, ran));
+
+        let click = answer(&manager);
+        manager.handle_command(click).await;
+        run_until(&mut manager, "connected", connected).await;
+        assert_eq!((new.starts().len(), old.starts().len()), (1, ran));
+    }
+}
+
+// A click answers for the definition it was made on. Another edit first, and it runs nothing.
+#[tokio::test]
+async fn a_click_on_an_older_question_is_refused() {
+    let (second, third) = (token_plugin(), token_plugin());
+    let setup = Setup::new().await;
+    let mut manager = setup.connected(TOKEN).await;
+    setup.edit(&mut manager, &second.user_yaml()).await;
+    let old_click = answer(&manager);
+
+    setup.edit(&mut manager, &third.user_yaml()).await;
+    assert_eq!(asked_command(&manager), Some(&*command_of(&third)));
+    manager.handle_command(old_click.clone()).await;
+    let_run(&mut manager).await;
+    assert_eq!(asked_command(&manager), Some(&*command_of(&third)));
+
+    // Back on the definition the click was made on: it is another question, asked again.
+    setup.edit(&mut manager, &second.user_yaml()).await;
+    manager.handle_command(old_click).await;
+    let_run(&mut manager).await;
+    assert_eq!(asked_command(&manager), Some(&*command_of(&second)));
+    assert_eq!((second.starts().len(), third.starts().len()), (0, 0));
+}
+
+// The same program with other arguments, environment or server is another definition.
+#[tokio::test]
+async fn any_change_of_the_definition_asks() {
+    let plugin = token_plugin();
+    let user = plugin.user_yaml();
+    let setup = Setup::new().await;
+    let more = [
+        setup.yaml(&format!("{user}      args: [\"login\"]\n")),
+        setup.yaml(&format!("{user}      - name: MORE\n        value: x\n")),
+        setup.yaml(&user).replace(&setup.server, &api().await),
+    ];
+    for text in more {
+        let mut manager = setup.connected(&user).await;
+        let ran = plugin.starts().len();
+        setup.write(&mut manager, &text).await;
+        let_run(&mut manager).await;
+        assert!(question(&manager).is_some(), "{text}");
+        assert_eq!(plugin.starts().len(), ran);
+    }
+}
+
+// Back on exactly the definition that was connected, it connects by itself, as its program ran on
+// it already.
+#[tokio::test]
+async fn an_edit_undone_connects_again_by_itself() {
+    let (first, second, third) = (token_plugin(), token_plugin(), token_plugin());
+    let setup = Setup::new().await;
+    let mut manager = setup.connected(&first.user_yaml()).await;
+    setup.edit(&mut manager, &second.user_yaml()).await;
+    setup.edit(&mut manager, &third.user_yaml()).await;
+    assert!(question(&manager).is_some());
+
+    setup.edit(&mut manager, &first.user_yaml()).await;
+    assert!(question(&manager).is_none());
+    run_until(&mut manager, "connected", connected).await;
+    assert_eq!(first.starts().len(), 2);
+    assert_eq!((second.starts().len(), third.starts().len()), (0, 0));
+}
+
+// One that never signed in is asked about when an edit brings it back.
+#[tokio::test]
+async fn an_edit_undone_to_a_definition_that_never_connected_asks() {
+    let (first, second) = (failing_plugin(), token_plugin());
+    let setup = Setup::new().await;
+    let mut manager = setup.manager(&first.user_yaml()).await;
+    manager.activate("dev".to_owned());
+    let failed = |m: &ClusterManager| matches!(state(m), ConnectionState::Failed(_));
+    run_until(&mut manager, "failed", failed).await;
+    setup.edit(&mut manager, &second.user_yaml()).await;
+    assert!(question(&manager).is_some());
+
+    setup.edit(&mut manager, &first.user_yaml()).await;
+    let_run(&mut manager).await;
+    assert_eq!(asked_command(&manager), Some(&*command_of(&first)));
+    assert_eq!((first.starts().len(), second.starts().len()), (1, 0));
+}
+
+// A definition that runs nothing connects by itself, also when it ends a question. From there, the
+// program before is a changed definition like any other.
+#[tokio::test]
+async fn a_definition_without_a_program_connects_by_itself() {
+    let (first, second) = (token_plugin(), token_plugin());
+    let setup = Setup::new().await;
+    let mut manager = setup.connected(&first.user_yaml()).await;
+    setup.edit(&mut manager, TOKEN).await;
+    run_until(&mut manager, "connected", connected).await;
+
+    setup.edit(&mut manager, &second.user_yaml()).await;
+    assert!(question(&manager).is_some());
+    setup.edit(&mut manager, "    token: another\n").await;
+    run_until(&mut manager, "connected", connected).await;
+
+    setup.edit(&mut manager, &first.user_yaml()).await;
+    let_run(&mut manager).await;
+    assert!(question(&manager).is_some());
+    assert_eq!((first.starts().len(), second.starts().len()), (1, 0));
+}
+
+#[tokio::test]
+async fn an_edit_elsewhere_in_the_file_changes_nothing() {
+    let plugin = token_plugin();
+    let setup = Setup::new().await;
+    let mut manager = setup.connected(&plugin.user_yaml()).await;
+    let generation = manager.cluster("dev").unwrap().generation;
+    let yaml = setup.yaml(&plugin.user_yaml());
+    for text in [
+        format!("# a comment\n{yaml}"),
+        format!("{yaml}current-context: other\n"),
+        yaml.replace(TOKEN, "    token: another\n"),
+        format!("{yaml}- name: third\n  context:\n    cluster: c\n    user: s\n"),
+    ] {
+        setup.write(&mut manager, &text).await;
+        let_run(&mut manager).await;
+        assert!(connected(&manager), "{text}");
+        assert_eq!(manager.cluster("dev").unwrap().generation, generation);
+    }
+    assert_eq!(plugin.starts().len(), 1);
+}
+
+// A slot made under another proxy setting is replaced by the next load, on the same definition.
+#[tokio::test]
+async fn a_changed_proxy_setting_does_not_ask() {
+    let plugin = token_plugin();
+    let setup = Setup::new().await;
+    let mut manager = setup.connected(&plugin.user_yaml()).await;
+    let slot = manager.cluster_mut("dev").unwrap();
+    let generation = slot.generation;
+    slot.proxy_generation = slot.proxy_generation.wrapping_add(1);
+    setup.edit(&mut manager, &plugin.user_yaml()).await;
+    assert_ne!(manager.cluster("dev").unwrap().generation, generation);
+    run_until(&mut manager, "connected", connected).await;
+    assert_eq!(plugin.starts().len(), 2);
+}
+
+// A question is not a definition's change under another proxy: both at once still ask.
+#[tokio::test]
+async fn a_changed_proxy_setting_ends_no_question() {
+    let plugin = token_plugin();
+    let setup = Setup::new().await;
+    let mut manager = setup.connected(TOKEN).await;
+    setup.edit(&mut manager, &plugin.user_yaml()).await;
+    let old_click = answer(&manager);
+    let slot = manager.cluster_mut("dev").unwrap();
+    slot.proxy_generation = slot.proxy_generation.wrapping_add(1);
+    setup.edit(&mut manager, &plugin.user_yaml()).await;
+    manager.handle_command(old_click).await;
+    let_run(&mut manager).await;
+    assert!(question(&manager).is_some());
+    assert_eq!(plugin.starts().len(), 0);
+}
+
+// While the file can't be read nothing is judged, and what it says once it can is.
+#[tokio::test]
+async fn a_program_that_shows_up_after_an_unreadable_file_asks() {
+    let plugin = token_plugin();
+    let setup = Setup::new().await;
+    let mut manager = setup.connected(TOKEN).await;
+    for broken in ["clusters: [oops", "clusters:\n- name: [\n\"cut"] {
+        setup.write(&mut manager, broken).await;
+        assert!(connected(&manager), "{broken}: reading goes on");
+    }
+    setup.edit(&mut manager, &plugin.user_yaml()).await;
+    let click = answer(&manager);
+
+    // Unreadable again under the question: the click connects nothing until it can be read.
+    setup.write(&mut manager, "clusters: [oops").await;
+    manager.handle_command(click).await;
+    let_run(&mut manager).await;
+    assert_eq!(plugin.starts().len(), 0);
+    setup.edit(&mut manager, &plugin.user_yaml()).await;
+    let_run(&mut manager).await;
+    assert!(question(&manager).is_some());
+    assert_eq!(plugin.starts().len(), 0);
+}
+
+// A definition a later file gives while the first can't be read is no answer to anything, and one
+// chosen in that time is the one last confirmed.
+#[tokio::test]
+async fn selecting_during_a_pause_agrees_to_the_confirmed_definition_only() {
+    let (first, fallback) = (token_plugin(), token_plugin());
+    for removed in [false, true] {
+        let setup = Setup::new().await;
+        let later = setup.dir.path().join("later");
+        std::fs::write(&later, setup.yaml(&fallback.user_yaml())).unwrap();
+        let mut manager = setup.manager(&first.user_yaml()).await;
+        manager.kubeconfig_paths.push(later);
+        manager.reload_kubeconfig().await;
+        let ran = first.starts().len();
+
+        setup.write(&mut manager, "clusters: [oops").await;
+        assert!(manager.paused("dev"));
+        manager.activate("dev".to_owned());
+        let_run(&mut manager).await;
+        assert_eq!((first.starts().len(), fallback.starts().len()), (ran, 0));
+
+        if removed {
+            // Now the later file's definition is the only one, which nobody chose.
+            let none = "apiVersion: v1\nkind: Config\n";
+            setup.write(&mut manager, none).await;
+            let_run(&mut manager).await;
+            assert_eq!(asked_command(&manager), Some(&*command_of(&fallback)));
+        } else {
+            setup.edit(&mut manager, &first.user_yaml()).await;
+            run_until(&mut manager, "connected", connected).await;
+        }
+        assert_eq!(fallback.starts().len(), 0);
+    }
+}
+
+// Selecting another cluster leaves the question, and selecting this one again connects it, as
+// selecting any cluster does.
+#[tokio::test]
+async fn selecting_from_another_cluster_connects() {
+    let plugin = token_plugin();
+    let setup = Setup::new().await;
+    let mut manager = setup.connected(TOKEN).await;
+    setup.edit(&mut manager, &plugin.user_yaml()).await;
+    let old_click = answer(&manager);
+    manager.activate("other".to_owned());
+    assert!(matches!(state(&manager), ConnectionState::Disconnected));
+    manager.handle_command(old_click).await;
+    let_run(&mut manager).await;
+    assert_eq!(manager.active.as_deref(), Some("other"));
+    assert_eq!(plugin.starts().len(), 0);
+
+    manager.activate("dev".to_owned());
+    run_until(&mut manager, "connected", connected).await;
+    assert_eq!(plugin.starts().len(), 1);
+}
+
+// A canceled connection goes on waiting where a question it never answered ends.
+#[tokio::test]
+async fn a_canceled_connection_waits_on_after_a_question() {
+    let (hanging, second) = (FakePlugin::hanging(), token_plugin());
+    let setup = Setup::new().await;
+    let mut manager = setup.manager(&hanging.user_yaml()).await;
+    manager.activate("dev".to_owned());
+    hanging.wait_started().await;
+    let generation = manager.cluster("dev").unwrap().generation;
+    manager.cancel_connection("dev", generation);
+
+    setup.edit(&mut manager, &second.user_yaml()).await;
+    assert!(question(&manager).is_some());
+    setup.edit(&mut manager, TOKEN).await;
+    let_run(&mut manager).await;
+    assert!(question(&manager).is_none());
+    assert!(matches!(state(&manager), ConnectionState::Failed(_)));
+    assert_eq!((hanging.starts().len(), second.starts().len()), (1, 0));
+}
+
+// Its consent ends with the definition, as before, and that is asked for where it always is. The
+// one question here is the selected cluster's.
+#[tokio::test]
+async fn a_kept_cluster_asks_once_and_keeps_its_consent_apart() {
+    let (first, second) = (token_plugin(), token_plugin());
+    let setup = Setup::new().await;
+    let mut manager = setup.connected(&first.user_yaml()).await;
+    allow(&mut manager).await;
+    sync(&mut manager);
+    assert!(consent(&manager).is_some());
+
+    setup.edit(&mut manager, &second.user_yaml()).await;
+    let_run(&mut manager).await;
+    assert!(question(&manager).is_some());
+    assert!(consent(&manager).is_none());
+    assert_eq!(manager.keep_status("dev"), KeepWatching::NeedsConfirming);
+    assert_eq!(second.starts().len(), 0);
+
+    let click = answer(&manager);
+    manager.handle_command(click).await;
+    run_until(&mut manager, "connected", connected).await;
+    assert!(consent(&manager).is_none(), "the click allows one sign-in");
+    assert_eq!(manager.keep_status("dev"), KeepWatching::NeedsConfirming);
+}
+
+// In the background a changed definition runs nothing and asks nothing new: its consent is void.
+#[tokio::test]
+async fn a_kept_cluster_in_the_background_only_needs_confirming() {
+    let (first, second) = (token_plugin(), token_plugin());
+    let setup = Setup::new().await;
+    let mut manager = setup.manager(&first.user_yaml()).await;
+    manager.activate("other".to_owned());
+    allow(&mut manager).await;
+    let_run(&mut manager).await;
+    assert_eq!(first.starts().len(), 1, "watched under its consent");
+
+    setup.edit(&mut manager, &second.user_yaml()).await;
+    let_run(&mut manager).await;
+    assert!(question(&manager).is_none());
+    assert_eq!(manager.keep_status("dev"), KeepWatching::NeedsConfirming);
+    assert_eq!(second.starts().len(), 0);
+}
+
+// The selected member of an open set asks too, whatever the set does, and one left with its
+// question waits for a sign-in as any member in the background.
+#[tokio::test]
+async fn a_set_member_asks_while_selected() {
+    let plugin = token_plugin();
+    let setup = Setup::new().await;
+    let mut manager = setup.connected(TOKEN).await;
+    open_set(&mut manager);
+    setup.edit(&mut manager, &plugin.user_yaml()).await;
+    let later = std::time::Instant::now() + Duration::from_secs(3600);
+    manager.tick_members(later);
+    manager.request_member_attempt("dev");
+    let_run(&mut manager).await;
+    assert!(question(&manager).is_some());
+    let member = manager.members["dev"].state();
+    assert!(matches!(member, MemberState::Failed { .. }), "{member:?}");
+
+    manager.activate("other".to_owned());
+    manager.pump_members(later);
+    let_run(&mut manager).await;
+    let member = manager.members["dev"].state();
+    assert!(
+        matches!(member, MemberState::SignInNeeded { .. }),
+        "{member:?}"
+    );
+    assert_eq!(plugin.starts().len(), 0);
+
+    manager.activate("dev".to_owned());
+    run_until(&mut manager, "connected", connected).await;
+    assert_eq!(plugin.starts().len(), 1);
+    assert_eq!(*manager.members["dev"].state(), MemberState::Live);
+}
+
+#[tokio::test]
+async fn an_answered_member_is_live_again() {
+    let plugin = token_plugin();
+    let setup = Setup::new().await;
+    let mut manager = setup.connected(TOKEN).await;
+    open_set(&mut manager);
+    setup.edit(&mut manager, &plugin.user_yaml()).await;
+    let click = answer(&manager);
+    manager.handle_command(click).await;
+    run_until(&mut manager, "connected", connected).await;
+    assert_eq!(*manager.members["dev"].state(), MemberState::Live);
+    assert_eq!(plugin.starts().len(), 1);
+}
+
+// An auth provider's command is a program too, and a secret in it is hidden.
+#[tokio::test]
+async fn the_question_names_the_command_and_hides_secrets() {
+    let exec = "    exec:\n      apiVersion: client.authentication.k8s.io/v1\n      command: \
+                /opt/tools/login\n      interactiveMode: Never\n      args: [\"--account\", \"a\\nb\", \
+                \"--token\", \"hunter2\", \"--password=hunter2\"]\n";
+    let provider = "    auth-provider:\n      name: gcp\n      config:\n        cmd-path: \
+                    /opt/tools/login\n        cmd-args: get --secret hunter2\n";
+    for (user, command) in [
+        (
+            exec,
+            "/opt/tools/login --account a\\u{a}b --token [hidden] --password=[hidden]",
+        ),
+        (provider, "/opt/tools/login get --secret [hidden]"),
+    ] {
+        let setup = Setup::new().await;
+        let mut manager = setup.connected(TOKEN).await;
+        setup.edit(&mut manager, user).await;
+        let_run(&mut manager).await;
+        assert_eq!(asked_command(&manager), Some(command));
+        let text = question(&manager).unwrap().to_string();
+        assert!(text.contains("runs login to sign in"), "{text}");
+    }
+}

@@ -26,7 +26,7 @@ use gpui_kit::*;
 
 use super::alert_reach::Alerting;
 use super::cluster_tag;
-use super::connection_failure;
+use super::connection_failure::{self, ConnectQuestion};
 use super::connection_route::route_text;
 use super::nav::NavPanel;
 use super::tooltip_text::{cap_width, shorten_path};
@@ -445,6 +445,23 @@ impl ClustersModel {
 
     pub fn activate(&mut self, cluster: ClusterId) {
         self.send(Command::Activate(cluster));
+    }
+
+    /// Whether the selected cluster waits for a person to connect it on a changed definition.
+    pub(in crate::ui) fn active_waits_for_connect(&self) -> bool {
+        self.active_cluster().is_some_and(
+            |c| matches!(&c.state, ConnectionState::Failed(why) if why.waits_for_connect()),
+        )
+    }
+
+    /// Connects the selected cluster as `question` showed it. The core ignores it once the
+    /// cluster's definition is another one.
+    pub(in crate::ui) fn connect_changed(&mut self, question: ConnectQuestion) {
+        self.send(Command::ConnectChanged {
+            cluster: question.cluster,
+            generation: question.generation,
+            fingerprint: question.fingerprint,
+        });
     }
 
     /// The selected cluster's connection attempts, unless they are an older slot's.

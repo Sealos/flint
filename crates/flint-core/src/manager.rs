@@ -37,6 +37,9 @@ use crate::store::{KindSnapshot, SyncState};
 use crate::watch::{ClusterWatches, EngineConfig, HubRegistry, KubeSource};
 use crate::write::WriteError;
 
+mod changed_sign_in;
+#[cfg(test)]
+mod changed_sign_in_tests;
 mod disconnect;
 mod file_watch;
 mod fleet_connect;
@@ -670,6 +673,8 @@ pub(crate) struct ClusterManager {
     disconnects: disconnect::Disconnects,
     /// The contexts whose definition moved to another file of a folder.
     moved: moved_definition::MovedDefinitions,
+    /// Whether the selected cluster asks before it signs in on an edited definition.
+    changed_sign_in: changed_sign_in::ChangedSignIn,
     /// Runs while the set has members.
     set_ticker: Option<JoinHandle<()>>,
     /// Source of connection attempt ids; never reused.
@@ -922,6 +927,11 @@ impl ClusterManager {
     async fn handle_command(&mut self, command: Command) {
         match command {
             Command::Activate(id) => self.activate(id),
+            Command::ConnectChanged {
+                cluster,
+                generation,
+                fingerprint,
+            } => self.connect_changed(&cluster, generation, fingerprint),
             Command::CancelConnection {
                 cluster,
                 generation,
@@ -2750,7 +2760,7 @@ impl ClusterManager {
         if let Some(clients) = &slot.client {
             return Ok(clients.read.clone());
         }
-        if let Some(why) = self.moved.reason(cluster) {
+        if let Some(why) = self.moved_reason(cluster) {
             return Err(LogError::retry(format!(
                 "\"{cluster}\" is not connected: {why}"
             )));
@@ -3362,6 +3372,9 @@ impl ClusterManager {
     }
 
     fn activate(&mut self, id: ClusterId) {
+        if !self.select_changed(&id) {
+            return;
+        }
         // Someone selected or retried a cluster: a prompting plugin resting after a timed-out
         // refresh may run again now.
         crate::auth_plugin::retry_now(&id);
@@ -3388,6 +3401,7 @@ impl ClusterManager {
                 let now = Instant::now();
                 self.apply_member(&previous, MemberEvent::Deactivated, now);
                 self.demote_member(&previous, now);
+                self.leave_question(&previous);
                 // Its watches stop; its client and discovery stay (ADR-0008).
                 self.reconcile(&previous);
             }
@@ -3466,7 +3480,7 @@ impl ClusterManager {
     /// that ends the pause starts the attempt. A member connects only through its own attempt,
     /// so a request without one asks for it instead.
     fn ensure_connected(&mut self, id: &str) {
-        if self.disconnects.holds(id) || self.moved.holds(id) {
+        if self.disconnects.holds(id) || self.moved.holds(id) || self.asks_before_sign_in(id) {
             return;
         }
         let kubeconfig = self.kubeconfig.clone();
@@ -3533,6 +3547,7 @@ impl ClusterManager {
             return;
         };
         slot.attempt = attempt;
+        let definition = slot.fingerprint;
         slot.reconnect = false;
         slot.state = ConnectionState::Connecting;
         slot.telemetry = None;
@@ -3546,6 +3561,7 @@ impl ClusterManager {
             .then(|| slot.access.grant(CredentialSource::Plugin).lease())
             .filter(CredentialLease::holds);
         let access = slot.access.clone();
+        self.connects_on(id, definition);
         let cluster = id.to_owned();
         self.emit(Event::ConnectionChanged {
             cluster: cluster.clone(),
@@ -3818,6 +3834,12 @@ impl ClusterManager {
                     // in-flight attempt uses. The front end's namespace filter still applies.
                     if self.active.as_deref() == Some(&info.name) {
                         changed_active = true;
+                        self.changed_sign_in.replaced(
+                            &info.name,
+                            old.fingerprint,
+                            fingerprint,
+                            old.client.is_some(),
+                        );
                         if self.retries.retry.has_retried(&info.name, old.generation) {
                             retry_replaced = Some(info.name.clone());
                         }
@@ -3920,6 +3942,7 @@ impl ClusterManager {
         if let Some(id) = &retry_replaced {
             self.retry_replaced(id);
         }
+        changed_active |= self.judge_changed_sign_in();
         // Before anything reports this load, so no context is shown paused with a feed running.
         self.stop_unwanted_telemetry();
         self.arm_set_ticker();

@@ -521,6 +521,8 @@ async fn a_selected_cluster_whose_definition_moves_waits_to_be_connected() {
         unreachable!()
     };
     assert!(why.as_str().contains("a.yaml"), "{}", why.as_str());
+    let command = plugin.path().display().to_string();
+    assert_eq!(why.command(), Some(&*command), "what Connect would run");
     assert_eq!(starts(&plugin), 0);
     assert!(
         manager.write_gate("dev").is_err(),

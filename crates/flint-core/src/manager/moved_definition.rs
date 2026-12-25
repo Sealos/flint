@@ -18,6 +18,7 @@ use crate::ClusterId;
 use crate::cluster::{SafeErrorText, context_fingerprint};
 use crate::connection::member::MemberEvent;
 use crate::handle::ConnectionState;
+use crate::keep_watching::sign_in_command;
 use crate::kubeconfig::{ContextInfo, LoadedKubeconfig};
 
 /// A definition, and the files its context, cluster and user entries came from.
@@ -78,12 +79,6 @@ impl MovedDefinitions {
         self.unwatched.contains(id)
     }
 
-    /// Why `id` waits, as shown.
-    pub(super) fn reason(&self, id: &str) -> Option<SafeErrorText> {
-        let file = self.waiting.get(id)?;
-        Some(SafeErrorText::moved_to(&crate::display::file_name(file)))
-    }
-
     /// The person chose `id`: it may connect.
     pub(super) fn lift(&mut self, id: &str) {
         self.waiting.remove(id);
@@ -97,6 +92,13 @@ impl MovedDefinitions {
 }
 
 impl ClusterManager {
+    /// Why `id` waits, as shown, with the command that connecting it runs, if it runs one.
+    pub(super) fn moved_reason(&self, id: &str) -> Option<SafeErrorText> {
+        let file = self.moved.waiting.get(id)?;
+        let command = sign_in_command(&self.kubeconfig.merged, id);
+        Some(SafeErrorText::moved_to(&crate::display::file_name(file)).running(command.as_ref()))
+    }
+
     /// Holds each context whose definition `loaded`, just recorded, confirms to have moved to
     /// another file of a folder. A definition an unreadable file could still change is not judged.
     pub(super) fn hold_moved_definitions(&mut self, loaded: &LoadedKubeconfig) {
@@ -132,7 +134,7 @@ impl ClusterManager {
     /// Makes `id`'s slot and member say that it waits for a person. A cluster nobody had
     /// connected stays as it is: selecting it connects it.
     fn show_moved(&mut self, id: &str) {
-        let Some(reason) = self.moved.reason(id) else {
+        let Some(reason) = self.moved_reason(id) else {
             return;
         };
         let leads = self.active.as_deref() == Some(id) || self.members.contains_key(id);

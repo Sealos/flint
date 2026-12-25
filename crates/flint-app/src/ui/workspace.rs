@@ -2,6 +2,7 @@
 //! with a header (breadcrumb, namespace filter, watch mode), the resource list, and the detail
 //! pane, above the bottom dock (log tabs, which outlive cluster switches).
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -42,7 +43,7 @@ use super::clusters::{
     connection_stopped, state_label,
 };
 use super::confirm::{self, DialogText};
-use super::connection_failure;
+use super::connection_failure::{self, ConnectQuestion};
 use super::connection_progress;
 use super::dashboard::{DashboardEvent, DashboardView, HistoryRange};
 use super::detail::{
@@ -330,6 +331,9 @@ pub struct Workspace {
     nav: Entity<NavPanel>,
     /// The cluster the main area shows: the active one.
     cluster: Option<ClusterId>,
+    /// The question about a changed definition that the main area shows as last drawn, which is
+    /// what Connect answers, by click or by key.
+    connect_question: RefCell<Option<ConnectQuestion>>,
     /// The generation of `cluster`'s slot the views are of: a new one (the context started over
     /// in the core, re-pointed or back after being removed) closes them, as a switch does, so
     /// nothing is restored from the old catalog (#255).
@@ -662,6 +666,7 @@ impl Workspace {
             ui_state,
             nav,
             cluster: None,
+            connect_question: RefCell::default(),
             generation: None,
             list: None,
             problem_feed: Default::default(),
@@ -819,9 +824,20 @@ impl Workspace {
     }
 
     /// Connects (and discovers) the active cluster again after a failure.
-    fn retry(&mut self, cx: &mut Context<Self>) {
-        if let Some(cluster) = self.cluster.clone() {
+    /// One that waits for a person because its definition changed connects as the question on
+    /// screen shows it; while something else is in front, this brings the question up instead.
+    fn retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cluster) = self.cluster.clone() else {
+            return;
+        };
+        if !self.model.read(cx).active_waits_for_connect() {
             self.model.update(cx, |m, _| m.activate(cluster));
+            return;
+        }
+        let question = self.connect_question.borrow().clone();
+        match question {
+            Some(question) => self.model.update(cx, |m, _| m.connect_changed(question)),
+            None => self.pick_cluster(&SelectCluster { cluster }, window, cx),
         }
     }
 
@@ -1536,9 +1552,7 @@ impl Workspace {
         let connected = model
             .active_cluster()
             .is_some_and(|c| matches!(c.state, ConnectionState::Connected(_)));
-        let waits_for_connect = model.active_cluster().is_some_and(
-            |c| matches!(&c.state, ConnectionState::Failed(why) if why.waits_for_connect()),
-        );
+        let waits_for_connect = model.active_waits_for_connect();
         let discovered = active
             .as_ref()
             .and_then(|c| model.discovered(c))
@@ -3960,6 +3974,7 @@ impl Workspace {
     }
 
     fn render_main(&self, window_width: f32, theme: &Theme, cx: &Context<Self>) -> AnyElement {
+        self.connect_question.take();
         if let Some(recordings) = self.render_recordings(cx) {
             return recordings;
         }
@@ -4153,12 +4168,15 @@ impl Workspace {
                                  Flint connects once it can.",
                     )),
             ),
-            (_, Coverage::Failed(error)) => centered(connection_failure::failed(
-                &cluster,
-                error,
-                model.active_progress(),
-                theme,
-            )),
+            (_, Coverage::Failed(error)) => {
+                *self.connect_question.borrow_mut() = ConnectQuestion::of(&cluster, error);
+                centered(connection_failure::failed(
+                    &cluster,
+                    error,
+                    model.active_progress(),
+                    theme,
+                ))
+            }
             _ => centered(connection_progress::connecting(
                 &cluster,
                 model.active_progress(),

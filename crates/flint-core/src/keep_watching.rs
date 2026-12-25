@@ -896,27 +896,67 @@ fn source_of(auth: &AuthInfo) -> Option<Vec<u8>> {
 /// The plugin's program as written, and its arguments with anything that looks secret hidden.
 fn shown_command(auth: &AuthInfo) -> Option<String> {
     let exec = auth.exec.as_ref()?;
-    let program = exec.command.as_deref()?.trim();
+    let args = exec.args.iter().flatten().map(String::as_str);
+    command_line(exec.command.as_deref()?, args)
+}
+
+/// `program` as written, and `args` with anything that looks secret hidden.
+fn command_line<'a>(program: &str, args: impl Iterator<Item = &'a str>) -> Option<String> {
+    let program = program.trim();
     if program.is_empty() {
         return None;
     }
     let mut parts = vec![program.to_owned()];
     let mut hide_next = false;
-    for arg in exec.args.iter().flatten() {
+    for arg in args {
         if std::mem::take(&mut hide_next) {
             parts.push("[hidden]".to_owned());
             continue;
         }
         match arg.split_once('=') {
             Some((name, _)) if secret_name(name) => parts.push(format!("{name}=[hidden]")),
-            Some(_) => parts.push(arg.clone()),
+            Some(_) => parts.push(arg.to_owned()),
             None => {
                 hide_next = arg.starts_with('-') && secret_name(arg);
-                parts.push(arg.clone());
+                parts.push(arg.to_owned());
             }
         }
     }
     Some(parts.join(" "))
+}
+
+/// The command signing in to a context runs, as far as it may be shown.
+pub(crate) struct SignInCommand {
+    /// The program as written and its arguments, with anything that looks secret hidden.
+    pub(crate) line: String,
+    /// The program's file name alone, if it can be told ([`crate::redact::command_name`]).
+    pub(crate) program: Option<String>,
+}
+
+/// The command `context` signs in with: its exec plugin's, or its auth provider's. `None` if it
+/// runs none or none can be told.
+pub(crate) fn sign_in_command(kubeconfig: &Kubeconfig, context: &str) -> Option<SignInCommand> {
+    let auth = crate::cluster::user_of(kubeconfig, context)?;
+    let (program, line) = match CredentialSource::of(auth) {
+        CredentialSource::Plugin => (
+            auth.exec.as_ref()?.command.as_deref()?,
+            shown_command(auth)?,
+        ),
+        CredentialSource::AuthProvider => {
+            let config = &auth.auth_provider.as_ref()?.config;
+            let program = config.get("cmd-path")?;
+            let args = config.get("cmd-args").map_or("", String::as_str);
+            (
+                program.as_str(),
+                command_line(program, args.split_whitespace())?,
+            )
+        }
+        CredentialSource::Definition | CredentialSource::TokenFile(_) => return None,
+    };
+    Some(SignInCommand {
+        program: crate::redact::command_name(program),
+        line,
+    })
 }
 
 /// The program as the plugin is started with it, and the `PATH` its `env` sets, if it does.

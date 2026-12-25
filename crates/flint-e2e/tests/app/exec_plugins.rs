@@ -292,6 +292,43 @@ fn up_04_hanging_exec_plugin_times_out_and_retries() -> Result<()> {
     Ok(())
 }
 
+// covers UP-06: the file of a connected cluster is edited so that it signs in with a program. The
+// window says so, names the command and waits; the program runs once, after Connect.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn up_06_an_edited_sign_in_program_waits_for_connect() -> Result<()> {
+    let two = TwoClusters::start()?;
+    let app = App::launch(AppOptions::new(two.kubeconfig()))?;
+    app.wait_for("/kubeconfig/loaded", Equals(true.into()))?;
+    connect(&app, TwoClusters::A)?;
+    open_live(&app, "pods", 17)?;
+
+    let kubeconfig = two.kubeconfig();
+    let plugin = app.edit_kubeconfig([&kubeconfig], || Plugin::configure(&two))?;
+    plugin.install()?;
+    plugin.answer()?;
+    let state = app.wait_for("/main/view", Equals("failed".into()))?;
+    let expected =
+        format!("Its definition in your kubeconfig changed. Connecting runs {PLUGIN} to sign in.");
+    assert_eq!(main_error(&state), expected);
+    app.wait_for_stable_bounds("connection-command")?;
+    app.screenshot_themes("up06-edited-sign-in")?;
+
+    // The question stays, also when the cluster is picked where it is selected.
+    app.select_cluster(TwoClusters::A)?;
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(main_error(&app.state()?), expected);
+    assert!(plugin.starts().is_empty(), "{:?}", plugin.starts());
+
+    app.click("connection-retry")?;
+    app.wait_for("/main/view", Equals("connected".into()))?;
+    app.wait_for("/nav/status", Equals("ready".into()))?;
+    open_live(&app, "pods", 17)?;
+    assert_eq!(plugin.starts().len(), 1, "one run, from Connect");
+    app.screenshot("up06-edited-sign-in-connected")?;
+    Ok(())
+}
+
 /// How long a debug build gives the login shell, in milliseconds.
 const SHELL_TIMEOUT_ENV: &str = "FLINT_SHELL_TIMEOUT_MS";
 

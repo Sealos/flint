@@ -86,6 +86,15 @@ pub enum Command {
     /// Make a cluster the active one, connecting it if it is not connected. Selecting a cluster
     /// whose connection failed retries it.
     Activate(ClusterId),
+    /// Connects the selected cluster, which waits for a person because its definition changed
+    /// ([`crate::SafeErrorText::waits_for_connect`]), as its question showed it: on the slot
+    /// `generation` and the definition `fingerprint` ([`ClusterSummary`]). Ignored if either
+    /// changed since, so a click never agrees to a definition other than the one on show.
+    ConnectChanged {
+        cluster: ClusterId,
+        generation: u64,
+        fingerprint: Option<u64>,
+    },
     /// Ends the selected cluster's connection attempt and its automatic retries, if it is still
     /// the slot `generation`. It stays failed until selected or retried.
     CancelConnection { cluster: ClusterId, generation: u64 },

@@ -788,6 +788,11 @@ impl SettledDefinitions {
         history.provisional(name) && self.differs(name, shown)
     }
 
+    /// The definition a load last confirmed for `name`.
+    pub fn confirmed(&self, name: &str) -> Option<u64> {
+        self.0.get(name).copied().flatten()
+    }
+
     /// Whether a load confirmed a definition for `name` other than `shown`.
     fn differs(&self, name: &str, shown: Option<u64>) -> bool {
         self.0

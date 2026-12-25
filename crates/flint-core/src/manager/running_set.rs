@@ -697,9 +697,13 @@ impl ClusterManager {
     /// being made is adopted rather than started twice.
     fn start_member_attempt(&mut self, id: &str, attempt: AttemptId, now: Instant) {
         // Opening a set with it, say, is not connecting it to its moved definition.
-        if let Some(reason) = self.moved.reason(id) {
+        if let Some(reason) = self.moved_reason(id) {
             self.schedule.finish(attempt);
             self.apply_member(id, MemberEvent::Moved { reason }, now);
+            return;
+        }
+        if self.asks_before_sign_in(id) {
+            self.schedule.finish(attempt);
             return;
         }
         let Some(slot) = self.cluster_mut(id) else {

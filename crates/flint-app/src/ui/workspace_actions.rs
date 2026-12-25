@@ -2153,8 +2153,13 @@ impl Workspace {
                     self.home.activating(&picked);
                     self.model.update(cx, |m, _| m.picked = Some(picked));
                 }
-                self.model.update(cx, |m, _| m.activate(cluster));
-                if leaves_set && already_active {
+                // One that waits because its definition changed is connected by its own Connect
+                // alone. Picking it where it is selected shows it, also over the open set.
+                let asks = already_active && self.model.read(cx).active_waits_for_connect();
+                if !asks {
+                    self.model.update(cx, |m, _| m.activate(cluster));
+                }
+                if (leaves_set || (asks && self.sets.is_open())) && already_active {
                     // The core ignores activating the active cluster, so nothing else closes the
                     // set: show what this cluster had before.
                     self.close_list(cx);
@@ -2818,9 +2823,14 @@ impl Workspace {
         }
     }
 
-    fn retry_connection(&mut self, _: &RetryConnection, _: &mut Window, cx: &mut Context<Self>) {
+    fn retry_connection(
+        &mut self,
+        _: &RetryConnection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.retry_enabled(cx) {
-            self.retry(cx);
+            self.retry(window, cx);
         } else {
             // Not ours to handle: let another binding of the same key (Refresh) have it.
             cx.propagate();

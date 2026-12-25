@@ -4,7 +4,7 @@
 
 use flint_core::kubeconfig::ContextInfo;
 use flint_core::{
-    ClusterSummary, ConnectionProgress, FailureKind, ProxySource, SafeErrorText, display,
+    ClusterId, ClusterSummary, ConnectionProgress, FailureKind, ProxySource, SafeErrorText, display,
 };
 use gpui_kit::component::button::Button;
 use gpui_kit::component::{Sizable as _, Theme, h_flex, v_flex};
@@ -18,6 +18,9 @@ use super::registry::{self, CopyConnectionError, RetryConnection};
 use super::settings_view::{Section, ShowSettingsSection};
 use super::theme;
 use super::workspace::server_text;
+
+/// The most lines of a sign-in command the screen shows, so Connect stays in view below it.
+const COMMAND_LINES: usize = 6;
 
 /// The failed screen's title, which also leads the row's tooltip and a copied error.
 pub(super) fn title(kind: FailureKind) -> &'static str {
@@ -99,6 +102,26 @@ pub(super) fn copied_error(info: &ContextInfo, error: &SafeErrorText) -> String 
     flint_core::redact::hide_server_credentials(&lines.join("\n"))
 }
 
+/// The question a cluster asks while it waits for a person to connect it on a changed definition:
+/// the slot and definition it is about, which an answer is bound to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ConnectQuestion {
+    pub(super) cluster: ClusterId,
+    pub(super) generation: u64,
+    pub(super) fingerprint: Option<u64>,
+}
+
+impl ConnectQuestion {
+    /// The question `cluster`'s screen shows with `error`, if that is one.
+    pub(super) fn of(cluster: &ClusterSummary, error: &SafeErrorText) -> Option<Self> {
+        error.waits_for_connect().then(|| ConnectQuestion {
+            cluster: cluster.info.name.clone(),
+            generation: cluster.generation,
+            fingerprint: cluster.fingerprint,
+        })
+    }
+}
+
 impl ClustersModel {
     /// [`copied_error`] of the active cluster, while its failed connection is what its screen says.
     /// None for one that waits for a person: there is no error.
@@ -156,6 +179,18 @@ pub(super) fn failed(
                 .test_support(),
         )
         .child(muted("connection-error", error.to_string()))
+        .children(error.command().map(|command| {
+            div()
+                .id("connection-command")
+                .aria_label(command.to_owned())
+                .text_xs()
+                .font_family(theme.mono_font_family.clone())
+                .text_color(theme.muted_foreground)
+                .line_clamp(COMMAND_LINES)
+                .text_ellipsis()
+                .child(command.to_owned())
+                .test_support()
+        }))
         .children(route_text(&cluster.info).map(|route| muted("connection-route", route)))
         .children(connection_progress::retry_notice(progress, theme))
         .child(
