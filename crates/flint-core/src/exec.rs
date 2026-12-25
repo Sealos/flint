@@ -87,8 +87,8 @@ const EARLY_OUTPUT: usize = 4096;
 const STATUS_WAIT: Duration = Duration::from_secs(2);
 
 /// How long output left in the pipe is read after the connection ends. kube ends the stream
-/// after a clean close, so this bound only matters when the connection broke: its message
-/// loop then returns without ending the stream, which would otherwise never reach its end.
+/// however the connection ended (since 5.3.0), so this is only a bound on what Flint waits for a
+/// stream that does not reach its end.
 const DRAIN_WAIT: Duration = Duration::from_millis(250);
 
 /// How long checking the pod a session is for ([`ExecRequest::in_pod`]) may take, from before the
@@ -899,9 +899,9 @@ impl Launcher for KubeLauncher {
             let status = attached.take_status().ok_or_else(missing)?.shared();
             let ended = status.clone();
             let resize = attached.terminal_size();
-            // `join` detaches kube's task from `attached`, whose drop is what aborts it (and
-            // closes the WebSocket): join only once the task is ending, so dropping `finish`
-            // before then (the session was closed) still closes the connection.
+            // Joined only for how kube's task ended, once it is ending. Dropping `finish` before
+            // then (the session was closed) drops `attached`, which aborts the task and closes the
+            // WebSocket.
             let finish = async move {
                 ended.await;
                 attached
@@ -2147,10 +2147,12 @@ mod tests {
         process_with(Box::pin(stdout), Box::new(remote_stdout))
     }
 
-    /// A fake process with kube's output pipe: a simplex, whose reader never reaches the end
-    /// when the writer is dropped without being shut down.
+    /// A fake process with an output pipe that does not end by itself: a simplex, whose reader
+    /// never reaches the end when the writer is dropped without being shut down. kube up to 5.2
+    /// left its pipe so when the connection broke.
     fn kube_like_process() -> (Process, Remote) {
-        let (stdout, remote_stdout) = tokio::io::simplex(IO_BUFFER);
+        let (stdout, remote_stdout) =
+            tokio::io::split(tokio::io::SimplexStream::new_unsplit(IO_BUFFER));
         process_with(Box::pin(stdout), Box::new(remote_stdout))
     }
 
