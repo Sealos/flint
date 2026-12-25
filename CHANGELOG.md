@@ -1,5 +1,92 @@
 # Changelog
 
+## [0.14.0](https://github.com/Sealos/flint/compare/v0.13.0...v0.14.0) (2026-12-25)
+
+
+### Features
+
+* **app:** copy a forward's address, keep a stopped row and reach live sessions ([#1540](https://github.com/Sealos/flint/issues/1540)) ([82421d9](https://github.com/Sealos/flint/commit/82421d955ccc1b4e2f7beaf1ba8b03382786d432))
+* **app:** count Helm drift across a set and open a release from its cell ([#1530](https://github.com/Sealos/flint/issues/1530)) ([5c31e53](https://github.com/Sealos/flint/commit/5c31e53c185cf4a2bde9bb0a3fdff9ee03d828d0))
+* **app:** follow an External Secrets refresh to its result ([#1545](https://github.com/Sealos/flint/issues/1545)) ([2f3dd81](https://github.com/Sealos/flint/commit/2f3dd815ca4bef531799ba12f29749f8a7d7d7af))
+* **app:** keep the detail pane's evidence current and link related objects ([#1554](https://github.com/Sealos/flint/issues/1554)) ([bfddcb3](https://github.com/Sealos/flint/commit/bfddcb3b9880b4abac2380a5814fd92f10f8b50f))
+* **app:** list every port forward in one panel and announce a failure ([#1537](https://github.com/Sealos/flint/issues/1537)) ([c1b8d8e](https://github.com/Sealos/flint/commit/c1b8d8e6557ab9d6a3382384a7a9675912ae49e3))
+* **app:** name the clusters a list could not read in full ([#1534](https://github.com/Sealos/flint/issues/1534)) ([0731c2e](https://github.com/Sealos/flint/commit/0731c2ee11c1098b3f44bc5eb01560f776e08dab))
+* **app:** never go on in a log or shell tab as if nothing changed ([#1548](https://github.com/Sealos/flint/issues/1548)) ([7e7c29e](https://github.com/Sealos/flint/commit/7e7c29ee921f2ce078916da77dc50b200635633b))
+* **app:** open the lists behind External Secrets counts ([#1557](https://github.com/Sealos/flint/issues/1557)) ([deae0c2](https://github.com/Sealos/flint/commit/deae0c21fb8f4d7a2f770a037028164581db22fc))
+* **app:** retry members in a set and count what is held ([#1515](https://github.com/Sealos/flint/issues/1515)) ([c48bd10](https://github.com/Sealos/flint/commit/c48bd109e0a7437218d8e5cd02ebfc1ed36cb2d7))
+* **app:** run a fleet action on one cluster first and report only what is known ([#1551](https://github.com/Sealos/flint/issues/1551)) ([dac46a6](https://github.com/Sealos/flint/commit/dac46a6728335978d397dfeaa81416d754689050))
+* **app:** say how long and how full on the cluster Overview ([#1543](https://github.com/Sealos/flint/issues/1543)) ([9180ae4](https://github.com/Sealos/flint/commit/9180ae4a67eb25ab50da72da36aca27ee40e6ffe))
+* **app:** say what a comparison covers, mark what differs and copy it ([#1541](https://github.com/Sealos/flint/issues/1541)) ([201b7ba](https://github.com/Sealos/flint/commit/201b7ba732460ffd00f5187c7260e313760a43ee))
+* **app:** say what is paused, held or failing, and why ([#1552](https://github.com/Sealos/flint/issues/1552)) ([1820cd3](https://github.com/Sealos/flint/commit/1820cd3fe1c8f4f5e28d9c6c1dc5d799381d0f2c))
+* **app:** say what the yaml check checked ([#1523](https://github.com/Sealos/flint/issues/1523)) ([93a736e](https://github.com/Sealos/flint/commit/93a736e2ba6972dcf577417b1f6564c1c8084d80))
+* **app:** say why a connection failed and what it waits for ([#1542](https://github.com/Sealos/flint/issues/1542)) ([fe64979](https://github.com/Sealos/flint/commit/fe6497930d6b27676cf40505299934cdaa88a444))
+* **app:** say why a recording is paused, and keep its screen true to what was read ([#1544](https://github.com/Sealos/flint/issues/1544)) ([5583189](https://github.com/Sealos/flint/commit/558318967c9bf8b280c5cd076127b1741f9918d2))
+* **app:** show a whole paste before it runs and say how a shell ended ([#1535](https://github.com/Sealos/flint/issues/1535)) ([0ba4d7b](https://github.com/Sealos/flint/commit/0ba4d7be1af8583daa8db28b69a350240ed18b24))
+* **core:** ask before an edited kubeconfig runs a sign-in program ([#1564](https://github.com/Sealos/flint/issues/1564)) ([a7617d9](https://github.com/Sealos/flint/commit/a7617d902dd9cd57c23212f6a395d56053eee805))
+* **core:** export a recording's time range ([#1511](https://github.com/Sealos/flint/issues/1511)) ([04771b3](https://github.com/Sealos/flint/commit/04771b3a7007ab8862017541cbcf7322ea3ba335))
+* **core:** read a folder of kubeconfig files ([#1549](https://github.com/Sealos/flint/issues/1549)) ([d842a3a](https://github.com/Sealos/flint/commit/d842a3af28b3394e3db691d4a5cdcc6a23334336))
+* **fleet:** choose which clusters a Restart or Scale changes ([#1478](https://github.com/Sealos/flint/issues/1478)) ([5e3ef36](https://github.com/Sealos/flint/commit/5e3ef368da11e9b572e98fed220a5155ff51dbb8))
+* **fleet:** connect watched clusters for a Restart or Scale from Home ([#1484](https://github.com/Sealos/flint/issues/1484)) ([a192f08](https://github.com/Sealos/flint/commit/a192f08b269f00b69918db3466e7f058933016f3))
+* **helm:** find and copy in the Helm manifest and values ([#1480](https://github.com/Sealos/flint/issues/1480)) ([6ba000e](https://github.com/Sealos/flint/commit/6ba000e737e880b4bc91e2eb4f57e95078063c5e))
+* **logs:** say what a log tab does not read, show or save ([#1532](https://github.com/Sealos/flint/issues/1532)) ([8f172f9](https://github.com/Sealos/flint/commit/8f172f9b7f7395eebb12483106257779d260769c))
+* **terminal:** choose the command when opening a container shell ([#1495](https://github.com/Sealos/flint/issues/1495)) ([18e4da1](https://github.com/Sealos/flint/commit/18e4da1929816b470b7d3a22dd76b398ba0daa0c)), refs [#1168](https://github.com/Sealos/flint/issues/1168)
+
+
+### Bug Fixes
+
+* **alerts:** say which clusters alert, what is open and what gets acknowledged ([#1529](https://github.com/Sealos/flint/issues/1529)) ([afb9587](https://github.com/Sealos/flint/commit/afb95875e37bc133b2cc021f3ed86ebc9194da2e)), refs [#1395](https://github.com/Sealos/flint/issues/1395) [#1400](https://github.com/Sealos/flint/issues/1400) [#1401](https://github.com/Sealos/flint/issues/1401) [#1403](https://github.com/Sealos/flint/issues/1403)
+* **app:** disclose snoozes and identify dashboard targets by cluster ([#1489](https://github.com/Sealos/flint/issues/1489)) ([493544b](https://github.com/Sealos/flint/commit/493544bd2a0943f79b44a9ac3dfe206c33eafbc3))
+* **app:** do not overstate free capacity or present partial namespace usage as complete ([#1522](https://github.com/Sealos/flint/issues/1522)) ([7c7cc95](https://github.com/Sealos/flint/commit/7c7cc9546e113f3c890b8a478324af5db5e568ae))
+* **app:** hold the paste question to the rule for held and early keys ([#1547](https://github.com/Sealos/flint/issues/1547)) ([f7c4c64](https://github.com/Sealos/flint/commit/f7c4c6416b088d9cc26754517e390274fbfe2d0d))
+* **app:** keep every default list column in view at 1280 px ([#1513](https://github.com/Sealos/flint/issues/1513)) ([d16cb1d](https://github.com/Sealos/flint/commit/d16cb1d1950ed379d4e17f41026da0655c64b30b))
+* **app:** keep External Secrets counts honest and its refreshes in reach ([#1533](https://github.com/Sealos/flint/issues/1533)) ([85ce02f](https://github.com/Sealos/flint/commit/85ce02f14414f9d1a76934c21d4d5f42973428a9))
+* **app:** keep the cluster's name in the header and show a finished pod as finished ([#1555](https://github.com/Sealos/flint/issues/1555)) ([bbc616e](https://github.com/Sealos/flint/commit/bbc616eb1a344698cfbefb26df5eae59f109c0a6))
+* **app:** keep the Helm pane in place, name its revision and lead on from a failed read ([#1538](https://github.com/Sealos/flint/issues/1538)) ([e315741](https://github.com/Sealos/flint/commit/e315741bace04cbb94bab6f91e7b07828f72f086))
+* **app:** make External Secrets and condition colours tell the truth ([#1527](https://github.com/Sealos/flint/issues/1527)) ([969a418](https://github.com/Sealos/flint/commit/969a418421e140878797965bffe60ef47f860610))
+* **app:** make interface wording consistent ([#1501](https://github.com/Sealos/flint/issues/1501)) ([3a655db](https://github.com/Sealos/flint/commit/3a655dbcf2ba5730555760a6b04b8866342ab877)), refs [#1225](https://github.com/Sealos/flint/issues/1225)
+* **app:** never act on an object another view covers ([#1520](https://github.com/Sealos/flint/issues/1520)) ([21373ab](https://github.com/Sealos/flint/commit/21373abf678cdb65a46ac160b8f261a28b93309e))
+* **app:** open scaler problem rows by group and hide old ReplicaSet revisions in set lists ([#1476](https://github.com/Sealos/flint/issues/1476)) ([1601b4e](https://github.com/Sealos/flint/commit/1601b4ee67ae164c6dbff4c548177114186f84bb))
+* **app:** preserve alert selections and clarify cluster connections and imports ([#1485](https://github.com/Sealos/flint/issues/1485)) ([c536f10](https://github.com/Sealos/flint/commit/c536f10c77210dbcf7b3a15be9bb3901187d0089))
+* **app:** say when watching stops without anyone choosing it ([#1514](https://github.com/Sealos/flint/issues/1514)) ([06ca9c2](https://github.com/Sealos/flint/commit/06ca9c2da7b5021aa874b73bf34964771eb253e2)), refs [#1396](https://github.com/Sealos/flint/issues/1396) [#1397](https://github.com/Sealos/flint/issues/1397) [#1398](https://github.com/Sealos/flint/issues/1398) [#1402](https://github.com/Sealos/flint/issues/1402)
+* **app:** show current usage on the Overview's capacity cards again ([#1553](https://github.com/Sealos/flint/issues/1553)) ([9852fb7](https://github.com/Sealos/flint/commit/9852fb77324441c618cfea7ac5e701b9b89707e1))
+* **app:** show failed Helm releases first and in full, and never swap the selected one ([#1512](https://github.com/Sealos/flint/issues/1512)) ([bee4d52](https://github.com/Sealos/flint/commit/bee4d52750126c8ba8d189e60bb17a67158e2161)), refs [#1426](https://github.com/Sealos/flint/issues/1426)
+* **app:** show how old and complete a comparison is, and read its values in full ([#1526](https://github.com/Sealos/flint/issues/1526)) ([2bc601c](https://github.com/Sealos/flint/commit/2bc601cdea31e1fb741ed98895561d19f2545939)), refs [#1420](https://github.com/Sealos/flint/issues/1420) [#1421](https://github.com/Sealos/flint/issues/1421)
+* **app:** show problems on collapsed cluster dots and state on nav rows ([#1474](https://github.com/Sealos/flint/issues/1474)) ([e90db57](https://github.com/Sealos/flint/commit/e90db57b59bbdf305bd4cee09f0c4d426cb0496c))
+* **app:** show starting and unreadable clusters honestly in the sidebar and on Home ([#1481](https://github.com/Sealos/flint/issues/1481)) ([bd6ed23](https://github.com/Sealos/flint/commit/bd6ed2382dbf27a68701d5f0d7e1c50577aa8bf1))
+* **app:** show suppressed, unchecked and cut-off problems ([#1510](https://github.com/Sealos/flint/issues/1510)) ([0c372ae](https://github.com/Sealos/flint/commit/0c372ae48caa42ab412a313f168122958d10352c))
+* **app:** state the real watch and health state in the sidebar, menus and set bar ([#1528](https://github.com/Sealos/flint/issues/1528)) ([0c2e154](https://github.com/Sealos/flint/commit/0c2e154e888bab4fdc81d77f50a5060c676b1556)), refs [#1407](https://github.com/Sealos/flint/issues/1407) [#1408](https://github.com/Sealos/flint/issues/1408) [#1410](https://github.com/Sealos/flint/issues/1410) [#1411](https://github.com/Sealos/flint/issues/1411)
+* **app:** stop cutting off and overlapping text in narrow and full views ([#1556](https://github.com/Sealos/flint/issues/1556)) ([a5a443b](https://github.com/Sealos/flint/commit/a5a443b7ab06e187b517d28514128c240c8d23d0))
+* **core:** check a chosen shell command's pod again after the computer slept ([#1505](https://github.com/Sealos/flint/issues/1505)) ([6649a9a](https://github.com/Sealos/flint/commit/6649a9aa5dae21af636c398bf413d029d418feb9))
+* **core:** count time asleep in the age of a Sign In click ([#1524](https://github.com/Sealos/flint/issues/1524)) ([9fac0f2](https://github.com/Sealos/flint/commit/9fac0f29f6574a6d5931ab77757b2ffedf3449d0))
+* **core:** expire stale telemetry during retries and refresh pod request totals ([#1494](https://github.com/Sealos/flint/issues/1494)) ([0140fa3](https://github.com/Sealos/flint/commit/0140fa3f419ced91d8c42c03c78f643e79db3330))
+* **core:** recover stalled lists and short watches, and count in-stream refusals ([#1492](https://github.com/Sealos/flint/issues/1492)) ([857cdb8](https://github.com/Sealos/flint/commit/857cdb85da15f11bf9e6ac5d6e1baf400f24ebe9))
+* **core:** stop side polls and pod usage interest when nothing shows the data ([#1477](https://github.com/Sealos/flint/issues/1477)) ([ffa2f21](https://github.com/Sealos/flint/commit/ffa2f2193b6c9e6cf5756be073d3cd3596d132e3))
+* **dock:** show the cluster's colour tag on tabs, shells and forwards ([#1521](https://github.com/Sealos/flint/issues/1521)) ([c2c6cab](https://github.com/Sealos/flint/commit/c2c6cab18507183f1a04dd66b6ba0c75818350aa))
+* **fleet:** disconnect a cluster again once its last port-forward ends ([#1500](https://github.com/Sealos/flint/issues/1500)) ([85d1baf](https://github.com/Sealos/flint/commit/85d1baf43101a36db2ec4bc96cea36704b4815bd))
+* **fleet:** give out no connection of a cluster left out of an action ([#1518](https://github.com/Sealos/flint/issues/1518)) ([c728d96](https://github.com/Sealos/flint/commit/c728d96bfd1bf36a35b7fd04b41b6e99492a5d9f))
+* **fleet:** give out no connection of an action that has ended ([#1506](https://github.com/Sealos/flint/issues/1506)) ([2653ed9](https://github.com/Sealos/flint/commit/2653ed910ec991e7ba99bb1e70ae97ccbf7a7f88))
+* **list:** fit the filter placeholder beside the detail pane ([#1483](https://github.com/Sealos/flint/issues/1483)) ([3cae2fd](https://github.com/Sealos/flint/commit/3cae2fda43877cda032460b17b3fbdd65a760441))
+* **logs:** read severity from a line's level and let errors be shown alone ([#1517](https://github.com/Sealos/flint/issues/1517)) ([e549338](https://github.com/Sealos/flint/commit/e5493388f1f593af58781a5cad11c12e762b3093))
+* make write confirmations and their results say what happens ([#1519](https://github.com/Sealos/flint/issues/1519)) ([84be17d](https://github.com/Sealos/flint/commit/84be17d9c998f14b2a9e060a443472b323d92ae6))
+* **recordings:** say what a recording did not capture ([#1507](https://github.com/Sealos/flint/issues/1507)) ([2537fc1](https://github.com/Sealos/flint/commit/2537fc1b895316901744b116cf2d485b3a59053c)), refs [#1429](https://github.com/Sealos/flint/issues/1429) [#1430](https://github.com/Sealos/flint/issues/1430) [#1431](https://github.com/Sealos/flint/issues/1431) [#1197](https://github.com/Sealos/flint/issues/1197)
+* **recordings:** show the lines leading up to a clicked event above its line ([#1496](https://github.com/Sealos/flint/issues/1496)) ([b0fa162](https://github.com/Sealos/flint/commit/b0fa16286ba066e26be06150bbc0e1042fa40153))
+* **sync:** keep list freshness indicators aligned with rendered rows ([#1493](https://github.com/Sealos/flint/issues/1493)) ([1b3102b](https://github.com/Sealos/flint/commit/1b3102b62110c789174c880a47d0acbe8077f7bf))
+* **sync:** preserve namespace coverage during polling and detail refresh ([#1491](https://github.com/Sealos/flint/issues/1491)) ([d85b79e](https://github.com/Sealos/flint/commit/d85b79e3ba3578b60a94a2baf9d866c586e59fca))
+* **terminal:** say that closing a shell may leave its command running in the pod ([#1516](https://github.com/Sealos/flint/issues/1516)) ([b652e48](https://github.com/Sealos/flint/commit/b652e4825c3a4f810749984312f232ab0322a181))
+
+
+### Performance
+
+* **alerts:** judge alert passes off the UI thread ([#1499](https://github.com/Sealos/flint/issues/1499)) ([efc6383](https://github.com/Sealos/flint/commit/efc638348b0b58defea8ab174cc17fdc49085793))
+* **app:** show the first window before the login shell answers ([#1508](https://github.com/Sealos/flint/issues/1508)) ([76915c9](https://github.com/Sealos/flint/commit/76915c91cdd8d913f9531946917e1304592b99bd))
+* **app:** skip redraw work nobody sees ([#1497](https://github.com/Sealos/flint/issues/1497)) ([8defa41](https://github.com/Sealos/flint/commit/8defa416ba13415fa6ff812c50000a6c5d8f8164))
+* **app:** stop the work a covered list and an unchanged menu bar cost ([#1550](https://github.com/Sealos/flint/issues/1550)) ([90eb4ae](https://github.com/Sealos/flint/commit/90eb4ae8c67fc8e9992f06bb6568cffd3e2dbc18))
+* **core:** keep list snapshots sorted and read the last sample in constant time ([#1498](https://github.com/Sealos/flint/issues/1498)) ([d07fd5a](https://github.com/Sealos/flint/commit/d07fd5a0ea282310e48a6b514430d78cbaa5056b))
+* **recordings:** cheaper timeline bounds, event markers and live refresh ([#1475](https://github.com/Sealos/flint/issues/1475)) ([acf159a](https://github.com/Sealos/flint/commit/acf159a200673133c43348a4efba1649f2fa6b9d))
+* reuse Home lookups and list metrics and sample combined columns directly ([#1487](https://github.com/Sealos/flint/issues/1487)) ([c57c4ab](https://github.com/Sealos/flint/commit/c57c4ab4de6b8e49553307acc6b753fdcb5b83f3))
+* **telemetry:** evaluate problems without holding the store lock ([#1488](https://github.com/Sealos/flint/issues/1488)) ([3db5a45](https://github.com/Sealos/flint/commit/3db5a45d11790a27aea383b8959be54f68a7a1a2))
+* **telemetry:** wake views only for the clusters they show ([#1509](https://github.com/Sealos/flint/issues/1509)) ([3c304d4](https://github.com/Sealos/flint/commit/3c304d46bc48c24fda3669ad7286a881e1f2a8ad))
+
 ## [0.13.0](https://github.com/Sealos/flint/compare/v0.12.1...v0.13.0) (2026-12-19)
 
 
