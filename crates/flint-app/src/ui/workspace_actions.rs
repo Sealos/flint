@@ -111,8 +111,11 @@ use super::super::registry::{
     ToggleWriteNotices, TriggerCronJob, UncordonNode, UndoRollout, UnprotectNode,
 };
 use super::super::registry::{NextProblem, PreviousProblem, SelectProblem, ToggleProblemSwitcher};
+use super::super::registry::{
+    OpenExternalSecretsKind, OpenExternalSecretsReadBy, ShowExternalSecretsOf,
+    ShowMoreExternalSecrets, ToggleExternalSecretsGroup,
+};
 use super::super::registry::{OpenRelatedObject, ToggleIdentifiers};
-use super::super::registry::{ShowMoreExternalSecrets, ToggleExternalSecretsGroup};
 use super::super::resource_actions::{self, ResourceAction};
 use super::super::shell_dialog;
 use super::super::terminal_view::TerminalView;
@@ -199,6 +202,11 @@ impl Workspace {
         .bind::<OpenRelatedObject>(Self::open_related)
         .bind::<RefreshExternalSecret>(Self::refresh_external_secret)
         .bind::<RefreshExternalSecretsBehindStore>(Self::refresh_behind_store)
+        .bind::<OpenExternalSecretsKind>(Self::open_external_secrets_kind)
+        .bind::<OpenExternalSecretsReadBy>(Self::open_external_secrets_read_by)
+        .bind::<ShowExternalSecretsOf>(|ws, a, _, cx| {
+            ws.show_external_secrets_of(a.cluster.clone(), cx);
+        })
         .bind::<ToggleExternalSecretsGroup>(|ws, a, _, cx| ws.toggle_external_secrets(&a.row, cx))
         .bind::<ShowMoreExternalSecrets>(|ws, a, _, cx| {
             ws.show_more_external_secrets(&a.list, cx);
@@ -664,6 +672,14 @@ impl Workspace {
             .add::<RefreshExternalSecretsBehindStore>(
                 |ws, _| ws.external_secrets.is_some(),
                 |ws, a, cx| ws.refresh_store_targets(a, cx).map(drop),
+            )
+            .add::<OpenExternalSecretsKind>(
+                |ws, _| ws.external_secrets_open(),
+                |ws, a, _| ws.external_secrets_kind(a).map(drop),
+            )
+            .add::<OpenExternalSecretsReadBy>(
+                |ws, _| ws.external_secrets_open(),
+                |ws, a, cx| ws.external_secrets_readers(a, cx).map(drop),
             )
             .add::<OpenHomeProblemList>(
                 |ws, cx| ws.home_shown(cx),

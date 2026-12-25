@@ -1472,7 +1472,8 @@ Deferred until cluster sets are scheduled (#199).
 - **Then** I see summary counts, a needs-attention list and a stores table for `ExternalSecret`,
   `ClusterExternalSecret`, `SecretStore` and `ClusterSecretStore`. A row opens the existing detail view. A cluster set
   gets one combined screen with a cluster column. Where a list is too narrow for every column it shows the name with its
-  namespace, the state and, for a store of one cluster, how many read it; the row's tooltip has the rest.
+  namespace, the state and, for a store, how many read it, which a set shows below the row; the row's tooltip has the
+  rest.
 - In a cluster set, a member without the operator, still connecting, signed out, forbidden, changed or whose
   discovery cannot say is listed with its reason and adds nothing to the counts, which say how many clusters they
   cover. No member is shown as healthy for want of data.
@@ -1484,6 +1485,11 @@ Deferred until cluster sets are scheduled (#199).
   cluster that had nothing when it was last read says when that was, not that it has nothing.
 - The screen shows every namespace: the header names it, and the namespace filter is off, reads All namespaces and
   keeps its value for the lists.
+- A count opens its kind's list, narrowed to the failing objects when some fail, else to all it counts, whatever the
+  namespace filter says. Read by opens the list of exactly the `ExternalSecret`s it counts, healthy ones too. In a set
+  both open the combined list.
+- In a set, Show Only on a cluster's line narrows the lists to that cluster, and Show All Clusters brings the others
+  back. The counts and the notes stay the whole set's.
 - What is wrong with a row can be read without opening it: the message has lines of its own below
   the row's cells at any width, and hovering a row or a cluster's line shows all of its text.
 - Tab reaches the screen, Up and Down walk its rows and their Refresh buttons, scrolling to each, and Enter opens a row.

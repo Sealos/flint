@@ -141,6 +141,17 @@ impl Workspace {
         self.sets.running.as_ref()?.external_secrets.clone()
     }
 
+    /// Narrows the open set screen's lists to `cluster`, or shows every cluster's.
+    pub(in crate::ui) fn show_external_secrets_of(
+        &mut self,
+        cluster: Option<ClusterId>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(view) = self.set_external_secrets() {
+            view.update(cx, |view, cx| view.show_only(cluster, cx));
+        }
+    }
+
     /// Gives the navigation its entry and the open screen what each member allows. Called as the
     /// members' state or discovery changes.
     pub(in crate::ui) fn refresh_set_external_secrets(&mut self, cx: &mut Context<Self>) {

@@ -16,6 +16,7 @@ use gpui_kit::{
 use jiff::Timestamp;
 
 use super::super::super::focus::link_focus;
+use super::super::super::switcher_model::tests::thread_cpu_time;
 use super::super::cluster_card::{self, ClusterCard, ClusterRead};
 use super::{CrossClusterProblems, OpenCrossClusterProblem, OpenObject, registry};
 
@@ -866,32 +867,54 @@ fn a_group_carries_each_clusters_workload_uid() {
     );
 }
 
-// covers UP-103: grouping a long list by workload is one pass, worked out when the list is
-// built: 50,000 rows on 5 clusters take well under a second, and asking again costs nothing.
-#[test]
-fn grouping_a_long_problem_list_is_linear_and_built_once() {
-    let clusters = ["a", "b", "c", "d", "e"];
-    let cards: Vec<ClusterCard> = clusters
+/// The CPU time that building and grouping `each` problems on each of 5 clusters takes.
+fn grouping_time(each: usize) -> std::time::Duration {
+    let cards: Vec<ClusterCard> = ["a", "b", "c", "d", "e"]
         .iter()
         .map(|cluster| {
-            let problems = (0..10_000)
+            let problems = (0..each)
                 .map(|i| short(cluster, &format!("web-{i}"), None, 100))
                 .collect();
             card(cluster, problems, vec![])
         })
         .collect();
-    let started = std::time::Instant::now();
+    let started = thread_cpu_time();
     let list = CrossClusterProblems::build(
         cards.iter().map(|card| (card.cluster.as_str(), Some(card))),
         at(180),
     );
     let groups = list.workload_groups();
-    assert_eq!(groups.len(), 10_000);
+    let took = thread_cpu_time() - started;
+    assert_eq!(groups.len(), each);
     assert!(groups.iter().all(|group| group.on.len() == 5));
     let again = list.workload_groups();
     assert!(std::ptr::eq(groups, again), "not worked out again");
-    let took = started.elapsed();
-    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+    took
+}
+
+// covers UP-103: grouping a long list by workload is one pass, worked out when the list is
+// built, and asking again costs nothing. Two sizes are compared instead of setting a time limit,
+// which a busy runner exceeds.
+#[test]
+fn grouping_a_long_problem_list_is_linear_and_built_once() {
+    const RUNS: usize = 3;
+    const MOST_RUNS: usize = 10;
+    // Four times the rows take about 4 times as long, and 16 times if each looked at all others.
+    const MOST: f64 = 8.0;
+    // The sizes take turns and each keeps its fastest run. Growth over the limit is measured
+    // again: load passes, a slow lookup stays.
+    let mut fastest = [std::time::Duration::MAX; 2];
+    let mut growth = f64::MAX;
+    let mut runs = 0;
+    while runs < RUNS || (runs < MOST_RUNS && growth >= MOST) {
+        for (fastest, each) in fastest.iter_mut().zip([2_500, 10_000]) {
+            *fastest = grouping_time(each).min(*fastest);
+        }
+        growth = fastest[1].as_secs_f64() / fastest[0].as_secs_f64();
+        runs += 1;
+    }
+    eprintln!("grouping: {fastest:?}, growth {growth:.1} in {runs} runs");
+    assert!(growth < MOST, "{fastest:?}: {growth:.1} times");
 }
 
 // covers UP-110, #1200: a row grouping several pods under a Job or a bare ReplicaSet names that
