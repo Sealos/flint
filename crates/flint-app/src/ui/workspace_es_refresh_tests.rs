@@ -362,6 +362,13 @@ fn sections() -> Vec<flint_core::NavSection> {
                 true,
             ),
             entry(GROUP, "secretstores", "SecretStore", "Secret Stores", true),
+            entry(
+                GROUP,
+                "clustersecretstores",
+                "ClusterSecretStore",
+                "Cluster Secret Stores",
+                false,
+            ),
         ],
     ));
     sections
