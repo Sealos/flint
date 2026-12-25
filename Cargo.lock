@@ -2044,7 +2044,7 @@ dependencies = [
 
 [[package]]
 name = "flint-app"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "async-channel",
  "block2 0.6.2",
@@ -2072,7 +2072,7 @@ dependencies = [
 
 [[package]]
 name = "flint-core"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "aho-corasick",
  "alacritty_terminal",
@@ -2118,7 +2118,7 @@ dependencies = [
 
 [[package]]
 name = "flint-e2e"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "async-channel",
