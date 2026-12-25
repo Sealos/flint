@@ -788,6 +788,7 @@ impl ClusterManager {
             retries: Default::default(),
             disconnects: Default::default(),
             moved: Default::default(),
+            changed_sign_in: Default::default(),
             noted_files: Vec::new(),
             set_ticker: None,
             next_attempt: 1,
