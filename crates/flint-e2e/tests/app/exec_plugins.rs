@@ -316,7 +316,7 @@ fn up_06_an_edited_sign_in_program_waits_for_connect() -> Result<()> {
 
     // The question stays, also when the cluster is picked where it is selected.
     app.select_cluster(TwoClusters::A)?;
-    std::thread::sleep(Duration::from_secs(2));
+    std::thread::sleep(Duration::from_secs(3));
     assert_eq!(main_error(&app.state()?), expected);
     assert!(plugin.starts().is_empty(), "{:?}", plugin.starts());
 
@@ -328,6 +328,97 @@ fn up_06_an_edited_sign_in_program_waits_for_connect() -> Result<()> {
     open_live(&app, "pods", 17)?;
     assert_eq!(plugin.starts().len(), 1, "one run, from Connect");
     app.screenshot("up06-edited-sign-in-connected")?;
+    Ok(())
+}
+
+/// Edits `two`'s `kind-fake-a` to sign in with a plugin that answers at once, while `app` runs.
+fn edit_to_plugin(app: &App, two: &TwoClusters) -> Result<Plugin> {
+    let kubeconfig = two.kubeconfig();
+    let plugin = app.edit_kubeconfig([&kubeconfig], || Plugin::configure(two))?;
+    plugin.install()?;
+    plugin.answer()?;
+    app.wait_for(
+        "/clusters",
+        Any(json!({"name": TwoClusters::A, "connection": "failed"})),
+    )?;
+    app.wait_for_stable_bounds("connection-command")?;
+    Ok(plugin)
+}
+
+/// The question goes on waiting, and nothing runs before its Connect, which connects.
+fn connects_on_click_alone(app: &App, plugin: &Plugin) -> Result<()> {
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(plugin.starts().is_empty(), "{:?}", plugin.starts());
+    app.click("connection-retry")?;
+    app.wait_for(
+        "/clusters",
+        Any(json!({"name": TwoClusters::A, "connection": "connected"})),
+    )?;
+    assert_eq!(plugin.starts().len(), 1, "one run, from Connect");
+    Ok(())
+}
+
+// covers UP-06, UP-51: with a YAML edit that is not applied yet, the question of its edited cluster
+// shows above it, and connecting leaves the edit in the editor.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn up_06_an_edited_sign_in_asks_above_an_unapplied_edit() -> Result<()> {
+    let two = TwoClusters::start()?;
+    let app = App::launch(AppOptions::new(two.kubeconfig()))?;
+    app.wait_for("/kubeconfig/loaded", Equals(true.into()))?;
+    connect(&app, TwoClusters::A)?;
+    app.open_view("deployments")?;
+    app.wait_for(
+        "/list/rows",
+        Any(json!({"namespace": "demo", "name": "web"})),
+    )?;
+    app.select_row(Some("demo"), "web")?;
+    app.wait_for("/detail/fetch", Equals("loaded".into()))?;
+    app.dispatch("detail::ShowYaml", Value::Null)?;
+    app.wait_for("/detail/edit_blocked", Equals(Value::Null))?;
+    app.dispatch("detail::EditYaml", Value::Null)?;
+    app.wait_for("/detail/edit", Equals("editing".into()))?;
+    app.wait_for("/focus", Equals("detail_yaml".into()))?;
+    app.press_key("secondary-down")?;
+    app.type_text("# not applied yet")?;
+
+    let plugin = edit_to_plugin(&app, &two)?;
+    assert_eq!(app.state()?["detail"]["edit"], "editing");
+    app.screenshot_themes("up06-question-above-edit")?;
+    connects_on_click_alone(&app, &plugin)?;
+    assert_eq!(app.state()?["detail"]["edit"], "editing");
+    assert!(two.a.writes().is_empty(), "{:?}", two.a.writes());
+    app.screenshot("up06-question-above-edit-connected")?;
+    // The edit would be asked about on the way out.
+    app.dispatch("detail::Close", Value::Null)?;
+    app.wait_for("/dialog/title", Equals("Discard unapplied edit?".into()))?;
+    app.dispatch("ui::Confirm", Value::Null)?;
+    app.wait_for("/detail", Equals(Value::Null))?;
+    Ok(())
+}
+
+// covers UP-06, UP-82: in an open set that is not saved, the question of its edited member shows
+// over the list. Nothing closes the set, and connecting brings the member's rows back.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn up_06_an_edited_sign_in_asks_over_an_open_set() -> Result<()> {
+    let two = TwoClusters::start()?;
+    let app = App::launch(AppOptions::new(two.kubeconfig()))?;
+    app.wait_for("/kubeconfig/loaded", Equals(true.into()))?;
+    connect(&app, TwoClusters::A)?;
+    crate::cluster_sets::open_together(&app, &[TwoClusters::A, TwoClusters::B])?;
+    app.wait_for("/sets/open/list/rows", Test::at_least(34))?;
+
+    let plugin = edit_to_plugin(&app, &two)?;
+    app.select_cluster(TwoClusters::A)?;
+    let state = app.state()?;
+    assert!(state["sets"]["open"].is_object(), "{}", state["sets"]);
+    assert!(state["dialog"].is_null(), "{}", state["dialog"]);
+    app.screenshot_themes("up06-question-over-set")?;
+    connects_on_click_alone(&app, &plugin)?;
+    let state = app.wait_for("/sets/open/list/rows", Test::at_least(34))?;
+    assert!(state["dialog"].is_null(), "{}", state["dialog"]);
+    app.screenshot("up06-question-over-set-connected")?;
     Ok(())
 }
 

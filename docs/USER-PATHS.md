@@ -126,17 +126,24 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   clusters flicker away.
 - An edit that changes the selected cluster's definition (its context, cluster or user entry) ends its connection, and
   a write reviewed before is refused.
-  - If signing in on the new definition runs a program (an exec plugin or an auth provider), nothing connects and
+  - If signing in on the new definition runs a program (an exec plugin, or a `gcp` auth provider with a command), nothing connects and
     nothing runs until I click **Connect**. The main area and the row say "Not connected" and that the definition
-    changed. The main area shows the command as the kubeconfig sets it, with what looks secret hidden. Retry Connection
-    (⌘R) is the same as Connect while the question is on screen, and brings it up when it is not.
+    changed. The main area shows the whole command as the kubeconfig sets it, with what looks secret hidden, and the
+    names of the variables the entry sets; a long one scrolls, by keyboard too. Retry Connection (⌘R) is the same as
+    Connect while the question is on screen. Behind Home, Recordings, the Action Log, Settings or a maximized dock it
+    brings the question up instead, as picking the cluster's row does.
+  - Over an open set and above a YAML edit that is not applied yet, the question is a strip with its own Connect. The
+    set stays open and the edit stays as it is.
   - Connect answers for the definition on show only. After another edit it does nothing, and the question is about the
     newest definition. Selecting the cluster again where it is selected shows the question and answers nothing.
-    Selecting it from another cluster connects it, as selecting any cluster does.
+    Selecting it from another cluster connects it, as selecting any cluster does. Where Flint itself puts it back as
+    the selection, or opens an alert or a problem of it, it is selected with its question still open.
   - Back on exactly the definition that was connected before, the cluster connects by itself: that program ran already.
     One that never connected is asked about.
-  - If the new definition runs no program, the cluster connects by itself. An edit that leaves its definition alone (a
-    comment, another context, `current-context`) changes nothing, and a changed proxy setting asks nothing.
+  - If the new definition runs no program, the cluster connects by itself. So does one whose auth provider uses a token
+    in the entry, such as `oidc`, which is rewritten at every refresh; an entry Flint can't use shows its error. An edit
+    that leaves its definition alone (a comment, another context, `current-context`) changes nothing, and a changed
+    proxy setting asks nothing.
   - Clusters in the background ask nothing new. A changed definition ends the allowed background sign-in of one kept
     watching, which asks to be confirmed as before (UP-123), and Connect does not allow it again. A member of an open
     set that is not selected waits for its Sign In.
@@ -177,7 +184,7 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   `flint-core/src/kubeconfig/folder_tests.rs` and `flint-core/src/manager/kubeconfig_folder_tests.rs`, edited sign-in
   programs in `flint-core/src/manager/changed_sign_in_tests.rs`), core against the fake API
   (`flint-e2e/tests/kubeconfig_reload.rs`), ui (`ui/watch_gaps_tests.rs`, `ui/connection_failure_tests.rs`,
-  `app/exec_plugins.rs::up_06_an_edited_sign_in_program_waits_for_connect`), cluster.
+  `ui/workspace_question_tests.rs`, `app/exec_plugins.rs::up_06_…`), cluster.
 
 ### UP-12 Settings change outside the app
 - **When** `settings.toml` is edited by hand or by another Flint process, or is malformed.

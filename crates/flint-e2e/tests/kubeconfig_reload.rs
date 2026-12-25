@@ -917,7 +917,7 @@ async fn an_edit_to_a_sign_in_program_waits_for_connect() {
     let quiet = server.arrivals().len();
     core.send(first);
     assert!(core.run_write(review.clone().into_intent()).await.is_err());
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(programs.each_ref().map(|p| runs(p)), [0, 0]);
     assert_eq!(server.arrivals().len(), quiet, "nothing asks the server");
 
