@@ -42,8 +42,8 @@ pub(super) struct ChangedSignIn {
 
 struct Question {
     cluster: ClusterId,
-    /// The state of a cluster that waited to be selected already, its connection canceled say. It
-    /// goes on waiting once the question ends without an answer.
+    /// The state of a cluster that waited to be selected already, an edit having ended its
+    /// automatic retries. It goes on waiting once the question ends without an answer.
     waited: Option<ConnectionState>,
 }
 

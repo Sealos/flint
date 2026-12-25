@@ -441,16 +441,14 @@ async fn selecting_from_another_cluster_connects() {
     assert_eq!(plugin.starts().len(), 1);
 }
 
-// A canceled connection goes on waiting where a question it never answered ends.
+// A cluster whose retries an edit ended waits to be selected. A question that comes and goes in
+// between does not connect it.
 #[tokio::test]
-async fn a_canceled_connection_waits_on_after_a_question() {
-    let (hanging, second) = (FakePlugin::hanging(), token_plugin());
+async fn a_cluster_that_waited_already_waits_on_after_a_question() {
+    let second = token_plugin();
     let setup = Setup::new().await;
-    let mut manager = setup.manager(&hanging.user_yaml()).await;
-    manager.activate("dev".to_owned());
-    hanging.wait_started().await;
-    let generation = manager.cluster("dev").unwrap().generation;
-    manager.cancel_connection("dev", generation);
+    let mut manager = setup.connected("    token: before\n").await;
+    manager.retry_replaced("dev");
 
     setup.edit(&mut manager, &second.user_yaml()).await;
     assert!(question(&manager).is_some());
@@ -458,7 +456,7 @@ async fn a_canceled_connection_waits_on_after_a_question() {
     let_run(&mut manager).await;
     assert!(question(&manager).is_none());
     assert!(matches!(state(&manager), ConnectionState::Failed(_)));
-    assert_eq!((hanging.starts().len(), second.starts().len()), (1, 0));
+    assert_eq!(second.starts().len(), 0);
 }
 
 // Its consent ends with the definition, as before, and that is asked for where it always is. The
