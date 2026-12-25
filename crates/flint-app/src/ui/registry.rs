@@ -2209,7 +2209,7 @@ impl ActionSpec {
             candidates
                 .iter()
                 .find(|c| is_own(c) || would_run(c.action(), focus, window, cx))
-                .is_some_and(&is_own)
+                .is_some_and(is_own)
         })?;
         self.own_hint(std::iter::once(fires), cx)
     }
