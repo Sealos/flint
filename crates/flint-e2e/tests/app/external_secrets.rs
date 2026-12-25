@@ -147,7 +147,7 @@ fn up_129_external_secrets_of_a_set() -> Result<()> {
     app.request("resize_window", json!({"width": 760.0, "height": 700}))?;
     app.screenshot("up129-external-secrets-set-only-760")?;
     let read_by = "external-secrets-set-store-0-secretstores/demo/vault/read-by";
-    app.scroll_into_view("external-secrets-set", read_by)?;
+    app.scroll("external-secrets-set-member-0", 2_000.)?;
     app.click(read_by)?;
     app.wait_for("/sets/open/external_secrets", Exists(false))?;
     app.wait_for(
