@@ -143,6 +143,54 @@ mod tests {
         );
     }
 
+    // kube checks and encodes names itself (5.3). What Kubernetes allows in names, dots and
+    // colons included, has to reach the server as it is, for every kind of request.
+    #[test]
+    fn kube_sends_the_names_kubernetes_allows_unchanged() {
+        use kube::core::Request;
+        use kube::core::params::{DeleteParams, GetParams, Patch, PatchParams, PostParams};
+
+        let get = GetParams::default();
+        let patch = PatchParams::default();
+        let body = Patch::Merge(serde_json::json!({}));
+        for (collection, name) in [
+            (
+                "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+                "certificates.cert-manager.io",
+            ),
+            (
+                "/apis/rbac.authorization.k8s.io/v1/clusterroles",
+                "system:node",
+            ),
+            (
+                "/apis/rbac.authorization.k8s.io/v1/clusterroles",
+                "system:controller:job-controller",
+            ),
+            (
+                "/apis/rbac.authorization.k8s.io/v1/namespaces/kube-system/rolebindings",
+                "system::leader-locking-kube-scheduler",
+            ),
+            ("/apis/apiregistration.k8s.io/v1/apiservices", "v1."),
+            ("/api/v1/nodes", "ip-10-0-0-1.eu-west-1.compute.internal"),
+            ("/apis/rbac.authorization.k8s.io/v1/clusterroles", "A_b..c"),
+        ] {
+            assert_eq!(validate_names(None, Some(name)), Ok(()), "{name}");
+            let request = Request::new(collection);
+            let object = format!("{collection}/{name}");
+            for sent in [
+                request.get(name, &get),
+                request.get_metadata(name, &get),
+                request.delete(name, &DeleteParams::default()),
+                request.patch(name, &patch, &body),
+                request.replace(name, &PostParams::default(), Vec::new()),
+            ] {
+                assert_eq!(sent.unwrap().uri().path(), object);
+            }
+            let status = request.patch_subresource("status", name, &patch, &body);
+            assert_eq!(status.unwrap().uri().path(), format!("{object}/status"));
+        }
+    }
+
     #[test]
     fn validates_namespaces_as_dns1123_labels() {
         assert_eq!(validate_names(Some(&"x".repeat(63)), None), Ok(()));
