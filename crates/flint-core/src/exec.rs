@@ -2150,7 +2150,8 @@ mod tests {
     /// A fake process with kube's output pipe: a simplex, whose reader never reaches the end
     /// when the writer is dropped without being shut down.
     fn kube_like_process() -> (Process, Remote) {
-        let (stdout, remote_stdout) = tokio::io::simplex(IO_BUFFER);
+        let (stdout, remote_stdout) =
+            tokio::io::split(tokio::io::SimplexStream::new_unsplit(IO_BUFFER));
         process_with(Box::pin(stdout), Box::new(remote_stdout))
     }
 
