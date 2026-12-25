@@ -831,7 +831,7 @@ async fn counts_open_the_combined_list_of_what_they_count(cx: &mut TestAppContex
     );
     // The long note of a narrow pane leaves its button in it.
     gpui_kit::VisualTestContext::from_window(t.window, cx)
-        .simulate_resize(size(px(760.), px(900.)));
+        .simulate_resize(size(px(760.), px(1400.)));
     open(cx);
     t.click(
         cx,

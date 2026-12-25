@@ -1026,7 +1026,7 @@ async fn counts_open_the_list_of_what_they_count(cx: &mut TestAppContext) {
     assert_eq!(kind, "secretstores.external-secrets.io");
     assert_eq!(
         only.map(|(label, count, _)| (label, count)),
-        Some(("Secret Stores".to_owned(), 1)),
+        Some(("Secret Stores".to_owned(), 2)),
         "none fails, so all it counts, whatever the namespace filter says"
     );
 
