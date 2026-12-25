@@ -174,11 +174,13 @@ impl ConnectQuestion {
     }
 
     /// Notes that `cluster`'s question is drawn in this frame.
-    fn drawn(&self, cluster: &ClusterSummary) {
+    fn drawn(&self, cluster: &ClusterSummary, window: &Window) {
         let shown = Some(ShownDefinition::of(cluster));
         if *self.read.borrow() != shown {
             self.scroll.set_offset(Point::default());
             self.read.borrow_mut().clone_from(&shown);
+            // Whether its command overflows, and so is a Tab stop, is known once it is laid out.
+            window.on_next_frame(|window, _| window.refresh());
         }
         *self.on_screen.borrow_mut() = shown;
     }
@@ -212,20 +214,25 @@ impl ConnectQuestion {
                 .text_xs()
                 .text_color(theme.muted_foreground)
                 .child(
-                    div()
-                        .id("connection-command")
-                        .aria_label(command.clone())
-                        .font_family(theme.mono_font_family.clone())
-                        .child(command)
-                        .test_support(),
-                )
-                .children(variables.map(|variables| {
-                    div()
-                        .id("connection-variables")
-                        .aria_label(variables.clone())
-                        .child(variables)
-                        .test_support()
-                })),
+                    v_flex()
+                        // Its last line ends above the area's border.
+                        .pb_0p5()
+                        .child(
+                            div()
+                                .id("connection-command")
+                                .aria_label(command.clone())
+                                .font_family(theme.mono_font_family.clone())
+                                .child(command)
+                                .test_support(),
+                        )
+                        .children(variables.map(|variables| {
+                            div()
+                                .id("connection-variables")
+                                .aria_label(variables.clone())
+                                .child(variables)
+                                .test_support()
+                        })),
+                ),
         )
     }
 
@@ -239,7 +246,7 @@ impl ConnectQuestion {
         window: &Window,
         cx: &App,
     ) -> AnyElement {
-        self.drawn(cluster);
+        self.drawn(cluster, window);
         let theme = cx.theme();
         let heading = format!("{shown}: {}", title(error.kind()));
         v_flex()
@@ -330,7 +337,7 @@ pub(super) fn failed(
     let kind = error.kind();
     let waits = error.waits_for_connect();
     if waits {
-        question.drawn(cluster);
+        question.drawn(cluster, window);
     }
     let muted = |id: &'static str, text: String| {
         div()
