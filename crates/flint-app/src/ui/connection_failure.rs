@@ -17,6 +17,7 @@ use super::clusters::{ClustersModel, Coverage};
 use super::confirm;
 use super::connection_progress;
 use super::connection_route::route_text;
+use super::focus::tab_stops_within;
 use super::registry::{self, CopyConnectionError, RetryConnection};
 use super::settings_view::{Section, ShowSettingsSection};
 use super::theme;
@@ -131,6 +132,8 @@ pub(super) struct ConnectQuestion {
     read: RefCell<Option<ShownDefinition>>,
     scroll: ScrollHandle,
     focus: FocusHandle,
+    /// Holds its Tab stops: Connect, and the command while there is more of it to scroll to.
+    scope: FocusHandle,
 }
 
 impl ConnectQuestion {
@@ -140,6 +143,7 @@ impl ConnectQuestion {
             read: RefCell::default(),
             scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
+            scope: cx.focus_handle(),
         }
     }
 
@@ -154,6 +158,19 @@ impl ConnectQuestion {
             .borrow()
             .clone()
             .filter(|shown| shown.cluster == cluster)
+    }
+
+    /// Its Tab stops, in the order they are drawn, while it is on screen.
+    pub(super) fn tab_stops(&self, window: &mut Window, cx: &mut App) -> Vec<FocusHandle> {
+        if self.on_screen.borrow().is_none() {
+            return Vec::new();
+        }
+        tab_stops_within(&self.scope, window, cx)
+    }
+
+    /// Whether one of its controls has focus, which goes with them once it is answered.
+    pub(super) fn has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.scope.contains_focused(window, cx)
     }
 
     /// Notes that `cluster`'s question is drawn in this frame.
@@ -227,6 +244,7 @@ impl ConnectQuestion {
         let heading = format!("{shown}: {}", title(error.kind()));
         v_flex()
             .id("connection-question")
+            .track_focus(&self.scope)
             .flex_none()
             .w_full()
             .px_3()
@@ -324,6 +342,7 @@ pub(super) fn failed(
             .test_support()
     };
     v_flex()
+        .when(waits, |el| el.track_focus(&question.scope))
         .gap_1()
         .max_w(px(640.))
         .child(

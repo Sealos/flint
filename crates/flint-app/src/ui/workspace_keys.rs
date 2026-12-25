@@ -204,6 +204,8 @@ pub(super) enum Pane {
     Navigation,
     /// The home screen, which stands in place of the main area's other panes.
     Home,
+    /// The question about the selected cluster's changed definition: its Connect and its command.
+    Question,
     /// The overview's background sign-in switch, above the overview.
     SignIn,
     Overview,
@@ -407,6 +409,10 @@ impl Workspace {
             }
         }
         let covered = self.home.open || home || self.dock_maximized;
+        if !covered {
+            let stops = self.connect_question.tab_stops(window, cx);
+            panes.extend(stops.into_iter().map(|stop| (Pane::Question, stop)));
+        }
         if let Some(set) = self.set_body_pane(cx).filter(|_| !covered) {
             panes.push(set);
         }

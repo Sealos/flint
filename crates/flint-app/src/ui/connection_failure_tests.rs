@@ -361,6 +361,39 @@ async fn an_edited_sign_in_names_its_command_and_waits_for_connect(cx: &mut Test
     }
 }
 
+/// Presses Tab until a control of the question has focus, at most once round the window.
+fn tab_to_question(cx: &mut TestAppContext, t: &TestWorkspace) -> bool {
+    (0..30).any(|_| {
+        t.press(cx, "tab");
+        let workspace = t.workspace.clone();
+        cx.update_window(t.window, |_, window, cx| {
+            workspace.read(cx).question_has_focus(window, cx)
+        })
+        .unwrap()
+    })
+}
+
+// covers UP-06: Tab reaches Connect, and Enter there connects.
+#[gpui_kit::test]
+async fn tab_and_enter_answer_the_question(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let program = Program::new(dir.path(), "cloud-login");
+    beta_edited_to(cx, &t, &program).await;
+    t.wait_for_element(cx, "connection-command").await;
+    t.focus_workspace(cx);
+    // Its only stop: the command is short enough to be read as it is.
+    assert!(tab_to_question(cx, &t), "Tab reaches it");
+    t.press(cx, "enter");
+    t.wait_for_state(
+        cx,
+        "kind-beta",
+        |s| matches!(s, ConnectionState::Failed(why) if !why.waits_for_connect()),
+    )
+    .await;
+    assert_eq!(program.runs(), 1);
+}
+
 // covers UP-06: Retry Connection from Home, where the question is not on screen, brings it up and
 // runs nothing.
 #[gpui_kit::test]
@@ -400,6 +433,11 @@ async fn an_unreadable_file_replaces_the_question(cx: &mut TestAppContext) {
     for gone in ["connection-command", "connection-error", "connection-retry"] {
         assert!(t.find(cx, gone).is_none(), "{gone}");
     }
+    // The screen follows the core's store, which can be a step ahead of the list.
+    t.wait_for_state(cx, "kind-beta", |s| {
+        *s == ConnectionState::AwaitingConfirmation
+    })
+    .await;
     let offered = t.available(cx);
     assert!(!offered.contains(&"workspace::RetryConnection"));
     program.assert_did_not_run(cx);
@@ -430,16 +468,10 @@ async fn all_of_a_long_command_can_be_read(cx: &mut TestAppContext) {
     assert!(connect.top() >= area.bottom(), "{connect:?}");
 
     t.focus_workspace(cx);
-    let mut read = false;
-    for _ in 0..60 {
-        t.press(cx, "tab");
-        t.press(cx, "end");
-        read = end(cx) <= area.bottom();
-        if read {
-            break;
-        }
-    }
-    assert!(read, "the keys reach its end");
+    // The command comes before Connect, as it is drawn.
+    assert!(tab_to_question(cx, &t), "Tab reaches it");
+    t.press(cx, "end");
+    assert!(end(cx) <= area.bottom(), "the keys reach its end");
     t.press(cx, "home");
     assert!(end(cx) > area.bottom());
 

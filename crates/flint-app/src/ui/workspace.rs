@@ -838,9 +838,19 @@ impl Workspace {
             .on_screen(&cluster)
             .filter(|_| !self.settings_page.open);
         match question {
-            Some(question) => self.model.update(cx, |m, _| m.activate_shown(question)),
+            Some(question) => {
+                self.model.update(cx, |m, _| m.activate_shown(question));
+                if self.connect_question.has_focus(window, cx) {
+                    self.recover_focus(window, cx);
+                }
+            }
             None => self.bring_up_question(window, cx),
         }
+    }
+
+    #[cfg(test)]
+    pub(in crate::ui) fn question_has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.connect_question.has_focus(window, cx)
     }
 
     /// Shows the selected cluster's question by closing what is in front of it. An open set and a
