@@ -293,6 +293,20 @@ impl ClusterManager {
         self.apply_member(id, MemberEvent::Canceled { reason }, Instant::now());
     }
 
+    /// Makes `id` say again that its retries ended and it waits to be selected, if it does: a
+    /// question it showed over that is gone.
+    pub(super) fn show_awaited_selection(&mut self, id: &str) {
+        if let Some(slot) = self.cluster_mut(id)
+            && slot.awaits_selection
+            && !matches!(
+                slot.state,
+                ConnectionState::Connecting | ConnectionState::Connected(_)
+            )
+        {
+            slot.state = ConnectionState::Failed(SafeErrorText::reduced(NO_LONGER_VALID));
+        }
+    }
+
     /// Ends the selected cluster's attempt and its retries. It stays failed until selected or
     /// retried. Ignored for another cluster or an older slot of this one.
     pub(super) fn cancel_connection(&mut self, id: &str, generation: u64) {

@@ -137,9 +137,10 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   - Connect answers for the definition on show only. After another edit it does nothing, and the question is about the
     newest definition. Selecting the cluster again where it is selected shows the question and answers nothing.
     Selecting it from another cluster connects it, as selecting any cluster does. Where Flint itself puts it back as
-    the selection, or opens an alert or a problem of it, it is selected with its question still open.
+    the selection, or opens an alert or a problem of it, it is selected with its question still open, or asks now if the
+    edit came while it was in the background. Disconnecting it, or its context going and coming back, answers nothing.
   - While the file can't be read, the main area says that instead of asking, and nothing I pick answers. Once it can be
-    read, the question is back for the definition then in it.
+    read, the question is back for the definition then in it, also after I went over other clusters meanwhile.
   - Back on exactly the definition that was connected before, the cluster connects by itself: that program ran already.
     One that never connected is asked about.
   - If the new definition runs no program, the cluster connects by itself. So does one whose auth provider uses a token
@@ -155,11 +156,12 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   clusters by itself, and no sign-in command runs because of it.
   - A new file that sorts before another one can take over a context, or the cluster or user entry it names. A cluster
     whose definition moves to another file of the folder waits until I connect it again, whether it is selected, in the
-    open set or kept watching. The main area and the row say "Not connected" and name the file, and the main area
-    offers Connect with the command that runs, if one does; a cluster kept watching asks to be confirmed. Its session
-    unlock and its allowed background sign-in end, and a write reviewed before is refused, also when the server is the
-    same. Its shells and log tabs end when the server or proxy is another one; on the same server those already open go
-    on. A cluster trusted in Settings stays trusted on its server.
+    open set or kept watching. The main area and the row say "Not connected" and name the file, and the main area offers
+    Connect with the command that runs, if one does; a cluster kept watching asks to be confirmed. Its session unlock
+    and its allowed background sign-in end, and a write reviewed before is refused, also when the server is the same.
+    Back in its file, on exactly the definition that was connected before, it connects by itself again, still locked,
+    and a watch still asks to be confirmed. Its shells and log tabs end when the server or proxy is another one; on the
+    same server those already open go on. A cluster trusted in Settings stays trusted on its server.
   - An edit within the same file, and the same definition in another file, behave as for a listed file: the cluster
     connects again by itself unless the edit makes it run a program to sign in, and an unlock holds on the same server.
   - Saving a file that gives nothing, such as a note or a sign-in command's own cache, ends no port-forward and no
@@ -184,7 +186,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   name, and raises no alert.
 - Tests: unit (watcher, `flint-core/src/manager/missing_watch_tests.rs`, folders in
   `flint-core/src/kubeconfig/folder_tests.rs` and `flint-core/src/manager/kubeconfig_folder_tests.rs`, edited sign-in
-  programs in `flint-core/src/manager/changed_sign_in_tests.rs`), core against the fake API
+  programs in `flint-core/src/manager/changed_sign_in_tests.rs`, and random sequences of edits and clicks in
+  `changed_sign_in_sequence_tests.rs`), core against the fake API
   (`flint-e2e/tests/kubeconfig_reload.rs`), ui (`ui/watch_gaps_tests.rs`, `ui/connection_failure_tests.rs`,
   `ui/workspace_question_tests.rs`, `app/exec_plugins.rs::up_06_…`), cluster.
 

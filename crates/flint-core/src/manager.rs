@@ -673,10 +673,11 @@ pub(crate) struct ClusterManager {
     /// Automatic retries of the selected cluster.
     retries: selected_retry::RetryDriver,
     disconnects: disconnect::Disconnects,
-    /// The contexts whose definition moved to another file of a folder.
+    /// Where each context's definition came from, to tell one that moved to another file.
     moved: moved_definition::MovedDefinitions,
-    /// Whether the selected cluster asks before it signs in on an edited definition.
-    changed_sign_in: changed_sign_in::ChangedSignIn,
+    /// The contexts whose definition changed with nobody having agreed to the new one. Kept when
+    /// a context goes, since it may come back.
+    unanswered: HashMap<ClusterId, changed_sign_in::Unanswered>,
     /// Runs while the set has members.
     set_ticker: Option<JoinHandle<()>>,
     /// Source of connection attempt ids; never reused.
@@ -790,7 +791,7 @@ impl ClusterManager {
             retries: Default::default(),
             disconnects: Default::default(),
             moved: Default::default(),
-            changed_sign_in: Default::default(),
+            unanswered: HashMap::new(),
             noted_files: Vec::new(),
             set_ticker: None,
             next_attempt: 1,
@@ -929,6 +930,9 @@ impl ClusterManager {
 
     async fn handle_command(&mut self, command: Command) {
         match command {
+            // Picked where it is selected already: a retry, but no answer to a question that may
+            // have come up meanwhile.
+            Command::Activate(id) if self.active.as_deref() == Some(&*id) => self.make_selected(id),
             Command::Activate(id) => self.activate(id),
             Command::ActivateShown {
                 cluster,
@@ -2335,7 +2339,7 @@ impl ClusterManager {
                     self.keep_watching_acted_on(&cluster);
                 }
                 if connected {
-                    self.changed_sign_in.connected(&cluster);
+                    self.unanswered.remove(&cluster);
                     // Discovery runs at every connect; until it is back, a cached result (from an
                     // earlier connection) keeps the navigation and watches going.
                     self.start_discovery(&cluster);
@@ -2764,7 +2768,7 @@ impl ClusterManager {
         if let Some(clients) = &slot.client {
             return Ok(clients.read.clone());
         }
-        if let Some(why) = self.moved_reason(cluster) {
+        if let Some(why) = self.question(cluster) {
             return Err(LogError::retry(format!(
                 "\"{cluster}\" is not connected: {why}"
             )));
@@ -3248,17 +3252,14 @@ impl ClusterManager {
             ConnectionState::Disconnected if paused && slot.client.is_none() => {
                 slot.state = ConnectionState::AwaitingConfirmation;
             }
-            // What it asks is about a definition the files may not give any more, beside the server
-            // of whatever they give now. The load that ends the pause asks anew.
+            // A question goes too: it is about a definition the files may not give any more. The
+            // load that ends the pause asks anew.
             ConnectionState::Failed(why)
-                if paused && slot.client.is_none() && why.waits_for_connect() =>
+                if paused
+                    && slot.client.is_none()
+                    && (!slot.awaits_selection || why.waits_for_connect()) =>
             {
-                slot.state = ConnectionState::AwaitingConfirmation;
-            }
-            ConnectionState::Failed(_)
-                if paused && slot.client.is_none() && !slot.awaits_selection =>
-            {
-                slot.reconnect = true;
+                slot.reconnect = !slot.awaits_selection;
                 slot.state = ConnectionState::AwaitingConfirmation;
             }
             ConnectionState::Connecting
@@ -3382,30 +3383,36 @@ impl ClusterManager {
         self.clusters.iter_mut().find(|c| c.info.name == id)
     }
 
+    /// The person chose `id`, on the definition it has now.
     fn activate(&mut self, id: ClusterId) {
-        self.select_changed(&id);
-        // Someone selected or retried a cluster: a prompting plugin resting after a timed-out
-        // refresh may run again now.
-        crate::auth_plugin::retry_now(&id);
+        self.answer(&id);
+        self.make_selected(id);
+    }
+
+    /// Makes `id` the selected cluster and connects it. With a change of its definition nobody
+    /// answered, it is selected with its question and nothing else is taken as chosen.
+    fn make_selected(&mut self, id: ClusterId) {
+        let unanswered = self.unanswered.contains_key(&id);
+        if unanswered && self.active.as_deref() == Some(&id) {
+            self.tell_state(&id);
+            return;
+        }
         self.disconnects.lift(&id);
-        self.moved.lift(&id);
-        self.keep_watching_acted_on(&id);
+        if !unanswered {
+            // Someone selected or retried a cluster: a prompting plugin resting after a timed-out
+            // refresh may run again now.
+            crate::auth_plugin::retry_now(&id);
+            self.keep_watching_acted_on(&id);
+        }
         let Some(slot) = self.cluster_mut(&id) else {
             self.emit(Event::Error(format!("cluster \"{id}\" no longer exists")));
             return;
         };
-        slot.awaits_selection = false;
-        self.make_selected(id);
-    }
-
-    /// Makes `id` the selected cluster, and connects it unless something holds that back.
-    fn make_selected(&mut self, id: ClusterId) {
-        let idle = self.cluster(&id).is_some_and(|slot| {
-            !matches!(
-                slot.state,
-                ConnectionState::Connecting | ConnectionState::Connected(_)
-            )
-        });
+        slot.awaits_selection &= unanswered;
+        let idle = !matches!(
+            slot.state,
+            ConnectionState::Connecting | ConnectionState::Connected(_)
+        );
         self.retries.retry.selected(idle);
         if self.active.as_deref() != Some(&id) {
             // Judged while it is still in the background, so a connection already refused is
@@ -3452,7 +3459,8 @@ impl ClusterManager {
         self.reconcile(&id);
     }
 
-    /// [`Self::activate`], only if `id` is still the slot and identity the caller pinned.
+    /// Selects `id` if it is still the slot and identity the caller pinned: to open something of
+    /// it, or to put a selection back. That answers no question about a changed definition.
     fn activate_pinned(
         &mut self,
         id: ClusterId,
@@ -3476,11 +3484,7 @@ impl ClusterManager {
         if self.disconnects.holds(&id) && self.disconnects.count.ends_write(&id, asked) {
             return Err(ActivationRefused::Disconnected);
         }
-        if self.waits_for_answer(&id) {
-            self.select_unanswered(id);
-        } else {
-            self.activate(id);
-        }
+        self.make_selected(id);
         Ok(())
     }
 
@@ -3500,7 +3504,7 @@ impl ClusterManager {
     /// that ends the pause starts the attempt. A member connects only through its own attempt,
     /// so a request without one asks for it instead.
     fn ensure_connected(&mut self, id: &str) {
-        if self.disconnects.holds(id) || self.moved.holds(id) || self.asks_before_sign_in(id) {
+        if self.disconnects.holds(id) || self.waits_for_answer(id) {
             return;
         }
         let kubeconfig = self.kubeconfig.clone();
@@ -3567,7 +3571,6 @@ impl ClusterManager {
             return;
         };
         slot.attempt = attempt;
-        let definition = slot.fingerprint;
         slot.reconnect = false;
         slot.state = ConnectionState::Connecting;
         slot.telemetry = None;
@@ -3581,7 +3584,6 @@ impl ClusterManager {
             .then(|| slot.access.grant(CredentialSource::Plugin).lease())
             .filter(CredentialLease::holds);
         let access = slot.access.clone();
-        self.connects_on(id, definition);
         let cluster = id.to_owned();
         self.emit(Event::ConnectionChanged {
             cluster: cluster.clone(),
@@ -3852,14 +3854,11 @@ impl ClusterManager {
                     // The context's connection details changed, or the proxy setting it was
                     // loaded under: the client is stale. The fresh slot has attempt 0, which no
                     // in-flight attempt uses. The front end's namespace filter still applies.
+                    if old.fingerprint != fingerprint {
+                        self.note_change(&info.name, old.fingerprint, old.client.is_some());
+                    }
                     if self.active.as_deref() == Some(&info.name) {
                         changed_active = true;
-                        self.changed_sign_in.replaced(
-                            &info.name,
-                            old.fingerprint,
-                            fingerprint,
-                            old.client.is_some(),
-                        );
                         if self.retries.retry.has_retried(&info.name, old.generation) {
                             retry_replaced = Some(info.name.clone());
                         }
@@ -3933,7 +3932,8 @@ impl ClusterManager {
         }
         discarded.extend(old.values().filter_map(|slot| slot.member_attempt));
         // Dropped only when this load ends, and their clients must stop before anything else.
-        for slot in old.values_mut() {
+        for (name, slot) in &mut old {
+            self.note_change(name, slot.fingerprint, slot.client.is_some());
             slot.telemetry = None;
             slot.access.revoke();
         }
@@ -3962,7 +3962,7 @@ impl ClusterManager {
         if let Some(id) = &retry_replaced {
             self.retry_replaced(id);
         }
-        changed_active |= self.judge_changed_sign_in();
+        self.judge_changes();
         // Before anything reports this load, so no context is shown paused with a feed running.
         self.stop_unwanted_telemetry();
         self.arm_set_ticker();

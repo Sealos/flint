@@ -896,17 +896,14 @@ fn source_of(auth: &AuthInfo) -> Option<Vec<u8>> {
 /// The plugin's program as written, and its arguments with anything that looks secret hidden.
 fn shown_command(auth: &AuthInfo) -> Option<String> {
     let exec = auth.exec.as_ref()?;
+    let program = exec.command.as_deref()?.trim();
     let args = exec.args.iter().flatten().map(String::as_str);
-    command_line(exec.command.as_deref()?, args)
+    (!program.is_empty()).then(|| command_line(program.to_owned(), args))
 }
 
-/// `program` as written, and `args` with anything that looks secret hidden.
-fn command_line<'a>(program: &str, args: impl Iterator<Item = &'a str>) -> Option<String> {
-    let program = program.trim();
-    if program.is_empty() {
-        return None;
-    }
-    let mut parts = vec![program.to_owned()];
+/// `program`, and `args` with anything that looks secret hidden.
+fn command_line<'a>(program: String, args: impl Iterator<Item = &'a str>) -> String {
+    let mut parts = vec![program];
     let mut hide_next = false;
     for arg in args {
         if std::mem::take(&mut hide_next) {
@@ -922,17 +919,38 @@ fn command_line<'a>(program: &str, args: impl Iterator<Item = &'a str>) -> Optio
             }
         }
     }
-    Some(parts.join(" "))
+    parts.join(" ")
 }
 
 /// The command signing in to a context runs, as far as it may be shown.
 pub(crate) struct SignInCommand {
-    /// The program as written and its arguments, with anything that looks secret hidden.
+    /// The program as written, in quotes if it starts or ends with a space, and its arguments,
+    /// with anything that looks secret hidden.
     pub(crate) line: String,
     /// The program's file name alone, if it can be told ([`crate::redact::command_name`]).
     pub(crate) program: Option<String>,
     /// The names of the environment variables the user entry sets for it, never their values.
     pub(crate) variables: Vec<String>,
+}
+
+impl SignInCommand {
+    /// `None` for an empty name alone, which runs nothing. One of spaces is a name like any other.
+    fn of<'a>(
+        name: &str,
+        args: impl Iterator<Item = &'a str>,
+        variables: Vec<String>,
+    ) -> Option<Self> {
+        let program = match name {
+            "" => return None,
+            name if name.trim() == name => name.to_owned(),
+            name => format!("\"{name}\""),
+        };
+        Some(SignInCommand {
+            line: command_line(program, args),
+            program: crate::redact::command_name(name),
+            variables,
+        })
+    }
 }
 
 /// The command signing in to `context` runs: its exec plugin's, or its auth provider's. `None` if
@@ -941,11 +959,11 @@ pub(crate) struct SignInCommand {
 pub(crate) fn sign_in_command(kubeconfig: &Kubeconfig, context: &str) -> Option<SignInCommand> {
     let auth = crate::cluster::user_of(kubeconfig, context)?;
     match CredentialSource::of(auth) {
-        CredentialSource::Plugin => Some(SignInCommand {
-            line: shown_command(auth)?,
-            program: crate::redact::command_name(auth.exec.as_ref()?.command.as_deref()?),
-            variables: set_variables(auth.exec.as_ref()?),
-        }),
+        CredentialSource::Plugin => {
+            let exec = auth.exec.as_ref()?;
+            let args = exec.args.iter().flatten().map(String::as_str);
+            SignInCommand::of(exec.command.as_deref()?, args, set_variables(exec))
+        }
         CredentialSource::AuthProvider => {
             let config = &auth.auth_provider.as_ref()?.config;
             // kube's `token_from_gcp_provider`: an `id-token` is used as it is. An `access-token`
@@ -958,13 +976,8 @@ pub(crate) fn sign_in_command(kubeconfig: &Kubeconfig, context: &str) -> Option<
             if !gcp || config.contains_key("id-token") || unreadable {
                 return None;
             }
-            let program = config.get("cmd-path")?;
             let args = config.get("cmd-args").map_or("", String::as_str);
-            Some(SignInCommand {
-                line: command_line(program, args.split_whitespace())?,
-                program: crate::redact::command_name(program),
-                variables: Vec::new(),
-            })
+            SignInCommand::of(config.get("cmd-path")?, args.split_whitespace(), Vec::new())
         }
         CredentialSource::Definition | CredentialSource::TokenFile(_) => None,
     }

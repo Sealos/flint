@@ -527,24 +527,24 @@ impl SafeErrorText {
     pub(crate) fn sign_in_changed(command: &SignInCommand) -> Self {
         let program = command.program.as_deref();
         let program = program.map_or_else(|| "a program".to_owned(), crate::display::single_line);
-        let text = Self::reduced(&format!(
+        Self::reduced(&format!(
             "Its definition in your kubeconfig changed. Connecting runs {program} to sign in."
         ))
         .of_kind(FailureKind::WaitsForConnect)
-        .running(Some(command));
-        let names = command.variables.iter();
-        SafeErrorText {
-            variables: names
-                .map(|name| crate::display::single_line(name))
-                .collect(),
-            ..text
-        }
+        .running(Some(command))
     }
 
     /// This text, for a context whose connection would run `command`.
     pub(crate) fn running(self, command: Option<&SignInCommand>) -> Self {
-        let command = command.map(|c| crate::display::single_line(&c.line));
-        SafeErrorText { command, ..self }
+        let Some(command) = command else {
+            return self;
+        };
+        let names = command.variables.iter();
+        SafeErrorText {
+            command: Some(display::single_line(&command.line)),
+            variables: names.map(|name| display::single_line(name)).collect(),
+            ..self
+        }
     }
 
     /// The command connecting would run to sign in, while it waits for a person to agree to that:
@@ -553,7 +553,7 @@ impl SafeErrorText {
         self.command.as_deref()
     }
 
-    /// The names of the environment variables the edited entry sets for that command, cleaned as it
+    /// The names of the environment variables the entry sets for that command, cleaned as it
     /// is. Never their values.
     pub fn variables(&self) -> &[String] {
         &self.variables

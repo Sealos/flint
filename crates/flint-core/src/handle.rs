@@ -84,7 +84,8 @@ impl Default for WatchTiming {
 #[derive(Debug, Clone)]
 pub enum Command {
     /// Make a cluster the active one, connecting it if it is not connected. Selecting a cluster
-    /// whose connection failed retries it.
+    /// whose connection failed retries it. For the active one this answers no question about a
+    /// changed definition: [`Self::ActivateShown`] does.
     Activate(ClusterId),
     /// [`Self::Activate`], only if the cluster is still on the slot `generation` and the definition
     /// `fingerprint` its [`ClusterSummary`] showed. A selected cluster whose definition changed

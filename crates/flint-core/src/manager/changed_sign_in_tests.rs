@@ -11,7 +11,7 @@ use crate::auth_plugin::tests::FakePlugin;
 use crate::cluster::SafeErrorText;
 use crate::connection::member::MemberState;
 use crate::handle::{Command, ConnectionState, CoreConfig};
-use crate::keep_watching::KeepWatching;
+use crate::keep_watching::{KeepWatching, SignIn};
 use crate::protection::SessionUnlocks;
 use crate::settings::Settings;
 use crate::watch::HubRegistry;
@@ -946,6 +946,9 @@ async fn a_program_named_with_spaces_alone_asks() {
         if user.contains("\" \"") {
             let text = question(&manager).unwrap().to_string();
             assert!(text.contains("runs a program to sign in"), "{text}");
+            // The background goes on refusing it.
+            let background = manager.sign_in("dev");
+            assert!(!matches!(*background, SignIn::Plugin(_) | SignIn::Static));
         }
     }
 }
