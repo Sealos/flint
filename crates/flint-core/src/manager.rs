@@ -39,6 +39,8 @@ use crate::write::WriteError;
 
 mod changed_sign_in;
 #[cfg(test)]
+mod changed_sign_in_sequence_tests;
+#[cfg(test)]
 mod changed_sign_in_tests;
 mod disconnect;
 mod file_watch;

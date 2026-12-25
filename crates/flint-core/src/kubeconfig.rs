@@ -804,8 +804,9 @@ impl FileRead {
         }
     }
 
+    /// One pass over `paths`, without the reader's thread.
     #[cfg(test)]
-    fn of(paths: &[PathBuf], load: fn(&[PathBuf]) -> LoadedKubeconfig) -> Self {
+    pub fn of(paths: &[PathBuf], load: fn(&[PathBuf]) -> LoadedKubeconfig) -> Self {
         Self::listing(paths, &[], load)
     }
 

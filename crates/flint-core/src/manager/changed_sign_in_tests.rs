@@ -828,3 +828,124 @@ async fn an_unreadable_file_hides_the_question_until_it_is_back() {
         }
     }
 }
+
+const BROKEN: &str = "clusters: [oops";
+
+/// [`activate_as_shown`] as the front end asks for it now, after any disconnect.
+fn put_back(manager: &mut ClusterManager, id: &str) -> bool {
+    let slot = manager.cluster(id).unwrap();
+    let (generation, asked) = (slot.generation, manager.disconnects.count.of(id));
+    let pin = slot.summary(&manager.contexts, false, false).read_pin();
+    manager
+        .activate_pinned(id.to_owned(), &pin, generation, asked)
+        .is_ok()
+}
+
+// Going over another cluster while the file can't be read, however often, answers nothing: the
+// question is back with the file.
+#[tokio::test]
+async fn a_detour_while_the_file_is_unreadable_is_no_answer() {
+    for clicks in [
+        &["other", "dev", "dev"][..],
+        &["other", "dev", "other", "dev"],
+    ] {
+        let plugin = token_plugin();
+        let setup = Setup::new().await;
+        let mut manager = setup.connected(TOKEN).await;
+        setup.edit(&mut manager, &plugin.user_yaml()).await;
+        setup.write(&mut manager, BROKEN).await;
+        for id in clicks {
+            let click = Command::Activate((*id).to_owned());
+            manager.handle_command(click).await;
+        }
+        setup.edit(&mut manager, &plugin.user_yaml()).await;
+        let_run(&mut manager).await;
+        assert_eq!(asked_command(&manager), Some(&*command_of(&plugin)));
+        assert_eq!(plugin.starts().len(), 0, "{clicks:?}");
+
+        // Now that it can be read, it is one.
+        manager.activate("other".to_owned());
+        manager.activate("dev".to_owned());
+        run_until(&mut manager, "connected", connected).await;
+        assert_eq!(plugin.starts().len(), 1);
+    }
+}
+
+// A cluster disconnected or gone while it asked still asks, whatever was selected since.
+#[tokio::test]
+async fn neither_a_disconnect_nor_a_removal_answers() {
+    for removed in [false, true] {
+        let plugin = token_plugin();
+        let setup = Setup::new().await;
+        let mut manager = setup.connected(TOKEN).await;
+        setup.edit(&mut manager, &plugin.user_yaml()).await;
+        if removed {
+            let whole = setup.yaml(&plugin.user_yaml());
+            let without =
+                whole.replace("- name: dev\n  context:\n    cluster: c\n    user: u\n", "");
+            assert_ne!(whole, without);
+            setup.write(&mut manager, &without).await;
+            assert!(manager.cluster("dev").is_none());
+        } else {
+            manager.disconnect_cluster("dev".to_owned()).await;
+        }
+        for _ in 0..2 {
+            manager.activate("other".to_owned());
+        }
+        setup.edit(&mut manager, &plugin.user_yaml()).await;
+        assert!(put_back(&mut manager, "dev"));
+        let_run(&mut manager).await;
+        assert_eq!(asked_command(&manager), Some(&*command_of(&plugin)));
+        assert_eq!(plugin.starts().len(), 0, "removed: {removed}");
+    }
+}
+
+// A cluster edited while another one was selected was never asked about. An alert or a problem
+// opened on it is no answer all the same.
+#[tokio::test]
+async fn an_edit_in_the_background_asks_once_it_is_opened() {
+    let (first, second) = (token_plugin(), token_plugin());
+    let setup = Setup::new().await;
+    let mut manager = setup.connected(&first.user_yaml()).await;
+    manager.activate("other".to_owned());
+    setup.edit(&mut manager, &second.user_yaml()).await;
+    assert!(put_back(&mut manager, "dev"));
+    let_run(&mut manager).await;
+    assert_eq!(asked_command(&manager), Some(&*command_of(&second)));
+
+    // Nor is the second click of two that selected it before the edit.
+    manager
+        .handle_command(Command::Activate("dev".to_owned()))
+        .await;
+    let_run(&mut manager).await;
+    assert!(question(&manager).is_some());
+    assert_eq!((first.starts().len(), second.starts().len()), (1, 0));
+}
+
+// Only an empty name runs nothing. One of spaces alone is a program like any other.
+#[tokio::test]
+async fn a_program_named_with_spaces_alone_asks() {
+    let exec = |name: &str| {
+        format!(
+            "    exec:\n      apiVersion: client.authentication.k8s.io/v1\n      command: \"{name}\"\n      \
+             interactiveMode: Never\n      args: [\"login\"]\n"
+        )
+    };
+    let path = |name| provider("gcp", &[("cmd-path", name), ("cmd-args", "login")]);
+    let setup = Setup::new().await;
+    for (user, shown) in [
+        (exec(" "), Some("\" \" login")),
+        (path(" "), Some("\" \" login")),
+        (exec("tool "), Some("\"tool \" login")),
+        (exec(""), None),
+        (path(""), None),
+    ] {
+        let mut manager = setup.connected(TOKEN).await;
+        setup.edit(&mut manager, &user).await;
+        assert_eq!(asked_command(&manager), shown, "{user}");
+        if user.contains("\" \"") {
+            let text = question(&manager).unwrap().to_string();
+            assert!(text.contains("runs a program to sign in"), "{text}");
+        }
+    }
+}
