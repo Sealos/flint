@@ -222,9 +222,10 @@ impl Sequence {
                 if let Some((at, click, state)) = self.old_click.take() {
                     self.trace.push("connect as shown before".to_owned());
                     let shown = self.manager.cluster(IDS[at]).map(|slot| &slot.state);
-                    // Made on what it still shows, it is an answer as any other.
+                    // Made on the same slot and definition, it is an answer: to what is still
+                    // shown, or by selecting the cluster from another one.
                     let answers = self.readable(at)
-                        && shown == Some(&state)
+                        && (self.selected() != Some(at) || shown == Some(&state))
                         && self.click_on(at).is_some_and(|now| same(&now, &click));
                     self.manager.handle_command(click).await;
                     if answers {
