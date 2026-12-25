@@ -1809,12 +1809,12 @@ async fn the_collapsed_sidebar_keeps_selecting_choosing_and_the_settings_error(
     assert!(is_shown(cx, &t, "settings-error"));
 
     t.click(cx, "collapsed-cluster-dot-kind-beta");
-    cx.run_until_parked();
-    assert_eq!(
-        t.workspace
-            .read_with(cx, |ws, cx| ws.model.read(cx).active.clone()),
-        Some("kind-beta".to_owned())
-    );
+    // The core says which cluster is active, from a thread of its own.
+    let model = t.model.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        model.read(cx).active.as_deref() == Some("kind-beta")
+    })
+    .await;
 
     t.dispatch(cx, "cluster_sets::ToggleClusterPicking", Value::Null)
         .unwrap();
