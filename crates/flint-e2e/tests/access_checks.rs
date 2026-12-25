@@ -104,6 +104,16 @@ impl Core {
         *self.shown.lock().unwrap()
     }
 
+    /// Connects the selected context on the definition shown now, as its Connect does.
+    async fn connect_shown(&self) {
+        let on = self.on().await.expect("the context is listed");
+        self.handle.send(Command::ActivateShown {
+            cluster: CONTEXT.to_owned(),
+            generation: on.generation,
+            fingerprint: Some(on.definition),
+        });
+    }
+
     async fn ask(&self, check: AccessCheck) -> Access {
         let on = self.on().await;
         self.handle
