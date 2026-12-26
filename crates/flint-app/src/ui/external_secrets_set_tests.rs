@@ -25,8 +25,8 @@ use super::super::external_secrets::{
 use super::super::external_secrets_rows::MAX_ROWS;
 use super::super::nav::EXTERNAL_SECRETS_ID;
 use super::super::support_tests::{
-    CURRENT_GENERATION, TestWorkspace, WAIT, discovery, entry, objects, open_workspace, section,
-    standard_sections,
+    CURRENT_GENERATION, TestWorkspace, WAIT, discovery, entry, kubeconfig_yaml, objects,
+    open_workspace_with, section, standard_sections,
 };
 use super::*;
 use core::prelude::v1::test;
@@ -1388,6 +1388,23 @@ fn discovered(cx: &mut TestAppContext, t: &TestWorkspace, cluster: &str, operato
     );
 }
 
+/// The two clusters, neither ever answering: an attempt the server refuses is made again and
+/// again, and each time takes down the member a test says is connected.
+async fn open_workspace(cx: &mut TestAppContext, dir: &std::path::Path) -> TestWorkspace {
+    open_workspace_with(cx, dir, |dir, servers| {
+        let path = dir.join("kubeconfig");
+        // Each its own server, so a row read on the other's is told apart.
+        let beta = format!("{}/beta", servers.silent);
+        let contexts = [
+            ("kind-alpha", servers.silent.as_str()),
+            ("kind-beta", beta.as_str()),
+        ];
+        std::fs::write(&path, kubeconfig_yaml(&contexts)).unwrap();
+        vec![path]
+    })
+    .await
+}
+
 async fn open_set(cx: &mut TestAppContext, t: &TestWorkspace) {
     t.dispatch(cx, "cluster_sets::ToggleClusterPicking", Value::Null)
         .unwrap();
@@ -1402,6 +1419,12 @@ async fn open_set(cx: &mut TestAppContext, t: &TestWorkspace) {
     t.dispatch(cx, "cluster_sets::OpenPickedClusters", Value::Null)
         .unwrap();
     t.wait_for_element(cx, "cluster-set-view").await;
+    // The core's own attempts stay connecting. Said after the tests' `discovered`, that would
+    // take the member down again, and what they feed it would be dropped.
+    for cluster in ["kind-alpha", "kind-beta"] {
+        t.wait_for_state(cx, cluster, |s| matches!(s, ConnectionState::Connecting))
+            .await;
+    }
 }
 
 const OPEN: &str = "workspace::OpenExternalSecrets";
