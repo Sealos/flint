@@ -650,6 +650,10 @@ async fn dispatch(
     args: Value,
 ) -> Result<Value, Error> {
     in_window(target, cx, |window, cx| {
+        // Focus may have moved since the last command, as when an alert's list opens, to a view
+        // not drawn yet: GPUI draws before it handles a key too (see `settle`).
+        window.refresh();
+        window.draw(cx).clear(cx);
         registry::dispatch(name, args, window, cx)
     })?
     .map_err(action_error)?;
