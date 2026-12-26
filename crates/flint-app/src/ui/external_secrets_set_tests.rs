@@ -1393,7 +1393,12 @@ fn discovered(cx: &mut TestAppContext, t: &TestWorkspace, cluster: &str, operato
 async fn open_workspace(cx: &mut TestAppContext, dir: &std::path::Path) -> TestWorkspace {
     open_workspace_with(cx, dir, |dir, servers| {
         let path = dir.join("kubeconfig");
-        let contexts = ["kind-alpha", "kind-beta"].map(|name| (name, servers.silent.as_str()));
+        // Each its own server, so a row read on the other's is told apart.
+        let beta = format!("{}/beta", servers.silent);
+        let contexts = [
+            ("kind-alpha", servers.silent.as_str()),
+            ("kind-beta", beta.as_str()),
+        ];
         std::fs::write(&path, kubeconfig_yaml(&contexts)).unwrap();
         vec![path]
     })
